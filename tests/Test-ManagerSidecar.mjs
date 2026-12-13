@@ -2391,6 +2391,10 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.ok(dockStart >= 0, 'index.html must define #settings-floating-dock');
   assert.ok(modalIdx > dockStart, '#rebuild-modal must be nested inside #settings-floating-dock');
   assert.ok(footerIdx > modalIdx, '#rebuild-modal must appear directly before #settings-sticky-footer');
+  assert.match(indexHtml, /id="status-badge" class="summary-badge hidden"><\/span>/, '#status-badge must start hidden without hardcoded Dormant text');
+  assert.match(indexHtml, /id="settings-floating-dock" class="settings-floating-dock hidden"/, '#settings-floating-dock must start hidden when clean');
+  assert.match(indexHtml, /id="settings-maintenance-card"/, 'index.html must define #settings-maintenance-card');
+  assert.match(indexHtml, /id="maintenance-dirty-note"/, 'index.html must define #maintenance-dirty-note');
 
   const uacBlock = stylesCss.match(/(?:^|\n)\.uac-shield\s*\{([^}]*)\}/);
   assert.ok(uacBlock, 'styles.css must define .uac-shield');
@@ -2411,17 +2415,32 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   const footerBlock = stylesCss.match(/(?:^|\n)\.sticky-settings-footer\s*\{([^}]*)\}/);
   assert.ok(footerBlock && /box-shadow\s*:/.test(footerBlock[1]), '.sticky-settings-footer must define elevated box-shadow');
   assert.match(stylesCss, /(?:^|\n)\.rebuild-diff-changed\s*\{/, 'styles.css must define .rebuild-diff-changed');
+  assert.match(stylesCss, /(?:^|\n)\.card\.is-card-disabled\s*\{/, 'styles.css must define .card.is-card-disabled');
 
-  // Behavioral VM checks: dirty/rebuild footer classes + rebuild popover lifecycle
+  // Behavioral VM checks: dirty/rebuild footer classes, dock/maintenance mutual exclusivity, & rebuild popover lifecycle
   await getEl('btn-settings-reset').dispatch('click');
+  assert.equal(getEl('settings-floating-dock').classList.contains('hidden'), true, 'Floating dock must be hidden when clean');
   assert.equal(getEl('settings-sticky-footer').classList.contains('is-dirty'), false);
   assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), false);
   assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true);
+  assert.equal(getEl('settings-maintenance-card').classList.contains('is-card-disabled'), false);
+  assert.equal(getEl('maintenance-dirty-note').classList.contains('hidden'), true);
+  assert.equal(getEl('btn-uninstall').disabled, false);
+  assert.equal(getEl('btn-settings-update-aim').disabled, false);
+  assert.equal(getEl('chk-uninstall-driver').disabled, false);
+  assert.equal(getEl('btn-clear-pooled-deps').disabled, true, 'Clear Deps must remain disabled when pioLibdepsBytes === 0');
 
-  // Block-size-only change must highlight Block 128 KB -> 64 KB while keeping unchanged fields non-highlighted
+  // Block-size-only change must reveal floating dock, disable Maintenance card, and highlight Block 128 KB -> 64 KB
   getEl('set-block').value = '16';
   await getEl('set-block').dispatch('input');
+  assert.equal(getEl('settings-floating-dock').classList.contains('hidden'), false, 'Floating dock must appear when dirty');
   assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), true);
+  assert.equal(getEl('settings-maintenance-card').classList.contains('is-card-disabled'), true, 'Maintenance card must be greyed out while dirty');
+  assert.equal(getEl('maintenance-dirty-note').classList.contains('hidden'), false);
+  assert.equal(getEl('btn-uninstall').disabled, true);
+  assert.equal(getEl('btn-settings-update-aim').disabled, true);
+  assert.equal(getEl('chk-uninstall-driver').disabled, true);
+  assert.equal(getEl('btn-clear-pooled-deps').disabled, true);
   getEl('rebuild-diff-list').children.length = 0;
   await getEl('btn-settings-apply').dispatch('click');
   assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false, 'Block-size change must open #rebuild-modal');
@@ -2431,6 +2450,12 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.deepEqual(changedSpans.map((c) => c.textContent), ['Block 128 KB \u2192 64 KB']);
   assert.deepEqual(unchangedSpans.map((c) => c.textContent), ['R:\\', '4 GB', 'Dynamic', "Label 'RAMBUILD'"]);
   await getEl('btn-settings-reset').dispatch('click');
+  assert.equal(getEl('settings-floating-dock').classList.contains('hidden'), true, 'Reset must hide floating dock');
+  assert.equal(getEl('settings-maintenance-card').classList.contains('is-card-disabled'), false, 'Reset must re-enable Maintenance card');
+  assert.equal(getEl('btn-uninstall').disabled, false);
+  assert.equal(getEl('btn-settings-update-aim').disabled, false);
+  assert.equal(getEl('chk-uninstall-driver').disabled, false);
+  assert.equal(getEl('btn-clear-pooled-deps').disabled, true, 'Reset must preserve Clear Deps base disabled state');
 
   const actionsBeforeRebuild = capturedUiActions.length;
   getEl('set-size').value = '8';
@@ -2468,4 +2493,109 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   docObj.visibilityState = 'hidden';
   for (const fn of docListeners.get('visibilitychange') || []) fn();
   if (uiStreamResolver) uiStreamResolver({ ok: false, status: 500, json: async () => ({}) });
+
+  // 9f. Instant Frame-1 hydration from #crb-initial-state + GET / SSR injection + fast cached /api/state
+  {
+    const hElements = new Map();
+    const hGetEl = (id) => {
+      if (!hElements.has(id)) hElements.set(id, makeEl(id));
+      return hElements.get(id);
+    };
+    hGetEl('status-badge').classList.add('hidden');
+    hGetEl('view-active').classList.add('hidden');
+    hGetEl('crb-initial-state').textContent = JSON.stringify(uiSnap);
+
+    const hDocListeners = new Map();
+    const hDoc = {
+      documentElement: { dataset: {}, style: {}, clientWidth: 800, clientHeight: 600, appendChild: () => {} },
+      visibilityState: 'visible',
+      getElementById: hGetEl,
+      createElement: (tag) => makeEl('', tag.toUpperCase()),
+      querySelector: () => null,
+      addEventListener: (t, fn) => {
+        if (!hDocListeners.has(t)) hDocListeners.set(t, []);
+        hDocListeners.get(t).push(fn);
+      },
+    };
+    let hStateCalls = 0;
+    const hCtx = vm.createContext({
+      console, setTimeout, clearTimeout, Date, Map, Set, Array, Number, String, Boolean, Math, JSON, Error, Headers, AbortController,
+      ResizeObserver: class { observe() {} },
+      MutationObserver: class { observe() {} },
+      getComputedStyle: () => ({ color: 'rgb(255, 255, 255)' }),
+      document: hDoc,
+      window: {
+        addEventListener: () => {},
+        sidecar: {
+          fetch: async (p) => {
+            if (p === '/api/state') {
+              hStateCalls++;
+              return new Promise(() => {});
+            }
+            return new Promise(() => {});
+          },
+        },
+      },
+    });
+    hCtx.globalThis = hCtx;
+    vm.runInContext(appJsCode, hCtx);
+
+    assert.equal(hGetEl('status-badge').textContent, 'Active · R:\\', 'Hydration must paint Active badge synchronously before /api/state resolves');
+    assert.equal(hGetEl('status-badge').classList.contains('hidden'), false);
+    assert.equal(hGetEl('view-active').classList.contains('hidden'), false, 'Hydration must show #view-active synchronously');
+    assert.equal(hStateCalls, 1);
+
+    hDoc.visibilityState = 'hidden';
+    for (const fn of hDocListeners.get('visibilitychange') || []) fn();
+  }
+
+  // Live sidecar GET / SSR injection & fast POST /api/state { cached: true }
+  const fxFast = await createIsolatedFixture();
+  try {
+    const sWarm = await fxFast.apiPost('/api/state');
+    assert.equal(sWarm.status, 200);
+    const seqBefore = sWarm.json.seq;
+
+    const pageRes = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/`, {
+      headers: { 'x-sidecar-token': 'test-ui-tok' },
+    });
+    assert.equal(pageRes.status, 200);
+    const pageHtml = await pageRes.text();
+    const ssrMatch = pageHtml.match(/<script id="crb-initial-state" type="application\/json">([\s\S]*?)<\/script>/);
+    assert.ok(ssrMatch, 'GET / must inject #crb-initial-state JSON when warm');
+    const ssrState = JSON.parse(ssrMatch[1]);
+    assert.equal(ssrState.config.state, 'dormant');
+
+    // Slow down probeSystem to prove { cached: true } does not block on PowerShell/probe
+    let probeCalls = 0;
+    fxFast.setProbeState(async () => {
+      probeCalls++;
+      await new Promise((r) => setTimeout(r, 350));
+      return {
+        aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+        aimDisks: [],
+        defenderAvailable: true,
+        freeDriveLetters: [fxFast.ramDrive],
+        recommendedDriveLetter: fxFast.ramDrive,
+        recommendedSizeGB: 4,
+        maxStaticSizeGB: 8,
+        totalVisibleMemoryGB: 16,
+      };
+    });
+
+    const t0 = Date.now();
+    const sCached = await fxFast.apiPost('/api/state', { cached: true });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(sCached.status, 200);
+    assert.equal(sCached.json.cached, true);
+    assert.ok(elapsedMs < 200, `Expected fast cached /api/state (< 200ms), got ${elapsedMs}ms`);
+
+    // Wait for background refresh to complete and bump seq
+    const streamAfter = await fxFast.apiPost('/api/stream', { sinceSeq: seqBefore, waitMs: 3000 });
+    assert.equal(streamAfter.status, 200);
+    assert.equal(streamAfter.json.changed, true);
+    assert.ok(probeCalls >= 1, 'Background refresh must have run after cached /api/state');
+  } finally {
+    await fxFast.cleanup();
+  }
 });

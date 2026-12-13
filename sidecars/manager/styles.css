@@ -809,6 +809,24 @@ code, pre, .mono {
   border-top: 1px solid var(--crb-border);
 }
 
+.card.is-card-disabled {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--crb-border) 75%, transparent);
+}
+
+.card.is-card-disabled .card-title {
+  color: var(--crb-fg-muted);
+}
+
+.card.is-card-disabled .maintenance-row {
+  opacity: 0.48;
+  pointer-events: none;
+}
+
+.card.is-card-disabled .check-row {
+  cursor: default;
+}
+
 .maintenance-row > div:first-child {
   min-width: 0;
   flex: 1 1 auto;

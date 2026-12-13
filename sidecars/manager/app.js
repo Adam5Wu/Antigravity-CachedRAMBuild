@@ -240,20 +240,47 @@
     }
 
     const count = ui.dirtyFields.size;
+    const hasDirty = count > 0;
     const countBadge = $('settings-dirty-count');
     countBadge.textContent = `${count} changed`;
-    countBadge.classList.toggle('hidden', count === 0);
+    countBadge.classList.toggle('hidden', !hasDirty);
+
+    $('settings-floating-dock')?.classList.toggle('hidden', !hasDirty);
 
     const footerEl = $('settings-sticky-footer');
     if (footerEl) {
-      footerEl.classList.toggle('is-dirty', count > 0);
+      footerEl.classList.toggle('is-dirty', hasDirty);
       footerEl.classList.toggle('is-rebuild', volumeDirty);
     }
     if (!volumeDirty) {
       $('rebuild-modal')?.classList.add('hidden');
     }
 
-    $('btn-settings-reset').disabled = count === 0;
+    const maintenanceCard = $('settings-maintenance-card');
+    if (maintenanceCard) {
+      maintenanceCard.classList.toggle('is-card-disabled', hasDirty);
+    }
+    $('maintenance-dirty-note')?.classList.toggle('hidden', !hasDirty);
+
+    if (
+      hasDirty &&
+      ui.armedConfirm &&
+      (ui.armedConfirm.role === 'clear-pooled-deps' || ui.armedConfirm.role === 'uninstall')
+    ) {
+      disarmConfirm();
+    }
+
+    const hasBuildLocks = (snap.scan?.builds || []).some((b) => b.locked);
+    const depsBaseDisabled = (snap.scan?.pioLibdepsBytes || 0) === 0 || hasBuildLocks;
+    if ($('btn-clear-pooled-deps')) $('btn-clear-pooled-deps').disabled = hasDirty || depsBaseDisabled;
+    if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = hasDirty;
+    if ($('btn-uninstall')) $('btn-uninstall').disabled = hasDirty;
+    const otherDisks = Number(snap.otherAimDisksCount || 0);
+    if ($('chk-uninstall-driver')) {
+      $('chk-uninstall-driver').disabled = hasDirty || otherDisks > 0;
+    }
+
+    $('btn-settings-reset').disabled = !hasDirty;
     const applyBtn = $('btn-settings-apply');
     const applyLbl = $('btn-apply-label') || applyBtn;
     const applyShield = $('btn-apply-shield');
@@ -816,6 +843,7 @@
     const statusBadge = $('status-badge');
     const ownerBadge = $('ownership-badge');
     statusBadge.className = 'summary-badge';
+    statusBadge.classList.remove('hidden');
     ownerBadge.className = 'summary-badge hidden';
 
     if (cfg.state === 'active') {
@@ -907,9 +935,9 @@
   }
 
   // ---------- Long-Poll Cursor Loop ----------
-  async function refreshState(signal = undefined, gen = ui.pollGen) {
+  async function refreshState(signal = undefined, gen = ui.pollGen, { cached = false } = {}) {
     try {
-      const res = await apiPostJson('/api/state', {}, signal);
+      const res = await apiPostJson('/api/state', cached ? { cached: true } : {}, signal);
       if (gen !== ui.pollGen) return;
       if (res?.state) applySnapshot(res.state);
     } catch (err) {
@@ -935,7 +963,7 @@
     const initAc = new AbortController();
     ui.pollAbort = initAc;
     try {
-      await refreshState(initAc.signal, gen);
+      await refreshState(initAc.signal, gen, { cached: true });
     } finally {
       if (ui.pollAbort === initAc) ui.pollAbort = null;
     }
@@ -1279,6 +1307,16 @@
   document.addEventListener('visibilitychange', updatePaneVisibility);
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(updatePaneVisibility).observe(document.documentElement);
+  }
+
+  const initStateEl = $('crb-initial-state');
+  if (initStateEl && initStateEl.textContent) {
+    try {
+      const initState = JSON.parse(initStateEl.textContent);
+      if (initState && initState.config) {
+        applySnapshot(initState);
+      }
+    } catch {}
   }
 
   ui.paneVisible = computePaneVisible();

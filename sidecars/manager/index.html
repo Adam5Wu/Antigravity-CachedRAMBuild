@@ -14,7 +14,7 @@
         <div class="title-group">
           <img src="/assets/logo.svg" alt="Cached RAM Build" class="header-logo" width="20" height="20" />
           <h1 class="title">Cached RAM Build</h1>
-          <span id="status-badge" class="summary-badge">Dormant</span>
+          <span id="status-badge" class="summary-badge hidden"></span>
           <span id="ownership-badge" class="summary-badge hidden"></span>
         </div>
         <div class="header-actions">
@@ -24,7 +24,7 @@
               <path d="M13.5 2.5v2.75H10.75" />
             </svg>
           </button>
-          <button id="btn-settings" type="button" class="icon-btn" title="Settings" aria-label="Settings" aria-expanded="false">
+          <button id="btn-settings" type="button" class="icon-btn hidden" title="Settings" aria-label="Settings" aria-expanded="false">
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="8" cy="8" r="2.2" />
               <path d="M8 1.7v1.4M8 12.9v1.4M2.7 4.9l1.2.7M12.1 10.4l1.2.7M2.7 11.1l1.2-.7M12.1 5.6l1.2-.7" />
@@ -388,9 +388,10 @@
         </div>
 
         <!-- Maintenance & Teardown Footer -->
-        <div class="card">
+        <div id="settings-maintenance-card" class="card">
           <div class="card-header">
             <span class="card-title">Maintenance &amp; Teardown</span>
+            <span id="maintenance-dirty-note" class="summary-badge hidden">Apply or Reset first</span>
           </div>
           <div class="maintenance-row">
             <div>
@@ -433,7 +434,7 @@
         </div>
 
         <!-- Floating Settings Action Dock (Rebuild Confirmation + Apply/Reset Bar) -->
-        <div id="settings-floating-dock" class="settings-floating-dock">
+        <div id="settings-floating-dock" class="settings-floating-dock hidden">
           <!-- Destructive Rebuild Confirmation Overlay -->
           <div id="rebuild-modal" class="card danger-card rebuild-popover hidden" role="dialog" aria-labelledby="rebuild-modal-title">
             <div class="card-header">

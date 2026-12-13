@@ -1480,7 +1480,10 @@ public static class CrbDriveProbe {
     }
 
     if (!resolved) {
-      return { installed: false, path: null, version: null, source: null };
+      const res = { installed: false, path: null, version: null, source: null };
+      cachedCcacheInfo = res;
+      cachedCcachePathKey = String(config?.build?.ccachePath || '');
+      return res;
     }
 
     let version = null;
@@ -1490,12 +1493,15 @@ public static class CrbDriveProbe {
       if (m) version = m[1];
     } catch {}
 
-    return {
+    const res = {
       installed: true,
       path: resolved.path,
       version,
       source: resolved.source,
     };
+    cachedCcacheInfo = res;
+    cachedCcachePathKey = String(config?.build?.ccachePath || '');
+    return res;
   }
 
   async function getCcacheStats(ccacheExe, ramRoot) {
@@ -1567,7 +1573,13 @@ public static class CrbDriveProbe {
   let stateSeq = 1;
   const streamWaiters = new Set();
   let cachedSystemProbe = null;
+  let cachedCcacheInfo = null;
+  let cachedCcachePathKey = null;
   let cachedAimLatest = null;
+  let aimCheckPromise = null;
+  let lastAimFailureAt = 0;
+  let backgroundRefreshPromise = null;
+  let closed = false;
   let cachedScan = {
     ramRoot: null,
     driveRoot: null,
@@ -1625,32 +1637,65 @@ public static class CrbDriveProbe {
     bumpSeq();
   }
 
-  async function checkAimLatestRelease() {
+  async function checkAimLatestRelease({ allowNetwork = true } = {}) {
     if (cachedAimLatest && Date.now() - cachedAimLatest.checkedAt < 10 * 60 * 1000) {
       return cachedAimLatest;
     }
-    if (typeof fetchFn !== 'function') return null;
-    try {
-      const resp = await fetchFn(SOURCEFORGE_BEST_RELEASE_URL, {
-        headers: { Accept: 'application/json', 'User-Agent': 'cached-ram-build/1.0' },
-      });
-      if (!resp.ok) return null;
-      const json = await resp.json();
-      const rel = json?.platform_releases?.windows || json?.release;
-      if (!rel?.filename) return null;
-      const verMatch = String(rel.filename).match(/(\d{8})/);
-      cachedAimLatest = {
-        checkedAt: Date.now(),
-        filename: String(rel.filename),
-        version: verMatch ? verMatch[1] : null,
-        sha256: typeof rel.sha256sum === 'string' ? rel.sha256sum.toLowerCase() : null,
-        bytes: Number.isFinite(Number(rel.bytes)) ? Number(rel.bytes) : null,
-        url: rel.url ? String(rel.url).replace(/^http:\/\//i, 'https://') : null,
-      };
+    if (!allowNetwork) {
+      if (
+        !closed &&
+        !aimCheckPromise &&
+        typeof fetchFn === 'function' &&
+        (!lastAimFailureAt || Date.now() - lastAimFailureAt >= 60 * 1000)
+      ) {
+        checkAimLatestRelease({ allowNetwork: true })
+          .then((res) => {
+            if (res && !closed) bumpSeq();
+          })
+          .catch(() => {});
+      }
       return cachedAimLatest;
-    } catch {
-      return null;
     }
+    if (typeof fetchFn !== 'function') return cachedAimLatest;
+    if (aimCheckPromise) return aimCheckPromise;
+
+    aimCheckPromise = (async () => {
+      try {
+        const init = {
+          headers: { Accept: 'application/json', 'User-Agent': 'cached-ram-build/1.0' },
+        };
+        if (typeof AbortSignal?.timeout === 'function') {
+          init.signal = AbortSignal.timeout(3500);
+        }
+        const resp = await fetchFn(SOURCEFORGE_BEST_RELEASE_URL, init);
+        if (!resp.ok) {
+          lastAimFailureAt = Date.now();
+          return cachedAimLatest;
+        }
+        const json = await resp.json();
+        const rel = json?.platform_releases?.windows || json?.release;
+        if (!rel?.filename) {
+          lastAimFailureAt = Date.now();
+          return cachedAimLatest;
+        }
+        const verMatch = String(rel.filename).match(/(\d{8})/);
+        cachedAimLatest = {
+          checkedAt: Date.now(),
+          filename: String(rel.filename),
+          version: verMatch ? verMatch[1] : null,
+          sha256: typeof rel.sha256sum === 'string' ? rel.sha256sum.toLowerCase() : null,
+          bytes: Number.isFinite(Number(rel.bytes)) ? Number(rel.bytes) : null,
+          url: rel.url ? String(rel.url).replace(/^http:\/\//i, 'https://') : null,
+        };
+        return cachedAimLatest;
+      } catch {
+        lastAimFailureAt = Date.now();
+        return cachedAimLatest;
+      } finally {
+        aimCheckPromise = null;
+      }
+    })();
+    return aimCheckPromise;
   }
 
   function isVolumeWritable(targetDir) {
@@ -1869,14 +1914,7 @@ public static class CrbDriveProbe {
     return cachedScan;
   }
 
-  async function buildStateSnapshot({ refreshScan = false, refreshProbe = false } = {}) {
-    const config = readConfigSync();
-    const elevatedExec = detectElevatedExecPrereq();
-    const ccacheInfo = await detectCcacheInfo(config);
-    if (refreshScan || !cachedSystemProbe) {
-      await discoverAndScanRamDisk(config, ccacheInfo, { skipProbe: !refreshProbe && Boolean(cachedSystemProbe) });
-    }
-    const aimLatest = await checkAimLatestRelease();
+  function assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest }) {
     const sys = cachedSystemProbe || {
       aimToolkit: { installed: false, version: null, rebootPending: false },
       aimDisks: [],
@@ -1930,6 +1968,48 @@ public static class CrbDriveProbe {
       activeJob: activeUiJob,
       lastError: lastErrorBanner,
     };
+  }
+
+  function buildCachedStateSnapshotSync() {
+    if (!cachedSystemProbe) return null;
+    const config = readConfigSync();
+    const elevatedExec = detectElevatedExecPrereq();
+    const ccacheInfo = cachedCcacheInfo || { installed: false, path: null, version: null, source: null };
+    return assembleStateSnapshot({
+      config,
+      elevatedExec,
+      ccacheInfo,
+      aimLatest: cachedAimLatest,
+    });
+  }
+
+  function scheduleBackgroundRefresh() {
+    if (closed || backgroundRefreshPromise) return backgroundRefreshPromise;
+    backgroundRefreshPromise = buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false })
+      .then((snap) => {
+        if (!closed) bumpSeq();
+        return snap;
+      })
+      .catch(() => null)
+      .finally(() => {
+        backgroundRefreshPromise = null;
+      });
+    return backgroundRefreshPromise;
+  }
+
+  async function buildStateSnapshot({ refreshScan = false, refreshProbe = false, allowNetwork = true } = {}) {
+    const config = readConfigSync();
+    const elevatedExec = detectElevatedExecPrereq();
+    const ccachePathKey = String(config?.build?.ccachePath || '');
+    const ccacheInfo =
+      !refreshScan && !refreshProbe && cachedCcacheInfo && cachedCcachePathKey === ccachePathKey
+        ? cachedCcacheInfo
+        : await detectCcacheInfo(config);
+    if (refreshScan || !cachedSystemProbe) {
+      await discoverAndScanRamDisk(config, ccacheInfo, { skipProbe: !refreshProbe && Boolean(cachedSystemProbe) });
+    }
+    const aimLatest = await checkAimLatestRelease({ allowNetwork });
+    return assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest });
   }
 
   async function runAdoptionDiscovery(ramRoot) {
@@ -3853,7 +3933,7 @@ public static class CrbDriveProbe {
 
   await reconcilePendingJobOnStartup();
   if (!options.disableAutoScan) {
-    await buildStateSnapshot({ refreshScan: true, refreshProbe: true }).catch(() => {});
+    await buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false }).catch(() => {});
   }
 
   // SidecarApp setup (save/restore ANTIGRAVITY_* env around construction for isolated tests)
@@ -3885,9 +3965,17 @@ public static class CrbDriveProbe {
 
   app.page('/', () => {
     const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    const initialSnap = buildCachedStateSnapshotSync();
+    const initialStateTag = initialSnap
+      ? `<script id="crb-initial-state" type="application/json">${JSON.stringify(initialSnap)
+          .replace(/</g, '\\u003c')
+          .replace(/\u2028/g, '\\u2028')
+          .replace(/\u2029/g, '\\u2029')}</script>\n  `
+      : '';
     const rendered = html
       .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion('styles.css')}"`)
-      .replace('src="/app.js"', `src="/app.js?v=${getAssetVersion('app.js')}"`);
+      .replace('src="/app.js"', `src="/app.js?v=${getAssetVersion('app.js')}"`)
+      .replace('<script src="/app.js', `${initialStateTag}<script src="/app.js`);
     return new Response(rendered, {
       contentType: 'text/html; charset=utf-8',
       headers: { 'Cache-Control': 'no-store' },
@@ -3926,7 +4014,12 @@ public static class CrbDriveProbe {
 
   app.api(
     '/api/state',
-    async () => {
+    async (data) => {
+      if (data?.cached === true && cachedSystemProbe) {
+        const snap = buildCachedStateSnapshotSync();
+        scheduleBackgroundRefresh();
+        return { ok: true, seq: stateSeq, cached: true, state: snap };
+      }
       const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
       return { ok: true, seq: stateSeq, state: snap };
     },
@@ -3945,7 +4038,7 @@ public static class CrbDriveProbe {
           ok: true,
           seq: stateSeq,
           changed: stateSeq > sinceSeq,
-          state: await buildStateSnapshot({ refreshScan: false, refreshProbe: false }),
+          state: await buildStateSnapshot({ refreshScan: false, refreshProbe: false, allowNetwork: false }),
         };
       }
 
@@ -3962,7 +4055,7 @@ public static class CrbDriveProbe {
         ok: true,
         seq: stateSeq,
         changed: Boolean(changed) || stateSeq > sinceSeq,
-        state: await buildStateSnapshot({ refreshScan: false, refreshProbe: false }),
+        state: await buildStateSnapshot({ refreshScan: false, refreshProbe: false, allowNetwork: false }),
       };
     },
     'POST'
@@ -3995,7 +4088,6 @@ public static class CrbDriveProbe {
   const webServer = await app.run();
   const webPort = webServer?.address?.()?.port ?? Number(options.webPort || process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 0);
 
-  let closed = false;
   async function close() {
     if (closed) return;
     closed = true;
@@ -4004,6 +4096,12 @@ public static class CrbDriveProbe {
       w.resolve(false);
     }
     streamWaiters.clear();
+    if (backgroundRefreshPromise) {
+      await backgroundRefreshPromise.catch(() => {});
+    }
+    if (aimCheckPromise) {
+      await aimCheckPromise.catch(() => {});
+    }
 
     try {
       const rt = readJsonSafe(RUNTIME_PATH, null);
