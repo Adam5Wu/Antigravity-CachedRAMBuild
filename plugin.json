@@ -1,0 +1,17 @@
+{
+  "name": "cached-ram-build",
+  "displayName": "Cached RAM Build",
+  "version": "1.0.0",
+  "description": "Dynamic NTFS RAMDisk manager, pooled ccache/PlatformIO dependency accelerator, NTFS build-directory junction wrapper, and Hyper-V Dynamic Memory warm-up plugin for Google Antigravity on Windows.",
+  "author": {
+    "name": "Zhenyu Wu",
+    "url": "https://github.com/Adam5Wu"
+  },
+  "repository": "https://github.com/Adam5Wu/Antigravity-CachedRAMBuild",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Cached RAM Build side panel",
+    "Adopt an existing AIM RAMDisk or provision a new dynamic RAMDisk",
+    "Inspect active RAMDisk build caches, junctions, and plugin consumer locks"
+  ]
+}

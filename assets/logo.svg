@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Rounded dark slate tile with ~11% margin for clean framing on light and dark Antigravity themes -->
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="#0F172A" stroke="#38BDF8" stroke-width="5"/>
+  <!-- RAM module body -->
+  <rect x="27" y="42" width="74" height="38" rx="6" fill="#1E293B" stroke="#E2E8F0" stroke-width="4"/>
+  <!-- Memory IC chips -->
+  <rect x="35" y="51" width="13" height="19" rx="2.5" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>
+  <rect x="55" y="51" width="13" height="19" rx="2.5" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>
+  <rect x="75" y="51" width="13" height="19" rx="2.5" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>
+  <!-- Gold edge connector pins -->
+  <path d="M35 80V91M47 80V91M59 80V91M71 80V91M83 80V91M93 80V91" stroke="#FBBF24" stroke-width="4.5" stroke-linecap="round"/>
+  <!-- Fast cache bolt accent -->
+  <path d="M68 25L56 41H66L60 55L76 38H65L68 25Z" fill="#FBBF24" stroke="#0F172A" stroke-width="1.5" stroke-linejoin="round"/>
+  <!-- Active RAMDisk indicator dot -->
+  <circle cx="96" cy="30" r="4.5" fill="#4ADE80"/>
+</svg>

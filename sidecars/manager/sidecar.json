@@ -1,0 +1,19 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "env": {},
+  "display_name": "Cached RAM Build",
+  "description": "Manage dynamic AIM NTFS RAMDisk, pooled ccache/libdeps caches, project build junctions, and external plugin RAMDisk consumers.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Cached RAM Build",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Cached RAM Build"
+      }
+    ]
+  }
+}

@@ -1,0 +1,701 @@
+/*
+ * Cached RAM Build Auxiliary Side Pane Styles.
+ * Syncs automatically with Antigravity light & dark themes via preload.js CSS variables.
+ */
+:root {
+  color-scheme: light;
+  --crb-bg: var(--background, #f7f7f8);
+  --crb-surface: var(--card, #ffffff);
+  --crb-fg: var(--foreground, #1d1f21);
+  --crb-fg-2: var(--secondary-foreground, #3d4348);
+  --crb-fg-muted: var(--muted-foreground, #616b74);
+  --crb-fg-faint: var(--placeholder, #949ea7);
+  --crb-border: var(--border, rgba(0, 0, 0, 0.12));
+  --crb-primary: var(--primary, #007acc);
+  --crb-primary-fg: var(--primary-foreground, #ffffff);
+  --crb-error: var(--error, #cb3d3d);
+  --crb-success: #1f8b4c;
+  --crb-warning: #b46d0a;
+  --crb-info: #0277bd;
+  --crb-purple: #7c3aed;
+  --crb-teal: #0d9488;
+
+  --crb-hover: color-mix(in srgb, var(--crb-fg) 6%, transparent);
+  --crb-field: color-mix(in srgb, var(--crb-fg) 4.5%, transparent);
+  --crb-badge-bg: color-mix(in srgb, var(--crb-fg) 8%, transparent);
+  --crb-ring: color-mix(in srgb, var(--crb-primary) 65%, transparent);
+
+  --crb-font: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  --crb-mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace);
+
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --crb-error: var(--error, #f87171);
+  --crb-success: #4ade80;
+  --crb-warning: #fbbf24;
+  --crb-info: #38bdf8;
+  --crb-purple: #a78bfa;
+  --crb-teal: #2dd4bf;
+  --crb-hover: color-mix(in srgb, var(--crb-fg) 8%, transparent);
+  --crb-field: color-mix(in srgb, var(--crb-fg) 7%, transparent);
+  --crb-badge-bg: color-mix(in srgb, var(--crb-fg) 10%, transparent);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--crb-bg);
+  color: var(--crb-fg);
+  font-family: var(--crb-font);
+  font-size: 12.5px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+.hidden {
+  display: none !important;
+}
+
+button, input, select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled,
+input:disabled,
+select:disabled {
+  cursor: default;
+  opacity: 0.52;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--crb-ring);
+  outline-offset: 1px;
+}
+
+code, pre, .mono {
+  font-family: var(--crb-mono);
+}
+
+.app {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ---------- Header ---------- */
+.header {
+  flex-shrink: 0;
+  padding: 9px 11px;
+  background: var(--crb-surface);
+  border-bottom: 1px solid var(--crb-border);
+}
+
+.title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.header-logo {
+  flex-shrink: 0;
+  border-radius: 4px;
+}
+
+.title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--crb-fg-muted);
+}
+
+.icon-btn:hover:not(:disabled),
+.icon-btn[aria-expanded="true"] {
+  background: var(--crb-hover);
+  color: var(--crb-fg);
+}
+
+/* ---------- Badges ---------- */
+.summary-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--crb-badge-bg);
+  color: var(--crb-fg-muted);
+  white-space: nowrap;
+}
+
+.summary-badge.live {
+  background: color-mix(in srgb, var(--crb-success) 18%, transparent);
+  color: var(--crb-success);
+}
+
+.summary-badge.warn {
+  background: color-mix(in srgb, var(--crb-warning) 18%, transparent);
+  color: var(--crb-warning);
+}
+
+.summary-badge.info {
+  background: color-mix(in srgb, var(--crb-info) 18%, transparent);
+  color: var(--crb-info);
+}
+
+.summary-badge.error {
+  background: color-mix(in srgb, var(--crb-error) 18%, transparent);
+  color: var(--crb-error);
+}
+
+/* ---------- Layout & Cards ---------- */
+.main-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 10px 11px 58px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.view-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card {
+  background: var(--crb-surface);
+  border: 1px solid var(--crb-border);
+  border-radius: var(--r-lg);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.accent-card {
+  border-color: color-mix(in srgb, var(--crb-success) 45%, var(--crb-border));
+}
+
+.danger-card {
+  border-color: color-mix(in srgb, var(--crb-error) 55%, var(--crb-border));
+  background: color-mix(in srgb, var(--crb-error) 5%, var(--crb-surface));
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.form-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--crb-fg-muted);
+  margin-top: 2px;
+}
+
+.muted-note {
+  font-size: 11.5px;
+  color: var(--crb-fg-muted);
+  margin: 0;
+}
+
+.muted-inline {
+  font-size: 11px;
+  color: var(--crb-fg-muted);
+}
+
+.hint {
+  font-weight: 400;
+  color: var(--crb-fg-faint);
+}
+
+/* ---------- Forms & Dirty Tracking ---------- */
+.form-grid,
+.settings-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 6px;
+  border-left: 2px solid transparent;
+  border-radius: var(--r-sm);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.field-row > label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--crb-fg-2);
+}
+
+.field-row input[type="text"],
+.field-row input[type="number"],
+.field-row select {
+  width: 100%;
+  padding: 5px 7px;
+  border: 1px solid var(--crb-border);
+  border-radius: var(--r-sm);
+  background: var(--crb-field);
+  color: var(--crb-fg);
+}
+
+.field-row select option {
+  background: var(--crb-surface);
+  color: var(--crb-fg);
+}
+
+.mod-pill {
+  display: none;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--crb-warning) 20%, transparent);
+  color: var(--crb-warning);
+}
+
+.field-row.is-dirty {
+  border-left-color: var(--crb-warning);
+  background: color-mix(in srgb, var(--crb-warning) 8%, transparent);
+}
+
+.field-row.is-dirty .mod-pill {
+  display: inline-block;
+}
+
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.check-row input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.check-row.compact {
+  margin-top: 2px;
+}
+
+.advanced-details {
+  border-top: 1px solid var(--crb-border);
+  padding-top: 6px;
+}
+
+.advanced-details summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--crb-fg-muted);
+  user-select: none;
+}
+
+/* ---------- Buttons ---------- */
+.btn-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wrap-row {
+  flex-wrap: wrap;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--crb-border);
+  background: var(--crb-field);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--crb-hover);
+}
+
+.btn.primary {
+  background: var(--crb-primary);
+  border-color: var(--crb-primary);
+  color: var(--crb-primary-fg);
+}
+
+.btn.primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.btn.secondary {
+  background: var(--crb-field);
+}
+
+.btn.warn {
+  background: var(--crb-warning);
+  border-color: var(--crb-warning);
+  color: #111827;
+  font-weight: 600;
+}
+
+.btn.danger {
+  background: var(--crb-error);
+  border-color: var(--crb-error);
+  color: #ffffff;
+}
+
+.btn.full-width {
+  width: 100%;
+}
+
+.compact-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+/* ---------- 2-Click 1.5s Receding Bar ---------- */
+.clear-audit-btn {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 64px;
+}
+
+.clear-audit-label {
+  position: relative;
+  z-index: 1;
+}
+
+.clear-audit-progress {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--crb-error) 28%, transparent);
+  transform-origin: left center;
+  transform: scaleX(0);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.clear-audit-btn.armed {
+  border-color: color-mix(in srgb, var(--crb-error) 75%, transparent);
+  background: color-mix(in srgb, var(--crb-error) 12%, var(--crb-field));
+  color: var(--crb-error);
+  font-weight: 600;
+}
+
+.clear-audit-btn.armed .clear-audit-progress {
+  opacity: 1;
+  animation: crb-recede 1500ms linear forwards;
+}
+
+@keyframes crb-recede {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* ---------- Callouts & Prereqs ---------- */
+.callout {
+  padding: 7px 9px;
+  border-radius: var(--r-md);
+  font-size: 11.5px;
+  border: 1px solid var(--crb-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.callout.warn {
+  background: color-mix(in srgb, var(--crb-warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--crb-warning) 45%, transparent);
+}
+
+.callout.error {
+  background: color-mix(in srgb, var(--crb-error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--crb-error) 45%, transparent);
+  color: var(--crb-error);
+}
+
+.callout.info {
+  background: color-mix(in srgb, var(--crb-info) 11%, transparent);
+  border-color: color-mix(in srgb, var(--crb-info) 40%, transparent);
+}
+
+.prereq-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.prereq-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+/* ---------- Usage Meter ---------- */
+.usage-bar {
+  display: flex;
+  width: 100%;
+  height: 11px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--crb-field);
+  border: 1px solid var(--crb-border);
+}
+
+.usage-seg {
+  height: 100%;
+  min-width: 0;
+  transition: width 180ms ease;
+}
+
+.usage-seg.builds { background: var(--crb-primary); }
+.usage-seg.caches { background: var(--crb-teal); }
+.usage-seg.plugins { background: var(--crb-purple); }
+.usage-seg.other { background: var(--crb-warning); }
+.usage-seg.free { background: transparent; flex: 1 1 auto; }
+
+.usage-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 11px;
+  color: var(--crb-fg-2);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.legend-dot.builds { background: var(--crb-primary); }
+.legend-dot.caches { background: var(--crb-teal); }
+.legend-dot.plugins { background: var(--crb-purple); }
+.legend-dot.other { background: var(--crb-warning); }
+.legend-dot.free { background: var(--crb-border); }
+
+.stats-line {
+  font-size: 11px;
+  color: var(--crb-fg-muted);
+}
+
+/* ---------- Lists (Builds & Plugins) ---------- */
+.item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid var(--crb-border);
+  border-radius: var(--r-md);
+  background: var(--crb-field);
+}
+
+.item-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.item-title-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.item-name {
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.item-sub {
+  font-size: 11px;
+  color: var(--crb-fg-muted);
+  word-break: break-all;
+}
+
+.item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.stack-chip {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  background: var(--crb-badge-bg);
+  color: var(--crb-fg-2);
+}
+
+/* ---------- Job Progress & Settings Footer ---------- */
+.job-phase-text {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.job-log {
+  margin: 0;
+  padding: 7px;
+  max-height: 150px;
+  overflow-y: auto;
+  border-radius: var(--r-sm);
+  background: var(--crb-field);
+  border: 1px solid var(--crb-border);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.settings-top-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.maintenance-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--crb-border);
+}
+
+.maintenance-row:first-of-type {
+  border-top: none;
+  padding-top: 0;
+}
+
+.row-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sticky-settings-footer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--crb-surface);
+  border: 1px solid var(--crb-border);
+  border-radius: var(--r-lg);
+}
+
+/* ---------- Floating Toast ---------- */
+.toast {
+  position: fixed;
+  left: 11px;
+  right: 11px;
+  bottom: 10px;
+  z-index: 40;
+  padding: 7px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid color-mix(in srgb, var(--crb-fg) 18%, transparent);
+  background: color-mix(in srgb, var(--crb-surface) 92%, transparent);
+  backdrop-filter: blur(6px);
+  font-size: 11.5px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+
+.toast.error {
+  border-color: color-mix(in srgb, var(--crb-error) 65%, transparent);
+  color: var(--crb-error);
+}

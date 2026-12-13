@@ -1,0 +1,11 @@
+node_modules/
+__pycache__/
+*.tmp
+*.log
+*.lock
+runtime.json
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
