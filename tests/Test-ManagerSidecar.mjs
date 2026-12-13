@@ -2381,6 +2381,75 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.equal(blankApply.build.vmWarmupTriggerMB, '', 'Blank #set-warmup-trigger must preserve "" instead of 0');
   assert.equal(blankApply.build.vmWarmupTargetMB, '', 'Blank #set-warmup-target must preserve "" instead of 0');
 
+  // 9e. Settings floating dock stacking isolation, elevation glow, & rebuild popover behavior
+  const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'styles.css'), 'utf8');
+
+  const dockStart = indexHtml.indexOf('id="settings-floating-dock"');
+  const modalIdx = indexHtml.indexOf('id="rebuild-modal"');
+  const footerIdx = indexHtml.indexOf('id="settings-sticky-footer"');
+  assert.ok(dockStart >= 0, 'index.html must define #settings-floating-dock');
+  assert.ok(modalIdx > dockStart, '#rebuild-modal must be nested inside #settings-floating-dock');
+  assert.ok(footerIdx > modalIdx, '#rebuild-modal must appear directly before #settings-sticky-footer');
+
+  const uacBlock = stylesCss.match(/(?:^|\n)\.uac-shield\s*\{([^}]*)\}/);
+  assert.ok(uacBlock, 'styles.css must define .uac-shield');
+  assert.doesNotMatch(uacBlock[1], /z-index\s*:/, 'Global .uac-shield must not set z-index outside .clear-audit-btn');
+  const clearBtnBlock = stylesCss.match(/(?:^|\n)\.clear-audit-btn\s*\{([^}]*)\}/);
+  assert.ok(clearBtnBlock, 'styles.css must define .clear-audit-btn');
+  assert.match(clearBtnBlock[1], /isolation\s*:\s*isolate\s*;/, '.clear-audit-btn must isolate its internal stacking context');
+  const dockBlock = stylesCss.match(/(?:^|\n)\.settings-floating-dock\s*\{([^}]*)\}/);
+  assert.ok(dockBlock, 'styles.css must define .settings-floating-dock');
+  assert.match(dockBlock[1], /position\s*:\s*sticky\s*;/);
+  assert.match(dockBlock[1], /z-index\s*:\s*20\s*;/);
+  const toastBlock = stylesCss.match(/(?:^|\n)\.toast\s*\{([^}]*)\}/);
+  assert.ok(toastBlock && /z-index\s*:\s*40\s*;/.test(toastBlock[1]), '.toast must remain above .settings-floating-dock');
+  const popoverBlock = stylesCss.match(/(?:^|\n)\.rebuild-popover\s*\{([^}]*)\}/);
+  assert.ok(popoverBlock, 'styles.css must define .rebuild-popover');
+  assert.match(popoverBlock[1], /position\s*:\s*absolute\s*;/);
+  assert.match(popoverBlock[1], /bottom\s*:\s*calc\(100%\s*\+\s*8px\)\s*;/);
+  const footerBlock = stylesCss.match(/(?:^|\n)\.sticky-settings-footer\s*\{([^}]*)\}/);
+  assert.ok(footerBlock && /box-shadow\s*:/.test(footerBlock[1]), '.sticky-settings-footer must define elevated box-shadow');
+
+  // Behavioral VM checks: dirty/rebuild footer classes + rebuild popover lifecycle
+  await getEl('btn-settings-reset').dispatch('click');
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-dirty'), false);
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), false);
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true);
+
+  const actionsBeforeRebuild = capturedUiActions.length;
+  getEl('set-size').value = '8';
+  await getEl('set-size').dispatch('input');
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-dirty'), true);
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), true);
+
+  await getEl('btn-settings-apply').dispatch('click');
+  assert.equal(capturedUiActions.length, actionsBeforeRebuild, 'Clicking Apply & Rebuild must open confirmation without posting yet');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false, '#rebuild-modal must open above the footer');
+
+  // Background stream update must NOT close an active confirmation popover
+  uiSnap = { ...uiSnap, seq: 4 };
+  if (uiStreamResolver) uiStreamResolver({ ok: true, status: 200, json: async () => ({ ok: true, state: uiSnap }) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false, 'Background stream refresh must keep #rebuild-modal open');
+
+  // Pressing Escape hides #rebuild-modal
+  for (const fn of docListeners.get('keydown') || []) fn({ key: 'Escape' });
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true, 'Escape must dismiss #rebuild-modal');
+
+  // Editing any setting while #rebuild-modal is open hides it so diff cannot go stale
+  await getEl('btn-settings-apply').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false);
+  getEl('set-label').value = 'RAMFAST';
+  await getEl('set-label').dispatch('input');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true, 'Editing a setting must hide stale #rebuild-modal');
+
+  // Closing settings via #btn-settings hides #rebuild-modal
+  await getEl('btn-settings-apply').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false);
+  await getEl('btn-settings').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true, 'Closing settings must hide #rebuild-modal');
+
   docObj.visibilityState = 'hidden';
   for (const fn of docListeners.get('visibilitychange') || []) fn();
   if (uiStreamResolver) uiStreamResolver({ ok: false, status: 500, json: async () => ({}) });

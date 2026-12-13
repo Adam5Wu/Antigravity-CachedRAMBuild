@@ -24,6 +24,12 @@
   --crb-field: color-mix(in srgb, var(--crb-fg) 4.5%, transparent);
   --crb-badge-bg: color-mix(in srgb, var(--crb-fg) 8%, transparent);
   --crb-ring: color-mix(in srgb, var(--crb-primary) 65%, transparent);
+  --crb-float-bg: color-mix(in srgb, var(--crb-surface) 95%, transparent);
+  --crb-float-border: color-mix(in srgb, var(--crb-fg) 20%, var(--crb-border));
+  --crb-float-shadow:
+    0 -4px 16px rgba(15, 23, 42, 0.10),
+    0 6px 20px rgba(15, 23, 42, 0.16),
+    0 0 0 1px color-mix(in srgb, var(--crb-primary) 16%, transparent);
 
   --crb-font: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   --crb-mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace);
@@ -44,6 +50,13 @@
   --crb-hover: color-mix(in srgb, var(--crb-fg) 8%, transparent);
   --crb-field: color-mix(in srgb, var(--crb-fg) 7%, transparent);
   --crb-badge-bg: color-mix(in srgb, var(--crb-fg) 10%, transparent);
+  --crb-float-bg: color-mix(in srgb, var(--crb-surface) 92%, #ffffff 4%);
+  --crb-float-border: color-mix(in srgb, var(--crb-fg) 24%, var(--crb-border));
+  --crb-float-shadow:
+    0 -6px 20px rgba(0, 0, 0, 0.55),
+    0 8px 26px rgba(0, 0, 0, 0.65),
+    0 0 14px color-mix(in srgb, var(--crb-primary) 20%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 * {
@@ -179,8 +192,6 @@ code, pre, .mono {
 .uac-shield {
   flex-shrink: 0;
   display: inline-block;
-  position: relative;
-  z-index: 1;
 }
 
 .summary-badge.live {
@@ -515,12 +526,18 @@ code, pre, .mono {
 /* ---------- 2-Click 1.5s Receding Bar ---------- */
 .clear-audit-btn {
   position: relative;
+  isolation: isolate;
   overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   min-width: 64px;
+}
+
+.clear-audit-btn .uac-shield {
+  position: relative;
+  z-index: 1;
 }
 
 .clear-audit-label {
@@ -811,17 +828,72 @@ code, pre, .mono {
   font-weight: 600;
 }
 
-.sticky-settings-footer {
+.settings-floating-dock {
   position: sticky;
-  bottom: 0;
+  bottom: 8px;
+  z-index: 20;
+}
+
+.rebuild-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  max-height: calc(100vh - 125px);
+  overflow-y: auto;
+  background: color-mix(in srgb, var(--crb-error) 8%, var(--crb-surface));
+  border: 1px solid color-mix(in srgb, var(--crb-error) 65%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-error) 22%, transparent);
+}
+
+:root[data-theme="dark"] .rebuild-popover {
+  background: color-mix(in srgb, var(--crb-error) 12%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-error) 28%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.rebuild-diff {
+  white-space: pre-line;
+}
+
+.sticky-settings-footer {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
   padding: 8px 10px;
-  background: var(--crb-surface);
-  border: 1px solid var(--crb-border);
+  background: var(--crb-float-bg);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--crb-float-border);
   border-radius: var(--r-lg);
+  box-shadow: var(--crb-float-shadow);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.sticky-settings-footer.is-dirty {
+  border-color: color-mix(in srgb, var(--crb-primary) 50%, var(--crb-float-border));
+}
+
+.sticky-settings-footer.is-rebuild {
+  border-color: color-mix(in srgb, var(--crb-warning) 60%, var(--crb-float-border));
+  box-shadow:
+    0 -6px 20px rgba(15, 23, 42, 0.14),
+    0 8px 24px rgba(15, 23, 42, 0.20),
+    0 0 16px color-mix(in srgb, var(--crb-warning) 28%, transparent);
+}
+
+:root[data-theme="dark"] .sticky-settings-footer.is-rebuild {
+  box-shadow:
+    0 -6px 22px rgba(0, 0, 0, 0.60),
+    0 8px 26px rgba(0, 0, 0, 0.70),
+    0 0 18px color-mix(in srgb, var(--crb-warning) 30%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
 }
 
 /* ---------- Floating Toast ---------- */

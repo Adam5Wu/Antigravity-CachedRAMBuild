@@ -244,6 +244,15 @@
     countBadge.textContent = `${count} changed`;
     countBadge.classList.toggle('hidden', count === 0);
 
+    const footerEl = $('settings-sticky-footer');
+    if (footerEl) {
+      footerEl.classList.toggle('is-dirty', count > 0);
+      footerEl.classList.toggle('is-rebuild', volumeDirty);
+    }
+    if (!volumeDirty) {
+      $('rebuild-modal')?.classList.add('hidden');
+    }
+
     $('btn-settings-reset').disabled = count === 0;
     const applyBtn = $('btn-settings-apply');
     const applyLbl = $('btn-apply-label') || applyBtn;
@@ -947,6 +956,9 @@
 
   $('btn-settings').addEventListener('click', () => {
     ui.settingsOpen = !ui.settingsOpen;
+    if (!ui.settingsOpen) {
+      $('rebuild-modal')?.classList.add('hidden');
+    }
     if (ui.snapshot) applySnapshot(ui.snapshot);
   });
 
@@ -1041,7 +1053,10 @@
     const el = spec.el();
     if (!el) continue;
     const ev = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
-    el.addEventListener(ev, recomputeSettingsDirtyUi);
+    el.addEventListener(ev, () => {
+      $('rebuild-modal')?.classList.add('hidden');
+      recomputeSettingsDirtyUi();
+    });
   }
 
   $('btn-settings-reset').addEventListener('click', () => {
@@ -1185,7 +1200,10 @@
   }
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') disarmConfirm();
+    if (e.key === 'Escape') {
+      disarmConfirm();
+      $('rebuild-modal')?.classList.add('hidden');
+    }
   });
   window.addEventListener('blur', disarmConfirm);
   window.addEventListener('pagehide', () => {
