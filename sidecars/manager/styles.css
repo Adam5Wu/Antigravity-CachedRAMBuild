@@ -859,7 +859,26 @@ code, pre, .mono {
 }
 
 .rebuild-diff {
-  white-space: pre-line;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 5px;
+  line-height: 1.5;
+}
+
+.rebuild-diff-sep {
+  color: var(--crb-fg-faint);
+  user-select: none;
+}
+
+.rebuild-diff-changed {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  font-weight: 600;
+  color: var(--crb-warning);
+  background: color-mix(in srgb, var(--crb-warning) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--crb-warning) 42%, transparent);
 }
 
 .sticky-settings-footer {

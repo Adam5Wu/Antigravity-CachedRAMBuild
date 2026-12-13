@@ -2410,12 +2410,27 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.match(popoverBlock[1], /bottom\s*:\s*calc\(100%\s*\+\s*8px\)\s*;/);
   const footerBlock = stylesCss.match(/(?:^|\n)\.sticky-settings-footer\s*\{([^}]*)\}/);
   assert.ok(footerBlock && /box-shadow\s*:/.test(footerBlock[1]), '.sticky-settings-footer must define elevated box-shadow');
+  assert.match(stylesCss, /(?:^|\n)\.rebuild-diff-changed\s*\{/, 'styles.css must define .rebuild-diff-changed');
 
   // Behavioral VM checks: dirty/rebuild footer classes + rebuild popover lifecycle
   await getEl('btn-settings-reset').dispatch('click');
   assert.equal(getEl('settings-sticky-footer').classList.contains('is-dirty'), false);
   assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), false);
   assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true);
+
+  // Block-size-only change must highlight Block 128 KB -> 64 KB while keeping unchanged fields non-highlighted
+  getEl('set-block').value = '16';
+  await getEl('set-block').dispatch('input');
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), true);
+  getEl('rebuild-diff-list').children.length = 0;
+  await getEl('btn-settings-apply').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false, 'Block-size change must open #rebuild-modal');
+  const blockDiffChildren = getEl('rebuild-diff-list').children;
+  const changedSpans = blockDiffChildren.filter((c) => c.className === 'rebuild-diff-changed');
+  const unchangedSpans = blockDiffChildren.filter((c) => c.className === 'rebuild-diff-item');
+  assert.deepEqual(changedSpans.map((c) => c.textContent), ['Block 128 KB \u2192 64 KB']);
+  assert.deepEqual(unchangedSpans.map((c) => c.textContent), ['R:\\', '4 GB', 'Dynamic', "Label 'RAMBUILD'"]);
+  await getEl('btn-settings-reset').dispatch('click');
 
   const actionsBeforeRebuild = capturedUiActions.length;
   getEl('set-size').value = '8';

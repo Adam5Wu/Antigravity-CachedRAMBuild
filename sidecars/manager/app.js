@@ -285,6 +285,15 @@
     return `${bytes} B [${exp}]`;
   }
 
+  function formatBlockSizeShort(exp) {
+    const n = Number(exp);
+    if (!Number.isInteger(n) || n < 12 || n > 30) return String(exp ?? '?');
+    const bytes = 2 ** n;
+    if (bytes >= 1024 * 1024) return `${bytes / (1024 * 1024)} MiB`;
+    if (bytes >= 1024) return `${bytes / 1024} KB`;
+    return `${bytes} B`;
+  }
+
   function populateSettingsFromSnapshot(snap, forceReset = false) {
     const cfg = snap.config;
     const isAdopted = cfg.ownershipMode === 'adopted';
@@ -1090,6 +1099,65 @@
     };
   }
 
+  function renderRebuildDiff(oldVol, nextVol) {
+    const diffEl = $('rebuild-diff-list');
+    if (!diffEl) return;
+    const oldDyn = oldVol.dynamic ? 'Dynamic' : 'Static';
+    const nextDyn = nextVol.dynamic ? 'Dynamic' : 'Static';
+    const parts = [
+      {
+        changed: nextVol.driveLetter !== oldVol.driveLetter,
+        text:
+          nextVol.driveLetter !== oldVol.driveLetter
+            ? `${oldVol.driveLetter}:\\ \u2192 ${nextVol.driveLetter}:\\`
+            : `${nextVol.driveLetter}:\\`,
+      },
+      {
+        changed: nextVol.sizeGB !== oldVol.sizeGB,
+        text:
+          nextVol.sizeGB !== oldVol.sizeGB
+            ? `${oldVol.sizeGB} GB \u2192 ${nextVol.sizeGB} GB`
+            : `${nextVol.sizeGB} GB`,
+      },
+      {
+        changed: Boolean(nextVol.dynamic) !== Boolean(oldVol.dynamic),
+        text:
+          Boolean(nextVol.dynamic) !== Boolean(oldVol.dynamic)
+            ? `${oldDyn} \u2192 ${nextDyn}`
+            : nextDyn,
+      },
+      {
+        changed: nextVol.blockSizeExp !== oldVol.blockSizeExp,
+        text:
+          nextVol.blockSizeExp !== oldVol.blockSizeExp
+            ? `Block ${formatBlockSizeShort(oldVol.blockSizeExp)} \u2192 ${formatBlockSizeShort(nextVol.blockSizeExp)}`
+            : `Block ${formatBlockSizeShort(nextVol.blockSizeExp)}`,
+      },
+      {
+        changed: nextVol.label !== oldVol.label,
+        text:
+          nextVol.label !== oldVol.label
+            ? `Label '${oldVol.label}' \u2192 '${nextVol.label}'`
+            : `Label '${nextVol.label}'`,
+      },
+    ];
+
+    diffEl.innerHTML = '';
+    diffEl.textContent = '';
+    parts.forEach((item, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'rebuild-diff-sep';
+        sep.textContent = '\u00b7';
+        diffEl.appendChild(sep);
+      }
+      const span = document.createElement('span');
+      span.className = item.changed ? 'rebuild-diff-changed' : 'rebuild-diff-item';
+      span.textContent = item.text;
+      diffEl.appendChild(span);
+    });
+  }
+
   $('btn-settings-apply').addEventListener('click', async () => {
     if (!ui.snapshot) return;
     const volDirty = [...ui.dirtyFields].some(
@@ -1099,9 +1167,7 @@
       const cfg = ui.snapshot.config;
       const scan = ui.snapshot.scan || {};
       const next = collectSettingsPayload();
-      $('rebuild-diff-list').textContent =
-        `Old: ${cfg.volume.driveLetter}:\\ · ${cfg.volume.sizeGB} GB (${cfg.volume.dynamic ? 'Dynamic' : 'Static'}) · Label '${cfg.volume.label}'\n` +
-        `New: ${next.volume.driveLetter}:\\ · ${next.volume.sizeGB} GB (${next.volume.dynamic ? 'Dynamic' : 'Static'}) · Label '${next.volume.label}'`;
+      renderRebuildDiff(cfg.volume, next.volume);
 
       const buildCount = (scan.builds || []).length;
       $('rebuild-impact-text').textContent =
