@@ -483,62 +483,19 @@ if (`$PSBoundParameters.ContainsKey('RamDiskRoot')) { `$forward['RamDiskRoot'] =
 . `$targetScript @forward
 "@
 
-    $manageShim = @"
-#Requires -Version 5.1
-[CmdletBinding()]
-param(
-    [Parameter(Mandatory = `$false)]
-    [switch]`$Attach,
-
-    [Parameter(Mandatory = `$false)]
-    [switch]`$Migrate,
-
-    [Parameter(Mandatory = `$false)]
-    [switch]`$Prune,
-
-    [Parameter(Mandatory = `$false)]
-    [switch]`$Detach,
-
-    [Parameter(Mandatory = `$false)]
-    [Alias('ProjectPath')]
-    [string]`$WorktreePath = "",
-
-    [Parameter(Mandatory = `$false)]
-    [string[]]`$BuildDirs = @(),
-
-    [Parameter(Mandatory = `$false)]
-    [string]`$RamDiskRoot = "",
-
-    [Parameter(Mandatory = `$false)]
-    [Alias('SearchRoots')]
-    [string[]]`$CentralRoot = @()
-)
-
-Set-StrictMode -Version Latest
-`$ErrorActionPreference = "Stop"
-
-$helperHeader
-
-`$toolsDir = Resolve-CrbShimPluginToolsDir
-`$targetScript = Join-Path `$toolsDir 'Manage-BuildRamDisk.ps1'
-
-`$forward = @{}
-if (`$Attach) { `$forward['Attach'] = `$true }
-if (`$Migrate) { `$forward['Migrate'] = `$true }
-if (`$Prune) { `$forward['Prune'] = `$true }
-if (`$Detach) { `$forward['Detach'] = `$true }
-if (`$PSBoundParameters.ContainsKey('WorktreePath') -and -not [string]::IsNullOrWhiteSpace(`$WorktreePath)) {
-    `$forward['ProjectPath'] = Resolve-CrbShimProjectPath -InputPath `$WorktreePath
-}
-if (`$PSBoundParameters.ContainsKey('BuildDirs')) { `$forward['BuildDirs'] = `$BuildDirs }
-if (`$PSBoundParameters.ContainsKey('RamDiskRoot')) { `$forward['RamDiskRoot'] = `$RamDiskRoot }
-if (`$PSBoundParameters.ContainsKey('CentralRoot') -and @(`$CentralRoot).Count -gt 0) { `$forward['SearchRoots'] = `$CentralRoot }
-
-& `$targetScript @forward
-"@
-
     [System.IO.File]::WriteAllText((Join-Path $resolvedShimDir 'Invoke-ProjectBuild.ps1'), ($invokeShim -replace "`r?`n", "`r`n"), $utf8Bom)
     [System.IO.File]::WriteAllText((Join-Path $resolvedShimDir 'Enter-BuildEnv.ps1'), ($enterShim -replace "`r?`n", "`r`n"), $utf8Bom)
-    [System.IO.File]::WriteAllText((Join-Path $resolvedShimDir 'Manage-BuildRamDisk.ps1'), ($manageShim -replace "`r?`n", "`r`n"), $utf8Bom)
+
+    # Remove legacy generated Manage-BuildRamDisk.ps1 shim if present (call the plugin's
+    # tools\Manage-BuildRamDisk.ps1 directly instead); leave non-generated custom files untouched.
+    $legacyManageShimPath = Join-Path $resolvedShimDir 'Manage-BuildRamDisk.ps1'
+    if (Test-Path -LiteralPath $legacyManageShimPath -PathType Leaf) {
+        $legacyManageContent = [System.IO.File]::ReadAllText($legacyManageShimPath)
+        if ($legacyManageContent -match 'Resolve-CrbShimPluginToolsDir') {
+            Remove-Item -LiteralPath $legacyManageShimPath -Force
+            Write-Host "Removed legacy Manage-BuildRamDisk.ps1 shim from '$resolvedShimDir'." -ForegroundColor Yellow
+        }
+    }
+
     Write-Host "Installed AgentTooling forwarding shims in '$resolvedShimDir'." -ForegroundColor Green
 }
