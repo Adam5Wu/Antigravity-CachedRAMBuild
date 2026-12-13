@@ -2435,6 +2435,10 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.match(jobPopBlock[1], /position\s*:\s*absolute\s*;/);
   assert.match(jobPopBlock[1], /bottom\s*:\s*calc\(100%\s*\+\s*8px\)\s*;/);
   assert.match(stylesCss, /(?:^|\n)\.sticky-settings-footer\.is-locked\s*\{/, 'styles.css must define .sticky-settings-footer.is-locked');
+  for (const variant of ['primary', 'warn', 'danger']) {
+    const hoverBlock = stylesCss.match(new RegExp(`(?:^|\\n)\\.btn\\.${variant}:hover:not\\(:disabled\\)\\s*\\{([^}]*)\\}`));
+    assert.ok(hoverBlock && /background\s*:/.test(hoverBlock[1]), `.btn.${variant}:hover:not(:disabled) must explicitly set background`);
+  }
 
   // Behavioral VM checks: dirty/rebuild footer classes, dock/maintenance mutual exclusivity, & rebuild popover lifecycle
   await getEl('btn-settings-reset').dispatch('click');

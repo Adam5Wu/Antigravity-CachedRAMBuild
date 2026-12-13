@@ -494,7 +494,8 @@ code, pre, .mono {
 }
 
 .btn.primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--crb-primary) 86%, #000000);
+  border-color: color-mix(in srgb, var(--crb-primary) 86%, #000000);
 }
 
 .btn.secondary {
@@ -504,14 +505,28 @@ code, pre, .mono {
 .btn.warn {
   background: var(--crb-warning);
   border-color: var(--crb-warning);
-  color: #111827;
+  color: #ffffff;
   font-weight: 600;
+}
+
+:root[data-theme="dark"] .btn.warn {
+  color: #111827;
+}
+
+.btn.warn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--crb-warning) 84%, #000000);
+  border-color: color-mix(in srgb, var(--crb-warning) 84%, #000000);
 }
 
 .btn.danger {
   background: var(--crb-error);
   border-color: var(--crb-error);
   color: #ffffff;
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--crb-error) 84%, #000000);
+  border-color: color-mix(in srgb, var(--crb-error) 84%, #000000);
 }
 
 .btn.full-width {
@@ -584,6 +599,10 @@ code, pre, .mono {
   background: color-mix(in srgb, var(--crb-error) 12%, var(--crb-field));
   color: var(--crb-error);
   font-weight: 600;
+}
+
+.btn.clear-audit-btn.armed:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--crb-error) 18%, var(--crb-field));
 }
 
 .clear-audit-btn.armed .clear-audit-progress {
