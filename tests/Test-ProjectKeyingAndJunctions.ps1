@@ -636,15 +636,21 @@ Write-Output 'SHELL_OK'
         $null = & cmd /c mklink /J "`"$wsBaseJunction`"" "`"$ramWtTarget`""
         if ($LASTEXITCODE -ne 0) { throw "mklink /J for base junction failed." }
 
-        $shimRegOut = (& (Join-Path $PSHOME "powershell.exe") -NoProfile -ExecutionPolicy Bypass -File $regScript -PluginRoot $fakePluginRoot -InstallAgentToolingShims -AgentToolingDir $fakeAgentDir 2>&1 | Out-String)
-        Assert-Equal $LASTEXITCODE 0 "Register-Plugin.ps1 -InstallAgentToolingShims failed: $shimRegOut"
-
         $invokeShimPath = Join-Path $fakeAgentDir "Invoke-ProjectBuild.ps1"
         $enterShimPath = Join-Path $fakeAgentDir "Enter-BuildEnv.ps1"
         $manageShimPath = Join-Path $fakeAgentDir "Manage-BuildRamDisk.ps1"
+        $manageToolPath = Join-Path $fakePluginRoot "tools\Manage-BuildRamDisk.ps1"
+
+        # Seed a legacy generated Manage-BuildRamDisk.ps1 shim and verify -InstallAgentToolingShims removes it
+        [System.IO.File]::WriteAllText($manageShimPath, "# legacy shim`r`nfunction Resolve-CrbShimPluginToolsDir {}`r`n", (New-Object System.Text.UTF8Encoding($true)))
+
+        $shimRegOut = (& (Join-Path $PSHOME "powershell.exe") -NoProfile -ExecutionPolicy Bypass -File $regScript -PluginRoot $fakePluginRoot -InstallAgentToolingShims -AgentToolingDir $fakeAgentDir 2>&1 | Out-String)
+        Assert-Equal $LASTEXITCODE 0 "Register-Plugin.ps1 -InstallAgentToolingShims failed: $shimRegOut"
+
         Assert-True ([System.IO.File]::Exists($invokeShimPath)) "Invoke-ProjectBuild.ps1 shim missing"
         Assert-True ([System.IO.File]::Exists($enterShimPath)) "Enter-BuildEnv.ps1 shim missing"
-        Assert-True ([System.IO.File]::Exists($manageShimPath)) "Manage-BuildRamDisk.ps1 shim missing"
+        Assert-True (-not [System.IO.File]::Exists($manageShimPath)) "Legacy Manage-BuildRamDisk.ps1 shim should be removed and not recreated"
+        Assert-True ([System.IO.File]::Exists($manageToolPath)) "Registered tools\Manage-BuildRamDisk.ps1 missing"
 
         Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
         $savedUp = $env:USERPROFILE
@@ -692,9 +698,9 @@ try {
     Pop-Location
 }
 
-# 5. Manage-BuildRamDisk shim on non-Git folder leaves `$LASTEXITCODE = 0
-`$null = & '$manageShimPath' -WorktreePath '$nonGitDir'
-if (`$LASTEXITCODE -ne 0) { throw "Manage-BuildRamDisk shim on non-Git folder leaked LASTEXITCODE=`$LASTEXITCODE" }
+# 5. Registered Manage-BuildRamDisk.ps1 tool on non-Git folder leaves `$LASTEXITCODE = 0
+`$null = & '$manageToolPath' -ProjectPath '$nonGitDir'
+if (`$LASTEXITCODE -ne 0) { throw "Manage-BuildRamDisk.ps1 on non-Git folder leaked LASTEXITCODE=`$LASTEXITCODE" }
 Write-Output 'SHIM_SYNERGY_OK'
 "@
             $encShim = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($shimTestCmd))

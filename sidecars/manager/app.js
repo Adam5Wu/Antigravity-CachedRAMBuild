@@ -7,6 +7,8 @@
 
   const CONFIRM_GUARD_MS = 250;
   const CONFIRM_TIMEOUT_MS = 1500;
+  const ELEV_INSTALL_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#installation--registration';
+  const ELEV_RUNNER_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#step-2--one-time-elevated-runner-bootstrap-administrator-powershell';
 
   const ui = {
     seq: 0,
@@ -21,6 +23,11 @@
     draftValues: new Map(),
     actionBusy: false,
     armedConfirm: null, // { el, role, key, armedAt, timerId }
+    rebuildConfirmOpen: false,
+    settingsApplying: false,
+    settingsApplyingTitle: null,
+    settingsError: null,
+    suppressedGlobalError: null,
   };
 
   // ---------- Host Theme Synchronization ----------
@@ -115,7 +122,10 @@
       disarmConfirm();
       const lbl = btn.querySelector('.clear-audit-label');
       const origLabel = lbl ? lbl.textContent : btn.textContent;
-      if (lbl) lbl.textContent = 'Confirm';
+      if (lbl) {
+        if (lbl.dataset && !lbl.dataset.idleLabel) lbl.dataset.idleLabel = origLabel;
+        lbl.textContent = 'Confirm';
+      }
       btn.classList.remove('armed');
       void btn.offsetWidth;
       btn.classList.add('armed');
@@ -133,16 +143,18 @@
     onConfirmed();
   }
 
-  async function runAction(action, payload = {}) {
-    if (ui.actionBusy) return null;
+  async function runAction(action, payload = {}, { suppressErrorToast = false } = {}) {
+    if (ui.actionBusy) return { ok: false, busy: true };
     ui.actionBusy = true;
     try {
       const res = await apiPostJson('/api/action', { action, ...payload });
       if (res?.state) applySnapshot(res.state);
       return res;
     } catch (err) {
-      showToast(err.message, true);
-      return null;
+      if (!suppressErrorToast) {
+        showToast(err.message, true);
+      }
+      return { ok: false, error: err.message };
     } finally {
       ui.actionBusy = false;
     }
@@ -192,10 +204,40 @@
     else el.value = val == null ? '' : String(val);
   }
 
+  function setSettingsError(msg) {
+    ui.settingsError = msg ? String(msg) : null;
+    const textEl = $('settings-error-text');
+    if (textEl) textEl.textContent = ui.settingsError || '';
+    const popover = $('settings-error-popover');
+    if (popover) popover.classList.toggle('hidden', !ui.settingsError);
+  }
+
+  function setRebuildConfirmOpen(open) {
+    ui.rebuildConfirmOpen = Boolean(open);
+    $('rebuild-modal')?.classList.toggle('hidden', !ui.rebuildConfirmOpen);
+    recomputeSettingsDirtyUi();
+  }
+
+  function syncSettingsGroupStates(locked = false) {
+    const ccOn = Boolean($('set-ccache-enabled')?.checked);
+    $('set-ccache-group')?.classList.toggle('is-group-disabled', !ccOn);
+    if ($('set-ccache-max')) $('set-ccache-max').disabled = !ccOn || locked;
+    if ($('set-ccache-path')) $('set-ccache-path').disabled = !ccOn || locked;
+
+    const vmOn = Boolean($('set-warmup-enabled')?.checked);
+    $('set-warmup-group')?.classList.toggle('is-group-disabled', !vmOn);
+    if ($('set-warmup-trigger')) $('set-warmup-trigger').disabled = !vmOn || locked;
+    if ($('set-warmup-target')) $('set-warmup-target').disabled = !vmOn || locked;
+  }
+
   function recomputeSettingsDirtyUi() {
     const snap = ui.snapshot;
-    if (!snap) return;
+    if (!snap) {
+      syncSettingsGroupStates(false);
+      return;
+    }
     const cfg = snap.config;
+    const isAdopted = cfg.ownershipMode === 'adopted';
     const defenderAvail = Boolean(snap.prerequisites?.defenderAvailable);
     ui.dirtyFields.clear();
 
@@ -222,26 +264,103 @@
     }
 
     const count = ui.dirtyFields.size;
+    const hasDirty = count > 0;
     const countBadge = $('settings-dirty-count');
     countBadge.textContent = `${count} changed`;
-    countBadge.classList.toggle('hidden', count === 0);
+    countBadge.classList.toggle('hidden', !hasDirty);
 
-    $('btn-settings-reset').disabled = count === 0;
+    if (!volumeDirty && ui.rebuildConfirmOpen) {
+      ui.rebuildConfirmOpen = false;
+      $('rebuild-modal')?.classList.add('hidden');
+    }
+    if (!hasDirty && ui.settingsError) {
+      setSettingsError(null);
+    }
+
+    const isSettingsLocked = Boolean(
+      ui.rebuildConfirmOpen ||
+      ui.settingsApplying ||
+      snap.activeJob ||
+      cfg.state === 'rebuilding' ||
+      cfg.state === 'provisioning'
+    );
+
+    for (const spec of SETTINGS_INPUTS) {
+      const el = spec.el();
+      if (!el) continue;
+      const baseDisabled =
+        (isAdopted && spec.path.startsWith('volume.') && spec.path !== 'volume.defenderExclusion') ||
+        (!defenderAvail && spec.path === 'volume.defenderExclusion');
+      el.disabled = baseDisabled || isSettingsLocked;
+    }
+    syncSettingsGroupStates(isSettingsLocked);
+
+    $('settings-volume-card')?.classList.toggle('is-card-locked', isSettingsLocked);
+    $('set-security-card')?.classList.toggle('is-card-locked', isSettingsLocked || !defenderAvail);
+    $('settings-build-card')?.classList.toggle('is-card-locked', isSettingsLocked);
+    if ($('btn-take-over')) $('btn-take-over').disabled = isSettingsLocked;
+    if ($('btn-settings-back')) $('btn-settings-back').disabled = isSettingsLocked;
+
+    const hasSettingsJob = Boolean(
+      snap.activeJob && (ui.settingsApplying || snap.activeJob.action === 'Rebuild')
+    );
+    const showDock = hasDirty || ui.settingsApplying || hasSettingsJob || Boolean(ui.settingsError);
+    $('settings-floating-dock')?.classList.toggle('hidden', !showDock);
+
+    const footerEl = $('settings-sticky-footer');
+    if (footerEl) {
+      footerEl.classList.toggle('is-dirty', hasDirty);
+      footerEl.classList.toggle('is-rebuild', volumeDirty);
+      footerEl.classList.toggle('is-locked', isSettingsLocked);
+    }
+
+    const maintenanceDisabled = hasDirty || isSettingsLocked;
+    const maintenanceCard = $('settings-maintenance-card');
+    if (maintenanceCard) {
+      maintenanceCard.classList.toggle('is-card-disabled', maintenanceDisabled);
+    }
+    $('maintenance-dirty-note')?.classList.toggle('hidden', !maintenanceDisabled);
+
+    if (
+      maintenanceDisabled &&
+      ui.armedConfirm &&
+      (ui.armedConfirm.role === 'clear-pooled-deps' || ui.armedConfirm.role === 'uninstall')
+    ) {
+      disarmConfirm();
+    }
+
+    const hasBuildLocks = (snap.scan?.builds || []).some((b) => b.locked);
+    const depsBaseDisabled = (snap.scan?.pioLibdepsBytes || 0) === 0 || hasBuildLocks;
+    if ($('btn-clear-pooled-deps')) $('btn-clear-pooled-deps').disabled = maintenanceDisabled || depsBaseDisabled;
+    if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = maintenanceDisabled;
+    if ($('btn-uninstall')) $('btn-uninstall').disabled = maintenanceDisabled;
+    const otherDisks = Number(snap.otherAimDisksCount || 0);
+    if ($('chk-uninstall-driver')) {
+      $('chk-uninstall-driver').disabled = maintenanceDisabled || otherDisks > 0;
+    }
+
+    $('btn-settings-reset').disabled = !hasDirty || isSettingsLocked;
     const applyBtn = $('btn-settings-apply');
-    applyBtn.disabled = count === 0;
+    const applyLbl = $('btn-apply-label') || applyBtn;
+    const applyShield = $('btn-apply-shield');
+    applyBtn.disabled = !hasDirty || isSettingsLocked;
     applyBtn.classList.remove('warn', 'primary');
     if (volumeDirty) {
-      applyBtn.textContent = 'Apply & Rebuild RAMDisk…';
+      applyLbl.textContent = ui.settingsApplying ? 'Rebuilding…' : 'Apply & Rebuild…';
       applyBtn.classList.add('warn');
-    } else if (securityDirty && !buildDirty) {
-      applyBtn.textContent = 'Apply Security Setting (UAC, No Wipe)';
+      if (applyShield) applyShield.classList.remove('hidden');
+    } else if (securityDirty) {
+      applyLbl.textContent = ui.settingsApplying ? 'Applying…' : 'Apply';
       applyBtn.classList.add('primary');
+      if (applyShield) applyShield.classList.remove('hidden');
     } else if (count > 0) {
-      applyBtn.textContent = 'Apply Settings (Instant)';
+      applyLbl.textContent = ui.settingsApplying ? 'Applying…' : 'Apply';
       applyBtn.classList.add('primary');
+      if (applyShield) applyShield.classList.add('hidden');
     } else {
-      applyBtn.textContent = 'Apply Settings';
+      applyLbl.textContent = 'Apply';
       applyBtn.classList.add('primary');
+      if (applyShield) applyShield.classList.add('hidden');
     }
   }
 
@@ -250,6 +369,15 @@
     if (bytes >= 1024 * 1024) return `${bytes / (1024 * 1024)} MiB [${exp}]`;
     if (bytes >= 1024) return `${bytes / 1024} KB [${exp}]`;
     return `${bytes} B [${exp}]`;
+  }
+
+  function formatBlockSizeShort(exp) {
+    const n = Number(exp);
+    if (!Number.isInteger(n) || n < 12 || n > 30) return String(exp ?? '?');
+    const bytes = 2 ** n;
+    if (bytes >= 1024 * 1024) return `${bytes / (1024 * 1024)} MiB`;
+    if (bytes >= 1024) return `${bytes / 1024} KB`;
+    return `${bytes} B`;
   }
 
   function populateSettingsFromSnapshot(snap, forceReset = false) {
@@ -322,16 +450,26 @@
 
     // Uninstall / Disconnect section
     const otherDisks = Number(snap.otherAimDisksCount || 0);
+    const uninstallLbl = $('btn-uninstall-label');
+    const uninstallShield = $('btn-uninstall-shield');
     if (isAdopted) {
       $('uninstall-title').textContent = 'Disconnect & Return to Dormant';
       $('uninstall-desc').textContent = 'Detaches tracked project junctions safely (0 UAC, never unmounts or wipes the external RAMDisk).';
-      $('btn-uninstall-label').textContent = 'Disconnect';
+      if (uninstallLbl) {
+        uninstallLbl.textContent = 'Disconnect';
+        if (uninstallLbl.dataset) uninstallLbl.dataset.idleLabel = 'Disconnect';
+      }
+      if (uninstallShield) uninstallShield.classList.add('hidden');
       $('uninstall-driver-wrap').classList.add('hidden');
       $('uninstall-driver-guard-note').classList.add('hidden');
     } else {
       $('uninstall-title').textContent = 'Remove RAMDisk & Return to Dormant';
       $('uninstall-desc').textContent = 'Detaches tracked junctions first, then unmounts this managed RAMDisk via Elevated Execution.';
-      $('btn-uninstall-label').textContent = 'Remove RAMDisk';
+      if (uninstallLbl) {
+        uninstallLbl.textContent = 'Remove';
+        if (uninstallLbl.dataset) uninstallLbl.dataset.idleLabel = 'Remove';
+      }
+      if (uninstallShield) uninstallShield.classList.remove('hidden');
       $('uninstall-driver-wrap').classList.remove('hidden');
       const chkDriver = $('chk-uninstall-driver');
       const guardNote = $('uninstall-driver-guard-note');
@@ -351,59 +489,110 @@
 
   // ---------- View Rendering ----------
   function renderPrereqs(snap) {
-    const list = $('prereq-list');
-    list.innerHTML = '';
+    const elevRow = $('prereq-elev-row');
+    const autoList = $('prereq-auto-list');
+    const rem = $('prereq-remediation');
     const elev = snap.prerequisites?.elevatedExec || {};
     const aim = snap.prerequisites?.aimToolkit || {};
     const cc = snap.prerequisites?.ccache || {};
+    const hasDetectedDisk = (snap.detectedAimDisks || []).length > 0;
 
-    const rows = [
-      {
-        name: 'Elevated Execution (elevated-exec)',
-        text:
-          elev.status === 'ready'
-            ? 'Ready'
-            : elev.status === 'sidecar_stopped'
-              ? 'Sidecar Stopped'
-              : elev.status === 'runner_not_installed'
-                ? 'Runner Not Installed'
-                : 'Not Installed',
-        cls: elev.ready ? 'live' : 'warn',
-      },
-      {
-        name: 'AIM Toolkit',
-        text: aim.installed
-          ? aim.updateAvailable
-            ? `Installed (${aim.installedVersion}, update ${aim.latestVersion} available)`
-            : `Installed (${aim.installedVersion || 'detected'})`
-          : 'Not Installed (downloads from SourceForge)',
-        cls: aim.installed ? 'live' : 'info',
-      },
-      {
-        name: 'ccache',
-        text: cc.installed ? `Installed (${cc.version || 'ready'}, ${cc.source})` : 'Not Installed (will install user-space)',
-        cls: cc.installed ? 'live' : 'info',
-      },
-    ];
-
-    for (const r of rows) {
-      const div = document.createElement('div');
-      div.className = 'prereq-row';
+    if (elevRow) {
+      elevRow.innerHTML = '';
       const spanName = document.createElement('span');
-      spanName.textContent = r.name;
+      spanName.textContent = 'Elevated Execution (elevated-exec)';
       const badge = document.createElement('span');
-      badge.className = `summary-badge ${r.cls}`;
-      badge.textContent = r.text;
-      div.append(spanName, badge);
-      list.appendChild(div);
+      badge.className = `summary-badge ${elev.ready ? 'live' : 'warn'}`;
+      badge.textContent =
+        elev.status === 'ready'
+          ? 'Ready'
+          : elev.status === 'sidecar_stopped'
+            ? 'Sidecar Stopped'
+            : elev.status === 'runner_not_installed'
+              ? 'Runner Missing'
+              : 'Manual Setup Required';
+      elevRow.append(spanName, badge);
     }
 
-    const rem = $('prereq-remediation');
-    if (!elev.ready && elev.remediation) {
-      rem.textContent = elev.remediation;
-      rem.classList.remove('hidden');
-    } else {
-      rem.classList.add('hidden');
+    if (rem) {
+      rem.innerHTML = '';
+      rem.textContent = '';
+      if (elev.ready) {
+        rem.classList.add('hidden');
+      } else {
+        const makeLink = (label, url) => {
+          const a = document.createElement('a');
+          a.className = 'inline-link';
+          a.href = url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = label;
+          return a;
+        };
+        const line = document.createElement('div');
+        if (hasDetectedDisk && (elev.status === 'not_installed' || elev.status === 'runner_not_installed')) {
+          rem.className = 'callout info';
+          line.append(
+            'Zero-UAC adoption works without it. To create or manage a volume, ',
+            makeLink(
+              elev.status === 'runner_not_installed' ? 'install runner here \u2197' : 'install extension here \u2197',
+              elev.status === 'runner_not_installed' ? ELEV_RUNNER_URL : ELEV_INSTALL_URL
+            ),
+            '.'
+          );
+        } else if (elev.status === 'not_installed') {
+          rem.className = 'callout warn';
+          line.append('Required to create or manage a RAMDisk. ', makeLink('Install extension here \u2197', ELEV_INSTALL_URL));
+        } else if (elev.status === 'runner_not_installed') {
+          rem.className = 'callout warn';
+          line.append('High-IL runner missing. ', makeLink('Install runner here \u2197', ELEV_RUNNER_URL));
+        } else {
+          rem.className = 'callout warn';
+          line.textContent = 'Broker is stopped \u2014 open the Elevated Execution panel to start it.';
+        }
+        rem.appendChild(line);
+        rem.classList.remove('hidden');
+      }
+    }
+
+    if (autoList) {
+      autoList.innerHTML = '';
+      const autoRows = [
+        {
+          name: 'AIM Toolkit',
+          text: aim.installed
+            ? aim.updateAvailable
+              ? `${aim.installedVersion} \u2192 ${aim.latestVersion}`
+              : `${aim.installedVersion || 'Installed'}`
+            : 'will auto-install',
+          cls: aim.installed ? 'live' : 'info',
+          title: aim.installed
+            ? aim.updateAvailable
+              ? `Installed ${aim.installedVersion}, latest ${aim.latestVersion}`
+              : `Installed (${aim.installedVersion || 'detected'})`
+            : 'Downloads and installs automatically from SourceForge',
+        },
+        {
+          name: 'ccache',
+          text: cc.installed ? `${cc.version || 'Installed'}` : 'will auto-install',
+          cls: cc.installed ? 'live' : 'info',
+          title: cc.installed
+            ? `${cc.version || 'ready'} (${cc.source || 'detected'})${cc.path ? ` \u00b7 ${cc.path}` : ''}`
+            : 'Installs automatically in user space (Scoop / portable zip)',
+        },
+      ];
+      for (const r of autoRows) {
+        const div = document.createElement('div');
+        div.className = 'prereq-row';
+        const spanName = document.createElement('span');
+        spanName.textContent = r.name;
+        const badge = document.createElement('span');
+        badge.className = `summary-badge ${r.cls}`;
+        badge.textContent = r.text;
+        badge.title = r.title;
+        div.append(spanName, badge);
+        autoList.appendChild(div);
+      }
     }
 
     const updateRow = $('dormant-update-aim-row');
@@ -439,7 +628,7 @@
 
       const selected = disks.find((d) => d.driveLetter === sel.value) || disks[0];
       $('adopt-disk-summary').textContent = `${selected.driveLetter}:\\ · ${selected.sizeGB} GB (${selected.dynamic ? 'Dynamic' : 'Static'}) · Label: ${selected.label} · Free: ${formatBytesMB(selected.freeBytes)}`;
-      $('btn-adopt-disk').textContent = `Adopt Existing ${selected.driveLetter}:\\`;
+      $('btn-adopt-disk').textContent = `Adopt ${selected.driveLetter}:\\`;
       const adoptSubEl = $('adopt-root-subfolder');
       if (!adoptSubEl.dataset.userEdited) {
         adoptSubEl.value = typeof selected.suggestedRootSubfolder === 'string' ? selected.suggestedRootSubfolder : '';
@@ -635,7 +824,7 @@
       delBtn.type = 'button';
       delBtn.className = 'btn secondary compact-btn clear-audit-btn';
       delBtn.disabled = b.locked;
-      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label">Delete</span>';
+      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-build', b.projectKey, () => {
           runAction('delete-build', { projectKey: b.projectKey });
@@ -689,7 +878,7 @@
       delBtn.type = 'button';
       delBtn.className = 'btn secondary compact-btn clear-audit-btn';
       delBtn.disabled = p.locked;
-      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label">Delete</span>';
+      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-plugin', p.pluginName, () => {
           runAction('delete-plugin-data', { pluginName: p.pluginName });
@@ -700,6 +889,70 @@
       row.append(main, actions);
       pluginsList.appendChild(row);
     }
+  }
+
+  function renderJobProgress({ card, titleEl, phaseEl, badgeEl, logEl }, job, defaultTitle = 'Running Job') {
+    if (!card) return;
+    if (!job) {
+      card.classList.add('hidden');
+      return;
+    }
+    card.classList.remove('hidden');
+    if (titleEl) {
+      const rawTitle = job.action && job.action !== 'job' ? job.action : defaultTitle;
+      titleEl.textContent = rawTitle;
+    }
+    if (phaseEl) phaseEl.textContent = job.message || '';
+    if (badgeEl) {
+      if (job.elevatedState) {
+        badgeEl.textContent = job.elevatedState;
+        badgeEl.classList.remove('hidden');
+      } else {
+        badgeEl.classList.add('hidden');
+      }
+    }
+    if (logEl) {
+      const logs = job.logs || [];
+      logEl.classList.toggle('hidden', logs.length === 0);
+      logEl.textContent = logs.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+  }
+
+  function syncJobProgressViews(snap) {
+    const activeJob = snap?.activeJob || null;
+    const useSettingsDockJob = Boolean(
+      ui.settingsOpen &&
+        ((activeJob && (ui.settingsApplying || activeJob.action === 'Rebuild')) ||
+          (ui.settingsApplying && ui.settingsApplyingTitle === 'Rebuild'))
+    );
+    const dockJob = useSettingsDockJob
+      ? activeJob || { action: 'Rebuild', message: 'Starting RAMDisk rebuild…', elevatedState: null, logs: [] }
+      : null;
+
+    renderJobProgress(
+      {
+        card: $('job-progress-card'),
+        titleEl: $('job-title'),
+        phaseEl: $('job-phase-text'),
+        badgeEl: $('job-elev-badge'),
+        logEl: $('job-log-output'),
+      },
+      useSettingsDockJob ? null : activeJob,
+      'Running Job'
+    );
+
+    renderJobProgress(
+      {
+        card: $('settings-job-popover'),
+        titleEl: $('settings-job-title'),
+        phaseEl: $('settings-job-phase-text'),
+        badgeEl: $('settings-job-elev-badge'),
+        logEl: $('settings-job-log-output'),
+      },
+      dockJob,
+      ui.settingsApplyingTitle || 'Applying Settings'
+    );
   }
 
   function applySnapshot(snap) {
@@ -713,6 +966,7 @@
     const statusBadge = $('status-badge');
     const ownerBadge = $('ownership-badge');
     statusBadge.className = 'summary-badge';
+    statusBadge.classList.remove('hidden');
     ownerBadge.className = 'summary-badge hidden';
 
     if (cfg.state === 'active') {
@@ -735,36 +989,24 @@
     }
 
     const errBanner = $('global-error-banner');
-    if (snap.lastError) {
+    if (!snap.lastError) {
+      ui.suppressedGlobalError = null;
+    }
+    const suppressGlobalErr =
+      ui.settingsApplying ||
+      (Boolean(snap.lastError) && snap.lastError === ui.suppressedGlobalError);
+    if (snap.lastError && !suppressGlobalErr) {
       errBanner.textContent = snap.lastError;
       errBanner.classList.remove('hidden');
     } else {
       errBanner.classList.add('hidden');
     }
 
-    // Active job progress card
-    const jobCard = $('job-progress-card');
-    if (snap.activeJob) {
-      jobCard.classList.remove('hidden');
-      $('job-title').textContent = snap.activeJob.action || 'Running Job';
-      $('job-phase-text').textContent = snap.activeJob.message || '';
-      const elevBadge = $('job-elev-badge');
-      if (snap.activeJob.elevatedState) {
-        elevBadge.textContent = snap.activeJob.elevatedState;
-        elevBadge.classList.remove('hidden');
-      } else {
-        elevBadge.classList.add('hidden');
-      }
-      const logEl = $('job-log-output');
-      const logs = snap.activeJob.logs || [];
-      logEl.classList.toggle('hidden', logs.length === 0);
-      logEl.textContent = logs.join('\n');
-      logEl.scrollTop = logEl.scrollHeight;
-    } else {
-      jobCard.classList.add('hidden');
-    }
+    // Active job progress card (docked in Settings footer during Settings rebuild/apply)
+    syncJobProgressViews(snap);
 
     $('btn-settings').classList.toggle('hidden', cfg.state === 'dormant');
+    $('btn-settings').disabled = ui.settingsApplying;
     $('btn-settings').setAttribute('aria-expanded', String(ui.settingsOpen));
 
     if (cfg.state === 'dormant') {
@@ -804,9 +1046,9 @@
   }
 
   // ---------- Long-Poll Cursor Loop ----------
-  async function refreshState(signal = undefined, gen = ui.pollGen) {
+  async function refreshState(signal = undefined, gen = ui.pollGen, { cached = false } = {}) {
     try {
-      const res = await apiPostJson('/api/state', {}, signal);
+      const res = await apiPostJson('/api/state', cached ? { cached: true } : {}, signal);
       if (gen !== ui.pollGen) return;
       if (res?.state) applySnapshot(res.state);
     } catch (err) {
@@ -832,7 +1074,7 @@
     const initAc = new AbortController();
     ui.pollAbort = initAc;
     try {
-      await refreshState(initAc.signal, gen);
+      await refreshState(initAc.signal, gen, { cached: true });
     } finally {
       if (ui.pollAbort === initAc) ui.pollAbort = null;
     }
@@ -861,13 +1103,22 @@
   $('btn-refresh').addEventListener('click', () => runAction('refresh'));
 
   $('btn-settings').addEventListener('click', () => {
+    if (ui.settingsApplying) return;
     ui.settingsOpen = !ui.settingsOpen;
+    if (!ui.settingsOpen) {
+      ui.rebuildConfirmOpen = false;
+      $('rebuild-modal')?.classList.add('hidden');
+      setSettingsError(null);
+    }
     if (ui.snapshot) applySnapshot(ui.snapshot);
   });
 
   $('btn-settings-back').addEventListener('click', () => {
+    if (ui.settingsApplying || ui.rebuildConfirmOpen) return;
     ui.settingsOpen = false;
+    ui.rebuildConfirmOpen = false;
     $('rebuild-modal').classList.add('hidden');
+    setSettingsError(null);
     if (ui.snapshot) applySnapshot(ui.snapshot);
   });
 
@@ -956,14 +1207,28 @@
     const el = spec.el();
     if (!el) continue;
     const ev = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
-    el.addEventListener(ev, recomputeSettingsDirtyUi);
+    el.addEventListener(ev, () => {
+      if (ui.rebuildConfirmOpen) {
+        ui.rebuildConfirmOpen = false;
+        $('rebuild-modal')?.classList.add('hidden');
+      }
+      recomputeSettingsDirtyUi();
+    });
   }
 
   $('btn-settings-reset').addEventListener('click', () => {
+    if (ui.settingsApplying || ui.rebuildConfirmOpen) return;
     ui.dirtyFields.clear();
     ui.draftValues.clear();
+    ui.rebuildConfirmOpen = false;
     $('rebuild-modal').classList.add('hidden');
+    setSettingsError(null);
     if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
+  });
+
+  $('btn-dismiss-settings-error')?.addEventListener('click', () => {
+    setSettingsError(null);
+    recomputeSettingsDirtyUi();
   });
 
   function collectSettingsPayload() {
@@ -990,8 +1255,68 @@
     };
   }
 
+  function renderRebuildDiff(oldVol, nextVol) {
+    const diffEl = $('rebuild-diff-list');
+    if (!diffEl) return;
+    const oldDyn = oldVol.dynamic ? 'Dynamic' : 'Static';
+    const nextDyn = nextVol.dynamic ? 'Dynamic' : 'Static';
+    const parts = [
+      {
+        changed: nextVol.driveLetter !== oldVol.driveLetter,
+        text:
+          nextVol.driveLetter !== oldVol.driveLetter
+            ? `${oldVol.driveLetter}:\\ \u2192 ${nextVol.driveLetter}:\\`
+            : `${nextVol.driveLetter}:\\`,
+      },
+      {
+        changed: nextVol.sizeGB !== oldVol.sizeGB,
+        text:
+          nextVol.sizeGB !== oldVol.sizeGB
+            ? `${oldVol.sizeGB} GB \u2192 ${nextVol.sizeGB} GB`
+            : `${nextVol.sizeGB} GB`,
+      },
+      {
+        changed: Boolean(nextVol.dynamic) !== Boolean(oldVol.dynamic),
+        text:
+          Boolean(nextVol.dynamic) !== Boolean(oldVol.dynamic)
+            ? `${oldDyn} \u2192 ${nextDyn}`
+            : nextDyn,
+      },
+      {
+        changed: nextVol.blockSizeExp !== oldVol.blockSizeExp,
+        text:
+          nextVol.blockSizeExp !== oldVol.blockSizeExp
+            ? `Block ${formatBlockSizeShort(oldVol.blockSizeExp)} \u2192 ${formatBlockSizeShort(nextVol.blockSizeExp)}`
+            : `Block ${formatBlockSizeShort(nextVol.blockSizeExp)}`,
+      },
+      {
+        changed: nextVol.label !== oldVol.label,
+        text:
+          nextVol.label !== oldVol.label
+            ? `Label '${oldVol.label}' \u2192 '${nextVol.label}'`
+            : `Label '${nextVol.label}'`,
+      },
+    ];
+
+    diffEl.innerHTML = '';
+    diffEl.textContent = '';
+    parts.forEach((item, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'rebuild-diff-sep';
+        sep.textContent = '\u00b7';
+        diffEl.appendChild(sep);
+      }
+      const span = document.createElement('span');
+      span.className = item.changed ? 'rebuild-diff-changed' : 'rebuild-diff-item';
+      span.textContent = item.text;
+      diffEl.appendChild(span);
+    });
+  }
+
   $('btn-settings-apply').addEventListener('click', async () => {
-    if (!ui.snapshot) return;
+    if (!ui.snapshot || ui.settingsApplying || ui.rebuildConfirmOpen) return;
+    setSettingsError(null);
     const volDirty = [...ui.dirtyFields].some(
       (f) => f.startsWith('volume.') && f !== 'volume.defenderExclusion'
     );
@@ -999,9 +1324,7 @@
       const cfg = ui.snapshot.config;
       const scan = ui.snapshot.scan || {};
       const next = collectSettingsPayload();
-      $('rebuild-diff-list').textContent =
-        `Old: ${cfg.volume.driveLetter}:\\ · ${cfg.volume.sizeGB} GB (${cfg.volume.dynamic ? 'Dynamic' : 'Static'}) · Label '${cfg.volume.label}'\n` +
-        `New: ${next.volume.driveLetter}:\\ · ${next.volume.sizeGB} GB (${next.volume.dynamic ? 'Dynamic' : 'Static'}) · Label '${next.volume.label}'`;
+      renderRebuildDiff(cfg.volume, next.volume);
 
       const buildCount = (scan.builds || []).length;
       $('rebuild-impact-text').textContent =
@@ -1021,36 +1344,88 @@
         blockerEl.classList.add('hidden');
         $('btn-confirm-rebuild').disabled = false;
       }
-      $('rebuild-modal').classList.remove('hidden');
+      setRebuildConfirmOpen(true);
       return;
     }
 
-    const res = await runAction('apply-settings', collectSettingsPayload());
+    ui.settingsApplying = true;
+    ui.settingsApplyingTitle = 'Applying Settings';
+    recomputeSettingsDirtyUi();
+    syncJobProgressViews(ui.snapshot);
+    if ($('btn-settings')) $('btn-settings').disabled = true;
+    const res = await runAction('apply-settings', collectSettingsPayload(), { suppressErrorToast: true });
+    ui.settingsApplying = false;
+    ui.settingsApplyingTitle = null;
     if (res?.ok) {
       ui.dirtyFields.clear();
       ui.draftValues.clear();
+      ui.suppressedGlobalError = null;
+      setSettingsError(null);
       if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
+      syncJobProgressViews(ui.snapshot);
+      if ($('btn-settings')) $('btn-settings').disabled = false;
       showToast('Settings applied.');
+    } else if (!res?.busy) {
+      const errMsg = res?.error || 'Failed to apply settings.';
+      ui.suppressedGlobalError = errMsg;
+      setSettingsError(errMsg);
+      if (ui.snapshot) applySnapshot(ui.snapshot);
+      else {
+        recomputeSettingsDirtyUi();
+        syncJobProgressViews(ui.snapshot);
+      }
+    } else {
+      recomputeSettingsDirtyUi();
+      syncJobProgressViews(ui.snapshot);
+      if ($('btn-settings')) $('btn-settings').disabled = false;
     }
   });
 
   $('btn-cancel-rebuild').addEventListener('click', () => {
-    $('rebuild-modal').classList.add('hidden');
+    setRebuildConfirmOpen(false);
   });
 
   $('btn-confirm-rebuild').addEventListener('click', async () => {
+    if (ui.settingsApplying) return;
     const payload = {
       ...collectSettingsPayload(),
       confirmRebuild: true,
       forceDismount: $('rebuild-force-dismount').checked,
     };
+    ui.rebuildConfirmOpen = false;
     $('rebuild-modal').classList.add('hidden');
-    const res = await runAction('apply-settings', payload);
+    ui.settingsApplying = true;
+    ui.settingsApplyingTitle = 'Rebuild';
+    setSettingsError(null);
+    recomputeSettingsDirtyUi();
+    syncJobProgressViews(ui.snapshot);
+    if ($('btn-settings')) $('btn-settings').disabled = true;
+
+    const res = await runAction('apply-settings', payload, { suppressErrorToast: true });
+    ui.settingsApplying = false;
+    ui.settingsApplyingTitle = null;
     if (res?.ok) {
       ui.dirtyFields.clear();
       ui.draftValues.clear();
+      ui.suppressedGlobalError = null;
+      setSettingsError(null);
       if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
+      syncJobProgressViews(ui.snapshot);
+      if ($('btn-settings')) $('btn-settings').disabled = false;
       showToast('RAMDisk rebuilt successfully.');
+    } else if (!res?.busy) {
+      const errMsg = res?.error || 'Failed to rebuild RAMDisk.';
+      ui.suppressedGlobalError = errMsg;
+      setSettingsError(errMsg);
+      if (ui.snapshot) applySnapshot(ui.snapshot);
+      else {
+        recomputeSettingsDirtyUi();
+        syncJobProgressViews(ui.snapshot);
+      }
+    } else {
+      recomputeSettingsDirtyUi();
+      syncJobProgressViews(ui.snapshot);
+      if ($('btn-settings')) $('btn-settings').disabled = false;
     }
   });
 
@@ -1100,7 +1475,12 @@
   }
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') disarmConfirm();
+    if (e.key === 'Escape') {
+      disarmConfirm();
+      if (ui.rebuildConfirmOpen) {
+        setRebuildConfirmOpen(false);
+      }
+    }
   });
   window.addEventListener('blur', disarmConfirm);
   window.addEventListener('pagehide', () => {
@@ -1110,6 +1490,16 @@
   document.addEventListener('visibilitychange', updatePaneVisibility);
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(updatePaneVisibility).observe(document.documentElement);
+  }
+
+  const initStateEl = $('crb-initial-state');
+  if (initStateEl && initStateEl.textContent) {
+    try {
+      const initState = JSON.parse(initStateEl.textContent);
+      if (initState && initState.config) {
+        applySnapshot(initState);
+      }
+    } catch {}
   }
 
   ui.paneVisible = computePaneVisible();

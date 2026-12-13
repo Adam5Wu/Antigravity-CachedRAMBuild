@@ -212,6 +212,7 @@ async function createIsolatedFixture(opts = {}) {
 
   let fetchImpl = opts.fetchImpl || (async () => ({ ok: false, status: 404, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) }));
 
+  const explorerRefreshes = [];
   const uiToken = 'test-ui-tok';
   const handle = await startManager({
     appDataDir,
@@ -223,6 +224,7 @@ async function createIsolatedFixture(opts = {}) {
     registerSignalHandlers: false,
     disableAutoScan: true,
     userSid: 'S-1-5-21-1000-2000-3000',
+    refreshExplorerVolume: async (info) => { explorerRefreshes.push(info); },
     probeSystem: async () => (typeof probeState === 'function' ? probeState() : probeState),
     fetchImpl: (url, init) => {
       if (String(url).startsWith('http://127.0.0.1:')) {
@@ -302,6 +304,7 @@ async function createIsolatedFixture(opts = {}) {
     ramDrive,
     handle,
     elevRequests,
+    explorerRefreshes,
     setElevHandler: (fn) => { elevHandler = fn; },
     setProbeState: (s) => { probeState = s; },
     setFetchImpl: (fn) => { fetchImpl = fn; },
@@ -689,9 +692,11 @@ test('3. 3-tier settings smart diff, rootSubfolder migration (with/without plugi
       };
     });
     try {
+      fx.explorerRefreshes.length = 0;
       const rRebuild = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { driveLetter: newDrive, label: 'NEWLBL' }, confirmRebuild: true });
       assert.equal(rRebuild.status, 200, `Expected 200 on rebuild, got ${rRebuild.status}: ${JSON.stringify(rRebuild.json)}`);
       assert.equal(rRebuild.json.tier, 'rebuild');
+      assert.deepEqual(fx.explorerRefreshes, [{ driveLetter: newDrive, oldDriveLetter: fx.ramDrive }]);
       const { stdout: relinkedOut } = await execFileAsync('powershell.exe', [
         '-NoProfile', '-Command',
         `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; Write-Output (Get-JunctionTarget -Path '${path.join(projDir, '.pio')}')`,
@@ -833,6 +838,53 @@ test('3. 3-tier settings smart diff, rootSubfolder migration (with/without plugi
     await getEl('btn-settings-reset').dispatch('click');
     assert.equal(getEl('set-ccache-max').value, '1024');
     assert.equal(fieldRows.get('build.ccacheMaxSizeMB').classList.contains('is-dirty'), false);
+
+    // Group-box enable/disable toggling (ccache & Hyper-V VM)
+    assert.equal(getEl('set-ccache-max').disabled, false);
+    assert.equal(getEl('set-ccache-path').disabled, false);
+    assert.equal(getEl('set-ccache-group').classList.contains('is-group-disabled'), false);
+    getEl('set-ccache-enabled').checked = false;
+    await getEl('set-ccache-enabled').dispatch('change');
+    assert.equal(getEl('set-ccache-max').disabled, true);
+    assert.equal(getEl('set-ccache-path').disabled, true);
+    assert.equal(getEl('set-ccache-group').classList.contains('is-group-disabled'), true);
+    assert.equal(getEl('btn-apply-label').textContent, 'Apply');
+    assert.equal(getEl('btn-apply-shield').classList.contains('hidden'), true);
+
+    assert.equal(getEl('set-warmup-trigger').disabled, true);
+    assert.equal(getEl('set-warmup-target').disabled, true);
+    assert.equal(getEl('set-warmup-group').classList.contains('is-group-disabled'), true);
+    getEl('set-warmup-enabled').checked = true;
+    await getEl('set-warmup-enabled').dispatch('change');
+    assert.equal(getEl('set-warmup-trigger').disabled, false);
+    assert.equal(getEl('set-warmup-target').disabled, false);
+    assert.equal(getEl('set-warmup-group').classList.contains('is-group-disabled'), false);
+
+    // Security dirty shows UAC shield on Apply; volume dirty switches to Apply & Rebuild… with warn class
+    await getEl('btn-settings-reset').dispatch('click');
+    getEl('set-defender').checked = true;
+    await getEl('set-defender').dispatch('change');
+    assert.equal(getEl('btn-apply-label').textContent, 'Apply');
+    assert.equal(getEl('btn-apply-shield').classList.contains('hidden'), false);
+
+    getEl('set-size').value = '8';
+    await getEl('set-size').dispatch('input');
+    assert.equal(getEl('btn-apply-label').textContent, 'Apply & Rebuild…');
+    assert.equal(getEl('btn-apply-shield').classList.contains('hidden'), false);
+    assert.equal(getEl('btn-settings-apply').classList.contains('warn'), true);
+    await getEl('btn-settings-reset').dispatch('click');
+
+    // Managed vs Adopted uninstall button label, idleLabel, and UAC shield visibility
+    assert.equal(getEl('btn-uninstall-label').textContent, 'Remove');
+    assert.equal(getEl('btn-uninstall-label').dataset.idleLabel, 'Remove');
+    assert.equal(getEl('btn-uninstall-shield').classList.contains('hidden'), false);
+
+    snapObj = { ...snapObj, seq: 3, config: { ...snapObj.config, ownershipMode: 'adopted' } };
+    if (streamResolver) streamResolver({ ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl('btn-uninstall-label').textContent, 'Disconnect');
+    assert.equal(getEl('btn-uninstall-label').dataset.idleLabel, 'Disconnect');
+    assert.equal(getEl('btn-uninstall-shield').classList.contains('hidden'), true);
 
     // 2-click 250ms anti-double-click guard & 1500ms timeout disarm
     await getEl('btn-settings-back').dispatch('click');
@@ -2334,7 +2386,429 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.equal(blankApply.build.vmWarmupTriggerMB, '', 'Blank #set-warmup-trigger must preserve "" instead of 0');
   assert.equal(blankApply.build.vmWarmupTargetMB, '', 'Blank #set-warmup-target must preserve "" instead of 0');
 
+  // 9e. Settings floating dock stacking isolation, elevation glow, & rebuild popover behavior
+  const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
+  const stylesCss = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'styles.css'), 'utf8');
+
+  const dockStart = indexHtml.indexOf('id="settings-floating-dock"');
+  const errPopIdx = indexHtml.indexOf('id="settings-error-popover"');
+  const jobPopIdx = indexHtml.indexOf('id="settings-job-popover"');
+  const modalIdx = indexHtml.indexOf('id="rebuild-modal"');
+  const footerIdx = indexHtml.indexOf('id="settings-sticky-footer"');
+  assert.ok(dockStart >= 0, 'index.html must define #settings-floating-dock');
+  assert.ok(errPopIdx > dockStart, '#settings-error-popover must be nested inside #settings-floating-dock');
+  assert.ok(jobPopIdx > errPopIdx, '#settings-job-popover must be nested inside #settings-floating-dock');
+  assert.ok(modalIdx > jobPopIdx, '#rebuild-modal must be nested inside #settings-floating-dock');
+  assert.ok(footerIdx > modalIdx, '#rebuild-modal, #settings-job-popover, and #settings-error-popover must appear before #settings-sticky-footer');
+  assert.match(indexHtml, /id="btn-dismiss-settings-error"/, 'index.html must define #btn-dismiss-settings-error');
+  assert.match(indexHtml, /id="settings-volume-card"/, 'index.html must define #settings-volume-card');
+  assert.match(indexHtml, /id="settings-build-card"/, 'index.html must define #settings-build-card');
+  assert.match(indexHtml, /id="status-badge" class="summary-badge hidden"><\/span>/, '#status-badge must start hidden without hardcoded Dormant text');
+  assert.match(indexHtml, /id="settings-floating-dock" class="settings-floating-dock hidden"/, '#settings-floating-dock must start hidden when clean');
+  assert.match(indexHtml, /id="settings-maintenance-card"/, 'index.html must define #settings-maintenance-card');
+  assert.match(indexHtml, /id="maintenance-dirty-note"/, 'index.html must define #maintenance-dirty-note');
+
+  const uacBlock = stylesCss.match(/(?:^|\n)\.uac-shield\s*\{([^}]*)\}/);
+  assert.ok(uacBlock, 'styles.css must define .uac-shield');
+  assert.doesNotMatch(uacBlock[1], /z-index\s*:/, 'Global .uac-shield must not set z-index outside .clear-audit-btn');
+  const clearBtnBlock = stylesCss.match(/(?:^|\n)\.clear-audit-btn\s*\{([^}]*)\}/);
+  assert.ok(clearBtnBlock, 'styles.css must define .clear-audit-btn');
+  assert.match(clearBtnBlock[1], /isolation\s*:\s*isolate\s*;/, '.clear-audit-btn must isolate its internal stacking context');
+  const dockBlock = stylesCss.match(/(?:^|\n)\.settings-floating-dock\s*\{([^}]*)\}/);
+  assert.ok(dockBlock, 'styles.css must define .settings-floating-dock');
+  assert.match(dockBlock[1], /position\s*:\s*sticky\s*;/);
+  assert.match(dockBlock[1], /z-index\s*:\s*20\s*;/);
+  const toastBlock = stylesCss.match(/(?:^|\n)\.toast\s*\{([^}]*)\}/);
+  assert.ok(toastBlock && /z-index\s*:\s*40\s*;/.test(toastBlock[1]), '.toast must remain above .settings-floating-dock');
+  const popoverBlock = stylesCss.match(/(?:^|\n)\.rebuild-popover\s*\{([^}]*)\}/);
+  assert.ok(popoverBlock, 'styles.css must define .rebuild-popover');
+  assert.match(popoverBlock[1], /position\s*:\s*absolute\s*;/);
+  assert.match(popoverBlock[1], /bottom\s*:\s*calc\(100%\s*\+\s*8px\)\s*;/);
+  const footerBlock = stylesCss.match(/(?:^|\n)\.sticky-settings-footer\s*\{([^}]*)\}/);
+  assert.ok(footerBlock && /box-shadow\s*:/.test(footerBlock[1]), '.sticky-settings-footer must define elevated box-shadow');
+  assert.match(stylesCss, /(?:^|\n)\.rebuild-diff-changed\s*\{/, 'styles.css must define .rebuild-diff-changed');
+  assert.match(stylesCss, /(?:^|\n)\.card\.is-card-disabled\s*\{/, 'styles.css must define .card.is-card-disabled');
+  assert.match(stylesCss, /(?:^|\n)\.card\.is-card-locked\s*\{/, 'styles.css must define .card.is-card-locked');
+  assert.match(stylesCss, /(?:^|\n)\.settings-error-popover\s*\{/, 'styles.css must define .settings-error-popover');
+  const jobPopBlock = stylesCss.match(/(?:^|\n)\.settings-job-popover\s*\{([^}]*)\}/);
+  assert.ok(jobPopBlock, 'styles.css must define .settings-job-popover');
+  assert.match(jobPopBlock[1], /position\s*:\s*absolute\s*;/);
+  assert.match(jobPopBlock[1], /bottom\s*:\s*calc\(100%\s*\+\s*8px\)\s*;/);
+  assert.match(stylesCss, /(?:^|\n)\.sticky-settings-footer\.is-locked\s*\{/, 'styles.css must define .sticky-settings-footer.is-locked');
+  for (const variant of ['primary', 'warn', 'danger']) {
+    const hoverBlock = stylesCss.match(new RegExp(`(?:^|\\n)\\.btn\\.${variant}:hover:not\\(:disabled\\)\\s*\\{([^}]*)\\}`));
+    assert.ok(hoverBlock && /background\s*:/.test(hoverBlock[1]), `.btn.${variant}:hover:not(:disabled) must explicitly set background`);
+  }
+
+  // Behavioral VM checks: dirty/rebuild footer classes, dock/maintenance mutual exclusivity, & rebuild popover lifecycle
+  await getEl('btn-settings-reset').dispatch('click');
+  assert.equal(getEl('settings-floating-dock').classList.contains('hidden'), true, 'Floating dock must be hidden when clean');
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-dirty'), false);
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), false);
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true);
+  assert.equal(getEl('settings-maintenance-card').classList.contains('is-card-disabled'), false);
+  assert.equal(getEl('set-security-card').classList.contains('is-card-locked'), true, 'Volume Security card must be greyed out when Defender is absent');
+  assert.equal(getEl('set-defender').disabled, true, '#set-defender must be disabled when Defender is absent');
+  assert.equal(getEl('maintenance-dirty-note').classList.contains('hidden'), true);
+  assert.equal(getEl('btn-uninstall').disabled, false);
+  assert.equal(getEl('btn-settings-update-aim').disabled, false);
+  assert.equal(getEl('chk-uninstall-driver').disabled, false);
+  assert.equal(getEl('btn-clear-pooled-deps').disabled, true, 'Clear Deps must remain disabled when pioLibdepsBytes === 0');
+
+  // Block-size-only change must reveal floating dock, disable Maintenance card, and highlight Block 128 KB -> 64 KB
+  getEl('set-block').value = '16';
+  await getEl('set-block').dispatch('input');
+  assert.equal(getEl('settings-floating-dock').classList.contains('hidden'), false, 'Floating dock must appear when dirty');
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), true);
+  assert.equal(getEl('settings-maintenance-card').classList.contains('is-card-disabled'), true, 'Maintenance card must be greyed out while dirty');
+  assert.equal(getEl('maintenance-dirty-note').classList.contains('hidden'), false);
+  assert.equal(getEl('btn-uninstall').disabled, true);
+  assert.equal(getEl('btn-settings-update-aim').disabled, true);
+  assert.equal(getEl('chk-uninstall-driver').disabled, true);
+  assert.equal(getEl('btn-clear-pooled-deps').disabled, true);
+  getEl('rebuild-diff-list').children.length = 0;
+  await getEl('btn-settings-apply').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false, 'Block-size change must open #rebuild-modal');
+  const blockDiffChildren = getEl('rebuild-diff-list').children;
+  const changedSpans = blockDiffChildren.filter((c) => c.className === 'rebuild-diff-changed');
+  const unchangedSpans = blockDiffChildren.filter((c) => c.className === 'rebuild-diff-item');
+  assert.deepEqual(changedSpans.map((c) => c.textContent), ['Block 128 KB \u2192 64 KB']);
+  assert.deepEqual(unchangedSpans.map((c) => c.textContent), ['R:\\', '4 GB', 'Dynamic', "Label 'RAMBUILD'"]);
+
+  // While confirming rebuild, all settings cards, inputs, Back, and Apply/Reset footer must be locked & greyed out
+  assert.equal(getEl('settings-volume-card').classList.contains('is-card-locked'), true);
+  assert.equal(getEl('set-security-card').classList.contains('is-card-locked'), true);
+  assert.equal(getEl('settings-build-card').classList.contains('is-card-locked'), true);
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-locked'), true);
+  assert.equal(getEl('set-size').disabled, true);
+  assert.equal(getEl('set-block').disabled, true);
+  assert.equal(getEl('set-ccache-max').disabled, true);
+  assert.equal(getEl('btn-settings-back').disabled, true);
+  assert.equal(getEl('btn-settings-reset').disabled, true);
+  assert.equal(getEl('btn-settings-apply').disabled, true);
+
+  // Cancel unlocks settings & footer while preserving base disabled states (vmWarmupEnabled is false)
+  await getEl('btn-cancel-rebuild').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true);
+  assert.equal(getEl('settings-volume-card').classList.contains('is-card-locked'), false);
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-locked'), false);
+  assert.equal(getEl('set-size').disabled, false);
+  assert.equal(getEl('set-warmup-trigger').disabled, true, 'Cancel must preserve disabled group inputs');
+  assert.equal(getEl('btn-settings-reset').disabled, false);
+  assert.equal(getEl('btn-settings-apply').disabled, false);
+
+  await getEl('btn-settings-reset').dispatch('click');
+  assert.equal(getEl('settings-floating-dock').classList.contains('hidden'), true, 'Reset must hide floating dock');
+  assert.equal(getEl('settings-maintenance-card').classList.contains('is-card-disabled'), false, 'Reset must re-enable Maintenance card');
+  assert.equal(getEl('btn-uninstall').disabled, false);
+  assert.equal(getEl('btn-settings-update-aim').disabled, false);
+  assert.equal(getEl('chk-uninstall-driver').disabled, false);
+  assert.equal(getEl('btn-clear-pooled-deps').disabled, true, 'Reset must preserve Clear Deps base disabled state');
+
+  const actionsBeforeRebuild = capturedUiActions.length;
+  getEl('set-size').value = '8';
+  await getEl('set-size').dispatch('input');
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-dirty'), true);
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), true);
+
+  await getEl('btn-settings-apply').dispatch('click');
+  assert.equal(capturedUiActions.length, actionsBeforeRebuild, 'Clicking Apply & Rebuild must open confirmation without posting yet');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false, '#rebuild-modal must open above the footer');
+
+  // Background stream update must NOT close an active confirmation popover
+  uiSnap = { ...uiSnap, seq: 4 };
+  if (uiStreamResolver) uiStreamResolver({ ok: true, status: 200, json: async () => ({ ok: true, state: uiSnap }) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false, 'Background stream refresh must keep #rebuild-modal open');
+
+  // Pressing Escape hides #rebuild-modal
+  for (const fn of docListeners.get('keydown') || []) fn({ key: 'Escape' });
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true, 'Escape must dismiss #rebuild-modal');
+
+  // Editing any setting while #rebuild-modal is open hides it so diff cannot go stale
+  await getEl('btn-settings-apply').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false);
+  getEl('set-label').value = 'RAMFAST';
+  await getEl('set-label').dispatch('input');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true, 'Editing a setting must hide stale #rebuild-modal');
+
+  // Closing settings via #btn-settings hides #rebuild-modal
+  await getEl('btn-settings-apply').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), false);
+  await getEl('btn-settings').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true, 'Closing settings must hide #rebuild-modal');
+
   docObj.visibilityState = 'hidden';
   for (const fn of docListeners.get('visibilitychange') || []) fn();
   if (uiStreamResolver) uiStreamResolver({ ok: false, status: 500, json: async () => ({}) });
+
+  // 9f. Instant Frame-1 hydration from #crb-initial-state + GET / SSR injection + fast cached /api/state
+  {
+    const hElements = new Map();
+    const hGetEl = (id) => {
+      if (!hElements.has(id)) hElements.set(id, makeEl(id));
+      return hElements.get(id);
+    };
+    hGetEl('status-badge').classList.add('hidden');
+    hGetEl('view-active').classList.add('hidden');
+    hGetEl('crb-initial-state').textContent = JSON.stringify(uiSnap);
+
+    const hDocListeners = new Map();
+    const hDoc = {
+      documentElement: { dataset: {}, style: {}, clientWidth: 800, clientHeight: 600, appendChild: () => {} },
+      visibilityState: 'visible',
+      getElementById: hGetEl,
+      createElement: (tag) => makeEl('', tag.toUpperCase()),
+      querySelector: () => null,
+      addEventListener: (t, fn) => {
+        if (!hDocListeners.has(t)) hDocListeners.set(t, []);
+        hDocListeners.get(t).push(fn);
+      },
+    };
+    let hStateCalls = 0;
+    const hCtx = vm.createContext({
+      console, setTimeout, clearTimeout, Date, Map, Set, Array, Number, String, Boolean, Math, JSON, Error, Headers, AbortController,
+      ResizeObserver: class { observe() {} },
+      MutationObserver: class { observe() {} },
+      getComputedStyle: () => ({ color: 'rgb(255, 255, 255)' }),
+      document: hDoc,
+      window: {
+        addEventListener: () => {},
+        sidecar: {
+          fetch: async (p) => {
+            if (p === '/api/state') {
+              hStateCalls++;
+              return new Promise(() => {});
+            }
+            return new Promise(() => {});
+          },
+        },
+      },
+    });
+    hCtx.globalThis = hCtx;
+    vm.runInContext(appJsCode, hCtx);
+
+    assert.equal(hGetEl('status-badge').textContent, 'Active · R:\\', 'Hydration must paint Active badge synchronously before /api/state resolves');
+    assert.equal(hGetEl('status-badge').classList.contains('hidden'), false);
+    assert.equal(hGetEl('view-active').classList.contains('hidden'), false, 'Hydration must show #view-active synchronously');
+    assert.equal(hStateCalls, 1);
+
+    hDoc.visibilityState = 'hidden';
+    for (const fn of hDocListeners.get('visibilitychange') || []) fn();
+  }
+
+  // Live sidecar GET / SSR injection & fast POST /api/state { cached: true }
+  const fxFast = await createIsolatedFixture();
+  try {
+    const sWarm = await fxFast.apiPost('/api/state');
+    assert.equal(sWarm.status, 200);
+    const seqBefore = sWarm.json.seq;
+
+    const pageRes = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/`, {
+      headers: { 'x-sidecar-token': 'test-ui-tok' },
+    });
+    assert.equal(pageRes.status, 200);
+    const pageHtml = await pageRes.text();
+    const ssrMatch = pageHtml.match(/<script id="crb-initial-state" type="application\/json">([\s\S]*?)<\/script>/);
+    assert.ok(ssrMatch, 'GET / must inject #crb-initial-state JSON when warm');
+    const ssrState = JSON.parse(ssrMatch[1]);
+    assert.equal(ssrState.config.state, 'dormant');
+
+    // Slow down probeSystem to prove { cached: true } does not block on PowerShell/probe
+    let probeCalls = 0;
+    fxFast.setProbeState(async () => {
+      probeCalls++;
+      await new Promise((r) => setTimeout(r, 350));
+      return {
+        aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+        aimDisks: [],
+        defenderAvailable: true,
+        freeDriveLetters: [fxFast.ramDrive],
+        recommendedDriveLetter: fxFast.ramDrive,
+        recommendedSizeGB: 4,
+        maxStaticSizeGB: 8,
+        totalVisibleMemoryGB: 16,
+      };
+    });
+
+    const t0 = Date.now();
+    const sCached = await fxFast.apiPost('/api/state', { cached: true });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(sCached.status, 200);
+    assert.equal(sCached.json.cached, true);
+    assert.ok(elapsedMs < 200, `Expected fast cached /api/state (< 200ms), got ${elapsedMs}ms`);
+
+    // Wait for background refresh to complete and bump seq
+    const streamAfter = await fxFast.apiPost('/api/stream', { sinceSeq: seqBefore, waitMs: 3000 });
+    assert.equal(streamAfter.status, 200);
+    assert.equal(streamAfter.json.changed, true);
+    assert.ok(probeCalls >= 1, 'Background refresh must have run after cached /api/state');
+  } finally {
+    await fxFast.cleanup();
+  }
+
+  // 9g. In-flight rebuild lock, docked rebuild progress, Defender-present security card, & floating settings error popover
+  {
+    const eElements = new Map();
+    const eGetEl = (id) => {
+      if (!eElements.has(id)) eElements.set(id, makeEl(id));
+      return eElements.get(id);
+    };
+    eGetEl('toast-banner').classList.add('hidden');
+    eGetEl('global-error-banner').classList.add('hidden');
+    eGetEl('job-progress-card').classList.add('hidden');
+    eGetEl('settings-job-popover').classList.add('hidden');
+    eGetEl('settings-error-popover').classList.add('hidden');
+    eGetEl('rebuild-modal').classList.add('hidden');
+
+    const eSnap = {
+      ...uiSnap,
+      seq: 10,
+      lastError: null,
+      prerequisites: { ...uiSnap.prerequisites, defenderAvailable: true },
+      config: { ...uiSnap.config, state: 'active', volume: { ...uiSnap.config.volume, driveLetter: 'R', sizeGB: 4, blockSizeExp: 17 } },
+    };
+    let eStreamResolver = null;
+    let eActionResolver = null;
+    const eDocListeners = new Map();
+    const eDoc = {
+      documentElement: { dataset: {}, style: {}, clientWidth: 800, clientHeight: 600, appendChild: () => {} },
+      visibilityState: 'visible',
+      getElementById: eGetEl,
+      createElement: (tag) => makeEl('', tag.toUpperCase()),
+      querySelector: () => null,
+      addEventListener: (t, fn) => {
+        if (!eDocListeners.has(t)) eDocListeners.set(t, []);
+        eDocListeners.get(t).push(fn);
+      },
+    };
+    const eCtx = vm.createContext({
+      console, setTimeout, clearTimeout, Date, Map, Set, Array, Number, String, Boolean, Math, JSON, Error, Headers, AbortController,
+      ResizeObserver: class { observe() {} },
+      MutationObserver: class { observe() {} },
+      getComputedStyle: () => ({ color: 'rgb(255, 255, 255)' }),
+      document: eDoc,
+      window: {
+        addEventListener: () => {},
+        sidecar: {
+          fetch: async (p) => {
+            if (p === '/api/state') return { ok: true, status: 200, json: async () => ({ ok: true, state: eSnap }) };
+            if (p === '/api/stream') return new Promise((resolve) => { eStreamResolver = resolve; });
+            if (p === '/api/action') return new Promise((resolve) => { eActionResolver = resolve; });
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          },
+        },
+      },
+    });
+    eCtx.globalThis = eCtx;
+    vm.runInContext(appJsCode, eCtx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    await eGetEl('btn-settings').dispatch('click');
+    assert.equal(eGetEl('set-security-card').classList.contains('is-card-locked'), false, 'Volume Security card must stay unlocked when Defender is available');
+    eGetEl('set-size').value = '8';
+    await eGetEl('set-size').dispatch('input');
+    await eGetEl('btn-settings-apply').dispatch('click');
+    assert.equal(eGetEl('rebuild-modal').classList.contains('hidden'), false);
+    assert.equal(eGetEl('set-security-card').classList.contains('is-card-locked'), true, 'Volume Security card must lock while confirming rebuild');
+
+    // Confirm rebuild: start in-flight apply without resolving yet
+    const confirmPromise = eGetEl('btn-confirm-rebuild').dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(eGetEl('rebuild-modal').classList.contains('hidden'), true);
+    assert.equal(eGetEl('settings-job-popover').classList.contains('hidden'), false, 'Rebuild progress must appear inside floating dock');
+    assert.equal(eGetEl('job-progress-card').classList.contains('hidden'), true, 'Top-of-page #job-progress-card must stay hidden during Settings rebuild');
+    assert.equal(eGetEl('settings-volume-card').classList.contains('is-card-locked'), true, 'Settings must remain locked while rebuild is in flight');
+    assert.equal(eGetEl('settings-build-card').classList.contains('is-card-locked'), true);
+    assert.equal(eGetEl('set-size').disabled, true);
+    assert.equal(eGetEl('btn-settings-reset').disabled, true);
+    assert.equal(eGetEl('btn-settings-apply').disabled, true);
+    assert.equal(eGetEl('btn-apply-label').textContent, 'Rebuilding…');
+
+    // Live /api/stream activeJob update must render in #settings-job-popover while keeping #job-progress-card hidden
+    if (eStreamResolver) {
+      eStreamResolver({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          state: {
+            ...eSnap,
+            seq: 11,
+            activeJob: {
+              action: 'Rebuild',
+              elevatedState: 'AWAITING_CLICK1',
+              message: '4. Awaiting Click-1 Approval…',
+              logs: ['step1'],
+            },
+          },
+        }),
+      });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(eGetEl('settings-job-popover').classList.contains('hidden'), false);
+    assert.equal(eGetEl('job-progress-card').classList.contains('hidden'), true);
+    assert.equal(eGetEl('settings-job-title').textContent, 'Rebuild');
+    assert.equal(eGetEl('settings-job-elev-badge').textContent, 'AWAITING_CLICK1');
+    assert.equal(eGetEl('settings-job-phase-text').textContent, '4. Awaiting Click-1 Approval…');
+    assert.equal(eGetEl('settings-job-log-output').textContent, 'step1');
+
+    // Simulate server setting lastError & pushing /api/stream right before /api/action returns 500
+    const errText = 'Pre-flight timed out after 3.9s';
+    if (eStreamResolver) {
+      eStreamResolver({ ok: true, status: 200, json: async () => ({ ok: true, state: { ...eSnap, seq: 12, activeJob: null, lastError: errText } }) });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(eGetEl('global-error-banner').classList.contains('hidden'), true, 'Top global banner must not flash during in-flight settings apply');
+
+    // Resolve /api/action with HTTP 500 failure
+    eActionResolver({ ok: false, status: 500, json: async () => ({ ok: false, error: errText }) });
+    await confirmPromise;
+
+    assert.equal(eGetEl('settings-job-popover').classList.contains('hidden'), true, 'Rebuild progress popover must hide once finished/failed');
+    assert.equal(eGetEl('toast-banner').classList.contains('hidden'), true, 'Settings failure must not show timed toast');
+    assert.equal(eGetEl('global-error-banner').classList.contains('hidden'), true, 'Settings failure must not show top global banner');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false, 'Settings failure must appear in floating dock above buttons');
+    assert.equal(eGetEl('settings-error-text').textContent, errText);
+    assert.equal(eGetEl('settings-volume-card').classList.contains('is-card-locked'), false, 'Settings must unlock after failure');
+    assert.equal(eGetEl('btn-settings-reset').disabled, false);
+    assert.equal(eGetEl('btn-settings-apply').disabled, false);
+
+    // Escape & field edit must NOT dismiss #settings-error-popover
+    for (const fn of eDocListeners.get('keydown') || []) fn({ key: 'Escape' });
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false);
+    eGetEl('set-size').value = '16';
+    await eGetEl('set-size').dispatch('input');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false);
+
+    // Top-right cross button dismisses error
+    await eGetEl('btn-dismiss-settings-error').dispatch('click');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), true);
+
+    // Re-trigger failure, verify re-clicking Apply clears error
+    await eGetEl('btn-settings-apply').dispatch('click');
+    const confirmPromise2 = eGetEl('btn-confirm-rebuild').dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    eActionResolver({ ok: false, status: 500, json: async () => ({ ok: false, error: 'Second failure' }) });
+    await confirmPromise2;
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false);
+    await eGetEl('btn-settings-apply').dispatch('click');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), true, 'Re-clicking Apply must clear error popover');
+    await eGetEl('btn-cancel-rebuild').dispatch('click');
+
+    // Re-trigger failure, verify Reset clears error and hides dock
+    await eGetEl('btn-settings-apply').dispatch('click');
+    const confirmPromise3 = eGetEl('btn-confirm-rebuild').dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    eActionResolver({ ok: false, status: 500, json: async () => ({ ok: false, error: 'Third failure' }) });
+    await confirmPromise3;
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false);
+    await eGetEl('btn-settings-reset').dispatch('click');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), true, 'Reset must clear error popover');
+    assert.equal(eGetEl('settings-floating-dock').classList.contains('hidden'), true);
+
+    eDoc.visibilityState = 'hidden';
+    for (const fn of eDocListeners.get('visibilitychange') || []) fn();
+    if (eStreamResolver) eStreamResolver({ ok: false, status: 500, json: async () => ({}) });
+  }
 });
