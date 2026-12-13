@@ -908,6 +908,30 @@ code, pre, .mono {
   user-select: text;
 }
 
+.settings-job-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  max-height: calc(100vh - 125px);
+  overflow-y: auto;
+  background: color-mix(in srgb, var(--crb-info) 8%, var(--crb-surface));
+  border: 1px solid color-mix(in srgb, var(--crb-info) 60%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-info) 22%, transparent);
+}
+
+:root[data-theme="dark"] .settings-job-popover {
+  background: color-mix(in srgb, var(--crb-info) 12%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-info) 28%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
 .rebuild-popover {
   position: absolute;
   left: 0;

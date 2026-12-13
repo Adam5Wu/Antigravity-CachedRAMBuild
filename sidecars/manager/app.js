@@ -25,6 +25,7 @@
     armedConfirm: null, // { el, role, key, armedAt, timerId }
     rebuildConfirmOpen: false,
     settingsApplying: false,
+    settingsApplyingTitle: null,
     settingsError: null,
     suppressedGlobalError: null,
   };
@@ -287,18 +288,23 @@
     for (const spec of SETTINGS_INPUTS) {
       const el = spec.el();
       if (!el) continue;
-      const baseDisabled = isAdopted && spec.path.startsWith('volume.') && spec.path !== 'volume.defenderExclusion';
+      const baseDisabled =
+        (isAdopted && spec.path.startsWith('volume.') && spec.path !== 'volume.defenderExclusion') ||
+        (!defenderAvail && spec.path === 'volume.defenderExclusion');
       el.disabled = baseDisabled || isSettingsLocked;
     }
     syncSettingsGroupStates(isSettingsLocked);
 
     $('settings-volume-card')?.classList.toggle('is-card-locked', isSettingsLocked);
-    $('set-security-card')?.classList.toggle('is-card-locked', isSettingsLocked);
+    $('set-security-card')?.classList.toggle('is-card-locked', isSettingsLocked || !defenderAvail);
     $('settings-build-card')?.classList.toggle('is-card-locked', isSettingsLocked);
     if ($('btn-take-over')) $('btn-take-over').disabled = isSettingsLocked;
     if ($('btn-settings-back')) $('btn-settings-back').disabled = isSettingsLocked;
 
-    const showDock = hasDirty || ui.settingsApplying || Boolean(ui.settingsError);
+    const hasSettingsJob = Boolean(
+      snap.activeJob && (ui.settingsApplying || snap.activeJob.action === 'Rebuild')
+    );
+    const showDock = hasDirty || ui.settingsApplying || hasSettingsJob || Boolean(ui.settingsError);
     $('settings-floating-dock')?.classList.toggle('hidden', !showDock);
 
     const footerEl = $('settings-sticky-footer');
@@ -885,6 +891,70 @@
     }
   }
 
+  function renderJobProgress({ card, titleEl, phaseEl, badgeEl, logEl }, job, defaultTitle = 'Running Job') {
+    if (!card) return;
+    if (!job) {
+      card.classList.add('hidden');
+      return;
+    }
+    card.classList.remove('hidden');
+    if (titleEl) {
+      const rawTitle = job.action && job.action !== 'job' ? job.action : defaultTitle;
+      titleEl.textContent = rawTitle;
+    }
+    if (phaseEl) phaseEl.textContent = job.message || '';
+    if (badgeEl) {
+      if (job.elevatedState) {
+        badgeEl.textContent = job.elevatedState;
+        badgeEl.classList.remove('hidden');
+      } else {
+        badgeEl.classList.add('hidden');
+      }
+    }
+    if (logEl) {
+      const logs = job.logs || [];
+      logEl.classList.toggle('hidden', logs.length === 0);
+      logEl.textContent = logs.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+  }
+
+  function syncJobProgressViews(snap) {
+    const activeJob = snap?.activeJob || null;
+    const useSettingsDockJob = Boolean(
+      ui.settingsOpen &&
+        ((activeJob && (ui.settingsApplying || activeJob.action === 'Rebuild')) ||
+          (ui.settingsApplying && ui.settingsApplyingTitle === 'Rebuild'))
+    );
+    const dockJob = useSettingsDockJob
+      ? activeJob || { action: 'Rebuild', message: 'Starting RAMDisk rebuild…', elevatedState: null, logs: [] }
+      : null;
+
+    renderJobProgress(
+      {
+        card: $('job-progress-card'),
+        titleEl: $('job-title'),
+        phaseEl: $('job-phase-text'),
+        badgeEl: $('job-elev-badge'),
+        logEl: $('job-log-output'),
+      },
+      useSettingsDockJob ? null : activeJob,
+      'Running Job'
+    );
+
+    renderJobProgress(
+      {
+        card: $('settings-job-popover'),
+        titleEl: $('settings-job-title'),
+        phaseEl: $('settings-job-phase-text'),
+        badgeEl: $('settings-job-elev-badge'),
+        logEl: $('settings-job-log-output'),
+      },
+      dockJob,
+      ui.settingsApplyingTitle || 'Applying Settings'
+    );
+  }
+
   function applySnapshot(snap) {
     if (!snap) return;
     ui.snapshot = snap;
@@ -932,27 +1002,8 @@
       errBanner.classList.add('hidden');
     }
 
-    // Active job progress card
-    const jobCard = $('job-progress-card');
-    if (snap.activeJob) {
-      jobCard.classList.remove('hidden');
-      $('job-title').textContent = snap.activeJob.action || 'Running Job';
-      $('job-phase-text').textContent = snap.activeJob.message || '';
-      const elevBadge = $('job-elev-badge');
-      if (snap.activeJob.elevatedState) {
-        elevBadge.textContent = snap.activeJob.elevatedState;
-        elevBadge.classList.remove('hidden');
-      } else {
-        elevBadge.classList.add('hidden');
-      }
-      const logEl = $('job-log-output');
-      const logs = snap.activeJob.logs || [];
-      logEl.classList.toggle('hidden', logs.length === 0);
-      logEl.textContent = logs.join('\n');
-      logEl.scrollTop = logEl.scrollHeight;
-    } else {
-      jobCard.classList.add('hidden');
-    }
+    // Active job progress card (docked in Settings footer during Settings rebuild/apply)
+    syncJobProgressViews(snap);
 
     $('btn-settings').classList.toggle('hidden', cfg.state === 'dormant');
     $('btn-settings').disabled = ui.settingsApplying;
@@ -1298,16 +1349,20 @@
     }
 
     ui.settingsApplying = true;
+    ui.settingsApplyingTitle = 'Applying Settings';
     recomputeSettingsDirtyUi();
+    syncJobProgressViews(ui.snapshot);
     if ($('btn-settings')) $('btn-settings').disabled = true;
     const res = await runAction('apply-settings', collectSettingsPayload(), { suppressErrorToast: true });
     ui.settingsApplying = false;
+    ui.settingsApplyingTitle = null;
     if (res?.ok) {
       ui.dirtyFields.clear();
       ui.draftValues.clear();
       ui.suppressedGlobalError = null;
       setSettingsError(null);
       if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
+      syncJobProgressViews(ui.snapshot);
       if ($('btn-settings')) $('btn-settings').disabled = false;
       showToast('Settings applied.');
     } else if (!res?.busy) {
@@ -1315,9 +1370,13 @@
       ui.suppressedGlobalError = errMsg;
       setSettingsError(errMsg);
       if (ui.snapshot) applySnapshot(ui.snapshot);
-      else recomputeSettingsDirtyUi();
+      else {
+        recomputeSettingsDirtyUi();
+        syncJobProgressViews(ui.snapshot);
+      }
     } else {
       recomputeSettingsDirtyUi();
+      syncJobProgressViews(ui.snapshot);
       if ($('btn-settings')) $('btn-settings').disabled = false;
     }
   });
@@ -1336,18 +1395,22 @@
     ui.rebuildConfirmOpen = false;
     $('rebuild-modal').classList.add('hidden');
     ui.settingsApplying = true;
+    ui.settingsApplyingTitle = 'Rebuild';
     setSettingsError(null);
     recomputeSettingsDirtyUi();
+    syncJobProgressViews(ui.snapshot);
     if ($('btn-settings')) $('btn-settings').disabled = true;
 
     const res = await runAction('apply-settings', payload, { suppressErrorToast: true });
     ui.settingsApplying = false;
+    ui.settingsApplyingTitle = null;
     if (res?.ok) {
       ui.dirtyFields.clear();
       ui.draftValues.clear();
       ui.suppressedGlobalError = null;
       setSettingsError(null);
       if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
+      syncJobProgressViews(ui.snapshot);
       if ($('btn-settings')) $('btn-settings').disabled = false;
       showToast('RAMDisk rebuilt successfully.');
     } else if (!res?.busy) {
@@ -1355,9 +1418,13 @@
       ui.suppressedGlobalError = errMsg;
       setSettingsError(errMsg);
       if (ui.snapshot) applySnapshot(ui.snapshot);
-      else recomputeSettingsDirtyUi();
+      else {
+        recomputeSettingsDirtyUi();
+        syncJobProgressViews(ui.snapshot);
+      }
     } else {
       recomputeSettingsDirtyUi();
+      syncJobProgressViews(ui.snapshot);
       if ($('btn-settings')) $('btn-settings').disabled = false;
     }
   });

@@ -2510,6 +2510,82 @@ public static class CrbDriveProbe {
     };
   }
 
+  async function refreshWindowsExplorerVolumeCache(newDriveLetter, oldDriveLetter = null) {
+    const newLtr =
+      typeof newDriveLetter === 'string' && DRIVE_LETTER_RE.test(newDriveLetter.trim())
+        ? newDriveLetter.trim().toUpperCase()
+        : null;
+    const oldLtr =
+      typeof oldDriveLetter === 'string' && DRIVE_LETTER_RE.test(oldDriveLetter.trim())
+        ? oldDriveLetter.trim().toUpperCase()
+        : null;
+    if (typeof options.refreshExplorerVolume === 'function') {
+      try {
+        await options.refreshExplorerVolume({ driveLetter: newLtr, oldDriveLetter: oldLtr });
+      } catch {}
+      return;
+    }
+    if (options.skipExplorerRefresh || process.platform !== 'win32' || (!newLtr && !oldLtr)) {
+      return;
+    }
+
+    const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+$cs = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class CrbShellRefresh {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern bool GetVolumeNameForVolumeMountPointW(string lpszVolumeMountPoint, StringBuilder lpszVolumeName, uint cchBufferLength);
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+  public static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, IntPtr dwItem2);
+  [DllImport("shell32.dll")]
+  public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+  [DllImport("shell32.dll")]
+  public static extern int SHGetSpecialFolderLocation(IntPtr hwndOwner, int nFolder, out IntPtr ppidl);
+  [DllImport("ole32.dll")]
+  public static extern void CoTaskMemFree(IntPtr pv);
+}
+'@
+if (-not ('CrbShellRefresh' -as [type])) {
+  Add-Type -TypeDefinition $cs -Language CSharp | Out-Null
+}
+$flags = [uint32]0x1005
+${
+  newLtr
+    ? `
+$drive = '${newLtr}:\\'
+$sb = New-Object System.Text.StringBuilder 64
+if ([CrbShellRefresh]::GetVolumeNameForVolumeMountPointW($drive, $sb, 64) -and $sb.ToString() -match '(\\{[0-9a-fA-F-]+\\})') {
+  $guid = $Matches[1]
+  try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\CPC\\Volume\\$guid", $false) } catch {}
+  try {
+    $mpKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\$guid", $true)
+    if ($mpKey) { $mpKey.DeleteValue('_LabelFromReg', $false); $mpKey.Close() }
+  } catch {}
+}
+foreach ($ev in @(0x00000080, 0x00000040, 0x00000100, 0x00000020, 0x00002000)) {
+  [CrbShellRefresh]::SHChangeNotify($ev, $flags, $drive, [IntPtr]::Zero)
+}
+`
+    : ''
+}
+${
+  oldLtr && oldLtr !== newLtr
+    ? `[CrbShellRefresh]::SHChangeNotify(0x00000080, $flags, '${oldLtr}:\\', [IntPtr]::Zero)\n`
+    : ''
+}
+$pidl = [IntPtr]::Zero
+if ([CrbShellRefresh]::SHGetSpecialFolderLocation([IntPtr]::Zero, 0x0011, [ref]$pidl) -eq 0 -and $pidl -ne [IntPtr]::Zero) {
+  try { [CrbShellRefresh]::SHChangeNotify(0x00001000, [uint32]0x1000, $pidl, [IntPtr]::Zero) } finally { [CrbShellRefresh]::CoTaskMemFree($pidl) }
+}
+`;
+    try {
+      await runPowerShell(script, { timeoutMs: 5000 });
+    } catch {}
+  }
+
   async function resolveCurrentUserSid() {
     if (options.userSid !== undefined && options.userSid !== null) {
       const cand = String(options.userSid).trim();
@@ -3016,6 +3092,9 @@ public static class CrbDriveProbe {
           const ramRoot = computeRamRoot(driveLetter, rootSubfolder);
           if ((!isAimUpdateOnly || prevCfg.state !== 'dormant') && fs.existsSync(`${driveLetter}:\\`)) {
             ensureRamRootLayout(ramRoot, ccacheMaxSizeMB);
+            if (!isAimUpdateOnly) {
+              await refreshWindowsExplorerVolumeCache(driveLetter);
+            }
           }
           await writeConfigSafe({
             ...prevCfg,
@@ -3120,6 +3199,7 @@ public static class CrbDriveProbe {
         }
         if (nextState === 'active' && fs.existsSync(`${cfg.volume.driveLetter}:\\`)) {
           ensureRamRootLayout(computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder), cfg.build.ccacheMaxSizeMB);
+          await refreshWindowsExplorerVolumeCache(cfg.volume.driveLetter);
         }
         await writeConfigSafe({ ...prevCfg, state: nextState, pendingJob: null });
         activeUiJob = null;
@@ -3285,6 +3365,7 @@ public static class CrbDriveProbe {
             if (fs.existsSync(nextDriveRoot)) {
               elevMountedNewVolume = isVolumeWritable(nextDriveRoot);
               ensureRamRootLayout(newRamRoot, nextBuild.ccacheMaxSizeMB);
+              await refreshWindowsExplorerVolumeCache(nextDrive, cfg.volume.driveLetter);
               if (oldRamRoot) {
                 await runPsProjectJunctionHelper('relink-all', {
                   oldRamRoot,
@@ -3824,6 +3905,7 @@ public static class CrbDriveProbe {
 
         activeUiJob = null;
         rebootRequiredWhileMounted = false;
+        await refreshWindowsExplorerVolumeCache(null, cfg.volume.driveLetter);
         await writeConfigSafe({ ...createDefaultConfig(), build: { ...prevCfg.build, rootSubfolder: '' } });
         const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
         bumpSeq();

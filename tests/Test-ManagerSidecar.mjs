@@ -212,6 +212,7 @@ async function createIsolatedFixture(opts = {}) {
 
   let fetchImpl = opts.fetchImpl || (async () => ({ ok: false, status: 404, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) }));
 
+  const explorerRefreshes = [];
   const uiToken = 'test-ui-tok';
   const handle = await startManager({
     appDataDir,
@@ -223,6 +224,7 @@ async function createIsolatedFixture(opts = {}) {
     registerSignalHandlers: false,
     disableAutoScan: true,
     userSid: 'S-1-5-21-1000-2000-3000',
+    refreshExplorerVolume: async (info) => { explorerRefreshes.push(info); },
     probeSystem: async () => (typeof probeState === 'function' ? probeState() : probeState),
     fetchImpl: (url, init) => {
       if (String(url).startsWith('http://127.0.0.1:')) {
@@ -302,6 +304,7 @@ async function createIsolatedFixture(opts = {}) {
     ramDrive,
     handle,
     elevRequests,
+    explorerRefreshes,
     setElevHandler: (fn) => { elevHandler = fn; },
     setProbeState: (s) => { probeState = s; },
     setFetchImpl: (fn) => { fetchImpl = fn; },
@@ -689,9 +692,11 @@ test('3. 3-tier settings smart diff, rootSubfolder migration (with/without plugi
       };
     });
     try {
+      fx.explorerRefreshes.length = 0;
       const rRebuild = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { driveLetter: newDrive, label: 'NEWLBL' }, confirmRebuild: true });
       assert.equal(rRebuild.status, 200, `Expected 200 on rebuild, got ${rRebuild.status}: ${JSON.stringify(rRebuild.json)}`);
       assert.equal(rRebuild.json.tier, 'rebuild');
+      assert.deepEqual(fx.explorerRefreshes, [{ driveLetter: newDrive, oldDriveLetter: fx.ramDrive }]);
       const { stdout: relinkedOut } = await execFileAsync('powershell.exe', [
         '-NoProfile', '-Command',
         `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; Write-Output (Get-JunctionTarget -Path '${path.join(projDir, '.pio')}')`,
@@ -2387,12 +2392,14 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
 
   const dockStart = indexHtml.indexOf('id="settings-floating-dock"');
   const errPopIdx = indexHtml.indexOf('id="settings-error-popover"');
+  const jobPopIdx = indexHtml.indexOf('id="settings-job-popover"');
   const modalIdx = indexHtml.indexOf('id="rebuild-modal"');
   const footerIdx = indexHtml.indexOf('id="settings-sticky-footer"');
   assert.ok(dockStart >= 0, 'index.html must define #settings-floating-dock');
   assert.ok(errPopIdx > dockStart, '#settings-error-popover must be nested inside #settings-floating-dock');
-  assert.ok(modalIdx > errPopIdx, '#rebuild-modal must be nested inside #settings-floating-dock');
-  assert.ok(footerIdx > modalIdx, '#rebuild-modal and #settings-error-popover must appear before #settings-sticky-footer');
+  assert.ok(jobPopIdx > errPopIdx, '#settings-job-popover must be nested inside #settings-floating-dock');
+  assert.ok(modalIdx > jobPopIdx, '#rebuild-modal must be nested inside #settings-floating-dock');
+  assert.ok(footerIdx > modalIdx, '#rebuild-modal, #settings-job-popover, and #settings-error-popover must appear before #settings-sticky-footer');
   assert.match(indexHtml, /id="btn-dismiss-settings-error"/, 'index.html must define #btn-dismiss-settings-error');
   assert.match(indexHtml, /id="settings-volume-card"/, 'index.html must define #settings-volume-card');
   assert.match(indexHtml, /id="settings-build-card"/, 'index.html must define #settings-build-card');
@@ -2423,6 +2430,10 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.match(stylesCss, /(?:^|\n)\.card\.is-card-disabled\s*\{/, 'styles.css must define .card.is-card-disabled');
   assert.match(stylesCss, /(?:^|\n)\.card\.is-card-locked\s*\{/, 'styles.css must define .card.is-card-locked');
   assert.match(stylesCss, /(?:^|\n)\.settings-error-popover\s*\{/, 'styles.css must define .settings-error-popover');
+  const jobPopBlock = stylesCss.match(/(?:^|\n)\.settings-job-popover\s*\{([^}]*)\}/);
+  assert.ok(jobPopBlock, 'styles.css must define .settings-job-popover');
+  assert.match(jobPopBlock[1], /position\s*:\s*absolute\s*;/);
+  assert.match(jobPopBlock[1], /bottom\s*:\s*calc\(100%\s*\+\s*8px\)\s*;/);
   assert.match(stylesCss, /(?:^|\n)\.sticky-settings-footer\.is-locked\s*\{/, 'styles.css must define .sticky-settings-footer.is-locked');
 
   // Behavioral VM checks: dirty/rebuild footer classes, dock/maintenance mutual exclusivity, & rebuild popover lifecycle
@@ -2432,6 +2443,8 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.equal(getEl('settings-sticky-footer').classList.contains('is-rebuild'), false);
   assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true);
   assert.equal(getEl('settings-maintenance-card').classList.contains('is-card-disabled'), false);
+  assert.equal(getEl('set-security-card').classList.contains('is-card-locked'), true, 'Volume Security card must be greyed out when Defender is absent');
+  assert.equal(getEl('set-defender').disabled, true, '#set-defender must be disabled when Defender is absent');
   assert.equal(getEl('maintenance-dirty-note').classList.contains('hidden'), true);
   assert.equal(getEl('btn-uninstall').disabled, false);
   assert.equal(getEl('btn-settings-update-aim').disabled, false);
@@ -2630,7 +2643,7 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
     await fxFast.cleanup();
   }
 
-  // 9g. In-flight rebuild lock + floating settings error popover (no toast, no top global banner)
+  // 9g. In-flight rebuild lock, docked rebuild progress, Defender-present security card, & floating settings error popover
   {
     const eElements = new Map();
     const eGetEl = (id) => {
@@ -2639,6 +2652,8 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
     };
     eGetEl('toast-banner').classList.add('hidden');
     eGetEl('global-error-banner').classList.add('hidden');
+    eGetEl('job-progress-card').classList.add('hidden');
+    eGetEl('settings-job-popover').classList.add('hidden');
     eGetEl('settings-error-popover').classList.add('hidden');
     eGetEl('rebuild-modal').classList.add('hidden');
 
@@ -2646,6 +2661,7 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
       ...uiSnap,
       seq: 10,
       lastError: null,
+      prerequisites: { ...uiSnap.prerequisites, defenderAvailable: true },
       config: { ...uiSnap.config, state: 'active', volume: { ...uiSnap.config.volume, driveLetter: 'R', sizeGB: 4, blockSizeExp: 17 } },
     };
     let eStreamResolver = null;
@@ -2685,15 +2701,19 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
     await new Promise((r) => setTimeout(r, 20));
 
     await eGetEl('btn-settings').dispatch('click');
+    assert.equal(eGetEl('set-security-card').classList.contains('is-card-locked'), false, 'Volume Security card must stay unlocked when Defender is available');
     eGetEl('set-size').value = '8';
     await eGetEl('set-size').dispatch('input');
     await eGetEl('btn-settings-apply').dispatch('click');
     assert.equal(eGetEl('rebuild-modal').classList.contains('hidden'), false);
+    assert.equal(eGetEl('set-security-card').classList.contains('is-card-locked'), true, 'Volume Security card must lock while confirming rebuild');
 
     // Confirm rebuild: start in-flight apply without resolving yet
     const confirmPromise = eGetEl('btn-confirm-rebuild').dispatch('click');
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(eGetEl('rebuild-modal').classList.contains('hidden'), true);
+    assert.equal(eGetEl('settings-job-popover').classList.contains('hidden'), false, 'Rebuild progress must appear inside floating dock');
+    assert.equal(eGetEl('job-progress-card').classList.contains('hidden'), true, 'Top-of-page #job-progress-card must stay hidden during Settings rebuild');
     assert.equal(eGetEl('settings-volume-card').classList.contains('is-card-locked'), true, 'Settings must remain locked while rebuild is in flight');
     assert.equal(eGetEl('settings-build-card').classList.contains('is-card-locked'), true);
     assert.equal(eGetEl('set-size').disabled, true);
@@ -2701,10 +2721,38 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
     assert.equal(eGetEl('btn-settings-apply').disabled, true);
     assert.equal(eGetEl('btn-apply-label').textContent, 'Rebuilding…');
 
+    // Live /api/stream activeJob update must render in #settings-job-popover while keeping #job-progress-card hidden
+    if (eStreamResolver) {
+      eStreamResolver({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          state: {
+            ...eSnap,
+            seq: 11,
+            activeJob: {
+              action: 'Rebuild',
+              elevatedState: 'AWAITING_CLICK1',
+              message: '4. Awaiting Click-1 Approval…',
+              logs: ['step1'],
+            },
+          },
+        }),
+      });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(eGetEl('settings-job-popover').classList.contains('hidden'), false);
+    assert.equal(eGetEl('job-progress-card').classList.contains('hidden'), true);
+    assert.equal(eGetEl('settings-job-title').textContent, 'Rebuild');
+    assert.equal(eGetEl('settings-job-elev-badge').textContent, 'AWAITING_CLICK1');
+    assert.equal(eGetEl('settings-job-phase-text').textContent, '4. Awaiting Click-1 Approval…');
+    assert.equal(eGetEl('settings-job-log-output').textContent, 'step1');
+
     // Simulate server setting lastError & pushing /api/stream right before /api/action returns 500
     const errText = 'Pre-flight timed out after 3.9s';
     if (eStreamResolver) {
-      eStreamResolver({ ok: true, status: 200, json: async () => ({ ok: true, state: { ...eSnap, seq: 11, lastError: errText } }) });
+      eStreamResolver({ ok: true, status: 200, json: async () => ({ ok: true, state: { ...eSnap, seq: 12, activeJob: null, lastError: errText } }) });
     }
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(eGetEl('global-error-banner').classList.contains('hidden'), true, 'Top global banner must not flash during in-flight settings apply');
@@ -2713,6 +2761,7 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
     eActionResolver({ ok: false, status: 500, json: async () => ({ ok: false, error: errText }) });
     await confirmPromise;
 
+    assert.equal(eGetEl('settings-job-popover').classList.contains('hidden'), true, 'Rebuild progress popover must hide once finished/failed');
     assert.equal(eGetEl('toast-banner').classList.contains('hidden'), true, 'Settings failure must not show timed toast');
     assert.equal(eGetEl('global-error-banner').classList.contains('hidden'), true, 'Settings failure must not show top global banner');
     assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false, 'Settings failure must appear in floating dock above buttons');

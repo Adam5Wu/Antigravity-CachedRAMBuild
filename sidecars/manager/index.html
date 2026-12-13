@@ -448,6 +448,16 @@
             <div id="settings-error-text" class="settings-error-text"></div>
           </div>
 
+          <!-- Live Settings Apply/Rebuild Progress Overlay -->
+          <div id="settings-job-popover" class="card settings-job-popover hidden" role="status" aria-live="polite">
+            <div class="card-header">
+              <span id="settings-job-title" class="card-title">Rebuild</span>
+              <span id="settings-job-elev-badge" class="summary-badge info hidden"></span>
+            </div>
+            <div id="settings-job-phase-text" class="job-phase-text"></div>
+            <pre id="settings-job-log-output" class="job-log hidden"></pre>
+          </div>
+
           <!-- Destructive Rebuild Confirmation Overlay -->
           <div id="rebuild-modal" class="card danger-card rebuild-popover hidden" role="dialog" aria-labelledby="rebuild-modal-title">
             <div class="card-header">
