@@ -261,7 +261,7 @@
           <span id="settings-dirty-count" class="summary-badge hidden">0 changed</span>
         </div>
 
-        <div class="card">
+        <div id="settings-volume-card" class="card">
           <div class="card-header">
             <span class="card-title">RAMDisk Volume</span>
             <span class="summary-badge warn" title="Requires administrator elevation (UAC)"><svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>Triggers Rebuild</span>
@@ -318,7 +318,7 @@
           <div id="set-defender-absent" class="muted-note hidden"></div>
         </div>
 
-        <div class="card">
+        <div id="settings-build-card" class="card">
           <div class="card-header">
             <span class="card-title">Build, Cache &amp; Warm-Up</span>
             <span class="summary-badge live">Instant · No Wipe</span>
@@ -433,8 +433,21 @@
           </div>
         </div>
 
-        <!-- Floating Settings Action Dock (Rebuild Confirmation + Apply/Reset Bar) -->
+        <!-- Floating Settings Action Dock (Error Banner / Rebuild Confirmation + Apply/Reset Bar) -->
         <div id="settings-floating-dock" class="settings-floating-dock hidden">
+          <!-- Settings Apply/Rebuild Error Banner -->
+          <div id="settings-error-popover" class="card danger-card settings-error-popover hidden" role="alert">
+            <div class="card-header">
+              <span class="card-title settings-error-title">Failed to Apply Settings</span>
+              <button id="btn-dismiss-settings-error" type="button" class="icon-btn settings-error-close" title="Dismiss error" aria-label="Dismiss error">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                  <path d="M4 4l8 8M12 4l-8 8" />
+                </svg>
+              </button>
+            </div>
+            <div id="settings-error-text" class="settings-error-text"></div>
+          </div>
+
           <!-- Destructive Rebuild Confirmation Overlay -->
           <div id="rebuild-modal" class="card danger-card rebuild-popover hidden" role="dialog" aria-labelledby="rebuild-modal-title">
             <div class="card-header">

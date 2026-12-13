@@ -2386,11 +2386,16 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   const stylesCss = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'styles.css'), 'utf8');
 
   const dockStart = indexHtml.indexOf('id="settings-floating-dock"');
+  const errPopIdx = indexHtml.indexOf('id="settings-error-popover"');
   const modalIdx = indexHtml.indexOf('id="rebuild-modal"');
   const footerIdx = indexHtml.indexOf('id="settings-sticky-footer"');
   assert.ok(dockStart >= 0, 'index.html must define #settings-floating-dock');
-  assert.ok(modalIdx > dockStart, '#rebuild-modal must be nested inside #settings-floating-dock');
-  assert.ok(footerIdx > modalIdx, '#rebuild-modal must appear directly before #settings-sticky-footer');
+  assert.ok(errPopIdx > dockStart, '#settings-error-popover must be nested inside #settings-floating-dock');
+  assert.ok(modalIdx > errPopIdx, '#rebuild-modal must be nested inside #settings-floating-dock');
+  assert.ok(footerIdx > modalIdx, '#rebuild-modal and #settings-error-popover must appear before #settings-sticky-footer');
+  assert.match(indexHtml, /id="btn-dismiss-settings-error"/, 'index.html must define #btn-dismiss-settings-error');
+  assert.match(indexHtml, /id="settings-volume-card"/, 'index.html must define #settings-volume-card');
+  assert.match(indexHtml, /id="settings-build-card"/, 'index.html must define #settings-build-card');
   assert.match(indexHtml, /id="status-badge" class="summary-badge hidden"><\/span>/, '#status-badge must start hidden without hardcoded Dormant text');
   assert.match(indexHtml, /id="settings-floating-dock" class="settings-floating-dock hidden"/, '#settings-floating-dock must start hidden when clean');
   assert.match(indexHtml, /id="settings-maintenance-card"/, 'index.html must define #settings-maintenance-card');
@@ -2416,6 +2421,9 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   assert.ok(footerBlock && /box-shadow\s*:/.test(footerBlock[1]), '.sticky-settings-footer must define elevated box-shadow');
   assert.match(stylesCss, /(?:^|\n)\.rebuild-diff-changed\s*\{/, 'styles.css must define .rebuild-diff-changed');
   assert.match(stylesCss, /(?:^|\n)\.card\.is-card-disabled\s*\{/, 'styles.css must define .card.is-card-disabled');
+  assert.match(stylesCss, /(?:^|\n)\.card\.is-card-locked\s*\{/, 'styles.css must define .card.is-card-locked');
+  assert.match(stylesCss, /(?:^|\n)\.settings-error-popover\s*\{/, 'styles.css must define .settings-error-popover');
+  assert.match(stylesCss, /(?:^|\n)\.sticky-settings-footer\.is-locked\s*\{/, 'styles.css must define .sticky-settings-footer.is-locked');
 
   // Behavioral VM checks: dirty/rebuild footer classes, dock/maintenance mutual exclusivity, & rebuild popover lifecycle
   await getEl('btn-settings-reset').dispatch('click');
@@ -2449,6 +2457,29 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
   const unchangedSpans = blockDiffChildren.filter((c) => c.className === 'rebuild-diff-item');
   assert.deepEqual(changedSpans.map((c) => c.textContent), ['Block 128 KB \u2192 64 KB']);
   assert.deepEqual(unchangedSpans.map((c) => c.textContent), ['R:\\', '4 GB', 'Dynamic', "Label 'RAMBUILD'"]);
+
+  // While confirming rebuild, all settings cards, inputs, Back, and Apply/Reset footer must be locked & greyed out
+  assert.equal(getEl('settings-volume-card').classList.contains('is-card-locked'), true);
+  assert.equal(getEl('set-security-card').classList.contains('is-card-locked'), true);
+  assert.equal(getEl('settings-build-card').classList.contains('is-card-locked'), true);
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-locked'), true);
+  assert.equal(getEl('set-size').disabled, true);
+  assert.equal(getEl('set-block').disabled, true);
+  assert.equal(getEl('set-ccache-max').disabled, true);
+  assert.equal(getEl('btn-settings-back').disabled, true);
+  assert.equal(getEl('btn-settings-reset').disabled, true);
+  assert.equal(getEl('btn-settings-apply').disabled, true);
+
+  // Cancel unlocks settings & footer while preserving base disabled states (vmWarmupEnabled is false)
+  await getEl('btn-cancel-rebuild').dispatch('click');
+  assert.equal(getEl('rebuild-modal').classList.contains('hidden'), true);
+  assert.equal(getEl('settings-volume-card').classList.contains('is-card-locked'), false);
+  assert.equal(getEl('settings-sticky-footer').classList.contains('is-locked'), false);
+  assert.equal(getEl('set-size').disabled, false);
+  assert.equal(getEl('set-warmup-trigger').disabled, true, 'Cancel must preserve disabled group inputs');
+  assert.equal(getEl('btn-settings-reset').disabled, false);
+  assert.equal(getEl('btn-settings-apply').disabled, false);
+
   await getEl('btn-settings-reset').dispatch('click');
   assert.equal(getEl('settings-floating-dock').classList.contains('hidden'), true, 'Reset must hide floating dock');
   assert.equal(getEl('settings-maintenance-card').classList.contains('is-card-disabled'), false, 'Reset must re-enable Maintenance card');
@@ -2597,5 +2628,134 @@ test('9. Adversarial regression guards: validation, lifecycle/concurrency 409s, 
     assert.ok(probeCalls >= 1, 'Background refresh must have run after cached /api/state');
   } finally {
     await fxFast.cleanup();
+  }
+
+  // 9g. In-flight rebuild lock + floating settings error popover (no toast, no top global banner)
+  {
+    const eElements = new Map();
+    const eGetEl = (id) => {
+      if (!eElements.has(id)) eElements.set(id, makeEl(id));
+      return eElements.get(id);
+    };
+    eGetEl('toast-banner').classList.add('hidden');
+    eGetEl('global-error-banner').classList.add('hidden');
+    eGetEl('settings-error-popover').classList.add('hidden');
+    eGetEl('rebuild-modal').classList.add('hidden');
+
+    const eSnap = {
+      ...uiSnap,
+      seq: 10,
+      lastError: null,
+      config: { ...uiSnap.config, state: 'active', volume: { ...uiSnap.config.volume, driveLetter: 'R', sizeGB: 4, blockSizeExp: 17 } },
+    };
+    let eStreamResolver = null;
+    let eActionResolver = null;
+    const eDocListeners = new Map();
+    const eDoc = {
+      documentElement: { dataset: {}, style: {}, clientWidth: 800, clientHeight: 600, appendChild: () => {} },
+      visibilityState: 'visible',
+      getElementById: eGetEl,
+      createElement: (tag) => makeEl('', tag.toUpperCase()),
+      querySelector: () => null,
+      addEventListener: (t, fn) => {
+        if (!eDocListeners.has(t)) eDocListeners.set(t, []);
+        eDocListeners.get(t).push(fn);
+      },
+    };
+    const eCtx = vm.createContext({
+      console, setTimeout, clearTimeout, Date, Map, Set, Array, Number, String, Boolean, Math, JSON, Error, Headers, AbortController,
+      ResizeObserver: class { observe() {} },
+      MutationObserver: class { observe() {} },
+      getComputedStyle: () => ({ color: 'rgb(255, 255, 255)' }),
+      document: eDoc,
+      window: {
+        addEventListener: () => {},
+        sidecar: {
+          fetch: async (p) => {
+            if (p === '/api/state') return { ok: true, status: 200, json: async () => ({ ok: true, state: eSnap }) };
+            if (p === '/api/stream') return new Promise((resolve) => { eStreamResolver = resolve; });
+            if (p === '/api/action') return new Promise((resolve) => { eActionResolver = resolve; });
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          },
+        },
+      },
+    });
+    eCtx.globalThis = eCtx;
+    vm.runInContext(appJsCode, eCtx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    await eGetEl('btn-settings').dispatch('click');
+    eGetEl('set-size').value = '8';
+    await eGetEl('set-size').dispatch('input');
+    await eGetEl('btn-settings-apply').dispatch('click');
+    assert.equal(eGetEl('rebuild-modal').classList.contains('hidden'), false);
+
+    // Confirm rebuild: start in-flight apply without resolving yet
+    const confirmPromise = eGetEl('btn-confirm-rebuild').dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(eGetEl('rebuild-modal').classList.contains('hidden'), true);
+    assert.equal(eGetEl('settings-volume-card').classList.contains('is-card-locked'), true, 'Settings must remain locked while rebuild is in flight');
+    assert.equal(eGetEl('settings-build-card').classList.contains('is-card-locked'), true);
+    assert.equal(eGetEl('set-size').disabled, true);
+    assert.equal(eGetEl('btn-settings-reset').disabled, true);
+    assert.equal(eGetEl('btn-settings-apply').disabled, true);
+    assert.equal(eGetEl('btn-apply-label').textContent, 'Rebuilding…');
+
+    // Simulate server setting lastError & pushing /api/stream right before /api/action returns 500
+    const errText = 'Pre-flight timed out after 3.9s';
+    if (eStreamResolver) {
+      eStreamResolver({ ok: true, status: 200, json: async () => ({ ok: true, state: { ...eSnap, seq: 11, lastError: errText } }) });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(eGetEl('global-error-banner').classList.contains('hidden'), true, 'Top global banner must not flash during in-flight settings apply');
+
+    // Resolve /api/action with HTTP 500 failure
+    eActionResolver({ ok: false, status: 500, json: async () => ({ ok: false, error: errText }) });
+    await confirmPromise;
+
+    assert.equal(eGetEl('toast-banner').classList.contains('hidden'), true, 'Settings failure must not show timed toast');
+    assert.equal(eGetEl('global-error-banner').classList.contains('hidden'), true, 'Settings failure must not show top global banner');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false, 'Settings failure must appear in floating dock above buttons');
+    assert.equal(eGetEl('settings-error-text').textContent, errText);
+    assert.equal(eGetEl('settings-volume-card').classList.contains('is-card-locked'), false, 'Settings must unlock after failure');
+    assert.equal(eGetEl('btn-settings-reset').disabled, false);
+    assert.equal(eGetEl('btn-settings-apply').disabled, false);
+
+    // Escape & field edit must NOT dismiss #settings-error-popover
+    for (const fn of eDocListeners.get('keydown') || []) fn({ key: 'Escape' });
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false);
+    eGetEl('set-size').value = '16';
+    await eGetEl('set-size').dispatch('input');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false);
+
+    // Top-right cross button dismisses error
+    await eGetEl('btn-dismiss-settings-error').dispatch('click');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), true);
+
+    // Re-trigger failure, verify re-clicking Apply clears error
+    await eGetEl('btn-settings-apply').dispatch('click');
+    const confirmPromise2 = eGetEl('btn-confirm-rebuild').dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    eActionResolver({ ok: false, status: 500, json: async () => ({ ok: false, error: 'Second failure' }) });
+    await confirmPromise2;
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false);
+    await eGetEl('btn-settings-apply').dispatch('click');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), true, 'Re-clicking Apply must clear error popover');
+    await eGetEl('btn-cancel-rebuild').dispatch('click');
+
+    // Re-trigger failure, verify Reset clears error and hides dock
+    await eGetEl('btn-settings-apply').dispatch('click');
+    const confirmPromise3 = eGetEl('btn-confirm-rebuild').dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    eActionResolver({ ok: false, status: 500, json: async () => ({ ok: false, error: 'Third failure' }) });
+    await confirmPromise3;
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), false);
+    await eGetEl('btn-settings-reset').dispatch('click');
+    assert.equal(eGetEl('settings-error-popover').classList.contains('hidden'), true, 'Reset must clear error popover');
+    assert.equal(eGetEl('settings-floating-dock').classList.contains('hidden'), true);
+
+    eDoc.visibilityState = 'hidden';
+    for (const fn of eDocListeners.get('visibilitychange') || []) fn();
+    if (eStreamResolver) eStreamResolver({ ok: false, status: 500, json: async () => ({}) });
   }
 });

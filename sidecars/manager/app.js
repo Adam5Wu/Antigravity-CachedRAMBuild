@@ -23,6 +23,10 @@
     draftValues: new Map(),
     actionBusy: false,
     armedConfirm: null, // { el, role, key, armedAt, timerId }
+    rebuildConfirmOpen: false,
+    settingsApplying: false,
+    settingsError: null,
+    suppressedGlobalError: null,
   };
 
   // ---------- Host Theme Synchronization ----------
@@ -138,16 +142,18 @@
     onConfirmed();
   }
 
-  async function runAction(action, payload = {}) {
-    if (ui.actionBusy) return null;
+  async function runAction(action, payload = {}, { suppressErrorToast = false } = {}) {
+    if (ui.actionBusy) return { ok: false, busy: true };
     ui.actionBusy = true;
     try {
       const res = await apiPostJson('/api/action', { action, ...payload });
       if (res?.state) applySnapshot(res.state);
       return res;
     } catch (err) {
-      showToast(err.message, true);
-      return null;
+      if (!suppressErrorToast) {
+        showToast(err.message, true);
+      }
+      return { ok: false, error: err.message };
     } finally {
       ui.actionBusy = false;
     }
@@ -197,23 +203,40 @@
     else el.value = val == null ? '' : String(val);
   }
 
-  function syncSettingsGroupStates() {
+  function setSettingsError(msg) {
+    ui.settingsError = msg ? String(msg) : null;
+    const textEl = $('settings-error-text');
+    if (textEl) textEl.textContent = ui.settingsError || '';
+    const popover = $('settings-error-popover');
+    if (popover) popover.classList.toggle('hidden', !ui.settingsError);
+  }
+
+  function setRebuildConfirmOpen(open) {
+    ui.rebuildConfirmOpen = Boolean(open);
+    $('rebuild-modal')?.classList.toggle('hidden', !ui.rebuildConfirmOpen);
+    recomputeSettingsDirtyUi();
+  }
+
+  function syncSettingsGroupStates(locked = false) {
     const ccOn = Boolean($('set-ccache-enabled')?.checked);
     $('set-ccache-group')?.classList.toggle('is-group-disabled', !ccOn);
-    if ($('set-ccache-max')) $('set-ccache-max').disabled = !ccOn;
-    if ($('set-ccache-path')) $('set-ccache-path').disabled = !ccOn;
+    if ($('set-ccache-max')) $('set-ccache-max').disabled = !ccOn || locked;
+    if ($('set-ccache-path')) $('set-ccache-path').disabled = !ccOn || locked;
 
     const vmOn = Boolean($('set-warmup-enabled')?.checked);
     $('set-warmup-group')?.classList.toggle('is-group-disabled', !vmOn);
-    if ($('set-warmup-trigger')) $('set-warmup-trigger').disabled = !vmOn;
-    if ($('set-warmup-target')) $('set-warmup-target').disabled = !vmOn;
+    if ($('set-warmup-trigger')) $('set-warmup-trigger').disabled = !vmOn || locked;
+    if ($('set-warmup-target')) $('set-warmup-target').disabled = !vmOn || locked;
   }
 
   function recomputeSettingsDirtyUi() {
-    syncSettingsGroupStates();
     const snap = ui.snapshot;
-    if (!snap) return;
+    if (!snap) {
+      syncSettingsGroupStates(false);
+      return;
+    }
     const cfg = snap.config;
+    const isAdopted = cfg.ownershipMode === 'adopted';
     const defenderAvail = Boolean(snap.prerequisites?.defenderAvailable);
     ui.dirtyFields.clear();
 
@@ -245,25 +268,55 @@
     countBadge.textContent = `${count} changed`;
     countBadge.classList.toggle('hidden', !hasDirty);
 
-    $('settings-floating-dock')?.classList.toggle('hidden', !hasDirty);
+    if (!volumeDirty && ui.rebuildConfirmOpen) {
+      ui.rebuildConfirmOpen = false;
+      $('rebuild-modal')?.classList.add('hidden');
+    }
+    if (!hasDirty && ui.settingsError) {
+      setSettingsError(null);
+    }
+
+    const isSettingsLocked = Boolean(
+      ui.rebuildConfirmOpen ||
+      ui.settingsApplying ||
+      snap.activeJob ||
+      cfg.state === 'rebuilding' ||
+      cfg.state === 'provisioning'
+    );
+
+    for (const spec of SETTINGS_INPUTS) {
+      const el = spec.el();
+      if (!el) continue;
+      const baseDisabled = isAdopted && spec.path.startsWith('volume.') && spec.path !== 'volume.defenderExclusion';
+      el.disabled = baseDisabled || isSettingsLocked;
+    }
+    syncSettingsGroupStates(isSettingsLocked);
+
+    $('settings-volume-card')?.classList.toggle('is-card-locked', isSettingsLocked);
+    $('set-security-card')?.classList.toggle('is-card-locked', isSettingsLocked);
+    $('settings-build-card')?.classList.toggle('is-card-locked', isSettingsLocked);
+    if ($('btn-take-over')) $('btn-take-over').disabled = isSettingsLocked;
+    if ($('btn-settings-back')) $('btn-settings-back').disabled = isSettingsLocked;
+
+    const showDock = hasDirty || ui.settingsApplying || Boolean(ui.settingsError);
+    $('settings-floating-dock')?.classList.toggle('hidden', !showDock);
 
     const footerEl = $('settings-sticky-footer');
     if (footerEl) {
       footerEl.classList.toggle('is-dirty', hasDirty);
       footerEl.classList.toggle('is-rebuild', volumeDirty);
-    }
-    if (!volumeDirty) {
-      $('rebuild-modal')?.classList.add('hidden');
+      footerEl.classList.toggle('is-locked', isSettingsLocked);
     }
 
+    const maintenanceDisabled = hasDirty || isSettingsLocked;
     const maintenanceCard = $('settings-maintenance-card');
     if (maintenanceCard) {
-      maintenanceCard.classList.toggle('is-card-disabled', hasDirty);
+      maintenanceCard.classList.toggle('is-card-disabled', maintenanceDisabled);
     }
-    $('maintenance-dirty-note')?.classList.toggle('hidden', !hasDirty);
+    $('maintenance-dirty-note')?.classList.toggle('hidden', !maintenanceDisabled);
 
     if (
-      hasDirty &&
+      maintenanceDisabled &&
       ui.armedConfirm &&
       (ui.armedConfirm.role === 'clear-pooled-deps' || ui.armedConfirm.role === 'uninstall')
     ) {
@@ -272,30 +325,30 @@
 
     const hasBuildLocks = (snap.scan?.builds || []).some((b) => b.locked);
     const depsBaseDisabled = (snap.scan?.pioLibdepsBytes || 0) === 0 || hasBuildLocks;
-    if ($('btn-clear-pooled-deps')) $('btn-clear-pooled-deps').disabled = hasDirty || depsBaseDisabled;
-    if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = hasDirty;
-    if ($('btn-uninstall')) $('btn-uninstall').disabled = hasDirty;
+    if ($('btn-clear-pooled-deps')) $('btn-clear-pooled-deps').disabled = maintenanceDisabled || depsBaseDisabled;
+    if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = maintenanceDisabled;
+    if ($('btn-uninstall')) $('btn-uninstall').disabled = maintenanceDisabled;
     const otherDisks = Number(snap.otherAimDisksCount || 0);
     if ($('chk-uninstall-driver')) {
-      $('chk-uninstall-driver').disabled = hasDirty || otherDisks > 0;
+      $('chk-uninstall-driver').disabled = maintenanceDisabled || otherDisks > 0;
     }
 
-    $('btn-settings-reset').disabled = !hasDirty;
+    $('btn-settings-reset').disabled = !hasDirty || isSettingsLocked;
     const applyBtn = $('btn-settings-apply');
     const applyLbl = $('btn-apply-label') || applyBtn;
     const applyShield = $('btn-apply-shield');
-    applyBtn.disabled = count === 0;
+    applyBtn.disabled = !hasDirty || isSettingsLocked;
     applyBtn.classList.remove('warn', 'primary');
     if (volumeDirty) {
-      applyLbl.textContent = 'Apply & Rebuild…';
+      applyLbl.textContent = ui.settingsApplying ? 'Rebuilding…' : 'Apply & Rebuild…';
       applyBtn.classList.add('warn');
       if (applyShield) applyShield.classList.remove('hidden');
     } else if (securityDirty) {
-      applyLbl.textContent = 'Apply';
+      applyLbl.textContent = ui.settingsApplying ? 'Applying…' : 'Apply';
       applyBtn.classList.add('primary');
       if (applyShield) applyShield.classList.remove('hidden');
     } else if (count > 0) {
-      applyLbl.textContent = 'Apply';
+      applyLbl.textContent = ui.settingsApplying ? 'Applying…' : 'Apply';
       applyBtn.classList.add('primary');
       if (applyShield) applyShield.classList.add('hidden');
     } else {
@@ -866,7 +919,13 @@
     }
 
     const errBanner = $('global-error-banner');
-    if (snap.lastError) {
+    if (!snap.lastError) {
+      ui.suppressedGlobalError = null;
+    }
+    const suppressGlobalErr =
+      ui.settingsApplying ||
+      (Boolean(snap.lastError) && snap.lastError === ui.suppressedGlobalError);
+    if (snap.lastError && !suppressGlobalErr) {
       errBanner.textContent = snap.lastError;
       errBanner.classList.remove('hidden');
     } else {
@@ -896,6 +955,7 @@
     }
 
     $('btn-settings').classList.toggle('hidden', cfg.state === 'dormant');
+    $('btn-settings').disabled = ui.settingsApplying;
     $('btn-settings').setAttribute('aria-expanded', String(ui.settingsOpen));
 
     if (cfg.state === 'dormant') {
@@ -992,16 +1052,22 @@
   $('btn-refresh').addEventListener('click', () => runAction('refresh'));
 
   $('btn-settings').addEventListener('click', () => {
+    if (ui.settingsApplying) return;
     ui.settingsOpen = !ui.settingsOpen;
     if (!ui.settingsOpen) {
+      ui.rebuildConfirmOpen = false;
       $('rebuild-modal')?.classList.add('hidden');
+      setSettingsError(null);
     }
     if (ui.snapshot) applySnapshot(ui.snapshot);
   });
 
   $('btn-settings-back').addEventListener('click', () => {
+    if (ui.settingsApplying || ui.rebuildConfirmOpen) return;
     ui.settingsOpen = false;
+    ui.rebuildConfirmOpen = false;
     $('rebuild-modal').classList.add('hidden');
+    setSettingsError(null);
     if (ui.snapshot) applySnapshot(ui.snapshot);
   });
 
@@ -1091,16 +1157,27 @@
     if (!el) continue;
     const ev = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
     el.addEventListener(ev, () => {
-      $('rebuild-modal')?.classList.add('hidden');
+      if (ui.rebuildConfirmOpen) {
+        ui.rebuildConfirmOpen = false;
+        $('rebuild-modal')?.classList.add('hidden');
+      }
       recomputeSettingsDirtyUi();
     });
   }
 
   $('btn-settings-reset').addEventListener('click', () => {
+    if (ui.settingsApplying || ui.rebuildConfirmOpen) return;
     ui.dirtyFields.clear();
     ui.draftValues.clear();
+    ui.rebuildConfirmOpen = false;
     $('rebuild-modal').classList.add('hidden');
+    setSettingsError(null);
     if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
+  });
+
+  $('btn-dismiss-settings-error')?.addEventListener('click', () => {
+    setSettingsError(null);
+    recomputeSettingsDirtyUi();
   });
 
   function collectSettingsPayload() {
@@ -1187,7 +1264,8 @@
   }
 
   $('btn-settings-apply').addEventListener('click', async () => {
-    if (!ui.snapshot) return;
+    if (!ui.snapshot || ui.settingsApplying || ui.rebuildConfirmOpen) return;
+    setSettingsError(null);
     const volDirty = [...ui.dirtyFields].some(
       (f) => f.startsWith('volume.') && f !== 'volume.defenderExclusion'
     );
@@ -1215,36 +1293,72 @@
         blockerEl.classList.add('hidden');
         $('btn-confirm-rebuild').disabled = false;
       }
-      $('rebuild-modal').classList.remove('hidden');
+      setRebuildConfirmOpen(true);
       return;
     }
 
-    const res = await runAction('apply-settings', collectSettingsPayload());
+    ui.settingsApplying = true;
+    recomputeSettingsDirtyUi();
+    if ($('btn-settings')) $('btn-settings').disabled = true;
+    const res = await runAction('apply-settings', collectSettingsPayload(), { suppressErrorToast: true });
+    ui.settingsApplying = false;
     if (res?.ok) {
       ui.dirtyFields.clear();
       ui.draftValues.clear();
+      ui.suppressedGlobalError = null;
+      setSettingsError(null);
       if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
+      if ($('btn-settings')) $('btn-settings').disabled = false;
       showToast('Settings applied.');
+    } else if (!res?.busy) {
+      const errMsg = res?.error || 'Failed to apply settings.';
+      ui.suppressedGlobalError = errMsg;
+      setSettingsError(errMsg);
+      if (ui.snapshot) applySnapshot(ui.snapshot);
+      else recomputeSettingsDirtyUi();
+    } else {
+      recomputeSettingsDirtyUi();
+      if ($('btn-settings')) $('btn-settings').disabled = false;
     }
   });
 
   $('btn-cancel-rebuild').addEventListener('click', () => {
-    $('rebuild-modal').classList.add('hidden');
+    setRebuildConfirmOpen(false);
   });
 
   $('btn-confirm-rebuild').addEventListener('click', async () => {
+    if (ui.settingsApplying) return;
     const payload = {
       ...collectSettingsPayload(),
       confirmRebuild: true,
       forceDismount: $('rebuild-force-dismount').checked,
     };
+    ui.rebuildConfirmOpen = false;
     $('rebuild-modal').classList.add('hidden');
-    const res = await runAction('apply-settings', payload);
+    ui.settingsApplying = true;
+    setSettingsError(null);
+    recomputeSettingsDirtyUi();
+    if ($('btn-settings')) $('btn-settings').disabled = true;
+
+    const res = await runAction('apply-settings', payload, { suppressErrorToast: true });
+    ui.settingsApplying = false;
     if (res?.ok) {
       ui.dirtyFields.clear();
       ui.draftValues.clear();
+      ui.suppressedGlobalError = null;
+      setSettingsError(null);
       if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
+      if ($('btn-settings')) $('btn-settings').disabled = false;
       showToast('RAMDisk rebuilt successfully.');
+    } else if (!res?.busy) {
+      const errMsg = res?.error || 'Failed to rebuild RAMDisk.';
+      ui.suppressedGlobalError = errMsg;
+      setSettingsError(errMsg);
+      if (ui.snapshot) applySnapshot(ui.snapshot);
+      else recomputeSettingsDirtyUi();
+    } else {
+      recomputeSettingsDirtyUi();
+      if ($('btn-settings')) $('btn-settings').disabled = false;
     }
   });
 
@@ -1296,7 +1410,9 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       disarmConfirm();
-      $('rebuild-modal')?.classList.add('hidden');
+      if (ui.rebuildConfirmOpen) {
+        setRebuildConfirmOpen(false);
+      }
     }
   });
   window.addEventListener('blur', disarmConfirm);
