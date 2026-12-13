@@ -2,6 +2,16 @@
 
 A generalized, policy-agnostic **Google Antigravity Sidecar Plugin** that provisions and manages a dynamic NTFS RAMDisk on Windows (via **AIM Toolkit** + **`Antigravity-ElevatedExecution`**) and accelerates C/C++, PlatformIO, CMake, Cargo/Rust, Meson, and Python/`uv` builds with NTFS build-directory junctions, pooled `ccache`, pooled PlatformIO `lib_deps`, and automatic Hyper-V Dynamic Memory warm-up.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/panel-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/panel-light.png">
+    <img alt="Cached RAM Build Auxiliary Side Pane — Active Dashboard and Settings" src="assets/panel-dark.png" width="820">
+  </picture>
+  <br>
+  <em>Cached RAM Build Auxiliary Side Pane — Active Dashboard (left) and Settings (right)</em>
+</p>
+
 ---
 
 ## Architecture & Lifecycle
@@ -59,15 +69,15 @@ Run `Register-Plugin.ps1` from a repository checkout:
 
 Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` in Antigravity:
 
-- **Dormant / Adoption**: Prerequisite strip (`elevated-exec`, `AIM Toolkit`, `ccache`) with plain-text remediation, detected AIM disk card (`Adopt Existing <Drive>:\`), reactive `ccache` install checkbox with trade-off callout, opt-in AIM update toggle, collapsible offline `.zip`/`.cab` override, and live phased progress log.
+- **Dormant / Adoption**: Streamlined `Prerequisites` strip separating manual `elevated-exec` setup (with direct README link) from auto-installed `AIM Toolkit` and `ccache` status (version or `will auto-install`), detected AIM disk card (`Adopt <Drive>:\` / `Create New…`), paired volume & cache inputs, reactive `ccache` install checkbox with trade-off callout, opt-in AIM update toggle, collapsible offline `.zip`/`.cab` override, and live phased progress log.
 - **Active Dashboard**:
   - Stacked usage bar (**Active Builds** | **Shared Caches** | **Plugin Data** *(when > 0)* | **Other / External** *(when > 0)* | **Free**) computed lazily via `lstat` without double-counting junctions.
   - Live `ccache` stats (`Cache: X MB / Y MB · Hit rate: Z%`, `—` at 0 lookups).
-  - Active Builds list with stack chips, `Building…` / `Shell Open` hard-lock badges, `Orphan` badges, and **2-click `1.5 s` receding-bar Delete** (250 ms anti-double-click guard; deletes RAM tree and cleanly unlinks SSD junctions).
+  - Active Builds list with stack chips, `Building…` / `Shell Open` hard-lock badges, `Orphan` badges, and **zero-shift 2-click `1.5 s` receding-bar Delete** (250 ms anti-double-click guard; deletes RAM tree and cleanly unlinks SSD junctions).
   - Conditional **Plugin Consumers** section listing `<RamRoot>\plugins\<name>\` usage, `In Use` PID locks, and 2-click Delete when unlocked.
   - Offline-safe 2-click **Clear Caches** (clears compiler + `temp\*` caches only, preserving `ccache.conf`, `temp\`, `pio-libdeps\`, and `plugins\`).
-- **`UNMOUNTED` & `REBOOT_REQUIRED`**: Clear diagnostics, `Remount Now` / `Recheck`, and `Return to Dormant`.
-- **Settings**: 3-tier smart diff, `adopted` volume lock + `Take Over / Manage Volume`, destructive Rebuild modal blocked by any live build/plugin lock, separate 2-click **Clear Pooled Deps (`pio-libdeps`)**, optional AIM Toolkit update, and 2-step Uninstall with multi-disk driver uninstall guard.
+- **`UNMOUNTED` & `REBOOT_REQUIRED`**: Clear diagnostics, `Remount` / `Recheck`, and `Go Dormant`.
+- **Settings**: Compact paired **RAMDisk Volume** inputs (`Drive Letter` + `Volume Label`, `Size` + `Block Size`), **Volume Security** Defender toggle, checkbox-titled **`ccache`** and **`Hyper-V VM Memory Warm-Up`** group boxes that enable/disable their contained settings, Windows UAC shield icons on elevated operations, 3-tier smart diff, `adopted` volume lock + `Manage Volume`, destructive Rebuild modal blocked by any live build/plugin lock, separate 2-click **Clear Deps (`pio-libdeps`)**, optional AIM Toolkit update, and 2-step **Remove** with multi-disk driver uninstall guard.
 
 ---
 

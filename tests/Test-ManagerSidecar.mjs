@@ -834,6 +834,53 @@ test('3. 3-tier settings smart diff, rootSubfolder migration (with/without plugi
     assert.equal(getEl('set-ccache-max').value, '1024');
     assert.equal(fieldRows.get('build.ccacheMaxSizeMB').classList.contains('is-dirty'), false);
 
+    // Group-box enable/disable toggling (ccache & Hyper-V VM)
+    assert.equal(getEl('set-ccache-max').disabled, false);
+    assert.equal(getEl('set-ccache-path').disabled, false);
+    assert.equal(getEl('set-ccache-group').classList.contains('is-group-disabled'), false);
+    getEl('set-ccache-enabled').checked = false;
+    await getEl('set-ccache-enabled').dispatch('change');
+    assert.equal(getEl('set-ccache-max').disabled, true);
+    assert.equal(getEl('set-ccache-path').disabled, true);
+    assert.equal(getEl('set-ccache-group').classList.contains('is-group-disabled'), true);
+    assert.equal(getEl('btn-apply-label').textContent, 'Apply');
+    assert.equal(getEl('btn-apply-shield').classList.contains('hidden'), true);
+
+    assert.equal(getEl('set-warmup-trigger').disabled, true);
+    assert.equal(getEl('set-warmup-target').disabled, true);
+    assert.equal(getEl('set-warmup-group').classList.contains('is-group-disabled'), true);
+    getEl('set-warmup-enabled').checked = true;
+    await getEl('set-warmup-enabled').dispatch('change');
+    assert.equal(getEl('set-warmup-trigger').disabled, false);
+    assert.equal(getEl('set-warmup-target').disabled, false);
+    assert.equal(getEl('set-warmup-group').classList.contains('is-group-disabled'), false);
+
+    // Security dirty shows UAC shield on Apply; volume dirty switches to Apply & Rebuild… with warn class
+    await getEl('btn-settings-reset').dispatch('click');
+    getEl('set-defender').checked = true;
+    await getEl('set-defender').dispatch('change');
+    assert.equal(getEl('btn-apply-label').textContent, 'Apply');
+    assert.equal(getEl('btn-apply-shield').classList.contains('hidden'), false);
+
+    getEl('set-size').value = '8';
+    await getEl('set-size').dispatch('input');
+    assert.equal(getEl('btn-apply-label').textContent, 'Apply & Rebuild…');
+    assert.equal(getEl('btn-apply-shield').classList.contains('hidden'), false);
+    assert.equal(getEl('btn-settings-apply').classList.contains('warn'), true);
+    await getEl('btn-settings-reset').dispatch('click');
+
+    // Managed vs Adopted uninstall button label, idleLabel, and UAC shield visibility
+    assert.equal(getEl('btn-uninstall-label').textContent, 'Remove');
+    assert.equal(getEl('btn-uninstall-label').dataset.idleLabel, 'Remove');
+    assert.equal(getEl('btn-uninstall-shield').classList.contains('hidden'), false);
+
+    snapObj = { ...snapObj, seq: 3, config: { ...snapObj.config, ownershipMode: 'adopted' } };
+    if (streamResolver) streamResolver({ ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl('btn-uninstall-label').textContent, 'Disconnect');
+    assert.equal(getEl('btn-uninstall-label').dataset.idleLabel, 'Disconnect');
+    assert.equal(getEl('btn-uninstall-shield').classList.contains('hidden'), true);
+
     // 2-click 250ms anti-double-click guard & 1500ms timeout disarm
     await getEl('btn-settings-back').dispatch('click');
     const clearBtn = getEl('btn-clear-caches');

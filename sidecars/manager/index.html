@@ -53,8 +53,11 @@
           <div class="card-header">
             <span class="card-title">Prerequisites</span>
           </div>
-          <div id="prereq-list" class="prereq-list"></div>
-          <div id="prereq-remediation" class="callout warn hidden"></div>
+          <div id="prereq-list" class="prereq-list">
+            <div id="prereq-elev-row" class="prereq-row"></div>
+            <div id="prereq-remediation" class="callout warn hidden"></div>
+            <div id="prereq-auto-list" class="prereq-divider"></div>
+          </div>
           <label id="dormant-update-aim-row" class="check-row compact hidden">
             <input type="checkbox" id="dormant-update-aim" />
             <span id="dormant-update-aim-label">Update AIM Toolkit (reboot may be required)</span>
@@ -75,9 +78,9 @@
             <label for="adopt-root-subfolder">Root Subfolder <span class="hint">(blank = drive root)</span></label>
             <input type="text" id="adopt-root-subfolder" placeholder="e.g. rambuild or leave empty" />
           </div>
-          <div class="btn-row">
-            <button id="btn-adopt-disk" type="button" class="btn primary">Adopt Existing</button>
-            <button id="btn-toggle-create-new" type="button" class="btn secondary">Or Create a New Dedicated RAMDisk</button>
+          <div class="btn-row wrap-row">
+            <button id="btn-adopt-disk" type="button" class="btn primary">Adopt</button>
+            <button id="btn-toggle-create-new" type="button" class="btn secondary">Create New…</button>
           </div>
         </div>
 
@@ -88,25 +91,29 @@
 
           <div class="form-section-label">RAMDisk Volume</div>
           <div class="form-grid">
-            <div class="field-row">
-              <label for="inst-drive">Drive Letter</label>
-              <select id="inst-drive"></select>
+            <div class="field-pair ratio-narrow-wide">
+              <div class="field-row">
+                <label for="inst-drive">Drive Letter</label>
+                <select id="inst-drive"></select>
+              </div>
+              <div class="field-row">
+                <label for="inst-label">Volume Label</label>
+                <input type="text" id="inst-label" maxlength="32" value="RAMBUILD" />
+              </div>
             </div>
-            <div class="field-row">
-              <label for="inst-size">Size (GB)</label>
-              <input type="number" id="inst-size" min="1" max="128" value="4" />
-            </div>
-            <div class="field-row">
-              <label for="inst-block">Block Size</label>
-              <select id="inst-block">
-                <option value="16">64 KB [16]</option>
-                <option value="17" selected>128 KB [17] (Recommended)</option>
-                <option value="20">1 MiB [20]</option>
-              </select>
-            </div>
-            <div class="field-row">
-              <label for="inst-label">Volume Label</label>
-              <input type="text" id="inst-label" maxlength="32" value="RAMBUILD" />
+            <div class="field-pair ratio-narrow-wide">
+              <div class="field-row">
+                <label for="inst-size">Size (GB)</label>
+                <input type="number" id="inst-size" min="1" max="128" value="4" />
+              </div>
+              <div class="field-row">
+                <label for="inst-block">Block Size</label>
+                <select id="inst-block">
+                  <option value="16">64 KB [16]</option>
+                  <option value="17" selected>128 KB [17] (Recommended)</option>
+                  <option value="20">1 MiB [20]</option>
+                </select>
+              </div>
             </div>
           </div>
           <label class="check-row">
@@ -124,13 +131,15 @@
 
           <div class="form-section-label">Build &amp; Cache</div>
           <div class="form-grid">
-            <div class="field-row">
-              <label for="inst-subfolder">Root Subfolder</label>
-              <input type="text" id="inst-subfolder" placeholder="blank for dedicated root" />
-            </div>
-            <div class="field-row">
-              <label for="inst-ccache-size">ccache Max Size (MB)</label>
-              <input type="number" id="inst-ccache-size" min="64" max="65536" value="2048" />
+            <div class="field-pair">
+              <div class="field-row">
+                <label for="inst-subfolder">Root Subfolder</label>
+                <input type="text" id="inst-subfolder" placeholder="blank for dedicated root" />
+              </div>
+              <div class="field-row">
+                <label for="inst-ccache-size">ccache Max Size (MB)</label>
+                <input type="number" id="inst-ccache-size" min="64" max="65536" value="2048" />
+              </div>
             </div>
           </div>
           <label class="check-row" id="inst-ccache-row">
@@ -151,7 +160,10 @@
           </details>
 
           <div class="btn-row">
-            <button id="btn-install" type="button" class="btn primary full-width">Install &amp; Mount RAMDisk</button>
+            <button id="btn-install" type="button" class="btn primary full-width">
+              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <span>Install &amp; Mount</span>
+            </button>
           </div>
         </div>
       </section>
@@ -176,7 +188,7 @@
           <div class="btn-row wrap-row">
             <button id="btn-clear-caches" type="button" class="btn secondary clear-audit-btn" data-confirm-role="clear-caches">
               <span class="clear-audit-progress"></span>
-              <span class="clear-audit-label">Clear Caches</span>
+              <span class="clear-audit-label" data-idle-label="Clear Caches">Clear Caches</span>
             </button>
             <button id="btn-prune-orphans" type="button" class="btn secondary hidden">Prune Orphans</button>
           </div>
@@ -209,13 +221,16 @@
           </div>
           <p id="unmounted-diag" class="muted-note"></p>
           <div id="unmounted-managed-actions" class="btn-row wrap-row hidden">
-            <button id="btn-remount" type="button" class="btn primary">Remount Now</button>
-            <button id="btn-unmounted-settings" type="button" class="btn secondary">Open Settings</button>
-            <button id="btn-unmounted-dormant" type="button" class="btn secondary">Return to Dormant</button>
+            <button id="btn-remount" type="button" class="btn primary">
+              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <span>Remount</span>
+            </button>
+            <button id="btn-unmounted-settings" type="button" class="btn secondary">Settings</button>
+            <button id="btn-unmounted-dormant" type="button" class="btn secondary">Go Dormant</button>
           </div>
           <div id="unmounted-adopted-actions" class="btn-row wrap-row hidden">
-            <button id="btn-recheck-unmounted" type="button" class="btn primary">Recheck Volume</button>
-            <button id="btn-disconnect-unmounted" type="button" class="btn secondary">Disconnect &amp; Return to Dormant</button>
+            <button id="btn-recheck-unmounted" type="button" class="btn primary">Recheck</button>
+            <button id="btn-disconnect-unmounted" type="button" class="btn secondary">Disconnect</button>
           </div>
         </div>
       </section>
@@ -232,8 +247,8 @@
             After rebooting, click <strong>Recheck Now</strong> to activate the dashboard.
           </p>
           <div class="btn-row wrap-row">
-            <button id="btn-recheck-reboot" type="button" class="btn primary">Recheck Now</button>
-            <button id="btn-reboot-dormant" type="button" class="btn secondary">Return to Dormant</button>
+            <button id="btn-recheck-reboot" type="button" class="btn primary">Recheck</button>
+            <button id="btn-reboot-dormant" type="button" class="btn secondary">Go Dormant</button>
           </div>
         </div>
       </section>
@@ -249,32 +264,36 @@
         <div class="card">
           <div class="card-header">
             <span class="card-title">RAMDisk Volume</span>
-            <span class="summary-badge warn">Triggers Rebuild + UAC</span>
+            <span class="summary-badge warn" title="Requires administrator elevation (UAC)"><svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>Triggers Rebuild</span>
           </div>
           <div id="adopted-lock-banner" class="callout info hidden">
             <div>This RAMDisk is in <strong>Adopted</strong> safe mode. Volume resizing/unmounting is locked.</div>
-            <button id="btn-take-over" type="button" class="btn secondary compact-btn">Take Over / Manage Volume</button>
+            <button id="btn-take-over" type="button" class="btn secondary compact-btn">Manage Volume</button>
           </div>
           <div class="settings-fields">
-            <div class="field-row" data-field="volume.driveLetter">
-              <label for="set-drive">Drive Letter <span class="mod-pill">Modified</span></label>
-              <select id="set-drive"></select>
+            <div class="field-pair ratio-narrow-wide">
+              <div class="field-row" data-field="volume.driveLetter">
+                <label for="set-drive">Drive Letter <span class="mod-pill">Modified</span></label>
+                <select id="set-drive"></select>
+              </div>
+              <div class="field-row" data-field="volume.label">
+                <label for="set-label">Volume Label <span class="mod-pill">Modified</span></label>
+                <input type="text" id="set-label" maxlength="32" />
+              </div>
             </div>
-            <div class="field-row" data-field="volume.sizeGB">
-              <label for="set-size">Size (GB) <span class="mod-pill">Modified</span></label>
-              <input type="number" id="set-size" min="1" max="128" />
-            </div>
-            <div class="field-row" data-field="volume.blockSizeExp">
-              <label for="set-block">Block Size <span class="mod-pill">Modified</span></label>
-              <select id="set-block">
-                <option value="16">64 KB [16]</option>
-                <option value="17">128 KB [17]</option>
-                <option value="20">1 MiB [20]</option>
-              </select>
-            </div>
-            <div class="field-row" data-field="volume.label">
-              <label for="set-label">Volume Label <span class="mod-pill">Modified</span></label>
-              <input type="text" id="set-label" maxlength="32" />
+            <div class="field-pair ratio-narrow-wide">
+              <div class="field-row" data-field="volume.sizeGB">
+                <label for="set-size">Size (GB) <span class="mod-pill">Modified</span></label>
+                <input type="number" id="set-size" min="1" max="128" />
+              </div>
+              <div class="field-row" data-field="volume.blockSizeExp">
+                <label for="set-block">Block Size <span class="mod-pill">Modified</span></label>
+                <select id="set-block">
+                  <option value="16">64 KB [16]</option>
+                  <option value="17">128 KB [17]</option>
+                  <option value="20">1 MiB [20]</option>
+                </select>
+              </div>
             </div>
             <div class="field-row check-field" data-field="volume.dynamic">
               <label class="check-row">
@@ -288,7 +307,7 @@
         <div id="set-security-card" class="card">
           <div class="card-header">
             <span class="card-title">Volume Security</span>
-            <span class="summary-badge info">Elevated In-Place · No Wipe</span>
+            <span class="summary-badge info" title="Requires administrator elevation (UAC)"><svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>In-Place · No Wipe</span>
           </div>
           <div class="field-row check-field" id="set-defender-wrap" data-field="volume.defenderExclusion">
             <label class="check-row">
@@ -305,42 +324,60 @@
             <span class="summary-badge live">Instant · No Wipe</span>
           </div>
           <div class="settings-fields">
-            <div class="field-row" data-field="build.rootSubfolder">
-              <label for="set-subfolder">Root Subfolder <span class="mod-pill">Modified</span></label>
-              <input type="text" id="set-subfolder" placeholder="blank = drive root" />
+            <div class="field-pair">
+              <div class="field-row" data-field="build.rootSubfolder">
+                <label for="set-subfolder">Root Subfolder <span class="mod-pill">Modified</span></label>
+                <input type="text" id="set-subfolder" placeholder="blank = drive root" />
+              </div>
+              <div class="field-row" data-field="build.lowSpaceWarnMB">
+                <label for="set-low-space">Low Space Warn (MB) <span class="mod-pill">Modified</span></label>
+                <input type="number" id="set-low-space" min="64" max="65536" />
+              </div>
             </div>
-            <div class="field-row check-field" data-field="build.ccacheEnabled">
-              <label class="check-row">
-                <input type="checkbox" id="set-ccache-enabled" />
-                <span>Enable ccache acceleration <span class="mod-pill">Modified</span></span>
-              </label>
-            </div>
-            <div class="field-row" data-field="build.ccacheMaxSizeMB">
-              <label for="set-ccache-max">ccache Max Size (MB) <span class="mod-pill">Modified</span></label>
-              <input type="number" id="set-ccache-max" min="64" max="65536" />
-            </div>
-            <div class="field-row" data-field="build.ccachePath">
-              <label for="set-ccache-path">ccache Path Override <span class="mod-pill">Modified</span></label>
-              <input type="text" id="set-ccache-path" placeholder="Auto-detect" />
-            </div>
-            <div class="field-row check-field" data-field="build.vmWarmupEnabled">
-              <label class="check-row">
-                <input type="checkbox" id="set-warmup-enabled" />
-                <span>Enable Hyper-V VM Memory Warm-Up <span class="mod-pill">Modified</span></span>
-              </label>
-            </div>
-            <div class="field-row" data-field="build.vmWarmupTriggerMB">
-              <label for="set-warmup-trigger">Warm-Up Trigger (MB) <span class="mod-pill">Modified</span></label>
-              <input type="number" id="set-warmup-trigger" min="0" max="65536" />
-            </div>
-            <div class="field-row" data-field="build.vmWarmupTargetMB">
-              <label for="set-warmup-target">Warm-Up Target (MB) <span class="mod-pill">Modified</span></label>
-              <input type="number" id="set-warmup-target" min="0" max="65536" />
-            </div>
-            <div class="field-row" data-field="build.lowSpaceWarnMB">
-              <label for="set-low-space">Low Space Warning (MB) <span class="mod-pill">Modified</span></label>
-              <input type="number" id="set-low-space" min="64" max="65536" />
-            </div>
+            <fieldset id="set-ccache-group" class="setting-group">
+              <legend class="setting-group-legend">
+                <div class="field-row check-field legend-field" data-field="build.ccacheEnabled">
+                  <label class="check-row">
+                    <input type="checkbox" id="set-ccache-enabled" />
+                    <span>Enable ccache acceleration <span class="mod-pill">Modified</span></span>
+                  </label>
+                </div>
+              </legend>
+              <div class="setting-group-body">
+                <div class="field-pair ratio-narrow-wide">
+                  <div class="field-row" data-field="build.ccacheMaxSizeMB">
+                    <label for="set-ccache-max">Max Size (MB) <span class="mod-pill">Modified</span></label>
+                    <input type="number" id="set-ccache-max" min="64" max="65536" />
+                  </div>
+                  <div class="field-row" data-field="build.ccachePath">
+                    <label for="set-ccache-path">Path Override <span class="mod-pill">Modified</span></label>
+                    <input type="text" id="set-ccache-path" placeholder="Auto-detect" />
+                  </div>
+                </div>
+              </div>
+            </fieldset>
+            <fieldset id="set-warmup-group" class="setting-group">
+              <legend class="setting-group-legend">
+                <div class="field-row check-field legend-field" data-field="build.vmWarmupEnabled">
+                  <label class="check-row">
+                    <input type="checkbox" id="set-warmup-enabled" />
+                    <span>Enable Hyper-V VM Memory Warm-Up <span class="mod-pill">Modified</span></span>
+                  </label>
+                </div>
+              </legend>
+              <div class="setting-group-body">
+                <div class="field-pair">
+                  <div class="field-row" data-field="build.vmWarmupTriggerMB">
+                    <label for="set-warmup-trigger">Trigger (MB) <span class="mod-pill">Modified</span></label>
+                    <input type="number" id="set-warmup-trigger" min="0" max="65536" />
+                  </div>
+                  <div class="field-row" data-field="build.vmWarmupTargetMB">
+                    <label for="set-warmup-target">Target (MB) <span class="mod-pill">Modified</span></label>
+                    <input type="number" id="set-warmup-target" min="0" max="65536" />
+                  </div>
+                </div>
+              </div>
+            </fieldset>
             <div class="field-row check-field" data-field="build.generateManualReadme">
               <label class="check-row">
                 <input type="checkbox" id="set-manual-readme" />
@@ -363,7 +400,10 @@
             <span>Force dismount if open handles remain (<code>aim_ll.exe -D</code>)</span>
           </label>
           <div class="btn-row">
-            <button id="btn-confirm-rebuild" type="button" class="btn danger">Confirm Rebuild</button>
+            <button id="btn-confirm-rebuild" type="button" class="btn danger">
+              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <span>Rebuild</span>
+            </button>
             <button id="btn-cancel-rebuild" type="button" class="btn secondary">Cancel</button>
           </div>
         </div>
@@ -380,7 +420,7 @@
             </div>
             <button id="btn-clear-pooled-deps" type="button" class="btn secondary clear-audit-btn" data-confirm-role="clear-pooled-deps">
               <span class="clear-audit-progress"></span>
-              <span class="clear-audit-label">Clear Pooled Deps</span>
+              <span class="clear-audit-label" data-idle-label="Clear Deps">Clear Deps</span>
             </button>
           </div>
 
@@ -389,7 +429,10 @@
               <div class="row-title">AIM Toolkit Update Available</div>
               <div id="settings-aim-update-note" class="muted-note"></div>
             </div>
-            <button id="btn-settings-update-aim" type="button" class="btn secondary">Update AIM Toolkit…</button>
+            <button id="btn-settings-update-aim" type="button" class="btn secondary">
+              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <span>Update AIM…</span>
+            </button>
           </div>
 
           <div class="maintenance-row teardown-row">
@@ -404,14 +447,18 @@
             </div>
             <button id="btn-uninstall" type="button" class="btn danger clear-audit-btn" data-confirm-role="uninstall">
               <span class="clear-audit-progress"></span>
-              <span class="clear-audit-label" id="btn-uninstall-label">Remove RAMDisk</span>
+              <svg id="btn-uninstall-shield" class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <span class="clear-audit-label" id="btn-uninstall-label" data-idle-label="Remove">Remove</span>
             </button>
           </div>
         </div>
 
         <footer class="sticky-settings-footer">
           <button id="btn-settings-reset" type="button" class="btn secondary" disabled>Reset</button>
-          <button id="btn-settings-apply" type="button" class="btn primary" disabled>Apply Settings</button>
+          <button id="btn-settings-apply" type="button" class="btn primary" disabled>
+            <svg id="btn-apply-shield" class="uac-shield hidden" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+            <span id="btn-apply-label">Apply</span>
+          </button>
         </footer>
       </section>
     </main>

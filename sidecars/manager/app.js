@@ -7,6 +7,8 @@
 
   const CONFIRM_GUARD_MS = 250;
   const CONFIRM_TIMEOUT_MS = 1500;
+  const ELEV_INSTALL_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#installation--registration';
+  const ELEV_RUNNER_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#step-2--one-time-elevated-runner-bootstrap-administrator-powershell';
 
   const ui = {
     seq: 0,
@@ -115,7 +117,10 @@
       disarmConfirm();
       const lbl = btn.querySelector('.clear-audit-label');
       const origLabel = lbl ? lbl.textContent : btn.textContent;
-      if (lbl) lbl.textContent = 'Confirm';
+      if (lbl) {
+        if (lbl.dataset && !lbl.dataset.idleLabel) lbl.dataset.idleLabel = origLabel;
+        lbl.textContent = 'Confirm';
+      }
       btn.classList.remove('armed');
       void btn.offsetWidth;
       btn.classList.add('armed');
@@ -192,7 +197,20 @@
     else el.value = val == null ? '' : String(val);
   }
 
+  function syncSettingsGroupStates() {
+    const ccOn = Boolean($('set-ccache-enabled')?.checked);
+    $('set-ccache-group')?.classList.toggle('is-group-disabled', !ccOn);
+    if ($('set-ccache-max')) $('set-ccache-max').disabled = !ccOn;
+    if ($('set-ccache-path')) $('set-ccache-path').disabled = !ccOn;
+
+    const vmOn = Boolean($('set-warmup-enabled')?.checked);
+    $('set-warmup-group')?.classList.toggle('is-group-disabled', !vmOn);
+    if ($('set-warmup-trigger')) $('set-warmup-trigger').disabled = !vmOn;
+    if ($('set-warmup-target')) $('set-warmup-target').disabled = !vmOn;
+  }
+
   function recomputeSettingsDirtyUi() {
+    syncSettingsGroupStates();
     const snap = ui.snapshot;
     if (!snap) return;
     const cfg = snap.config;
@@ -228,20 +246,26 @@
 
     $('btn-settings-reset').disabled = count === 0;
     const applyBtn = $('btn-settings-apply');
+    const applyLbl = $('btn-apply-label') || applyBtn;
+    const applyShield = $('btn-apply-shield');
     applyBtn.disabled = count === 0;
     applyBtn.classList.remove('warn', 'primary');
     if (volumeDirty) {
-      applyBtn.textContent = 'Apply & Rebuild RAMDisk…';
+      applyLbl.textContent = 'Apply & Rebuild…';
       applyBtn.classList.add('warn');
-    } else if (securityDirty && !buildDirty) {
-      applyBtn.textContent = 'Apply Security Setting (UAC, No Wipe)';
+      if (applyShield) applyShield.classList.remove('hidden');
+    } else if (securityDirty) {
+      applyLbl.textContent = 'Apply';
       applyBtn.classList.add('primary');
+      if (applyShield) applyShield.classList.remove('hidden');
     } else if (count > 0) {
-      applyBtn.textContent = 'Apply Settings (Instant)';
+      applyLbl.textContent = 'Apply';
       applyBtn.classList.add('primary');
+      if (applyShield) applyShield.classList.add('hidden');
     } else {
-      applyBtn.textContent = 'Apply Settings';
+      applyLbl.textContent = 'Apply';
       applyBtn.classList.add('primary');
+      if (applyShield) applyShield.classList.add('hidden');
     }
   }
 
@@ -322,16 +346,26 @@
 
     // Uninstall / Disconnect section
     const otherDisks = Number(snap.otherAimDisksCount || 0);
+    const uninstallLbl = $('btn-uninstall-label');
+    const uninstallShield = $('btn-uninstall-shield');
     if (isAdopted) {
       $('uninstall-title').textContent = 'Disconnect & Return to Dormant';
       $('uninstall-desc').textContent = 'Detaches tracked project junctions safely (0 UAC, never unmounts or wipes the external RAMDisk).';
-      $('btn-uninstall-label').textContent = 'Disconnect';
+      if (uninstallLbl) {
+        uninstallLbl.textContent = 'Disconnect';
+        if (uninstallLbl.dataset) uninstallLbl.dataset.idleLabel = 'Disconnect';
+      }
+      if (uninstallShield) uninstallShield.classList.add('hidden');
       $('uninstall-driver-wrap').classList.add('hidden');
       $('uninstall-driver-guard-note').classList.add('hidden');
     } else {
       $('uninstall-title').textContent = 'Remove RAMDisk & Return to Dormant';
       $('uninstall-desc').textContent = 'Detaches tracked junctions first, then unmounts this managed RAMDisk via Elevated Execution.';
-      $('btn-uninstall-label').textContent = 'Remove RAMDisk';
+      if (uninstallLbl) {
+        uninstallLbl.textContent = 'Remove';
+        if (uninstallLbl.dataset) uninstallLbl.dataset.idleLabel = 'Remove';
+      }
+      if (uninstallShield) uninstallShield.classList.remove('hidden');
       $('uninstall-driver-wrap').classList.remove('hidden');
       const chkDriver = $('chk-uninstall-driver');
       const guardNote = $('uninstall-driver-guard-note');
@@ -351,59 +385,110 @@
 
   // ---------- View Rendering ----------
   function renderPrereqs(snap) {
-    const list = $('prereq-list');
-    list.innerHTML = '';
+    const elevRow = $('prereq-elev-row');
+    const autoList = $('prereq-auto-list');
+    const rem = $('prereq-remediation');
     const elev = snap.prerequisites?.elevatedExec || {};
     const aim = snap.prerequisites?.aimToolkit || {};
     const cc = snap.prerequisites?.ccache || {};
+    const hasDetectedDisk = (snap.detectedAimDisks || []).length > 0;
 
-    const rows = [
-      {
-        name: 'Elevated Execution (elevated-exec)',
-        text:
-          elev.status === 'ready'
-            ? 'Ready'
-            : elev.status === 'sidecar_stopped'
-              ? 'Sidecar Stopped'
-              : elev.status === 'runner_not_installed'
-                ? 'Runner Not Installed'
-                : 'Not Installed',
-        cls: elev.ready ? 'live' : 'warn',
-      },
-      {
-        name: 'AIM Toolkit',
-        text: aim.installed
-          ? aim.updateAvailable
-            ? `Installed (${aim.installedVersion}, update ${aim.latestVersion} available)`
-            : `Installed (${aim.installedVersion || 'detected'})`
-          : 'Not Installed (downloads from SourceForge)',
-        cls: aim.installed ? 'live' : 'info',
-      },
-      {
-        name: 'ccache',
-        text: cc.installed ? `Installed (${cc.version || 'ready'}, ${cc.source})` : 'Not Installed (will install user-space)',
-        cls: cc.installed ? 'live' : 'info',
-      },
-    ];
-
-    for (const r of rows) {
-      const div = document.createElement('div');
-      div.className = 'prereq-row';
+    if (elevRow) {
+      elevRow.innerHTML = '';
       const spanName = document.createElement('span');
-      spanName.textContent = r.name;
+      spanName.textContent = 'Elevated Execution (elevated-exec)';
       const badge = document.createElement('span');
-      badge.className = `summary-badge ${r.cls}`;
-      badge.textContent = r.text;
-      div.append(spanName, badge);
-      list.appendChild(div);
+      badge.className = `summary-badge ${elev.ready ? 'live' : 'warn'}`;
+      badge.textContent =
+        elev.status === 'ready'
+          ? 'Ready'
+          : elev.status === 'sidecar_stopped'
+            ? 'Sidecar Stopped'
+            : elev.status === 'runner_not_installed'
+              ? 'Runner Missing'
+              : 'Manual Setup Required';
+      elevRow.append(spanName, badge);
     }
 
-    const rem = $('prereq-remediation');
-    if (!elev.ready && elev.remediation) {
-      rem.textContent = elev.remediation;
-      rem.classList.remove('hidden');
-    } else {
-      rem.classList.add('hidden');
+    if (rem) {
+      rem.innerHTML = '';
+      rem.textContent = '';
+      if (elev.ready) {
+        rem.classList.add('hidden');
+      } else {
+        const makeLink = (label, url) => {
+          const a = document.createElement('a');
+          a.className = 'inline-link';
+          a.href = url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = label;
+          return a;
+        };
+        const line = document.createElement('div');
+        if (hasDetectedDisk && (elev.status === 'not_installed' || elev.status === 'runner_not_installed')) {
+          rem.className = 'callout info';
+          line.append(
+            'Zero-UAC adoption works without it. To create or manage a volume, ',
+            makeLink(
+              elev.status === 'runner_not_installed' ? 'install runner here \u2197' : 'install extension here \u2197',
+              elev.status === 'runner_not_installed' ? ELEV_RUNNER_URL : ELEV_INSTALL_URL
+            ),
+            '.'
+          );
+        } else if (elev.status === 'not_installed') {
+          rem.className = 'callout warn';
+          line.append('Required to create or manage a RAMDisk. ', makeLink('Install extension here \u2197', ELEV_INSTALL_URL));
+        } else if (elev.status === 'runner_not_installed') {
+          rem.className = 'callout warn';
+          line.append('High-IL runner missing. ', makeLink('Install runner here \u2197', ELEV_RUNNER_URL));
+        } else {
+          rem.className = 'callout warn';
+          line.textContent = 'Broker is stopped \u2014 open the Elevated Execution panel to start it.';
+        }
+        rem.appendChild(line);
+        rem.classList.remove('hidden');
+      }
+    }
+
+    if (autoList) {
+      autoList.innerHTML = '';
+      const autoRows = [
+        {
+          name: 'AIM Toolkit',
+          text: aim.installed
+            ? aim.updateAvailable
+              ? `${aim.installedVersion} \u2192 ${aim.latestVersion}`
+              : `${aim.installedVersion || 'Installed'}`
+            : 'will auto-install',
+          cls: aim.installed ? 'live' : 'info',
+          title: aim.installed
+            ? aim.updateAvailable
+              ? `Installed ${aim.installedVersion}, latest ${aim.latestVersion}`
+              : `Installed (${aim.installedVersion || 'detected'})`
+            : 'Downloads and installs automatically from SourceForge',
+        },
+        {
+          name: 'ccache',
+          text: cc.installed ? `${cc.version || 'Installed'}` : 'will auto-install',
+          cls: cc.installed ? 'live' : 'info',
+          title: cc.installed
+            ? `${cc.version || 'ready'} (${cc.source || 'detected'})${cc.path ? ` \u00b7 ${cc.path}` : ''}`
+            : 'Installs automatically in user space (Scoop / portable zip)',
+        },
+      ];
+      for (const r of autoRows) {
+        const div = document.createElement('div');
+        div.className = 'prereq-row';
+        const spanName = document.createElement('span');
+        spanName.textContent = r.name;
+        const badge = document.createElement('span');
+        badge.className = `summary-badge ${r.cls}`;
+        badge.textContent = r.text;
+        badge.title = r.title;
+        div.append(spanName, badge);
+        autoList.appendChild(div);
+      }
     }
 
     const updateRow = $('dormant-update-aim-row');
@@ -439,7 +524,7 @@
 
       const selected = disks.find((d) => d.driveLetter === sel.value) || disks[0];
       $('adopt-disk-summary').textContent = `${selected.driveLetter}:\\ · ${selected.sizeGB} GB (${selected.dynamic ? 'Dynamic' : 'Static'}) · Label: ${selected.label} · Free: ${formatBytesMB(selected.freeBytes)}`;
-      $('btn-adopt-disk').textContent = `Adopt Existing ${selected.driveLetter}:\\`;
+      $('btn-adopt-disk').textContent = `Adopt ${selected.driveLetter}:\\`;
       const adoptSubEl = $('adopt-root-subfolder');
       if (!adoptSubEl.dataset.userEdited) {
         adoptSubEl.value = typeof selected.suggestedRootSubfolder === 'string' ? selected.suggestedRootSubfolder : '';
@@ -635,7 +720,7 @@
       delBtn.type = 'button';
       delBtn.className = 'btn secondary compact-btn clear-audit-btn';
       delBtn.disabled = b.locked;
-      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label">Delete</span>';
+      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-build', b.projectKey, () => {
           runAction('delete-build', { projectKey: b.projectKey });
@@ -689,7 +774,7 @@
       delBtn.type = 'button';
       delBtn.className = 'btn secondary compact-btn clear-audit-btn';
       delBtn.disabled = p.locked;
-      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label">Delete</span>';
+      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-plugin', p.pluginName, () => {
           runAction('delete-plugin-data', { pluginName: p.pluginName });
