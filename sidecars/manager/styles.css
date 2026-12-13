@@ -481,6 +481,7 @@ code, pre, .mono {
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+  transition: background-color 110ms ease, border-color 110ms ease;
 }
 
 .btn:hover:not(:disabled) {
@@ -488,14 +489,14 @@ code, pre, .mono {
 }
 
 .btn.primary {
-  background: var(--crb-primary);
-  border-color: var(--crb-primary);
+  background: color-mix(in srgb, var(--crb-primary) 80%, #000000);
+  border-color: color-mix(in srgb, var(--crb-primary) 80%, #000000);
   color: var(--crb-primary-fg);
 }
 
 .btn.primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--crb-primary) 86%, #000000);
-  border-color: color-mix(in srgb, var(--crb-primary) 86%, #000000);
+  background: var(--crb-primary);
+  border-color: var(--crb-primary);
 }
 
 .btn.secondary {
@@ -503,8 +504,8 @@ code, pre, .mono {
 }
 
 .btn.warn {
-  background: var(--crb-warning);
-  border-color: var(--crb-warning);
+  background: color-mix(in srgb, var(--crb-warning) 74%, #000000);
+  border-color: color-mix(in srgb, var(--crb-warning) 74%, #000000);
   color: #ffffff;
   font-weight: 600;
 }
@@ -514,19 +515,19 @@ code, pre, .mono {
 }
 
 .btn.warn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--crb-warning) 84%, #000000);
-  border-color: color-mix(in srgb, var(--crb-warning) 84%, #000000);
+  background: var(--crb-warning);
+  border-color: var(--crb-warning);
 }
 
 .btn.danger {
-  background: var(--crb-error);
-  border-color: var(--crb-error);
+  background: color-mix(in srgb, var(--crb-error) 72%, #000000);
+  border-color: color-mix(in srgb, var(--crb-error) 72%, #000000);
   color: #ffffff;
 }
 
 .btn.danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--crb-error) 84%, #000000);
-  border-color: color-mix(in srgb, var(--crb-error) 84%, #000000);
+  background: var(--crb-error);
+  border-color: var(--crb-error);
 }
 
 .btn.full-width {
