@@ -2435,13 +2435,22 @@ public static class CrbDriveProbe {
           }
           if (currentEvent === 'pending' || currentEvent === 'state') {
             const st = payload?.state || 'RUNNING';
+            const runningMsgMap = {
+              Unmount: 'Removing RAMDisk (High IL)…',
+              UninstallAll: 'Removing RAMDisk & AIM Toolkit driver (High IL)…',
+              UpdateAim: 'Updating AIM Toolkit (High IL)…',
+              SetDefenderExclusion: 'Updating Windows Defender exclusion (High IL)…',
+              Rebuild: 'Rebuilding RAMDisk (High IL)…',
+              Mount: 'Remounting RAMDisk (High IL)…',
+            };
+            const runningMsg = runningMsgMap[activeUiJob?.action] || '6. Provisioning RAMDisk (High IL)…';
             const msg =
               st === 'AWAITING_CLICK1'
                 ? '4. Awaiting Click-1 Approval in Elevated Execution…'
                 : st === 'AWAITING_UAC'
                   ? '5. Awaiting Windows UAC prompt…'
                   : st === 'RUNNING'
-                    ? '6. Provisioning RAMDisk (High IL)…'
+                    ? runningMsg
                     : `Queued (${st})…`;
             setJobProgress({ elevatedState: st, phase: st.toLowerCase(), message: msg });
           } else if (currentEvent === 'stdout' && payload?.text != null) {
@@ -3419,6 +3428,16 @@ if ([CrbShellRefresh]::SHGetSpecialFolderLocation([IntPtr]::Zero, 0x0011, [ref]$
 
       if (defenderChanged && !subfolderChanged) {
         try {
+          activeUiJob = {
+            action: 'SetDefenderExclusion',
+            phase: 'defender',
+            message: 'Updating Windows Defender RAMDisk exclusion…',
+            logs: [],
+            elevatedState: null,
+            startedAt: new Date().toISOString(),
+            error: null,
+          };
+          bumpSeq();
           const psArgs = [
             '-Action',
             'SetDefenderExclusion',
@@ -3510,6 +3529,16 @@ if ([CrbShellRefresh]::SHGetSpecialFolderLocation([IntPtr]::Zero, 0x0011, [ref]$
       let appliedTier = 'instant';
       if (defenderChanged && sys?.defenderAvailable) {
         try {
+          activeUiJob = {
+            action: 'SetDefenderExclusion',
+            phase: 'defender',
+            message: 'Updating Windows Defender RAMDisk exclusion…',
+            logs: [],
+            elevatedState: null,
+            startedAt: new Date().toISOString(),
+            error: null,
+          };
+          bumpSeq();
           const psArgs = ['-Action', 'SetDefenderExclusion', '-DriveLetter', cfg.volume.driveLetter, '-SetDefenderExclusion', nextDefender ? '1' : '0'];
           const elevRes = await invokeElevatedProvisioner('Update Windows Defender RAMDisk Exclusion', psArgs);
           if (!elevRes.ok) {
@@ -3888,6 +3917,16 @@ if ([CrbShellRefresh]::SHGetSpecialFolderLocation([IntPtr]::Zero, 0x0011, [ref]$
       const provAction = uninstallDriver ? 'UninstallAll' : 'Unmount';
       const { prevCfg } = await publishPendingJobAndVerifyUnlocked(provAction, cfg.volume.driveLetter, mounted ? ramRoot : null);
       try {
+        activeUiJob = {
+          action: provAction,
+          phase: 'detaching',
+          message: '1. Detaching tracked project junctions…',
+          logs: [],
+          elevatedState: null,
+          startedAt: new Date().toISOString(),
+          error: null,
+        };
+        bumpSeq();
         await detachAllProjects();
         const psArgs = ['-Action', provAction, '-OldDriveLetter', cfg.volume.driveLetter, '-WaitTimeoutSec', '30'];
         if (rawPayload.forceDismount) psArgs.push('-ForceDismount');

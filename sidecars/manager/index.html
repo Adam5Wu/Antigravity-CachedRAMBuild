@@ -35,18 +35,6 @@
     </header>
 
     <main id="main-scroll" class="main-scroll">
-      <div id="global-error-banner" class="callout error hidden"></div>
-
-      <!-- Live Phased Job Progress -->
-      <section id="job-progress-card" class="card hidden">
-        <div class="card-header">
-          <span id="job-title" class="card-title">Provisioning RAMDisk</span>
-          <span id="job-elev-badge" class="summary-badge info hidden"></span>
-        </div>
-        <div id="job-phase-text" class="job-phase-text"></div>
-        <pre id="job-log-output" class="job-log hidden"></pre>
-      </section>
-
       <!-- VIEW: DORMANT / ADOPTION -->
       <section id="view-dormant" class="view-stack hidden">
         <div class="card">
@@ -154,7 +142,7 @@
           <details class="advanced-details">
             <summary>Advanced (Offline AIM Installer Override)</summary>
             <div class="field-row">
-              <label for="inst-local-aim">Local <code>.zip</code> or <code>.cab</code> Path</label>
+              <label for="inst-local-aim"><span>Local <code>.zip</code> or <code>.cab</code> Path</span></label>
               <input type="text" id="inst-local-aim" placeholder="Optional: C:\path\to\AIMtk.zip or files.cab" />
             </div>
           </details>
@@ -298,7 +286,7 @@
             <div class="field-row check-field" data-field="volume.dynamic">
               <label class="check-row">
                 <input type="checkbox" id="set-dynamic" />
-                <span>Dynamic allocation <span class="mod-pill">Modified</span></span>
+                <span>Dynamic allocation</span>
               </label>
             </div>
           </div>
@@ -312,7 +300,7 @@
           <div class="field-row check-field" id="set-defender-wrap" data-field="volume.defenderExclusion">
             <label class="check-row">
               <input type="checkbox" id="set-defender" />
-              <span>Windows Defender exclusion for RAMDisk <span class="mod-pill">Modified</span></span>
+              <span>Windows Defender exclusion for RAMDisk</span>
             </label>
           </div>
           <div id="set-defender-absent" class="muted-note hidden"></div>
@@ -339,7 +327,7 @@
                 <div class="field-row check-field legend-field" data-field="build.ccacheEnabled">
                   <label class="check-row">
                     <input type="checkbox" id="set-ccache-enabled" />
-                    <span>Enable ccache acceleration <span class="mod-pill">Modified</span></span>
+                    <span>Enable ccache acceleration</span>
                   </label>
                 </div>
               </legend>
@@ -361,7 +349,7 @@
                 <div class="field-row check-field legend-field" data-field="build.vmWarmupEnabled">
                   <label class="check-row">
                     <input type="checkbox" id="set-warmup-enabled" />
-                    <span>Enable Hyper-V VM Memory Warm-Up <span class="mod-pill">Modified</span></span>
+                    <span>Enable Hyper-V VM Memory Warm-Up</span>
                   </label>
                 </div>
               </legend>
@@ -381,7 +369,7 @@
             <div class="field-row check-field" data-field="build.generateManualReadme">
               <label class="check-row">
                 <input type="checkbox" id="set-manual-readme" />
-                <span>Generate <code>!! Manual Build Readme !!.md</code> in Git repos <span class="mod-pill">Modified</span></span>
+                <span>Generate <code>!! Manual Build Readme !!.md</code> in Git repos</span>
               </label>
             </div>
           </div>
@@ -432,63 +420,64 @@
             </button>
           </div>
         </div>
-
-        <!-- Floating Settings Action Dock (Error Banner / Rebuild Confirmation + Apply/Reset Bar) -->
-        <div id="settings-floating-dock" class="settings-floating-dock hidden">
-          <!-- Settings Apply/Rebuild Error Banner -->
-          <div id="settings-error-popover" class="card danger-card settings-error-popover hidden" role="alert">
-            <div class="card-header">
-              <span class="card-title settings-error-title">Failed to Apply Settings</span>
-              <button id="btn-dismiss-settings-error" type="button" class="icon-btn settings-error-close" title="Dismiss error" aria-label="Dismiss error">
-                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-                  <path d="M4 4l8 8M12 4l-8 8" />
-                </svg>
-              </button>
-            </div>
-            <div id="settings-error-text" class="settings-error-text"></div>
-          </div>
-
-          <!-- Live Settings Apply/Rebuild Progress Overlay -->
-          <div id="settings-job-popover" class="card settings-job-popover hidden" role="status" aria-live="polite">
-            <div class="card-header">
-              <span id="settings-job-title" class="card-title">Rebuild</span>
-              <span id="settings-job-elev-badge" class="summary-badge info hidden"></span>
-            </div>
-            <div id="settings-job-phase-text" class="job-phase-text"></div>
-            <pre id="settings-job-log-output" class="job-log hidden"></pre>
-          </div>
-
-          <!-- Destructive Rebuild Confirmation Overlay -->
-          <div id="rebuild-modal" class="card danger-card rebuild-popover hidden" role="dialog" aria-labelledby="rebuild-modal-title">
-            <div class="card-header">
-              <span id="rebuild-modal-title" class="card-title">Confirm Destructive RAMDisk Rebuild</span>
-            </div>
-            <div id="rebuild-diff-list" class="muted-note rebuild-diff"></div>
-            <div id="rebuild-impact-text" class="callout warn"></div>
-            <div id="rebuild-lock-blocker" class="callout error hidden"></div>
-            <label class="check-row">
-              <input type="checkbox" id="rebuild-force-dismount" />
-              <span>Force dismount if open handles remain (<code>aim_ll.exe -D</code>)</span>
-            </label>
-            <div class="btn-row">
-              <button id="btn-confirm-rebuild" type="button" class="btn danger">
-                <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
-                <span>Rebuild</span>
-              </button>
-              <button id="btn-cancel-rebuild" type="button" class="btn secondary">Cancel</button>
-            </div>
-          </div>
-
-          <footer id="settings-sticky-footer" class="sticky-settings-footer">
-            <button id="btn-settings-reset" type="button" class="btn secondary" disabled>Reset</button>
-            <button id="btn-settings-apply" type="button" class="btn primary" disabled>
-              <svg id="btn-apply-shield" class="uac-shield hidden" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
-              <span id="btn-apply-label">Apply</span>
-            </button>
-          </footer>
-        </div>
       </section>
     </main>
+
+    <!-- Shared App-Wide Floating Bottom Dock (Error / Live Job Progress / Rebuild Confirmation / Settings Action Bar) -->
+    <div id="floating-dock" class="floating-dock hidden">
+      <!-- Unified Floating Error Popover (auto-close with hover-pause, or persistent for dirty Settings Apply/Rebuild) -->
+      <div id="dock-error-popover" class="card danger-card dock-popover dock-error-popover hidden" role="alert">
+        <div class="card-header">
+          <span id="dock-error-title" class="card-title dock-error-title">Error</span>
+          <button id="btn-dismiss-dock-error" type="button" class="icon-btn dock-error-close" title="Dismiss error" aria-label="Dismiss error">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
+        </div>
+        <div id="dock-error-text" class="dock-error-text"></div>
+      </div>
+
+      <!-- Unified Live Phased Job Progress Popover -->
+      <div id="dock-job-popover" class="card dock-popover dock-job-popover hidden" role="status" aria-live="polite">
+        <div class="card-header">
+          <span id="dock-job-title" class="card-title">Running Operation</span>
+          <span id="dock-job-elev-badge" class="summary-badge info hidden"></span>
+        </div>
+        <div id="dock-job-phase-text" class="job-phase-text"></div>
+        <pre id="dock-job-log-output" class="job-log hidden"></pre>
+      </div>
+
+      <!-- Destructive Rebuild Confirmation Overlay (Settings) -->
+      <div id="rebuild-modal" class="card danger-card dock-popover rebuild-popover hidden" role="dialog" aria-labelledby="rebuild-modal-title">
+        <div class="card-header">
+          <span id="rebuild-modal-title" class="card-title">Confirm Destructive RAMDisk Rebuild</span>
+        </div>
+        <div id="rebuild-diff-list" class="muted-note rebuild-diff"></div>
+        <div id="rebuild-impact-text" class="callout warn"></div>
+        <div id="rebuild-lock-blocker" class="callout error hidden"></div>
+        <label class="check-row">
+          <input type="checkbox" id="rebuild-force-dismount" />
+          <span>Force dismount if open handles remain (<code>aim_ll.exe -D</code>)</span>
+        </label>
+        <div class="btn-row">
+          <button id="btn-confirm-rebuild" type="button" class="btn danger">
+            <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+            <span>Rebuild</span>
+          </button>
+          <button id="btn-cancel-rebuild" type="button" class="btn secondary">Cancel</button>
+        </div>
+      </div>
+
+      <!-- Settings Dirty Apply / Reset Bar (hidden unless Settings is open & dirty) -->
+      <footer id="settings-sticky-footer" class="sticky-settings-footer hidden">
+        <button id="btn-settings-reset" type="button" class="btn secondary" disabled>Reset</button>
+        <button id="btn-settings-apply" type="button" class="btn primary" disabled>
+          <svg id="btn-apply-shield" class="uac-shield hidden" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+          <span id="btn-apply-label">Apply</span>
+        </button>
+      </footer>
+    </div>
 
     <div id="toast-banner" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
