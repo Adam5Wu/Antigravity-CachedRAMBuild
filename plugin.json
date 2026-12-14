@@ -1,7 +1,7 @@
 {
   "name": "cached-ram-build",
   "displayName": "Cached RAM Build",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Dynamic NTFS RAMDisk manager, pooled ccache/PlatformIO dependency accelerator, NTFS build-directory junction wrapper, and Hyper-V Dynamic Memory warm-up plugin for Google Antigravity on Windows.",
   "author": {
     "name": "Zhenyu Wu",

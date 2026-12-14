@@ -7,6 +7,9 @@
 
   const CONFIRM_GUARD_MS = 250;
   const CONFIRM_TIMEOUT_MS = 1500;
+  const DOCK_ERROR_AUTOCLOSE_MS = 5000;
+  const DOCK_ERROR_RESUME_MIN_MS = 1500;
+  const DELAYED_PROGRESS_MS = 200;
   const ELEV_INSTALL_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#installation--registration';
   const ELEV_RUNNER_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#step-2--one-time-elevated-runner-bootstrap-administrator-powershell';
 
@@ -24,10 +27,10 @@
     actionBusy: false,
     armedConfirm: null, // { el, role, key, armedAt, timerId }
     rebuildConfirmOpen: false,
-    settingsApplying: false,
-    settingsApplyingTitle: null,
-    settingsError: null,
-    suppressedGlobalError: null,
+    activeOp: null, // { action, title, message, lockView, progressVisible, progressTimerId, isSettingsApply }
+    dockError: null, // { title, message, persistent, timerId, remainingMs, startedAt, paused }
+    lastSeenServerError: null,
+    initialized: false,
   };
 
   // ---------- Host Theme Synchronization ----------
@@ -83,15 +86,92 @@
     return data;
   }
 
-  function showToast(msg, isError = false) {
+  function showToast(msg) {
     const banner = $('toast-banner');
+    if (!banner) return;
     banner.textContent = msg;
-    banner.classList.toggle('error', isError);
+    banner.classList.remove('error');
     banner.classList.remove('hidden');
     clearTimeout(showToast._timer);
     showToast._timer = setTimeout(() => {
       banner.classList.add('hidden');
     }, 3600);
+  }
+
+  // ---------- Shared Floating Error Facility ----------
+  function startDockErrorTimer(ms) {
+    if (!ui.dockError || ui.dockError.persistent || !(ms > 0)) return;
+    if (ui.dockError.timerId) {
+      clearTimeout(ui.dockError.timerId);
+      ui.dockError.timerId = null;
+    }
+    ui.dockError.remainingMs = ms;
+    ui.dockError.startedAt = Date.now();
+    ui.dockError.paused = false;
+    const errRef = ui.dockError;
+    errRef.timerId = setTimeout(() => {
+      if (ui.dockError === errRef) {
+        clearDockError();
+      }
+    }, ms);
+  }
+
+  function pauseDockErrorTimer() {
+    const err = ui.dockError;
+    if (!err || err.persistent || err.paused || !err.timerId) return;
+    clearTimeout(err.timerId);
+    err.timerId = null;
+    const elapsed = Date.now() - err.startedAt;
+    err.remainingMs = Math.max(DOCK_ERROR_RESUME_MIN_MS, err.remainingMs - elapsed);
+    err.paused = true;
+  }
+
+  function resumeDockErrorTimer() {
+    const err = ui.dockError;
+    if (!err || err.persistent || !err.paused) return;
+    startDockErrorTimer(Math.max(DOCK_ERROR_RESUME_MIN_MS, err.remainingMs));
+  }
+
+  function showDockError(msg, { title = 'Operation Failed', persistent = false, autoCloseMs = DOCK_ERROR_AUTOCLOSE_MS } = {}) {
+    if (ui.dockError?.timerId) {
+      clearTimeout(ui.dockError.timerId);
+    }
+    const text = msg ? String(msg) : '';
+    if (!text) {
+      clearDockError();
+      return;
+    }
+    ui.dockError = {
+      title: String(title || 'Operation Failed'),
+      message: text,
+      persistent: Boolean(persistent),
+      timerId: null,
+      remainingMs: autoCloseMs,
+      startedAt: Date.now(),
+      paused: false,
+    };
+    const titleEl = $('dock-error-title');
+    if (titleEl) titleEl.textContent = ui.dockError.title;
+    const textEl = $('dock-error-text');
+    if (textEl) textEl.textContent = ui.dockError.message;
+    const popover = $('dock-error-popover');
+    if (popover) popover.classList.remove('hidden');
+    if (!ui.dockError.persistent && autoCloseMs > 0) {
+      startDockErrorTimer(autoCloseMs);
+    }
+    syncFloatingDock();
+  }
+
+  function clearDockError({ sync = true } = {}) {
+    if (ui.dockError?.timerId) {
+      clearTimeout(ui.dockError.timerId);
+    }
+    ui.dockError = null;
+    const textEl = $('dock-error-text');
+    if (textEl) textEl.textContent = '';
+    const popover = $('dock-error-popover');
+    if (popover) popover.classList.add('hidden');
+    if (sync) syncFloatingDock();
   }
 
   function formatBytesMB(bytes) {
@@ -143,21 +223,209 @@
     onConfirmed();
   }
 
-  async function runAction(action, payload = {}, { suppressErrorToast = false } = {}) {
-    if (ui.actionBusy) return { ok: false, busy: true };
-    ui.actionBusy = true;
-    try {
-      const res = await apiPostJson('/api/action', { action, ...payload });
-      if (res?.state) applySnapshot(res.state);
-      return res;
-    } catch (err) {
-      if (!suppressErrorToast) {
-        showToast(err.message, true);
+  // ---------- Shared View-Locking, Progress & Operation Facility ----------
+  function isOperationLocked() {
+    const snap = ui.snapshot;
+    const cfg = snap?.config;
+    return Boolean(
+      (ui.activeOp && ui.activeOp.lockView) ||
+      snap?.activeJob ||
+      cfg?.state === 'rebuilding' ||
+      cfg?.state === 'provisioning'
+    );
+  }
+
+  function isViewLocked() {
+    return Boolean(ui.rebuildConfirmOpen || isOperationLocked());
+  }
+
+  function formatJobTitle(action, fallback = 'Running Operation') {
+    const map = {
+      Rebuild: 'Rebuild',
+      Unmount: 'Removing RAMDisk',
+      UninstallAll: 'Removing RAMDisk & Driver',
+      Disconnect: 'Disconnecting RAMDisk',
+      UpdateAim: 'Updating AIM Toolkit',
+      SetDefenderExclusion: 'Updating Defender Exclusion',
+      Install: 'Installing RAMDisk',
+      Mount: 'Remounting RAMDisk',
+    };
+    if (action && map[action]) return map[action];
+    if (action && action !== 'job') return action;
+    return fallback;
+  }
+
+  function syncFloatingDock() {
+    const showSettingsFooter = Boolean(ui.settingsOpen && ui.dirtyFields.size > 0);
+    $('settings-sticky-footer')?.classList.toggle('hidden', !showSettingsFooter);
+
+    const showRebuild = Boolean(ui.settingsOpen && ui.rebuildConfirmOpen);
+    $('rebuild-modal')?.classList.toggle('hidden', !showRebuild);
+
+    const showError = Boolean(ui.dockError);
+    $('dock-error-popover')?.classList.toggle('hidden', !showError);
+
+    const jobPop = $('dock-job-popover');
+    const showJob = Boolean(jobPop && !jobPop.classList.contains('hidden'));
+
+    const showDock = showSettingsFooter || showRebuild || showError || showJob;
+    $('floating-dock')?.classList.toggle('hidden', !showDock);
+  }
+
+  function syncViewLockUi() {
+    const snap = ui.snapshot;
+    const opLocked = isOperationLocked();
+    const viewLocked = isViewLocked();
+
+    $('main-scroll')?.classList.toggle('is-view-locked', viewLocked);
+    if ($('btn-refresh')) $('btn-refresh').disabled = viewLocked;
+    if ($('btn-settings')) $('btn-settings').disabled = opLocked;
+
+    if (viewLocked && ui.armedConfirm) {
+      disarmConfirm();
+    }
+
+    // Dormant view controls
+    const elevReady = Boolean(snap?.prerequisites?.elevatedExec?.ready);
+    const ccInstalled = Boolean(snap?.prerequisites?.ccache?.installed);
+    const dormantIds = [
+      'adopt-disk-select',
+      'adopt-root-subfolder',
+      'btn-adopt-disk',
+      'btn-toggle-create-new',
+      'inst-drive',
+      'inst-label',
+      'inst-size',
+      'inst-block',
+      'inst-dynamic',
+      'inst-defender',
+      'inst-subfolder',
+      'inst-ccache-size',
+      'inst-local-aim',
+      'dormant-update-aim',
+    ];
+    for (const id of dormantIds) {
+      const el = $(id);
+      if (el) el.disabled = viewLocked;
+    }
+    if ($('inst-ccache')) $('inst-ccache').disabled = viewLocked || ccInstalled;
+    if ($('btn-install')) $('btn-install').disabled = viewLocked || !elevReady;
+
+    // Unmounted & Reboot view controls
+    const simpleIds = [
+      'btn-remount',
+      'btn-unmounted-settings',
+      'btn-unmounted-dormant',
+      'btn-recheck-unmounted',
+      'btn-disconnect-unmounted',
+      'btn-recheck-reboot',
+      'btn-reboot-dormant',
+    ];
+    for (const id of simpleIds) {
+      const el = $(id);
+      if (el) el.disabled = viewLocked;
+    }
+
+    // Active view controls
+    const scan = snap?.scan || {};
+    const builds = scan.builds || [];
+    const anyBuildLocked = builds.some((b) => b.locked);
+    const compilerTempBytes = Number(scan.compilerCacheBytes || 0) + Number(scan.tempBytes || 0);
+    if ($('btn-clear-caches')) {
+      $('btn-clear-caches').disabled = viewLocked || compilerTempBytes === 0 || anyBuildLocked;
+    }
+    if ($('btn-prune-orphans')) {
+      $('btn-prune-orphans').disabled = viewLocked || builds.some((b) => b.isOrphan && b.locked);
+    }
+    if (typeof document.querySelectorAll === 'function') {
+      for (const btn of document.querySelectorAll('#builds-list button, #plugins-list button')) {
+        btn.disabled = viewLocked || btn.dataset.baseDisabled === '1';
       }
-      return { ok: false, error: err.message };
+    }
+
+    if (ui.settingsOpen) {
+      recomputeSettingsDirtyUi();
+    } else {
+      syncFloatingDock();
+    }
+  }
+
+  async function runOperation(action, payload = {}, opts = {}) {
+    const {
+      lockView = false,
+      progressDelayMs = null,
+      title = 'Running Operation',
+      initialMessage = 'Working…',
+      errorTitle = 'Operation Failed',
+      persistentError = false,
+      isSettingsApply = false,
+      successToast = null,
+      clearPriorError = true,
+      onSuccessBeforeApply = null,
+    } = opts;
+
+    if (ui.actionBusy) return { ok: false, busy: true };
+    if (clearPriorError) clearDockError({ sync: false });
+
+    ui.actionBusy = true;
+    const op = {
+      action,
+      title,
+      message: initialMessage,
+      lockView: Boolean(lockView),
+      progressVisible: progressDelayMs === 0,
+      progressTimerId: null,
+      isSettingsApply: Boolean(isSettingsApply),
+    };
+    ui.activeOp = op;
+
+    if (typeof progressDelayMs === 'number' && progressDelayMs > 0) {
+      op.progressTimerId = setTimeout(() => {
+        if (ui.activeOp !== op) return;
+        op.progressVisible = true;
+        syncJobProgressView(ui.snapshot);
+        syncFloatingDock();
+      }, progressDelayMs);
+    }
+
+    syncJobProgressView(ui.snapshot);
+    syncViewLockUi();
+
+    let res;
+    try {
+      res = await apiPostJson('/api/action', { action, ...payload });
+    } catch (err) {
+      res = { ok: false, error: err.message };
     } finally {
+      if (op.progressTimerId) clearTimeout(op.progressTimerId);
+      ui.activeOp = null;
       ui.actionBusy = false;
     }
+
+    if (res?.ok) {
+      if (typeof onSuccessBeforeApply === 'function') {
+        onSuccessBeforeApply(res);
+      }
+      if (res.state) {
+        ui.lastSeenServerError = res.state.lastError || null;
+        applySnapshot(res.state);
+      } else {
+        syncJobProgressView(ui.snapshot);
+        syncViewLockUi();
+      }
+      if (successToast) showToast(successToast);
+      return res;
+    }
+
+    const errMsg = res?.error || `${errorTitle}.`;
+    if (op.lockView && ui.snapshot?.activeJob && !/Another action\b.*in progress/i.test(errMsg)) {
+      ui.snapshot = { ...ui.snapshot, activeJob: null };
+    }
+    ui.lastSeenServerError = errMsg;
+    showDockError(errMsg, { title: errorTitle, persistent: persistentError });
+    syncJobProgressView(ui.snapshot);
+    syncViewLockUi();
+    return res;
   }
 
   // ---------- Settings Dirty & 3-Tier Classification ----------
@@ -204,18 +472,9 @@
     else el.value = val == null ? '' : String(val);
   }
 
-  function setSettingsError(msg) {
-    ui.settingsError = msg ? String(msg) : null;
-    const textEl = $('settings-error-text');
-    if (textEl) textEl.textContent = ui.settingsError || '';
-    const popover = $('settings-error-popover');
-    if (popover) popover.classList.toggle('hidden', !ui.settingsError);
-  }
-
   function setRebuildConfirmOpen(open) {
     ui.rebuildConfirmOpen = Boolean(open);
-    $('rebuild-modal')?.classList.toggle('hidden', !ui.rebuildConfirmOpen);
-    recomputeSettingsDirtyUi();
+    syncViewLockUi();
   }
 
   function syncSettingsGroupStates(locked = false) {
@@ -273,17 +532,12 @@
       ui.rebuildConfirmOpen = false;
       $('rebuild-modal')?.classList.add('hidden');
     }
-    if (!hasDirty && ui.settingsError) {
-      setSettingsError(null);
+    if (!hasDirty && ui.dockError?.persistent) {
+      clearDockError({ sync: false });
     }
 
-    const isSettingsLocked = Boolean(
-      ui.rebuildConfirmOpen ||
-      ui.settingsApplying ||
-      snap.activeJob ||
-      cfg.state === 'rebuilding' ||
-      cfg.state === 'provisioning'
-    );
+    const isSettingsLocked = isViewLocked();
+    const isApplyingSettings = Boolean(ui.activeOp?.isSettingsApply);
 
     for (const spec of SETTINGS_INPUTS) {
       const el = spec.el();
@@ -301,12 +555,6 @@
     if ($('btn-take-over')) $('btn-take-over').disabled = isSettingsLocked;
     if ($('btn-settings-back')) $('btn-settings-back').disabled = isSettingsLocked;
 
-    const hasSettingsJob = Boolean(
-      snap.activeJob && (ui.settingsApplying || snap.activeJob.action === 'Rebuild')
-    );
-    const showDock = hasDirty || ui.settingsApplying || hasSettingsJob || Boolean(ui.settingsError);
-    $('settings-floating-dock')?.classList.toggle('hidden', !showDock);
-
     const footerEl = $('settings-sticky-footer');
     if (footerEl) {
       footerEl.classList.toggle('is-dirty', hasDirty);
@@ -315,11 +563,13 @@
     }
 
     const maintenanceDisabled = hasDirty || isSettingsLocked;
+    const maintenanceDirtyOnly = hasDirty && !isSettingsLocked;
     const maintenanceCard = $('settings-maintenance-card');
     if (maintenanceCard) {
-      maintenanceCard.classList.toggle('is-card-disabled', maintenanceDisabled);
+      maintenanceCard.classList.toggle('is-card-locked', isSettingsLocked);
+      maintenanceCard.classList.toggle('is-card-disabled', maintenanceDirtyOnly);
     }
-    $('maintenance-dirty-note')?.classList.toggle('hidden', !maintenanceDisabled);
+    $('maintenance-dirty-note')?.classList.toggle('hidden', !maintenanceDirtyOnly);
 
     if (
       maintenanceDisabled &&
@@ -346,15 +596,15 @@
     applyBtn.disabled = !hasDirty || isSettingsLocked;
     applyBtn.classList.remove('warn', 'primary');
     if (volumeDirty) {
-      applyLbl.textContent = ui.settingsApplying ? 'Rebuilding…' : 'Apply & Rebuild…';
+      applyLbl.textContent = isApplyingSettings ? 'Rebuilding…' : 'Apply & Rebuild…';
       applyBtn.classList.add('warn');
       if (applyShield) applyShield.classList.remove('hidden');
     } else if (securityDirty) {
-      applyLbl.textContent = ui.settingsApplying ? 'Applying…' : 'Apply';
+      applyLbl.textContent = isApplyingSettings ? 'Applying…' : 'Apply';
       applyBtn.classList.add('primary');
       if (applyShield) applyShield.classList.remove('hidden');
     } else if (count > 0) {
-      applyLbl.textContent = ui.settingsApplying ? 'Applying…' : 'Apply';
+      applyLbl.textContent = isApplyingSettings ? 'Applying…' : 'Apply';
       applyBtn.classList.add('primary');
       if (applyShield) applyShield.classList.add('hidden');
     } else {
@@ -362,6 +612,8 @@
       applyBtn.classList.add('primary');
       if (applyShield) applyShield.classList.add('hidden');
     }
+
+    syncFloatingDock();
   }
 
   function formatBlockSizeOptionLabel(exp) {
@@ -823,11 +1075,12 @@
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn secondary compact-btn clear-audit-btn';
-      delBtn.disabled = b.locked;
+      delBtn.dataset.baseDisabled = b.locked ? '1' : '0';
+      delBtn.disabled = b.locked || isViewLocked();
       delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-build', b.projectKey, () => {
-          runAction('delete-build', { projectKey: b.projectKey });
+          runOperation('delete-build', { projectKey: b.projectKey }, { errorTitle: 'Failed to Delete Build' });
         });
       });
       actions.appendChild(delBtn);
@@ -877,11 +1130,12 @@
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn secondary compact-btn clear-audit-btn';
-      delBtn.disabled = p.locked;
+      delBtn.dataset.baseDisabled = p.locked ? '1' : '0';
+      delBtn.disabled = p.locked || isViewLocked();
       delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-plugin', p.pluginName, () => {
-          runAction('delete-plugin-data', { pluginName: p.pluginName });
+          runOperation('delete-plugin-data', { pluginName: p.pluginName }, { errorTitle: 'Failed to Delete Plugin Data' });
         });
       });
       actions.appendChild(delBtn);
@@ -891,7 +1145,7 @@
     }
   }
 
-  function renderJobProgress({ card, titleEl, phaseEl, badgeEl, logEl }, job, defaultTitle = 'Running Job') {
+  function renderJobProgress({ card, titleEl, phaseEl, badgeEl, logEl }, job, defaultTitle = 'Running Operation') {
     if (!card) return;
     if (!job) {
       card.classList.add('hidden');
@@ -899,8 +1153,7 @@
     }
     card.classList.remove('hidden');
     if (titleEl) {
-      const rawTitle = job.action && job.action !== 'job' ? job.action : defaultTitle;
-      titleEl.textContent = rawTitle;
+      titleEl.textContent = formatJobTitle(job.action, defaultTitle);
     }
     if (phaseEl) phaseEl.textContent = job.message || '';
     if (badgeEl) {
@@ -919,46 +1172,32 @@
     }
   }
 
-  function syncJobProgressViews(snap) {
-    const activeJob = snap?.activeJob || null;
-    const useSettingsDockJob = Boolean(
-      ui.settingsOpen &&
-        ((activeJob && (ui.settingsApplying || activeJob.action === 'Rebuild')) ||
-          (ui.settingsApplying && ui.settingsApplyingTitle === 'Rebuild'))
-    );
-    const dockJob = useSettingsDockJob
-      ? activeJob || { action: 'Rebuild', message: 'Starting RAMDisk rebuild…', elevatedState: null, logs: [] }
-      : null;
+  function syncJobProgressView(snap) {
+    const serverJob = snap?.activeJob || null;
+    const dockJob =
+      serverJob ||
+      (ui.activeOp?.progressVisible
+        ? { action: ui.activeOp.title, message: ui.activeOp.message, elevatedState: null, logs: [] }
+        : null);
 
     renderJobProgress(
       {
-        card: $('job-progress-card'),
-        titleEl: $('job-title'),
-        phaseEl: $('job-phase-text'),
-        badgeEl: $('job-elev-badge'),
-        logEl: $('job-log-output'),
-      },
-      useSettingsDockJob ? null : activeJob,
-      'Running Job'
-    );
-
-    renderJobProgress(
-      {
-        card: $('settings-job-popover'),
-        titleEl: $('settings-job-title'),
-        phaseEl: $('settings-job-phase-text'),
-        badgeEl: $('settings-job-elev-badge'),
-        logEl: $('settings-job-log-output'),
+        card: $('dock-job-popover'),
+        titleEl: $('dock-job-title'),
+        phaseEl: $('dock-job-phase-text'),
+        badgeEl: $('dock-job-elev-badge'),
+        logEl: $('dock-job-log-output'),
       },
       dockJob,
-      ui.settingsApplyingTitle || 'Applying Settings'
+      ui.activeOp?.title || 'Running Operation'
     );
   }
 
   function applySnapshot(snap) {
     if (!snap) return;
+    const isNewSeq = Number.isFinite(snap.seq) && snap.seq > ui.seq;
     ui.snapshot = snap;
-    if (Number.isFinite(snap.seq) && snap.seq > ui.seq) {
+    if (isNewSeq) {
       ui.seq = snap.seq;
     }
 
@@ -984,34 +1223,37 @@
     } else if (cfg.state === 'provisioning' || cfg.state === 'rebuilding') {
       statusBadge.textContent = cfg.state === 'rebuilding' ? 'Rebuilding…' : 'Provisioning…';
       statusBadge.classList.add('info');
+      if (cfg.state === 'rebuilding' && cfg.ownershipMode) {
+        ownerBadge.textContent = cfg.ownershipMode === 'adopted' ? 'Adopted' : 'Managed';
+        ownerBadge.classList.remove('hidden');
+        ownerBadge.classList.add(cfg.ownershipMode === 'adopted' ? 'info' : 'live');
+      }
     } else {
       statusBadge.textContent = 'Dormant';
     }
 
-    const errBanner = $('global-error-banner');
-    if (!snap.lastError) {
-      ui.suppressedGlobalError = null;
-    }
-    const suppressGlobalErr =
-      ui.settingsApplying ||
-      (Boolean(snap.lastError) && snap.lastError === ui.suppressedGlobalError);
-    if (snap.lastError && !suppressGlobalErr) {
-      errBanner.textContent = snap.lastError;
-      errBanner.classList.remove('hidden');
-    } else {
-      errBanner.classList.add('hidden');
+    // Surface uninitiated/external server errors in the floating auto-closing dock error card
+    if (!ui.initialized) {
+      ui.initialized = true;
+      ui.lastSeenServerError = snap.lastError || null;
+    } else if (!snap.lastError) {
+      ui.lastSeenServerError = null;
+    } else if (isNewSeq && snap.lastError !== ui.lastSeenServerError && !ui.activeOp) {
+      ui.lastSeenServerError = snap.lastError;
+      showDockError(snap.lastError, { title: 'Operation Failed', persistent: false });
     }
 
-    // Active job progress card (docked in Settings footer during Settings rebuild/apply)
-    syncJobProgressViews(snap);
-
-    $('btn-settings').classList.toggle('hidden', cfg.state === 'dormant');
-    $('btn-settings').disabled = ui.settingsApplying;
-    $('btn-settings').setAttribute('aria-expanded', String(ui.settingsOpen));
+    // Active job progress popover (unified in shared bottom floating dock)
+    syncJobProgressView(snap);
 
     if (cfg.state === 'dormant') {
       ui.settingsOpen = false;
+      ui.rebuildConfirmOpen = false;
+      if (ui.dockError?.persistent) clearDockError({ sync: false });
     }
+
+    $('btn-settings').classList.toggle('hidden', cfg.state === 'dormant');
+    $('btn-settings').setAttribute('aria-expanded', String(ui.settingsOpen));
 
     const isTransient = cfg.state === 'provisioning' || cfg.state === 'rebuilding';
     const showTransientFallback = isTransient && !snap.activeJob;
@@ -1043,6 +1285,8 @@
       $('unmounted-managed-actions').classList.toggle('hidden', isAdopted);
       $('unmounted-adopted-actions').classList.toggle('hidden', !isAdopted);
     }
+
+    syncViewLockUi();
   }
 
   // ---------- Long-Poll Cursor Loop ----------
@@ -1053,7 +1297,7 @@
       if (res?.state) applySnapshot(res.state);
     } catch (err) {
       if (signal?.aborted || err?.name === 'AbortError' || gen !== ui.pollGen) return;
-      showToast(`Failed to refresh state: ${err.message}`, true);
+      showDockError(err.message, { title: 'Failed to Refresh State', persistent: false });
     }
   }
 
@@ -1100,26 +1344,39 @@
   }
 
   // ---------- Event Wiring ----------
-  $('btn-refresh').addEventListener('click', () => runAction('refresh'));
+  $('dock-error-popover')?.addEventListener('mouseenter', pauseDockErrorTimer);
+  $('dock-error-popover')?.addEventListener('mouseleave', resumeDockErrorTimer);
+  $('dock-error-popover')?.addEventListener('focusin', pauseDockErrorTimer);
+  $('dock-error-popover')?.addEventListener('focusout', resumeDockErrorTimer);
+  $('btn-dismiss-dock-error')?.addEventListener('click', () => {
+    clearDockError();
+  });
+
+  $('btn-refresh').addEventListener('click', () => {
+    if (isViewLocked()) return;
+    runOperation('refresh', {}, { errorTitle: 'Failed to Refresh' });
+  });
 
   $('btn-settings').addEventListener('click', () => {
-    if (ui.settingsApplying) return;
+    if (isOperationLocked()) return;
     ui.settingsOpen = !ui.settingsOpen;
     if (!ui.settingsOpen) {
       ui.rebuildConfirmOpen = false;
       $('rebuild-modal')?.classList.add('hidden');
-      setSettingsError(null);
+      if (ui.dockError?.persistent) clearDockError({ sync: false });
     }
     if (ui.snapshot) applySnapshot(ui.snapshot);
+    else syncFloatingDock();
   });
 
   $('btn-settings-back').addEventListener('click', () => {
-    if (ui.settingsApplying || ui.rebuildConfirmOpen) return;
+    if (isViewLocked()) return;
     ui.settingsOpen = false;
     ui.rebuildConfirmOpen = false;
-    $('rebuild-modal').classList.add('hidden');
-    setSettingsError(null);
+    $('rebuild-modal')?.classList.add('hidden');
+    if (ui.dockError?.persistent) clearDockError({ sync: false });
     if (ui.snapshot) applySnapshot(ui.snapshot);
+    else syncFloatingDock();
   });
 
   $('adopt-disk-select').addEventListener('change', () => {
@@ -1135,13 +1392,19 @@
     $('adopt-root-subfolder').dataset.userEdited = '1';
   });
 
-  $('btn-adopt-disk').addEventListener('click', async () => {
+  $('btn-adopt-disk').addEventListener('click', () => {
     const driveLetter = $('adopt-disk-select').value || ui.snapshot?.detectedAimDisks?.[0]?.driveLetter;
     const rootSubfolder = $('adopt-root-subfolder').value.trim();
-    const res = await runAction('adopt', { driveLetter, rootSubfolder });
-    if (res?.ok) {
-      delete $('adopt-root-subfolder').dataset.userEdited;
-    }
+    return runOperation(
+      'adopt',
+      { driveLetter, rootSubfolder },
+      {
+        errorTitle: 'Failed to Adopt RAMDisk',
+        onSuccessBeforeApply: () => {
+          delete $('adopt-root-subfolder').dataset.userEdited;
+        },
+      }
+    );
   });
 
   $('inst-size').addEventListener('input', () => {
@@ -1159,49 +1422,126 @@
   });
 
   $('btn-install').addEventListener('click', () => {
-    runAction('install', {
-      driveLetter: $('inst-drive').value,
-      sizeGB: Number($('inst-size').value),
-      blockSizeExp: Number($('inst-block').value),
-      label: $('inst-label').value.trim(),
-      dynamic: $('inst-dynamic').checked,
-      defenderExclusion: $('inst-defender').checked,
-      rootSubfolder: $('inst-subfolder').value.trim(),
-      ccacheMaxSizeMB: Number($('inst-ccache-size').value),
-      installCcache: $('inst-ccache').checked && !$('inst-ccache').disabled,
-      updateAim: $('dormant-update-aim').checked,
-      localInstallerPath: $('inst-local-aim').value.trim(),
-    });
+    if (isViewLocked()) return;
+    return runOperation(
+      'install',
+      {
+        driveLetter: $('inst-drive').value,
+        sizeGB: Number($('inst-size').value),
+        blockSizeExp: Number($('inst-block').value),
+        label: $('inst-label').value.trim(),
+        dynamic: $('inst-dynamic').checked,
+        defenderExclusion: $('inst-defender').checked,
+        rootSubfolder: $('inst-subfolder').value.trim(),
+        ccacheMaxSizeMB: Number($('inst-ccache-size').value),
+        installCcache: $('inst-ccache').checked && !$('inst-ccache').disabled,
+        updateAim: $('dormant-update-aim').checked,
+        localInstallerPath: $('inst-local-aim').value.trim(),
+      },
+      {
+        lockView: true,
+        progressDelayMs: 0,
+        title: 'Installing RAMDisk',
+        initialMessage: '1. Checking prerequisites…',
+        errorTitle: 'Failed to Install RAMDisk',
+        persistentError: false,
+      }
+    );
   });
 
   $('btn-clear-caches').addEventListener('click', () => {
     handleTwoClickConfirm($('btn-clear-caches'), 'clear-caches', 'global', () => {
-      runAction('clear-caches');
+      runOperation('clear-caches', {}, { errorTitle: 'Failed to Clear Caches' });
     });
   });
 
-  $('btn-prune-orphans').addEventListener('click', () => runAction('prune-orphans'));
-  $('btn-remount').addEventListener('click', () => runAction('mount'));
-  $('btn-recheck-unmounted').addEventListener('click', () => runAction('recheck'));
-  $('btn-recheck-reboot').addEventListener('click', () => runAction('recheck'));
+  $('btn-prune-orphans').addEventListener('click', () =>
+    runOperation('prune-orphans', {}, { errorTitle: 'Failed to Prune Orphans' })
+  );
+  $('btn-remount').addEventListener('click', () => {
+    if (isViewLocked()) return;
+    return runOperation(
+      'mount',
+      {},
+      {
+        lockView: true,
+        progressDelayMs: 0,
+        title: 'Remounting RAMDisk',
+        initialMessage: 'Preparing RAMDisk remount…',
+        errorTitle: 'Failed to Remount RAMDisk',
+        persistentError: false,
+      }
+    );
+  });
+  $('btn-recheck-unmounted').addEventListener('click', () =>
+    runOperation('recheck', {}, { errorTitle: 'Failed to Recheck RAMDisk' })
+  );
+  $('btn-recheck-reboot').addEventListener('click', () =>
+    runOperation('recheck', {}, { errorTitle: 'Failed to Recheck RAMDisk' })
+  );
   $('btn-unmounted-settings').addEventListener('click', () => {
+    if (isViewLocked()) return;
     ui.settingsOpen = true;
     if (ui.snapshot) applySnapshot(ui.snapshot);
   });
-  $('btn-unmounted-dormant').addEventListener('click', async () => {
-    const res = await runAction('return-to-dormant');
-    if (res?.ok) delete $('adopt-root-subfolder').dataset.userEdited;
+  $('btn-unmounted-dormant').addEventListener('click', () => {
+    if (isViewLocked()) return;
+    return runOperation(
+      'return-to-dormant',
+      {},
+      {
+        lockView: true,
+        progressDelayMs: DELAYED_PROGRESS_MS,
+        title: 'Returning to Dormant',
+        initialMessage: 'Detaching tracked project junctions…',
+        errorTitle: 'Failed to Return to Dormant',
+        persistentError: false,
+        onSuccessBeforeApply: () => {
+          delete $('adopt-root-subfolder').dataset.userEdited;
+        },
+      }
+    );
   });
-  $('btn-disconnect-unmounted').addEventListener('click', async () => {
-    const res = await runAction('disconnect');
-    if (res?.ok) delete $('adopt-root-subfolder').dataset.userEdited;
+  $('btn-disconnect-unmounted').addEventListener('click', () => {
+    if (isViewLocked()) return;
+    return runOperation(
+      'disconnect',
+      {},
+      {
+        lockView: true,
+        progressDelayMs: DELAYED_PROGRESS_MS,
+        title: 'Disconnecting RAMDisk',
+        initialMessage: 'Detaching tracked project junctions…',
+        errorTitle: 'Failed to Disconnect RAMDisk',
+        persistentError: false,
+        onSuccessBeforeApply: () => {
+          delete $('adopt-root-subfolder').dataset.userEdited;
+        },
+      }
+    );
   });
-  $('btn-reboot-dormant').addEventListener('click', async () => {
-    const res = await runAction('return-to-dormant');
-    if (res?.ok) delete $('adopt-root-subfolder').dataset.userEdited;
+  $('btn-reboot-dormant').addEventListener('click', () => {
+    if (isViewLocked()) return;
+    return runOperation(
+      'return-to-dormant',
+      {},
+      {
+        lockView: true,
+        progressDelayMs: DELAYED_PROGRESS_MS,
+        title: 'Returning to Dormant',
+        initialMessage: 'Detaching tracked project junctions…',
+        errorTitle: 'Failed to Return to Dormant',
+        persistentError: false,
+        onSuccessBeforeApply: () => {
+          delete $('adopt-root-subfolder').dataset.userEdited;
+        },
+      }
+    );
   });
 
-  $('btn-take-over').addEventListener('click', () => runAction('take-over'));
+  $('btn-take-over').addEventListener('click', () =>
+    runOperation('take-over', {}, { errorTitle: 'Failed to Manage Volume' })
+  );
 
   for (const spec of SETTINGS_INPUTS) {
     const el = spec.el();
@@ -1211,24 +1551,22 @@
       if (ui.rebuildConfirmOpen) {
         ui.rebuildConfirmOpen = false;
         $('rebuild-modal')?.classList.add('hidden');
+        syncViewLockUi();
+        return;
       }
       recomputeSettingsDirtyUi();
     });
   }
 
   $('btn-settings-reset').addEventListener('click', () => {
-    if (ui.settingsApplying || ui.rebuildConfirmOpen) return;
+    if (isViewLocked()) return;
     ui.dirtyFields.clear();
     ui.draftValues.clear();
     ui.rebuildConfirmOpen = false;
-    $('rebuild-modal').classList.add('hidden');
-    setSettingsError(null);
+    $('rebuild-modal')?.classList.add('hidden');
+    if (ui.dockError?.persistent) clearDockError({ sync: false });
     if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
-  });
-
-  $('btn-dismiss-settings-error')?.addEventListener('click', () => {
-    setSettingsError(null);
-    recomputeSettingsDirtyUi();
+    else syncFloatingDock();
   });
 
   function collectSettingsPayload() {
@@ -1315,8 +1653,8 @@
   }
 
   $('btn-settings-apply').addEventListener('click', async () => {
-    if (!ui.snapshot || ui.settingsApplying || ui.rebuildConfirmOpen) return;
-    setSettingsError(null);
+    if (!ui.snapshot || isViewLocked()) return;
+    clearDockError({ sync: false });
     const volDirty = [...ui.dirtyFields].some(
       (f) => f.startsWith('volume.') && f !== 'volume.defenderExclusion'
     );
@@ -1348,37 +1686,27 @@
       return;
     }
 
-    ui.settingsApplying = true;
-    ui.settingsApplyingTitle = 'Applying Settings';
-    recomputeSettingsDirtyUi();
-    syncJobProgressViews(ui.snapshot);
-    if ($('btn-settings')) $('btn-settings').disabled = true;
-    const res = await runAction('apply-settings', collectSettingsPayload(), { suppressErrorToast: true });
-    ui.settingsApplying = false;
-    ui.settingsApplyingTitle = null;
-    if (res?.ok) {
-      ui.dirtyFields.clear();
-      ui.draftValues.clear();
-      ui.suppressedGlobalError = null;
-      setSettingsError(null);
-      if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
-      syncJobProgressViews(ui.snapshot);
-      if ($('btn-settings')) $('btn-settings').disabled = false;
-      showToast('Settings applied.');
-    } else if (!res?.busy) {
-      const errMsg = res?.error || 'Failed to apply settings.';
-      ui.suppressedGlobalError = errMsg;
-      setSettingsError(errMsg);
-      if (ui.snapshot) applySnapshot(ui.snapshot);
-      else {
-        recomputeSettingsDirtyUi();
-        syncJobProgressViews(ui.snapshot);
-      }
-    } else {
-      recomputeSettingsDirtyUi();
-      syncJobProgressViews(ui.snapshot);
-      if ($('btn-settings')) $('btn-settings').disabled = false;
-    }
+    const secDirty = ui.dirtyFields.has('volume.defenderExclusion');
+    const subfolderDirty = ui.dirtyFields.has('build.rootSubfolder');
+    await runOperation('apply-settings', collectSettingsPayload(), {
+      lockView: true,
+      progressDelayMs: secDirty ? 0 : DELAYED_PROGRESS_MS,
+      title: secDirty ? 'Updating Defender Exclusion' : 'Applying Settings',
+      initialMessage: secDirty
+        ? 'Preparing Windows Defender exclusion update…'
+        : subfolderDirty
+          ? 'Moving RAMDisk root subfolder & relinking junctions…'
+          : 'Applying settings…',
+      errorTitle: 'Failed to Apply Settings',
+      persistentError: true,
+      isSettingsApply: true,
+      successToast: 'Settings applied.',
+      onSuccessBeforeApply: () => {
+        ui.dirtyFields.clear();
+        ui.draftValues.clear();
+        clearDockError({ sync: false });
+      },
+    });
   });
 
   $('btn-cancel-rebuild').addEventListener('click', () => {
@@ -1386,72 +1714,112 @@
   });
 
   $('btn-confirm-rebuild').addEventListener('click', async () => {
-    if (ui.settingsApplying) return;
+    if (isOperationLocked()) return;
     const payload = {
       ...collectSettingsPayload(),
       confirmRebuild: true,
       forceDismount: $('rebuild-force-dismount').checked,
     };
     ui.rebuildConfirmOpen = false;
-    $('rebuild-modal').classList.add('hidden');
-    ui.settingsApplying = true;
-    ui.settingsApplyingTitle = 'Rebuild';
-    setSettingsError(null);
-    recomputeSettingsDirtyUi();
-    syncJobProgressViews(ui.snapshot);
-    if ($('btn-settings')) $('btn-settings').disabled = true;
+    $('rebuild-modal')?.classList.add('hidden');
 
-    const res = await runAction('apply-settings', payload, { suppressErrorToast: true });
-    ui.settingsApplying = false;
-    ui.settingsApplyingTitle = null;
+    const res = await runOperation('apply-settings', payload, {
+      lockView: true,
+      progressDelayMs: 0,
+      title: 'Rebuild',
+      initialMessage: 'Starting RAMDisk rebuild…',
+      errorTitle: 'Failed to Apply Settings',
+      persistentError: true,
+      isSettingsApply: true,
+      onSuccessBeforeApply: (okRes) => {
+        ui.dirtyFields.clear();
+        ui.draftValues.clear();
+        clearDockError({ sync: false });
+        if (okRes?.rebootRequired) {
+          ui.settingsOpen = false;
+        }
+      },
+    });
     if (res?.ok) {
-      ui.dirtyFields.clear();
-      ui.draftValues.clear();
-      ui.suppressedGlobalError = null;
-      setSettingsError(null);
-      if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
-      syncJobProgressViews(ui.snapshot);
-      if ($('btn-settings')) $('btn-settings').disabled = false;
-      showToast('RAMDisk rebuilt successfully.');
-    } else if (!res?.busy) {
-      const errMsg = res?.error || 'Failed to rebuild RAMDisk.';
-      ui.suppressedGlobalError = errMsg;
-      setSettingsError(errMsg);
-      if (ui.snapshot) applySnapshot(ui.snapshot);
-      else {
-        recomputeSettingsDirtyUi();
-        syncJobProgressViews(ui.snapshot);
-      }
-    } else {
-      recomputeSettingsDirtyUi();
-      syncJobProgressViews(ui.snapshot);
-      if ($('btn-settings')) $('btn-settings').disabled = false;
+      showToast(res.rebootRequired ? 'Reboot required to finish rebuild.' : 'RAMDisk rebuilt successfully.');
     }
   });
 
   $('btn-clear-pooled-deps').addEventListener('click', () => {
     handleTwoClickConfirm($('btn-clear-pooled-deps'), 'clear-pooled-deps', 'global', async () => {
-      const res = await runAction('clear-pooled-deps');
-      if (res?.ok) showToast('Cleared pooled PlatformIO dependencies.');
+      await runOperation(
+        'clear-pooled-deps',
+        {},
+        {
+          lockView: true,
+          progressDelayMs: DELAYED_PROGRESS_MS,
+          title: 'Clearing Pooled Dependencies',
+          initialMessage: 'Clearing pooled PlatformIO libraries & junctions…',
+          errorTitle: 'Failed to Clear Pooled Dependencies',
+          persistentError: false,
+          successToast: 'Cleared pooled PlatformIO dependencies.',
+        }
+      );
     });
   });
 
-  $('btn-settings-update-aim').addEventListener('click', () => {
-    runAction('update-aim', { updateAim: true });
+  $('btn-settings-update-aim').addEventListener('click', async () => {
+    if (isViewLocked()) return;
+    const res = await runOperation(
+      'update-aim',
+      { updateAim: true },
+      {
+        lockView: true,
+        progressDelayMs: 0,
+        title: 'Updating AIM Toolkit',
+        initialMessage: '1. Checking prerequisites…',
+        errorTitle: 'Failed to Update AIM Toolkit',
+        persistentError: false,
+        onSuccessBeforeApply: (okRes) => {
+          if (okRes?.rebootRequired) {
+            ui.settingsOpen = false;
+          }
+        },
+      }
+    );
+    if (res?.ok && !res.rebootRequired) {
+      showToast('AIM Toolkit updated.');
+    }
   });
 
   $('btn-uninstall').addEventListener('click', () => {
     handleTwoClickConfirm($('btn-uninstall'), 'uninstall', 'global', async () => {
+      const isAdopted = ui.snapshot?.config?.ownershipMode === 'adopted';
       const uninstallDriver =
-        !$('uninstall-driver-wrap').classList.contains('hidden') && $('chk-uninstall-driver').checked;
-      const res = await runAction('uninstall', { uninstallDriver });
-      if (res?.ok) {
-        ui.settingsOpen = false;
-        ui.dirtyFields.clear();
-        ui.draftValues.clear();
-        delete $('adopt-root-subfolder').dataset.userEdited;
-        showToast('Returned to Dormant state.');
-      }
+        !isAdopted &&
+        !$('uninstall-driver-wrap').classList.contains('hidden') &&
+        $('chk-uninstall-driver').checked;
+      await runOperation(
+        'uninstall',
+        { uninstallDriver },
+        {
+          lockView: true,
+          progressDelayMs: 0,
+          title: isAdopted
+            ? 'Disconnecting RAMDisk'
+            : uninstallDriver
+              ? 'Removing RAMDisk & Driver'
+              : 'Removing RAMDisk',
+          initialMessage: isAdopted
+            ? 'Detaching tracked project junctions…'
+            : 'Detaching tracked junctions & preparing unmount…',
+          errorTitle: isAdopted ? 'Failed to Disconnect RAMDisk' : 'Failed to Remove RAMDisk',
+          persistentError: false,
+          successToast: 'Returned to Dormant state.',
+          onSuccessBeforeApply: () => {
+            ui.settingsOpen = false;
+            ui.dirtyFields.clear();
+            ui.draftValues.clear();
+            clearDockError({ sync: false });
+            delete $('adopt-root-subfolder').dataset.userEdited;
+          },
+        }
+      );
     });
   });
 
