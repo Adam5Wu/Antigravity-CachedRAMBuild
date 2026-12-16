@@ -1,0 +1,515 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {
+  getDirBytesNoFollow,
+  getVolumeSpaceStats,
+  isVolumeWritable,
+  readJsonSafe,
+  runExe,
+  runPowerShellJson,
+  stripBom,
+} from './fsSafe.mjs';
+import { computeRamRoot, PLUGIN_NAME_RE } from './config.mjs';
+import { scanLocks } from './locks.mjs';
+
+export function createEmptyScan() {
+  return {
+    ramRoot: null,
+    driveRoot: null,
+    mounted: false,
+    writable: false,
+    totalBytes: 0,
+    freeBytes: 0,
+    usedBytes: 0,
+    buildsBytes: 0,
+    cachesBytes: 0,
+    compilerCacheBytes: 0,
+    pioLibdepsBytes: 0,
+    tempBytes: 0,
+    pluginsBytes: 0,
+    otherBytes: 0,
+    builds: [],
+    plugins: [],
+    orphanCount: 0,
+    ccacheStats: null,
+    scannedAt: null,
+  };
+}
+
+export function createEmptyCcacheInfo() {
+  return { installed: false, path: null, version: null, source: null };
+}
+
+export function createDefaultSystemProbe() {
+  return {
+    aimToolkit: { installed: false, version: null, rebootPending: false },
+    aimDisks: [],
+    defenderAvailable: false,
+    freeDriveLetters: ['R'],
+    recommendedDriveLetter: 'R',
+    recommendedSizeGB: 4,
+    maxStaticSizeGB: 8,
+    totalVisibleMemoryGB: 8,
+  };
+}
+
+export function createScanner({
+  dataDir,
+  psDir,
+  binDir,
+  configStore,
+  probeSystemOpt = null,
+  resolveProcessStartTimesOpt = null,
+}) {
+  let cachedSystemProbe = null;
+  let cachedCcacheInfo = null;
+  let cachedCcachePathKey = null;
+  let cachedScan = createEmptyScan();
+  let rebootRequiredWhileMounted = false;
+
+  async function detectSystemEnvironment() {
+    if (typeof probeSystemOpt === 'function') {
+      return probeSystemOpt();
+    }
+    if (process.platform !== 'win32') {
+      return createDefaultSystemProbe();
+    }
+    return runPowerShellJson('detect-env.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
+  }
+
+  async function detectCcacheInfo(config) {
+    const candidates = [];
+    if (config?.build?.ccachePath && String(config.build.ccachePath).trim()) {
+      candidates.push({ path: String(config.build.ccachePath).trim(), source: 'config' });
+    }
+    const scoopExe = path.join(os.homedir(), 'scoop', 'apps', 'ccache', 'current', 'ccache.exe');
+    candidates.push({ path: scoopExe, source: 'scoop' });
+    candidates.push({ path: path.join(binDir, 'ccache.exe'), source: 'portable' });
+
+    let resolved = null;
+    for (const c of candidates) {
+      if (fs.existsSync(c.path)) {
+        resolved = c;
+        break;
+      }
+    }
+    if (!resolved && process.platform === 'win32') {
+      try {
+        const { stdout } = await runExe('where.exe', ['ccache.exe'], { timeoutMs: 3000, dataDir });
+        const firstLine = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l && fs.existsSync(l));
+        if (firstLine) resolved = { path: firstLine, source: 'path' };
+      } catch {}
+    }
+
+    if (!resolved) {
+      const res = createEmptyCcacheInfo();
+      cachedCcacheInfo = res;
+      cachedCcachePathKey = String(config?.build?.ccachePath || '');
+      return res;
+    }
+
+    let version = null;
+    try {
+      const { stdout } = await runExe(resolved.path, ['--version'], { timeoutMs: 3000, dataDir });
+      const m = stdout.match(/ccache version\s+([^\s\r\n]+)/i);
+      if (m) version = m[1];
+    } catch {}
+
+    const res = {
+      installed: true,
+      path: resolved.path,
+      version,
+      source: resolved.source,
+    };
+    cachedCcacheInfo = res;
+    cachedCcachePathKey = String(config?.build?.ccachePath || '');
+    return res;
+  }
+
+  async function getCcacheStats(ccacheExe, ramRoot) {
+    if (!ccacheExe || !ramRoot || !fs.existsSync(ccacheExe)) {
+      return { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
+    }
+    const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
+    if (!fs.existsSync(ccacheDir)) {
+      return { available: true, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
+    }
+
+    try {
+      const { stdout } = await runExe(ccacheExe, ['--print-stats'], {
+        timeoutMs: 4000,
+        dataDir,
+        extraEnv: { CCACHE_DIR: ccacheDir },
+      });
+      const map = new Map();
+      for (const line of stdout.split(/\r?\n/)) {
+        const parts = line.split('\t');
+        if (parts.length >= 2) {
+          map.set(parts[0].trim(), Number(parts[1].trim()));
+        }
+      }
+      const direct = Number(map.get('direct_cache_hit') || 0);
+      const pre = Number(map.get('preprocessed_cache_hit') || 0);
+      const misses = Number(map.get('cache_miss') || 0);
+      const kib = Number(map.get('cache_size_kibibyte') || 0);
+      const maxKib = map.has('max_cache_size_kibibyte') ? Number(map.get('max_cache_size_kibibyte')) : null;
+      const hits = direct + pre;
+      const totalLookups = hits + misses;
+      const hitRate = totalLookups > 0 ? Math.round((hits / totalLookups) * 1000) / 10 : null;
+      return {
+        available: true,
+        cacheSizeMB: Math.round((kib / 1024) * 10) / 10,
+        maxSizeMB: maxKib != null ? Math.round((maxKib / 1024) * 10) / 10 : null,
+        hits,
+        misses,
+        totalLookups,
+        hitRate,
+      };
+    } catch {
+      try {
+        const { stdout } = await runExe(ccacheExe, ['-s'], {
+          timeoutMs: 4000,
+          dataDir,
+          extraEnv: { CCACHE_DIR: ccacheDir },
+        });
+        const hitsMatch = stdout.match(/Hits:\s+(\d+)/i);
+        const missesMatch = stdout.match(/Misses:\s+(\d+)/i);
+        const hits = hitsMatch ? Number(hitsMatch[1]) : 0;
+        const misses = missesMatch ? Number(missesMatch[1]) : 0;
+        const totalLookups = hits + misses;
+        const hitRate = totalLookups > 0 ? Math.round((hits / totalLookups) * 1000) / 10 : null;
+        return {
+          available: true,
+          cacheSizeMB: Math.round((getDirBytesNoFollow(ccacheDir) / (1024 * 1024)) * 10) / 10,
+          maxSizeMB: null,
+          hits,
+          misses,
+          totalLookups,
+          hitRate,
+        };
+      } catch {
+        return { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
+      }
+    }
+  }
+
+  async function discoverAndScanRamDisk(initialConfig, ccacheInfo, { skipProbe = false } = {}) {
+    if (!skipProbe || !cachedSystemProbe) {
+      try {
+        cachedSystemProbe = await detectSystemEnvironment();
+      } catch {}
+    }
+
+    let config = initialConfig;
+    const driveLetter = config.volume.driveLetter;
+    let ramRoot = null;
+    let driveRoot = null;
+    if (driveLetter) {
+      driveRoot = `${driveLetter}:\\`;
+      try {
+        ramRoot = computeRamRoot(driveLetter, config.build.rootSubfolder);
+      } catch {
+        ramRoot = driveRoot;
+      }
+    }
+
+    const mounted = Boolean(driveRoot && fs.existsSync(driveRoot));
+    if (!mounted) {
+      rebootRequiredWhileMounted = false;
+    }
+    const writable = mounted && (fs.existsSync(ramRoot) ? isVolumeWritable(ramRoot) : isVolumeWritable(driveRoot));
+    const rebootPending = Boolean(cachedSystemProbe?.aimToolkit?.rebootPending);
+
+    // Reconcile active vs unmounted / reboot_required transitions atomically using latest disk state
+    if (
+      (config.state === 'active' && !mounted) ||
+      ((config.state === 'unmounted' ||
+        (config.state === 'reboot_required' && !rebootPending && !rebootRequiredWhileMounted)) &&
+        mounted &&
+        writable &&
+        !config.pendingJob)
+    ) {
+      config = await configStore.updateConfigAtomic((fresh) => {
+        if (fresh.pendingJob) return null;
+        const freshDl = fresh.volume.driveLetter;
+        const freshDriveRoot = freshDl ? `${freshDl}:\\` : null;
+        let freshRamRoot = freshDriveRoot;
+        if (freshDl) {
+          try {
+            freshRamRoot = computeRamRoot(freshDl, fresh.build.rootSubfolder);
+          } catch {}
+        }
+        const freshMounted = Boolean(freshDriveRoot && fs.existsSync(freshDriveRoot));
+        const freshWritable =
+          freshMounted &&
+          (fs.existsSync(freshRamRoot) ? isVolumeWritable(freshRamRoot) : isVolumeWritable(freshDriveRoot));
+
+        if (fresh.state === 'active' && !freshMounted) {
+          return { ...fresh, state: 'unmounted' };
+        }
+        if (
+          (fresh.state === 'unmounted' ||
+            (fresh.state === 'reboot_required' && !rebootPending && !rebootRequiredWhileMounted)) &&
+          freshMounted &&
+          freshWritable
+        ) {
+          return { ...fresh, state: 'active', pendingPostRebootMount: null };
+        }
+        return null;
+      });
+    }
+
+    if (!mounted || !ramRoot || !fs.existsSync(ramRoot)) {
+      cachedScan = {
+        ...createEmptyScan(),
+        ramRoot,
+        driveRoot,
+        mounted,
+        writable,
+        scannedAt: new Date().toISOString(),
+      };
+      return { scan: cachedScan, config };
+    }
+
+    const volSpace = getVolumeSpaceStats(driveRoot);
+    const { buildLocksByKey, pluginLocksByName } = await scanLocks(ramRoot, {
+      psDir,
+      dataDir,
+      resolveProcessStartTimes: resolveProcessStartTimesOpt,
+    });
+    const projectsStore = configStore.readProjectsSync();
+
+    const buildsMap = new Map();
+    const buildsDir = path.join(ramRoot, 'builds');
+    let buildsBytes = 0;
+
+    if (fs.existsSync(buildsDir)) {
+      let lvl1 = [];
+      try {
+        lvl1 = fs.readdirSync(buildsDir, { withFileTypes: true });
+      } catch {}
+      for (const d1 of lvl1) {
+        if (!d1.isDirectory() || d1.isSymbolicLink()) continue;
+        const p1 = path.join(buildsDir, d1.name);
+        let lvl2 = [];
+        try {
+          lvl2 = fs.readdirSync(p1, { withFileTypes: true });
+        } catch {}
+        for (const d2 of lvl2) {
+          if (!d2.isDirectory() || d2.isSymbolicLink()) continue;
+          const projectKey = `${d1.name}\\${d2.name}`;
+          const ramBuildRoot = path.join(p1, d2.name);
+          const bytes = getDirBytesNoFollow(ramBuildRoot);
+          buildsBytes += bytes;
+
+          const meta = readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null);
+          const stored = projectsStore.projects[projectKey] || null;
+          const sourcePath = meta?.sourcePath || stored?.sourcePath || '';
+          const locks = buildLocksByKey.get(projectKey) || [];
+          const hasBuildLock = locks.some((l) => l.kind === 'build');
+          const hasShellLock = locks.some((l) => l.kind === 'shell');
+          const isOrphan = !sourcePath || !fs.existsSync(sourcePath);
+
+          buildsMap.set(projectKey, {
+            projectKey,
+            name: meta?.name || stored?.name || d2.name,
+            worktreeId: meta?.worktreeId ?? stored?.worktreeId ?? (d1.name === '_projects' ? null : d2.name),
+            kind: meta?.kind || stored?.kind || (d1.name === '_projects' ? 'folder' : 'git-worktree'),
+            stack: meta?.stack || stored?.stack || 'Generic',
+            sourcePath,
+            ramBuildRoot,
+            bytes,
+            lastBuildAt: meta?.lastBuildAt || stored?.lastSeenAt || null,
+            isOrphan,
+            locks: locks.map((l) => ({
+              pid: l.pid,
+              startFileTimeUtc: l.startFileTimeUtc,
+              kind: l.kind,
+              startedAt: l.startedAt,
+              command: l.command,
+              unverified: Boolean(l.unverified),
+            })),
+            hasBuildLock,
+            hasShellLock,
+            locked: locks.length > 0,
+          });
+        }
+      }
+    }
+
+    const builds = [...buildsMap.values()].sort((a, b) => {
+      if (b.bytes !== a.bytes) return b.bytes - a.bytes;
+      return String(b.lastBuildAt || '').localeCompare(String(a.lastBuildAt || ''));
+    });
+    const orphanCount = builds.filter((b) => b.isOrphan).length;
+
+    const ccacheBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'ccache'));
+    const sccacheBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'sccache'));
+    const goBuildBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'go-build'));
+    const pioLibdepsBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'deps', 'pio-libdeps'));
+    const tempBytes = getDirBytesNoFollow(path.join(ramRoot, 'temp'));
+    const compilerCacheBytes = ccacheBytes + sccacheBytes + goBuildBytes;
+    const cachesBytes = compilerCacheBytes + pioLibdepsBytes + tempBytes;
+
+    const pluginsDir = path.join(ramRoot, 'plugins');
+    const plugins = [];
+    let pluginsBytes = 0;
+    if (fs.existsSync(pluginsDir)) {
+      let pEntries = [];
+      try {
+        pEntries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+      } catch {}
+      for (const pe of pEntries) {
+        if (!pe.isDirectory() || pe.isSymbolicLink() || !PLUGIN_NAME_RE.test(pe.name)) continue;
+        const pRoot = path.join(pluginsDir, pe.name);
+        const bytes = getDirBytesNoFollow(pRoot);
+        pluginsBytes += bytes;
+        const locks = pluginLocksByName.get(pe.name) || [];
+        plugins.push({
+          pluginName: pe.name,
+          path: pRoot,
+          bytes,
+          locked: locks.length > 0,
+          locks: locks.map((l) => ({
+            pid: l.pid,
+            startFileTimeUtc: l.startFileTimeUtc,
+            kind: l.kind,
+            reason: l.reason,
+            startedAt: l.startedAt,
+            unverified: Boolean(l.unverified),
+          })),
+        });
+      }
+      plugins.sort((a, b) => b.bytes - a.bytes || a.pluginName.localeCompare(b.pluginName));
+    }
+
+    const otherBytes = Math.max(0, volSpace.usedBytes - buildsBytes - cachesBytes - pluginsBytes);
+    const ccacheStats = config.build.ccacheEnabled
+      ? await getCcacheStats(ccacheInfo?.path, ramRoot)
+      : { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
+
+    cachedScan = {
+      ramRoot,
+      driveRoot,
+      mounted,
+      writable,
+      totalBytes: volSpace.totalBytes,
+      freeBytes: volSpace.freeBytes,
+      usedBytes: volSpace.usedBytes,
+      buildsBytes,
+      cachesBytes,
+      compilerCacheBytes,
+      pioLibdepsBytes,
+      tempBytes,
+      pluginsBytes,
+      otherBytes,
+      builds,
+      plugins,
+      orphanCount,
+      ccacheStats,
+      scannedAt: new Date().toISOString(),
+    };
+    return { scan: cachedScan, config };
+  }
+
+  async function runAdoptionDiscovery(ramRoot) {
+    const buildsDir = path.join(ramRoot, 'builds');
+    if (!fs.existsSync(buildsDir)) return 0;
+
+    let discovered = 0;
+    await configStore.updateProjectsAtomic((store) => {
+      let lvl1 = [];
+      try {
+        lvl1 = fs.readdirSync(buildsDir, { withFileTypes: true });
+      } catch {}
+
+      for (const d1 of lvl1) {
+        if (!d1.isDirectory() || d1.isSymbolicLink()) continue;
+        const p1 = path.join(buildsDir, d1.name);
+        let lvl2 = [];
+        try {
+          lvl2 = fs.readdirSync(p1, { withFileTypes: true });
+        } catch {}
+
+        for (const d2 of lvl2) {
+          if (!d2.isDirectory() || d2.isSymbolicLink()) continue;
+          const projectKey = `${d1.name}\\${d2.name}`;
+          if (store.projects[projectKey]) continue;
+
+          const ramBuildRoot = path.join(p1, d2.name);
+          const meta = readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null);
+          if (meta && typeof meta === 'object') {
+            store.projects[projectKey] = {
+              projectKey,
+              kind: meta.kind || (d1.name === '_projects' ? 'folder' : 'git-worktree'),
+              name: meta.name || d2.name,
+              worktreeId: meta.worktreeId ?? (d1.name === '_projects' ? null : d2.name),
+              sourcePath: meta.sourcePath || '',
+              gitCommonDir: meta.gitCommonDir || '',
+              ramRoot,
+              historicalRamRoots: [],
+              junctionedDirs: [],
+              stack: meta.stack || 'Generic',
+              lastSeenAt: meta.lastBuildAt || new Date().toISOString(),
+            };
+            discovered++;
+          } else {
+            let guessedSource = '';
+            const candidateCentral = path.join(
+              os.homedir(),
+              'Documents',
+              'GitHub',
+              d1.name,
+              '.git',
+              'worktrees',
+              d2.name,
+              'gitdir'
+            );
+            if (d1.name !== '_projects' && fs.existsSync(candidateCentral)) {
+              try {
+                const gitFile = stripBom(fs.readFileSync(candidateCentral, 'utf8')).trim().replace(/\//g, '\\');
+                if (gitFile) guessedSource = path.dirname(gitFile);
+              } catch {}
+            }
+            store.projects[projectKey] = {
+              projectKey,
+              kind: d1.name === '_projects' ? 'folder' : 'git-worktree',
+              name: d1.name === '_projects' ? d2.name : d1.name,
+              worktreeId: d1.name === '_projects' ? null : d2.name,
+              sourcePath: guessedSource,
+              gitCommonDir: '',
+              ramRoot,
+              historicalRamRoots: [],
+              junctionedDirs: [],
+              stack: fs.existsSync(path.join(ramBuildRoot, '.pio')) ? 'PlatformIO' : 'Generic',
+              lastSeenAt: new Date().toISOString(),
+            };
+            discovered++;
+          }
+        }
+      }
+      return discovered > 0 ? store : null;
+    });
+    return discovered;
+  }
+
+  return {
+    detectSystemEnvironment,
+    detectCcacheInfo,
+    getCcacheStats,
+    discoverAndScanRamDisk,
+    runAdoptionDiscovery,
+    getCachedSystemProbe: () => cachedSystemProbe,
+    getCachedCcacheInfo: () => cachedCcacheInfo,
+    getCachedCcachePathKey: () => cachedCcachePathKey,
+    getCachedScan: () => cachedScan,
+    getRebootRequiredWhileMounted: () => rebootRequiredWhileMounted,
+    setRebootRequiredWhileMounted: (v) => {
+      rebootRequiredWhileMounted = Boolean(v);
+    },
+  };
+}

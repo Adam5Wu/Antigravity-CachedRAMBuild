@@ -53,7 +53,8 @@ function Assert-Equal {
 function Resolve-EspRemoteSerialRoot {
     $candidates = @(
         $env:ESP_REMOTE_SERIAL_ROOT,
-        "C:\Users\adam\Documents\GitHub\Antigravity-ESPRemoteSerial",
+        (Join-Path (Split-Path -Parent $repoRoot) "Antigravity-ESPRemoteSerial"),
+        (Join-Path $env:USERPROFILE "Documents\GitHub\Antigravity-ESPRemoteSerial"),
         (Join-Path $env:USERPROFILE ".gemini\config\plugins\serial-monitor")
     )
     foreach ($c in $candidates) {
@@ -61,7 +62,7 @@ function Resolve-EspRemoteSerialRoot {
             return $c
         }
     }
-    throw "Antigravity-ESPRemoteSerial repository/plugin not found."
+    return $null
 }
 
 function Resolve-PyserialPython {
@@ -99,10 +100,13 @@ function Resolve-PyserialPython {
         }
         catch {}
     }
-    throw "No Python executable with pyserial found."
+    return $null
 }
 
 function Resolve-AgyNodeCommand {
+    if (-not [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH) -and [System.IO.File]::Exists($env:AGY_NODE_PATH)) {
+        return $env:AGY_NODE_PATH
+    }
     $cmd = Get-Command "agy-node.cmd" -ErrorAction SilentlyContinue
     if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
         return $cmd.Source
@@ -111,15 +115,24 @@ function Resolve-AgyNodeCommand {
     if ([System.IO.File]::Exists($fallback)) {
         return $fallback
     }
-    throw "agy-node.cmd not found."
+    return $null
 }
 
 function Resolve-SidecarLoaderUri {
-    $loaderPath = Join-Path $env:USERPROFILE ".gemini\antigravity\lib\node_modules\sidecar_sdk\register_loader.js"
-    if (-not [System.IO.File]::Exists($loaderPath)) {
-        throw "sidecar_sdk register_loader.js not found at '$loaderPath'."
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
+        $candidates.Add($env:SIDECAR_SDK_LOADER)
     }
-    return ([System.Uri]$loaderPath).AbsoluteUri
+    if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_APP_DATA_DIR)) {
+        $candidates.Add((Join-Path $env:ANTIGRAVITY_APP_DATA_DIR "lib\node_modules\sidecar_sdk\register_loader.js"))
+    }
+    $candidates.Add((Join-Path $env:USERPROFILE ".gemini\antigravity\lib\node_modules\sidecar_sdk\register_loader.js"))
+    foreach ($lp in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($lp) -and [System.IO.File]::Exists($lp)) {
+            return ([System.Uri]$lp).AbsoluteUri
+        }
+    }
+    return $null
 }
 
 function Get-FreeTestDriveLetter {
@@ -285,14 +298,27 @@ function Write-SynergyConfig {
 }
 
 $espRoot = Resolve-EspRemoteSerialRoot
+$py = Resolve-PyserialPython
+$agyNode = Resolve-AgyNodeCommand
+$loaderUri = Resolve-SidecarLoaderUri
+
+if ($null -eq $espRoot) {
+    Write-Host "[SKIP] Antigravity-ESPRemoteSerial repository/plugin not found (set ESP_REMOTE_SERIAL_ROOT to enable); skipping CrossPluginSynergy." -ForegroundColor Yellow
+    exit 0
+}
+if ($null -eq $py) {
+    Write-Host "[SKIP] Python with pyserial not found (set SERIAL_MONITOR_PYTHON to enable); skipping CrossPluginSynergy." -ForegroundColor Yellow
+    exit 0
+}
+if ($null -eq $agyNode -or $null -eq $loaderUri) {
+    Write-Host "[SKIP] agy-node or sidecar_sdk register_loader.js not found; skipping CrossPluginSynergy." -ForegroundColor Yellow
+    exit 0
+}
+
 $serialMonitorPy = Join-Path $espRoot "tools\serial_monitor.py"
 $pioHelperPy = Join-Path $espRoot "tools\pio_hub4com_rfc2217.py"
 $brokerClientMjs = Join-Path $espRoot "sidecars\monitor\broker_client.mjs"
 $serialMainMjs = Join-Path $espRoot "sidecars\monitor\main.mjs"
-
-$py = Resolve-PyserialPython
-$agyNode = Resolve-AgyNodeCommand
-$loaderUri = Resolve-SidecarLoaderUri
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR

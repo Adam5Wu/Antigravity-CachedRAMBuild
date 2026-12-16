@@ -249,6 +249,7 @@
       SetDefenderExclusion: 'Updating Defender Exclusion',
       Install: 'Installing RAMDisk',
       Mount: 'Remounting RAMDisk',
+      FinishPostRebootMount: 'Mounting RAMDisk',
     };
     if (action && map[action]) return map[action];
     if (action && action !== 'job') return action;
@@ -302,6 +303,7 @@
       'inst-subfolder',
       'inst-ccache-size',
       'inst-local-aim',
+      'inst-allow-unpinned',
       'dormant-update-aim',
     ];
     for (const id of dormantIds) {
@@ -314,10 +316,13 @@
     // Unmounted & Reboot view controls
     const simpleIds = [
       'btn-remount',
+      'unmounted-allow-unpinned',
       'btn-unmounted-settings',
       'btn-unmounted-dormant',
       'btn-recheck-unmounted',
       'btn-disconnect-unmounted',
+      'btn-finish-post-reboot-mount',
+      'reboot-allow-unpinned',
       'btn-recheck-reboot',
       'btn-reboot-dormant',
     ];
@@ -583,6 +588,7 @@
     const depsBaseDisabled = (snap.scan?.pioLibdepsBytes || 0) === 0 || hasBuildLocks;
     if ($('btn-clear-pooled-deps')) $('btn-clear-pooled-deps').disabled = maintenanceDisabled || depsBaseDisabled;
     if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = maintenanceDisabled;
+    if ($('set-update-allow-unpinned')) $('set-update-allow-unpinned').disabled = maintenanceDisabled;
     if ($('btn-uninstall')) $('btn-uninstall').disabled = maintenanceDisabled;
     const otherDisks = Number(snap.otherAimDisksCount || 0);
     if ($('chk-uninstall-driver')) {
@@ -1195,6 +1201,7 @@
 
   function applySnapshot(snap) {
     if (!snap) return;
+    if (Number.isFinite(snap.seq) && snap.seq < ui.seq) return;
     const isNewSeq = Number.isFinite(snap.seq) && snap.seq > ui.seq;
     ui.snapshot = snap;
     if (isNewSeq) {
@@ -1282,8 +1289,23 @@
       $('unmounted-diag').textContent = showTransientFallback
         ? `RAMDisk state is '${cfg.state}' with no active job running. Click Recheck Volume, Open Settings, or Return to Dormant to recover.`
         : `Configured drive ${cfg.volume.driveLetter || '?'}:\\ is currently offline or missing.`;
+      $('unmounted-unpinned-wrap')?.classList.toggle('hidden', isAdopted);
       $('unmounted-managed-actions').classList.toggle('hidden', isAdopted);
       $('unmounted-adopted-actions').classList.toggle('hidden', !isAdopted);
+    } else if (cfg.state === 'reboot_required') {
+      const postReboot = cfg.pendingPostRebootMount || null;
+      const diagEl = $('reboot-diag');
+      if (diagEl) {
+        diagEl.textContent = postReboot
+          ? `Windows must reboot to activate the updated AIM Toolkit driver. After rebooting, click Finish Mount After Reboot to mount ${postReboot.driveLetter}:\\ (${postReboot.sizeGB} GB, ${postReboot.dynamic ? 'Dynamic' : 'Static'}).`
+          : 'Windows must reboot before the AIM Toolkit phdskmnt driver can mount the configured RAMDisk volume. After rebooting, click Recheck to activate the dashboard.';
+      }
+      $('btn-finish-post-reboot-mount')?.classList.toggle('hidden', !postReboot);
+      $('reboot-unpinned-wrap')?.classList.toggle('hidden', !postReboot);
+      const rebootUnpinnedEl = $('reboot-allow-unpinned');
+      if (postReboot && rebootUnpinnedEl && !rebootUnpinnedEl.dataset.userEdited) {
+        rebootUnpinnedEl.checked = Boolean(postReboot.allowUnpinnedAim);
+      }
     }
 
     syncViewLockUi();
@@ -1437,6 +1459,7 @@
         installCcache: $('inst-ccache').checked && !$('inst-ccache').disabled,
         updateAim: $('dormant-update-aim').checked,
         localInstallerPath: $('inst-local-aim').value.trim(),
+        allowUnpinnedAim: Boolean($('inst-allow-unpinned')?.checked),
       },
       {
         lockView: true,
@@ -1462,7 +1485,7 @@
     if (isViewLocked()) return;
     return runOperation(
       'mount',
-      {},
+      { allowUnpinnedAim: Boolean($('unmounted-allow-unpinned')?.checked) },
       {
         lockView: true,
         progressDelayMs: 0,
@@ -1470,6 +1493,27 @@
         initialMessage: 'Preparing RAMDisk remount…',
         errorTitle: 'Failed to Remount RAMDisk',
         persistentError: false,
+      }
+    );
+  });
+  $('reboot-allow-unpinned')?.addEventListener('change', () => {
+    if ($('reboot-allow-unpinned')) $('reboot-allow-unpinned').dataset.userEdited = '1';
+  });
+  $('btn-finish-post-reboot-mount')?.addEventListener('click', () => {
+    if (isViewLocked()) return;
+    return runOperation(
+      'finish-post-reboot-mount',
+      { allowUnpinnedAim: Boolean($('reboot-allow-unpinned')?.checked) },
+      {
+        lockView: true,
+        progressDelayMs: 0,
+        title: 'Mounting RAMDisk',
+        initialMessage: 'Mounting RAMDisk after reboot…',
+        errorTitle: 'Failed to Finish Post-Reboot Mount',
+        persistentError: false,
+        onSuccessBeforeApply: () => {
+          if ($('reboot-allow-unpinned')) delete $('reboot-allow-unpinned').dataset.userEdited;
+        },
       }
     );
   });
@@ -1719,6 +1763,7 @@
       ...collectSettingsPayload(),
       confirmRebuild: true,
       forceDismount: $('rebuild-force-dismount').checked,
+      allowUnpinnedAim: Boolean($('rebuild-allow-unpinned')?.checked),
     };
     ui.rebuildConfirmOpen = false;
     $('rebuild-modal')?.classList.add('hidden');
@@ -1767,7 +1812,10 @@
     if (isViewLocked()) return;
     const res = await runOperation(
       'update-aim',
-      { updateAim: true },
+      {
+        updateAim: true,
+        allowUnpinnedAim: Boolean($('set-update-allow-unpinned')?.checked),
+      },
       {
         lockView: true,
         progressDelayMs: 0,

@@ -1,0 +1,393 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  badRequest,
+  computeRamRoot,
+  conflictError,
+  ensureRamRootLayout,
+  syncCcacheConf,
+  validateApplySettings,
+} from '../config.mjs';
+import { ensureDirSync, isSubPath, isVolumeWritable, moveDirSameVolume } from '../fsSafe.mjs';
+import { buildElevatedReason, formatElevatedFailure } from '../elevatedClient.mjs';
+
+const MANAGED_SUBDIRS = ['builds', 'cache', 'temp', 'plugins'];
+
+export function createSettingsActions({
+  configStore,
+  scanner,
+  elevatedClient,
+  withPendingJob,
+  runPsProjectJunctionHelper,
+  buildStateSnapshot,
+  setJobProgress,
+  clearActiveUiJob,
+  setLastErrorBanner,
+  bumpSeq,
+}) {
+  async function applyDefenderExclusion(driveLetter, enable) {
+    setJobProgress({
+      action: 'SetDefenderExclusion',
+      phase: 'defender',
+      message: 'Updating Windows Defender RAMDisk exclusion…',
+    });
+    const psArgs = [
+      '-Action',
+      'SetDefenderExclusion',
+      '-DriveLetter',
+      driveLetter,
+      '-SetDefenderExclusion',
+      enable ? '1' : '0',
+    ];
+    const elevRes = await elevatedClient.invokeElevatedProvisioner('Update Windows Defender RAMDisk Exclusion', psArgs);
+    if (!elevRes.ok) {
+      const err = new Error(formatElevatedFailure(elevRes));
+      err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;
+      err.exitCode = elevRes.exitCode;
+      err.outcome = elevRes.outcome;
+      setLastErrorBanner(err.message);
+      throw err;
+    }
+    clearActiveUiJob();
+  }
+
+  async function applySettings(rawPayload = {}) {
+    const cfg = configStore.readConfigSync();
+    if (cfg.pendingJob) {
+      throw conflictError(`Cannot apply settings while '${cfg.pendingJob.action || 'job'}' is in progress.`);
+    }
+
+    const sys = scanner.getCachedSystemProbe() || (await scanner.detectSystemEnvironment());
+    const {
+      nextDrive,
+      nextSizeGB,
+      nextDynamic,
+      nextBlockExp,
+      nextLabel,
+      nextDefender,
+      nextBuild,
+      confirmRebuild,
+      forceDismount,
+      allowUnpinnedAim,
+    } = validateApplySettings(rawPayload, cfg, sys);
+
+    const volumeChanged =
+      nextDrive !== cfg.volume.driveLetter ||
+      nextSizeGB !== cfg.volume.sizeGB ||
+      nextDynamic !== cfg.volume.dynamic ||
+      nextBlockExp !== cfg.volume.blockSizeExp ||
+      nextLabel !== cfg.volume.label;
+
+    const defenderChanged = Boolean(sys?.defenderAvailable) && nextDefender !== cfg.volume.defenderExclusion;
+    const subfolderChanged = nextBuild.rootSubfolder !== cfg.build.rootSubfolder;
+
+    if (volumeChanged && cfg.ownershipMode === 'adopted') {
+      throw conflictError('Adopted RAMDisk volume settings are locked. Click "Take Over / Manage Volume" first.');
+    }
+
+    // Tier 3: Destructive Volume Rebuild
+    if (volumeChanged) {
+      if (!confirmRebuild) {
+        throw badRequest('Volume setting changes require confirmRebuild: true.');
+      }
+      if (!nextDynamic && sys?.maxStaticSizeGB && nextSizeGB > sys.maxStaticSizeGB) {
+        throw badRequest(`Static size ${nextSizeGB} GB exceeds safe virtual commit (${sys.maxStaticSizeGB} GB).`);
+      }
+      const userSid = await elevatedClient.resolveCurrentUserSid();
+      if (!userSid) {
+        throw new Error('Unable to resolve current Windows user SID (expected S-1-5-21-... or S-1-12-1-...).');
+      }
+      const oldRamRoot = cfg.volume.driveLetter
+        ? computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder)
+        : null;
+
+      let elevMountedNewVolume = false;
+      return withPendingJob(
+        {
+          action: 'Rebuild',
+          targetDriveLetter: nextDrive,
+          scope: 'volume',
+          ramRoot: oldRamRoot,
+          nextState: 'rebuilding',
+          rollbackConfig: (fresh, prevCfg) => {
+            if (elevMountedNewVolume) {
+              return {
+                ...prevCfg,
+                state: 'active',
+                pendingJob: null,
+                pendingPostRebootMount: null,
+                volume: {
+                  ...prevCfg.volume,
+                  driveLetter: nextDrive,
+                  sizeGB: nextSizeGB,
+                  dynamic: nextDynamic,
+                  blockSizeExp: nextBlockExp,
+                  label: nextLabel,
+                  defenderExclusion: nextDefender,
+                },
+                build: nextBuild,
+              };
+            }
+            const prevDrive = prevCfg.volume.driveLetter;
+            const prevDriveRoot = prevDrive ? `${prevDrive}:\\` : null;
+            const prevMountedWritable = Boolean(
+              prevDriveRoot && fs.existsSync(prevDriveRoot) && isVolumeWritable(prevDriveRoot)
+            );
+            const restoredState =
+              prevCfg.state === 'reboot_required'
+                ? 'reboot_required'
+                : prevMountedWritable
+                  ? 'active'
+                  : prevDrive
+                    ? 'unmounted'
+                    : 'dormant';
+            return { ...prevCfg, state: restoredState, pendingJob: null };
+          },
+        },
+        async ({ prevCfg }) => {
+          setJobProgress({
+            action: 'Rebuild',
+            phase: 'rebuilding',
+            message: `Rebuilding RAMDisk ${nextDrive}:\\…`,
+          });
+
+          const psArgs = [
+            '-Action',
+            'Rebuild',
+            '-DriveLetter',
+            nextDrive,
+            '-OldDriveLetter',
+            prevCfg.volume.driveLetter || nextDrive,
+            '-Label',
+            nextLabel,
+            '-SizeGB',
+            String(nextSizeGB),
+            '-Dynamic',
+            nextDynamic ? '1' : '0',
+            '-BlockSizeExp',
+            String(nextBlockExp),
+            '-WaitTimeoutSec',
+            '30',
+            '-UserSid',
+            userSid,
+          ];
+          if (sys?.defenderAvailable) psArgs.push('-SetDefenderExclusion', nextDefender ? '1' : '0');
+          if (forceDismount) psArgs.push('-ForceDismount');
+          if (allowUnpinnedAim) psArgs.push('-AllowUnpinnedAimVersion');
+
+          const reason = buildElevatedReason(`Rebuild RAMDisk ${nextDrive}:\\`, allowUnpinnedAim);
+          const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+          if (!elevRes.ok) {
+            const err = new Error(formatElevatedFailure(elevRes));
+            err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;
+            err.exitCode = elevRes.exitCode;
+            err.outcome = elevRes.outcome;
+            setLastErrorBanner(err.message);
+            throw err;
+          }
+
+          const newRamRoot = computeRamRoot(nextDrive, nextBuild.rootSubfolder);
+          if (elevRes.rebootRequired) {
+            scanner.setRebootRequiredWhileMounted(Boolean(fs.existsSync(`${nextDrive}:\\`)));
+            const previousDriveLetter =
+              typeof prevCfg.volume.driveLetter === 'string' && prevCfg.volume.driveLetter.trim()
+                ? prevCfg.volume.driveLetter.trim().toUpperCase()
+                : null;
+            const pendingPostRebootMount = {
+              driveLetter: nextDrive,
+              previousDriveLetter,
+              sizeGB: nextSizeGB,
+              dynamic: nextDynamic,
+              blockSizeExp: nextBlockExp,
+              label: nextLabel,
+              defenderExclusion: nextDefender,
+              allowUnpinnedAim,
+              createdAt: new Date().toISOString(),
+            };
+            await configStore.updateConfigAtomic((fresh) => ({
+              ...fresh,
+              state: 'reboot_required',
+              pendingJob: null,
+              pendingPostRebootMount,
+              volume: {
+                ...fresh.volume,
+                driveLetter: nextDrive,
+                sizeGB: nextSizeGB,
+                dynamic: nextDynamic,
+                blockSizeExp: nextBlockExp,
+                label: nextLabel,
+                defenderExclusion: nextDefender,
+              },
+              build: nextBuild,
+            }));
+          } else {
+            scanner.setRebootRequiredWhileMounted(false);
+            const nextDriveRoot = `${nextDrive}:\\`;
+            if (fs.existsSync(nextDriveRoot)) {
+              elevMountedNewVolume = isVolumeWritable(nextDriveRoot);
+              ensureRamRootLayout(newRamRoot, nextBuild.ccacheMaxSizeMB);
+              await elevatedClient.refreshWindowsExplorerVolumeCache(nextDrive, prevCfg.volume.driveLetter);
+              if (oldRamRoot) {
+                await runPsProjectJunctionHelper('relink-all', {
+                  oldRamRoot,
+                  newRamRoot,
+                  generateManualReadme: nextBuild.generateManualReadme,
+                });
+              }
+            }
+            await configStore.updateConfigAtomic((fresh) => ({
+              ...fresh,
+              state: elevMountedNewVolume ? 'active' : 'unmounted',
+              pendingJob: null,
+              pendingPostRebootMount: null,
+              volume: {
+                ...fresh.volume,
+                driveLetter: nextDrive,
+                sizeGB: nextSizeGB,
+                dynamic: nextDynamic,
+                blockSizeExp: nextBlockExp,
+                label: nextLabel,
+                defenderExclusion: nextDefender,
+              },
+              build: nextBuild,
+            }));
+          }
+
+          clearActiveUiJob();
+          const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+          bumpSeq();
+          return { ok: true, tier: 'rebuild', rebootRequired: elevRes.rebootRequired, state: snap };
+        }
+      );
+    }
+
+    // Tier 1 / 2: Build settings + optional MoveRootSubfolder + optional Defender toggle
+    if (subfolderChanged && cfg.volume.driveLetter) {
+      const driveRoot = `${cfg.volume.driveLetter}:\\`;
+      if (!fs.existsSync(driveRoot) || !isVolumeWritable(driveRoot)) {
+        throw conflictError(
+          `Cannot move rootSubfolder: RAMDisk '${driveRoot}' is not mounted or not writable.`
+        );
+      }
+      const oldRamRoot = computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder);
+      const newRamRoot = computeRamRoot(cfg.volume.driveLetter, nextBuild.rootSubfolder);
+      for (const sub of MANAGED_SUBDIRS) {
+        const oldSubDir = path.join(oldRamRoot, sub);
+        const newSubDir = path.join(newRamRoot, sub);
+        if (isSubPath(oldSubDir, newSubDir) || isSubPath(newSubDir, oldSubDir)) {
+          throw badRequest(
+            `Cannot move rootSubfolder from '${cfg.build.rootSubfolder || '\\'}' to '${nextBuild.rootSubfolder || '\\'}': '${oldSubDir}' and '${newSubDir}' overlap.`
+          );
+        }
+      }
+
+      await withPendingJob(
+        {
+          action: 'MoveRootSubfolder',
+          targetDriveLetter: cfg.volume.driveLetter,
+          scope: 'volume',
+          ramRoot: oldRamRoot,
+        },
+        async () => {
+          if (!fs.existsSync(driveRoot) || !isVolumeWritable(driveRoot)) {
+            throw conflictError(
+              `Cannot move rootSubfolder: RAMDisk '${driveRoot}' is not mounted or not writable.`
+            );
+          }
+
+          // Verify destination subdirectories do not conflict before moving anything
+          const plannedMoves = [];
+          for (const sub of MANAGED_SUBDIRS) {
+            const sPath = path.join(oldRamRoot, sub);
+            let sExists = true;
+            try {
+              fs.lstatSync(sPath);
+            } catch (err) {
+              if (err?.code === 'ENOENT') sExists = false;
+              else throw err;
+            }
+            if (!sExists) continue;
+
+            const dPath = path.join(newRamRoot, sub);
+            let dStat = null;
+            try {
+              dStat = fs.lstatSync(dPath);
+            } catch (err) {
+              if (err?.code !== 'ENOENT') throw err;
+            }
+            if (dStat) {
+              if (dStat.isSymbolicLink() || !dStat.isDirectory()) {
+                throw conflictError(`Cannot move rootSubfolder: destination '${dPath}' already exists.`);
+              }
+              const entries = fs.readdirSync(dPath);
+              if (entries.length > 0) {
+                throw conflictError(
+                  `Cannot move rootSubfolder: destination '${dPath}' already exists and is not empty.`
+                );
+              }
+            }
+            plannedMoves.push({ sPath, dPath, destWasEmptyDir: Boolean(dStat) });
+          }
+
+          ensureDirSync(newRamRoot);
+          const undoMoves = [];
+          try {
+            for (const { sPath, dPath, destWasEmptyDir } of plannedMoves) {
+              if (destWasEmptyDir) {
+                fs.rmdirSync(dPath);
+              }
+              if (moveDirSameVolume(sPath, dPath)) {
+                undoMoves.push({ from: sPath, to: dPath });
+              }
+            }
+
+            ensureRamRootLayout(newRamRoot, nextBuild.ccacheMaxSizeMB);
+            await runPsProjectJunctionHelper('relink-all', {
+              oldRamRoot,
+              newRamRoot,
+              generateManualReadme: nextBuild.generateManualReadme,
+            });
+          } catch (err) {
+            for (let i = undoMoves.length - 1; i >= 0; i--) {
+              try {
+                fs.renameSync(undoMoves[i].to, undoMoves[i].from);
+              } catch {}
+            }
+            throw err;
+          }
+
+          await configStore.updateConfigAtomic((fresh) => ({
+            ...fresh,
+            pendingJob: null,
+            build: nextBuild,
+          }));
+        }
+      );
+    } else {
+      if (cfg.volume.driveLetter && fs.existsSync(`${cfg.volume.driveLetter}:\\`)) {
+        const ramRoot = computeRamRoot(cfg.volume.driveLetter, nextBuild.rootSubfolder);
+        syncCcacheConf(ramRoot, nextBuild.ccacheMaxSizeMB);
+      }
+      await configStore.updateConfigAtomic((fresh) => ({
+        ...fresh,
+        build: nextBuild,
+      }));
+    }
+
+    let appliedTier = 'instant';
+    if (defenderChanged && sys?.defenderAvailable) {
+      await applyDefenderExclusion(cfg.volume.driveLetter, nextDefender);
+      await configStore.updateConfigAtomic((fresh) => ({
+        ...fresh,
+        volume: { ...fresh.volume, defenderExclusion: nextDefender },
+      }));
+      appliedTier = 'security';
+    }
+
+    const snap = await buildStateSnapshot({ refreshScan: true });
+    bumpSeq();
+    return { ok: true, tier: appliedTier, state: snap };
+  }
+
+  return { applySettings };
+}

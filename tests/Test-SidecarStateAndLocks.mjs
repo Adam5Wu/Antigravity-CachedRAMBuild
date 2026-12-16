@@ -1,0 +1,774 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  REPO_ROOT,
+  getProcessStartFileTimeUtc,
+  createIsolatedFixture,
+  createAppJsHarness,
+  parseHtmlDom,
+} from './lib/sidecarFixture.mjs';
+import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import {
+  extractLockMetadataFromFile,
+  scanLocks,
+  pruneDeadLocks,
+  formatLockConflict,
+} from '../sidecars/manager/locks.mjs';
+
+const execFileAsync = promisify(execFileSync);
+
+test('1. locks.mjs pure read-only scanLocks, pruneDeadLocks, new/legacy lock names & fail-closed AccessDenied', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-locks-unit-'));
+  const childProcs = [];
+  try {
+    const sleeper = spawn('powershell.exe', ['-NoProfile', '-Command', 'Start-Sleep -Seconds 60'], { windowsHide: true });
+    childProcs.push(sleeper);
+    const liveFt = getProcessStartFileTimeUtc(sleeper.pid);
+
+    const buildLocksDir = path.join(tmpRoot, 'builds', 'Repo', 'wt', '.build-locks');
+    const pluginLocksDir = path.join(tmpRoot, 'plugins', 'serial-monitor', '.locks');
+    fs.mkdirSync(buildLocksDir, { recursive: true });
+    fs.mkdirSync(pluginLocksDir, { recursive: true });
+
+    // New multi-role format + legacy format + dead/unparseable
+    const buildLockNew = path.join(buildLocksDir, `${sleeper.pid}-${liveFt}-build-a1b2c3d4.json`);
+    const shellLockNew = path.join(buildLocksDir, `${sleeper.pid}-${liveFt}-shell-deadbeef.json`);
+    const pluginLockLegacy = path.join(pluginLocksDir, `${sleeper.pid}-${liveFt}.json`);
+    const deadNewLock = path.join(buildLocksDir, '999999-111111111111111111-build-00112233.json');
+    const unparseableLock = path.join(buildLocksDir, 'not-a-lock.json');
+
+    fs.writeFileSync(buildLockNew, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, kind: 'build', command: 'pio run' }));
+    fs.writeFileSync(shellLockNew, '{corrupt'); // filename-fallback must still parse pid, ft, kind=shell
+    fs.writeFileSync(pluginLockLegacy, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'monitor' }));
+    fs.writeFileSync(deadNewLock, '{corrupt');
+    fs.writeFileSync(unparseableLock, '{corrupt');
+
+    const metaNew = extractLockMetadataFromFile(shellLockNew, path.basename(shellLockNew));
+    assert.equal(metaNew.parseable, true);
+    assert.equal(metaNew.pid, sleeper.pid);
+    assert.equal(metaNew.startFileTimeUtc, liveFt);
+    assert.equal(metaNew.kind, 'shell');
+
+    const metaBad = extractLockMetadataFromFile(unparseableLock, path.basename(unparseableLock));
+    assert.equal(metaBad.parseable, false);
+
+    // Pure read-only scanLocks must NEVER delete deadNewLock
+    const scanRes = await scanLocks(tmpRoot, {
+      resolveProcessStartTimes: async () => new Map([[sleeper.pid, liveFt]]),
+    });
+    assert.equal(scanRes.allLiveLocks.length, 3);
+    assert.equal(fs.existsSync(deadNewLock), true, 'scanLocks must be pure read-only and never delete dead locks');
+    assert.equal(fs.existsSync(unparseableLock), true);
+
+    // Fail-closed AccessDenied (unverified: true) must preserve lock and label conflict as [unverified: access denied]
+    const failClosedScan = await scanLocks(tmpRoot, {
+      resolveProcessStartTimes: async () => new Map([[sleeper.pid, { alive: true, unverified: true, startFileTimeUtc: null }]]),
+    });
+    assert.equal(failClosedScan.allLiveLocks.length, 3, 'AccessDenied must fail closed and treat locks as live');
+    assert.equal(failClosedScan.allLiveLocks[0].unverified, true);
+    assert.match(formatLockConflict(failClosedScan.allLiveLocks[0], 'delete build'), /\[unverified: access denied\]/);
+
+    // Explicit pruneDeadLocks under AccessDenied still preserves AccessDenied & unparseable locks, only deletes confirmed dead
+    const pruneUnderAd = await pruneDeadLocks(tmpRoot, {
+      resolveProcessStartTimes: async () => new Map([[sleeper.pid, { alive: true, unverified: true, startFileTimeUtc: null }]]),
+    });
+    assert.equal(pruneUnderAd.pruned, 1, 'Only confirmed dead lock should be pruned');
+    assert.equal(fs.existsSync(deadNewLock), false);
+    assert.equal(fs.existsSync(buildLockNew), true);
+    assert.equal(fs.existsSync(unparseableLock), true);
+  } finally {
+    for (const p of childProcs) { try { p.kill(); } catch {} }
+    deleteDirectorySafe(tmpRoot);
+  }
+});
+
+test('2. Active dashboard usage bar, pure scanLocks on /api/state, prune on mutating action & AccessDenied 409', async () => {
+  let injectAccessDenied = false;
+  const childProcs = [];
+  const sleeper = spawn('powershell.exe', ['-NoProfile', '-Command', 'Start-Sleep -Seconds 60'], { windowsHide: true });
+  childProcs.push(sleeper);
+  const liveFt = getProcessStartFileTimeUtc(sleeper.pid);
+
+  const fx = await createIsolatedFixture({
+    resolveProcessStartTimes: async (pids) => {
+      const m = new Map();
+      for (const p of pids) {
+        if (p === sleeper.pid) {
+          m.set(p, injectAccessDenied ? { alive: true, unverified: true, startFileTimeUtc: null } : liveFt);
+        }
+      }
+      return m;
+    },
+  });
+
+  try {
+    const projDir = path.join(fx.workRoot, 'ProjScan');
+    fs.mkdirSync(projDir, { recursive: true });
+    execFileSync('git', ['-C', projDir, 'init'], { windowsHide: true });
+    fs.writeFileSync(path.join(projDir, 'platformio.ini'), '[env:esp01]\n');
+    fs.writeFileSync(path.join(projDir, '.gitignore'), '.pio/\n');
+
+    const projKey = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile', '-Command',
+        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${fx.ramDrive}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${fx.ramDrive}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${fx.ramDrive}:\\' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null; Write-Output $c.ProjectKey`,
+      ],
+      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
+    ).trim();
+
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+      })
+    );
+
+    const ramBuildDir = path.join(`${fx.ramDrive}:\\`, 'builds', projKey);
+    fs.writeFileSync(path.join(ramBuildDir, '.pio', 'firmware.bin'), Buffer.alloc(1024));
+    const poolLib = path.join(`${fx.ramDrive}:\\`, 'cache', 'deps', 'pio-libdeps', 'ProjScan', 'h1', 'esp01', 'BigLib');
+    fs.mkdirSync(poolLib, { recursive: true });
+    fs.writeFileSync(path.join(poolLib, 'big.bin'), Buffer.alloc(1024 * 1024));
+    const wtLibEnv = path.join(ramBuildDir, '.pio', 'libdeps', 'esp01');
+    fs.mkdirSync(wtLibEnv, { recursive: true });
+    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(wtLibEnv, 'BigLib'), poolLib], { windowsHide: true });
+    fs.writeFileSync(path.join(`${fx.ramDrive}:\\`, 'external.bin'), Buffer.alloc(4096));
+
+    const s1 = await fx.apiPost('/api/state');
+    const row1 = s1.json.state.scan.builds.find((b) => b.projectKey === projKey);
+    assert.ok(row1);
+    assert.ok(row1.bytes < 100000, `lstat scanner double-counted junction! buildsBytes=${row1.bytes}`);
+    assert.ok(s1.json.state.scan.otherBytes > 0);
+
+    const locksDir = path.join(ramBuildDir, '.build-locks');
+    fs.mkdirSync(locksDir, { recursive: true });
+    const liveLockPath = path.join(locksDir, `${sleeper.pid}-${liveFt}-build-a1b2c3d4.json`);
+    const badJsonDead = path.join(locksDir, '999999-111111111111111111.json');
+    const unparseable = path.join(locksDir, 'unparseable.json');
+    fs.writeFileSync(liveLockPath, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, kind: 'build', command: 'pio run' }));
+    fs.writeFileSync(badJsonDead, '{corrupt');
+    fs.writeFileSync(unparseable, '{corrupt');
+
+    // /api/state uses pure read-only scanLocks (must NOT delete badJsonDead)
+    const sLocked = await fx.apiPost('/api/state');
+    const rowLocked = sLocked.json.state.scan.builds.find((b) => b.projectKey === projKey);
+    assert.equal(rowLocked.locked, true);
+    assert.equal(rowLocked.hasBuildLock, true);
+    assert.equal(fs.existsSync(badJsonDead), true, '/api/state must stay pure read-only');
+    assert.equal(fs.existsSync(unparseable), true);
+
+    // Fail-closed AccessDenied blocks mutating actions with [unverified: access denied]
+    injectAccessDenied = true;
+    const delAd = await fx.apiPost('/api/action', { action: 'delete-build', projectKey: projKey });
+    assert.equal(delAd.status, 409);
+    assert.match(delAd.json.error, /\[unverified: access denied\]/);
+    // Mutating delete-build ran withPendingJob -> pruneDeadLocks pruned badJsonDead even while live lock blocked it
+    assert.equal(fs.existsSync(badJsonDead), false, 'Mutating action pruneDeadLocks must prune dead locks');
+    assert.equal(fs.existsSync(unparseable), true, 'Unparseable non-matching filename must never be pruned');
+    injectAccessDenied = false;
+
+    // Shell lock kind check
+    const shellLockPath = path.join(locksDir, `${sleeper.pid}-${liveFt}-shell-deadbeef.json`);
+    fs.rmSync(liveLockPath, { force: true });
+    fs.writeFileSync(shellLockPath, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, kind: 'shell', command: 'Enter-BuildEnv' }));
+    const sShell = await fx.apiPost('/api/state');
+    assert.equal(sShell.json.state.scan.builds.find((b) => b.projectKey === projKey).hasShellLock, true);
+
+    const delBlocked = await fx.apiPost('/api/action', { action: 'delete-build', projectKey: projKey });
+    assert.equal(delBlocked.status, 409);
+
+    sleeper.kill();
+    await new Promise((r) => setTimeout(r, 400));
+
+    const delOk = await fx.apiPost('/api/action', { action: 'delete-build', projectKey: projKey });
+    assert.equal(delOk.status, 200);
+    assert.equal(fs.existsSync(ramBuildDir), false);
+    assert.equal(fs.existsSync(path.join(projDir, '.pio')), false);
+    assert.equal(fs.existsSync(path.join(poolLib, 'big.bin')), true);
+  } finally {
+    for (const p of childProcs) { try { p.kill(); } catch {} }
+    await fx.cleanup();
+  }
+});
+
+test('3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/notify 401/413 & /api/stream waitMs:0', async () => {
+  let injectRaceOnScan = false;
+  let observedPendingDuringScan = false;
+  let racePluginLocksDir = null;
+  const childProcs = [];
+
+  const sleeper = spawn('powershell.exe', ['-NoProfile', '-Command', 'Start-Sleep -Seconds 60'], { windowsHide: true });
+  childProcs.push(sleeper);
+  const liveFt = getProcessStartFileTimeUtc(sleeper.pid);
+
+  let fx;
+  fx = await createIsolatedFixture({
+    resolveProcessStartTimes: async (pids) => {
+      if (injectRaceOnScan) {
+        injectRaceOnScan = false;
+        const cfg = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
+        observedPendingDuringScan = Boolean(cfg.pendingJob && cfg.pendingJob.action);
+        fs.mkdirSync(racePluginLocksDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(racePluginLocksDir, `${sleeper.pid}-${liveFt}.json`),
+          JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'monitor', reason: 'rfc2217://127.0.0.1:3030' })
+        );
+      }
+      const m = new Map();
+      for (const p of pids) { if (p === sleeper.pid) m.set(p, liveFt); }
+      return m;
+    },
+  });
+
+  try {
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+      })
+    );
+
+    const ramRoot = `${fx.ramDrive}:\\`;
+    const smDir = path.join(ramRoot, 'plugins', 'serial-monitor');
+    const smLogs = path.join(smDir, 'logs');
+    const smLocks = path.join(smDir, '.locks');
+    racePluginLocksDir = smLocks;
+    fs.mkdirSync(smLogs, { recursive: true });
+    fs.mkdirSync(smLocks, { recursive: true });
+    fs.writeFileSync(path.join(smLogs, 'uart.log'), 'hello');
+
+    fs.mkdirSync(path.join(ramRoot, 'cache', 'ccache', '0', '0'), { recursive: true });
+    fs.writeFileSync(path.join(ramRoot, 'cache', 'ccache', 'ccache.conf'), 'max_size = 1024Mi\n');
+    fs.writeFileSync(path.join(ramRoot, 'cache', 'ccache', '0', '0', 'obj.o'), 'obj');
+    fs.mkdirSync(path.join(ramRoot, 'cache', 'sccache'), { recursive: true });
+    fs.writeFileSync(path.join(ramRoot, 'cache', 'sccache', 's.bin'), 's');
+    fs.mkdirSync(path.join(ramRoot, 'cache', 'go-build'), { recursive: true });
+    fs.writeFileSync(path.join(ramRoot, 'cache', 'go-build', 'g.bin'), 'g');
+    fs.mkdirSync(path.join(ramRoot, 'temp', 'ccache'), { recursive: true });
+    fs.writeFileSync(path.join(ramRoot, 'temp', 'junk.tmp'), 'j');
+    fs.writeFileSync(path.join(ramRoot, 'temp', 'ccache', 'tmp.o'), 't');
+
+    const poolItem = path.join(ramRoot, 'cache', 'deps', 'pio-libdeps', 'P1', 'h1', 'esp01', 'LibX');
+    const buildLibEnv = path.join(ramRoot, 'builds', 'P1', 'wt1', '.pio', 'libdeps', 'esp01');
+    fs.mkdirSync(poolItem, { recursive: true });
+    fs.writeFileSync(path.join(poolItem, 'x.h'), '//x');
+    fs.mkdirSync(buildLibEnv, { recursive: true });
+    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(buildLibEnv, 'LibX'), poolItem], { windowsHide: true });
+
+    // Check-after-publish TOCTOU
+    fs.writeFileSync(
+      path.join(smLocks, `${sleeper.pid}-${liveFt}.json`),
+      JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'monitor', reason: 'rfc2217://127.0.0.1:3030' })
+    );
+    injectRaceOnScan = true;
+    const raceMove = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'raced' } });
+    assert.equal(raceMove.status, 409);
+    assert.equal(observedPendingDuringScan, true);
+    const postRaceCfg = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
+    assert.equal(postRaceCfg.pendingJob, null);
+
+    const sScan = await fx.apiPost('/api/state');
+    assert.ok(sScan.json.state.scan.pluginsBytes > 0);
+    assert.equal(sScan.json.state.scan.plugins[0].pluginName, 'serial-monitor');
+    assert.equal(sScan.json.state.scan.plugins[0].locked, true);
+
+    const rDelPlugBlk = await fx.apiPost('/api/action', { action: 'delete-plugin-data', pluginName: 'serial-monitor' });
+    assert.equal(rDelPlugBlk.status, 409);
+    assert.match(rDelPlugBlk.json.error, new RegExp(String(sleeper.pid)));
+    assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'sub' } })).status, 409);
+    assert.equal((await fx.apiPost('/api/action', { action: 'uninstall' })).status, 409);
+
+    const rClearC = await fx.apiPost('/api/action', { action: 'clear-caches' });
+    assert.equal(rClearC.status, 200);
+    assert.equal(fs.existsSync(path.join(ramRoot, 'cache', 'ccache', 'ccache.conf')), true);
+    assert.equal(fs.existsSync(path.join(ramRoot, 'cache', 'ccache', '0', '0', 'obj.o')), false);
+    assert.equal(fs.existsSync(path.join(ramRoot, 'cache', 'sccache', 's.bin')), false);
+    assert.equal(fs.existsSync(path.join(ramRoot, 'cache', 'go-build', 'g.bin')), false);
+    assert.equal(fs.existsSync(path.join(ramRoot, 'temp', 'junk.tmp')), false);
+    assert.equal(fs.existsSync(path.join(smLogs, 'uart.log')), true);
+    assert.equal(fs.existsSync(path.join(poolItem, 'x.h')), true);
+
+    const rClearDeps = await fx.apiPost('/api/action', { action: 'clear-pooled-deps' });
+    assert.equal(rClearDeps.status, 200);
+    assert.equal(fs.existsSync(poolItem), false);
+    assert.equal(fs.existsSync(path.join(buildLibEnv, 'LibX')), false);
+
+    // /ipc/notify auth, 400, 413 & /api/stream waitMs:0 + live wakeup
+    assert.equal((await fx.ipcNotify({ event: 'plugin-lock-change' }, 'bad-tok')).status, 401);
+    assert.equal((await fx.ipcNotify({ event: 'unknown-ev' })).status, 400);
+
+    const bigPayload = JSON.stringify({ event: 'plugin-lock-change', pad: 'x'.repeat(270 * 1024) });
+    const resp413 = await fetch(`http://127.0.0.1:${fx.handle.ipcPort}/ipc/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fx.handle.ipcBearerToken}` },
+      body: bigPayload,
+    });
+    assert.equal(resp413.status, 413);
+
+    const curSeq = (await fx.apiPost('/api/state')).json.seq;
+    const t0 = Date.now();
+    const rWait0 = await fx.apiPost('/api/stream', { sinceSeq: curSeq, waitMs: 0 });
+    assert.equal(rWait0.status, 200);
+    assert.equal(rWait0.json.changed, false);
+    assert.ok(Date.now() - t0 < 1000);
+
+    const streamPromise = fx.apiPost('/api/stream', { sinceSeq: curSeq, waitMs: 5000 });
+    await new Promise((r) => setTimeout(r, 80));
+    const nOk = await fx.ipcNotify({ event: 'plugin-lock-change', plugin: 'serial-monitor' });
+    assert.equal(nOk.status, 200);
+    const streamRes = await streamPromise;
+    assert.equal(streamRes.status, 200);
+    assert.equal(streamRes.json.changed, true);
+
+    sleeper.kill();
+    await new Promise((r) => setTimeout(r, 400));
+    const rDelPlugOk = await fx.apiPost('/api/action', { action: 'delete-plugin-data', pluginName: 'serial-monitor' });
+    assert.equal(rDelPlugOk.status, 200);
+    assert.equal(fs.existsSync(smDir), false);
+  } finally {
+    for (const p of childProcs) { try { p.kill(); } catch {} }
+    await fx.cleanup();
+  }
+});
+
+test('4. Startup reconcilePendingJobOnStartup & live provisioner mutex resumption', async () => {
+  const fx = await createIsolatedFixture({ mountSubst: true });
+  try {
+    // 4a. Stale pendingJob (mutex NOT held) reconciles to active
+    const staleAppData = path.join(fx.root, 'staleAppData');
+    const staleDataDir = path.join(staleAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+    fs.mkdirSync(staleDataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(staleDataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'rebuilding',
+        ownershipMode: 'managed',
+        pendingJob: { requestId: 'stale-1', action: 'Rebuild', startedAt: new Date().toISOString(), targetDriveLetter: fx.ramDrive },
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '' },
+      })
+    );
+    const mgr2 = await startManager({
+      appDataDir: staleAppData,
+      elevatedDataDir: fx.elevatedDataDir,
+      webPort: 0,
+      uiToken: 't2',
+      skipAclHardening: true,
+      registerSignalHandlers: false,
+      disableAutoScan: true,
+      probeProvisionerMutex: async () => false,
+      probeSystem: async () => ({
+        aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+        aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+        defenderAvailable: false,
+        freeDriveLetters: [],
+      }),
+    });
+    try {
+      const reconciled = JSON.parse(fs.readFileSync(path.join(staleDataDir, 'config.json'), 'utf8'));
+      assert.equal(reconciled.pendingJob, null);
+      assert.equal(reconciled.state, 'active');
+    } finally {
+      await mgr2.close();
+    }
+
+    // 4b. Active provisioner mutex held at startup -> resumes monitoring activeJob & reconciles on release
+    let mutexHeld = true;
+    const liveAppData = path.join(fx.root, 'liveMutexAppData');
+    const liveDataDir = path.join(liveAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+    fs.mkdirSync(liveDataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(liveDataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'rebuilding',
+        ownershipMode: 'managed',
+        pendingJob: { requestId: 'live-1', action: 'Rebuild', startedAt: new Date().toISOString(), targetDriveLetter: fx.ramDrive },
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '' },
+      })
+    );
+    const mgrLive = await startManager({
+      appDataDir: liveAppData,
+      elevatedDataDir: fx.elevatedDataDir,
+      webPort: 0,
+      uiToken: 't3',
+      skipAclHardening: true,
+      registerSignalHandlers: false,
+      disableAutoScan: true,
+      probeProvisionerMutex: async () => mutexHeld,
+      probeSystem: async () => ({
+        aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+        aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+        defenderAvailable: false,
+        freeDriveLetters: [],
+      }),
+    });
+    try {
+      const sDuring = await fetch(`http://127.0.0.1:${mgrLive.webPort}/api/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 't3' },
+        body: JSON.stringify({ cached: true }),
+      }).then((r) => r.json());
+      assert.equal(sDuring.state.activeJob?.action, 'Rebuild');
+      assert.match(sDuring.state.activeJob?.message || '', /Resuming monitoring of active elevated operation/i);
+
+      mutexHeld = false;
+      let cleared = false;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        const st = await fetch(`http://127.0.0.1:${mgrLive.webPort}/api/state`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 't3' },
+          body: JSON.stringify({ cached: true }),
+        }).then((r) => r.json());
+        if (!st.state.activeJob && st.state.config.state === 'active') {
+          cleared = true;
+          break;
+        }
+      }
+      assert.equal(cleared, true, 'Startup activeJob must reconcile once provisioner mutex releases');
+    } finally {
+      await mgrLive.close();
+    }
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fast cached /api/state', async () => {
+  // 5a. HTML structural DOM checks (no brittle attribute-order regexes)
+  const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
+  const dom = parseHtmlDom(indexHtml);
+  const mainEl = dom.findAll((n) => n.tag === 'main')[0];
+  const dockEl = dom.getById('floating-dock');
+  const toastEl = dom.getById('toast-banner');
+  assert.ok(mainEl && dockEl && toastEl);
+  assert.equal(dockEl.isDescendantOf(mainEl), false, '#floating-dock must live outside <main>');
+  assert.equal(dockEl.classes.has('hidden'), true);
+  assert.equal(dom.getById('status-badge').classes.has('hidden'), true);
+  assert.equal(dom.getById('settings-sticky-footer').classes.has('hidden'), true);
+  assert.equal(dom.getById('global-error-banner'), null);
+  assert.equal(dom.getById('job-progress-card'), null);
+  for (const childId of ['dock-error-popover', 'dock-job-popover', 'rebuild-modal', 'settings-sticky-footer']) {
+    const c = dom.getById(childId);
+    assert.ok(c && c.isDescendantOf(dockEl), `#${childId} must be nested inside #floating-dock`);
+  }
+  for (const reqId of [
+    'inst-allow-unpinned',
+    'unmounted-allow-unpinned',
+    'reboot-allow-unpinned',
+    'btn-finish-post-reboot-mount',
+    'set-update-allow-unpinned',
+    'rebuild-allow-unpinned',
+  ]) {
+    assert.ok(dom.getById(reqId), `index.html must define #${reqId}`);
+  }
+  const checkFields = dom.findAll((n) => n.classes.has('field-row') && n.classes.has('check-field'));
+  assert.ok(checkFields.length >= 5);
+  for (const cf of checkFields) {
+    assert.equal(cf.innerHtml().includes('mod-pill'), false, `Checkbox field must not contain .mod-pill: ${cf.innerHtml()}`);
+  }
+
+  // 5b. app.js VM checks: dirty form, stale snap.seq drop, group-box toggle, rebuild modal & low-space warn
+  const h = await createAppJsHarness();
+  await h.getEl('btn-settings').dispatch('click');
+  assert.equal(h.getEl('set-ccache-max').value, '2048');
+
+  h.getEl('set-ccache-max').value = '4096';
+  await h.getEl('set-ccache-max').dispatch('input');
+  assert.equal(h.fieldRows.get('build.ccacheMaxSizeMB').classList.contains('is-dirty'), true);
+
+  // Incoming higher-seq snapshot preserves dirty draft
+  const snap2 = { ...h.getSnap(), seq: 2, config: { ...h.getSnap().config, build: { ...h.getSnap().config.build, ccacheMaxSizeMB: 1024 } } };
+  await h.pushStream(snap2);
+  assert.equal(h.getEl('set-ccache-max').value, '4096', 'Stream snapshot must not clobber dirty input');
+
+  await h.getEl('btn-settings-reset').dispatch('click');
+  assert.equal(h.getEl('set-ccache-max').value, '1024');
+
+  // Stale lower-seq snapshot (seq: 1 < ui.seq: 2) must be dropped cleanly
+  const staleLowerSnap = {
+    ...snap2,
+    seq: 1,
+    config: { ...snap2.config, build: { ...snap2.config.build, ccacheMaxSizeMB: 9999 } },
+  };
+  await h.pushStream(staleLowerSnap);
+  assert.equal(h.getEl('set-ccache-max').value, '1024', 'Stale lower snap.seq must be ignored by app.js');
+
+  // Group-box toggle
+  h.getEl('set-ccache-enabled').checked = false;
+  await h.getEl('set-ccache-enabled').dispatch('change');
+  assert.equal(h.getEl('set-ccache-max').disabled, true);
+  assert.equal(h.getEl('set-ccache-group').classList.contains('is-group-disabled'), true);
+  h.getEl('set-ccache-enabled').checked = true;
+  await h.getEl('set-ccache-enabled').dispatch('change');
+  await h.getEl('btn-settings-reset').dispatch('click');
+
+  // Rebuild popover lifecycle & Escape / edit close
+  h.getEl('set-block').value = '16';
+  await h.getEl('set-block').dispatch('change');
+  assert.equal(h.getEl('floating-dock').classList.contains('hidden'), false);
+  h.getEl('rebuild-diff-list').children.length = 0;
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
+  assert.equal(h.getEl('main-scroll').classList.contains('is-view-locked'), true);
+  await h.pushStream({ ...h.getSnap(), seq: 4 });
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false, 'Stream update must keep rebuild modal open');
+  await h.dispatchDocKey('Escape');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), true);
+  await h.getEl('btn-settings-reset').dispatch('click');
+
+  // Dormant + lowSpaceWarnMB + blank numeric field check
+  const hDorm = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'dormant',
+        ownershipMode: 'managed',
+        volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 0, generateManualReadme: true },
+      },
+      prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '1' }, ccache: { installed: true }, defenderAvailable: false },
+      detectedAimDisks: [{ driveLetter: 'R', mounted: true, sizeGB: 4, dynamic: true, label: 'RAMBUILD', freeBytes: 500 * 1024 * 1024, suggestedRootSubfolder: '' }],
+      freeDriveLetters: ['Q'],
+      recommendedDriveLetter: 'Q',
+      scan: { mounted: false, builds: [], plugins: [] },
+    },
+  });
+  assert.equal(hDorm.getEl('install-form-card').classList.contains('hidden'), true);
+  await hDorm.getEl('btn-toggle-create-new').dispatch('click');
+  assert.equal(hDorm.getEl('install-form-card').classList.contains('hidden'), false);
+
+  await hDorm.pushStream({
+    ...hDorm.getSnap(),
+    seq: 2,
+    config: { ...hDorm.getSnap().config, state: 'active', volume: { ...hDorm.getSnap().config.volume, driveLetter: 'R' }, build: { ...hDorm.getSnap().config.build, lowSpaceWarnMB: 1024 } },
+    scan: { mounted: true, totalBytes: 4e9, usedBytes: 3.5e9, freeBytes: 500 * 1024 * 1024, builds: [], plugins: [] },
+  });
+  assert.equal(hDorm.getEl('low-space-warn').classList.contains('hidden'), false);
+
+  await hDorm.getEl('btn-settings').dispatch('click');
+  hDorm.getEl('set-ccache-max').value = '';
+  await hDorm.getEl('set-ccache-max').dispatch('input');
+  await hDorm.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(hDorm.postedActions.at(-1).build.ccacheMaxSizeMB, '', 'Blank numeric field must send empty string, not 0');
+
+  // 5c. Live sidecar SSR #crb-initial-state + fast /api/state { cached: true }
+  const fxFast = await createIsolatedFixture();
+  try {
+    const sWarm = await fxFast.apiPost('/api/state');
+    const seqBefore = sWarm.json.seq;
+    const pageHtml = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/`, {
+      headers: { 'x-sidecar-token': fxFast.uiToken },
+    }).then((r) => r.text());
+    const ssrDom = parseHtmlDom(pageHtml);
+    const ssrNode = ssrDom.getById('crb-initial-state');
+    assert.ok(ssrNode, 'GET / must inject #crb-initial-state');
+    assert.equal(JSON.parse(ssrNode.innerHtml()).config.state, 'dormant');
+
+    let probeCalls = 0;
+    fxFast.setProbeState(async () => {
+      probeCalls++;
+      await new Promise((r) => setTimeout(r, 300));
+      return {
+        aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+        aimDisks: [],
+        defenderAvailable: true,
+        freeDriveLetters: [fxFast.ramDrive],
+        recommendedDriveLetter: fxFast.ramDrive,
+        recommendedSizeGB: 4,
+        maxStaticSizeGB: 8,
+        totalVisibleMemoryGB: 16,
+      };
+    });
+
+    const t0 = Date.now();
+    const sCached = await fxFast.apiPost('/api/state', { cached: true });
+    assert.equal(sCached.status, 200);
+    assert.equal(sCached.json.cached, true);
+    assert.ok(Date.now() - t0 < 200);
+
+    const streamAfter = await fxFast.apiPost('/api/stream', { sinceSeq: seqBefore, waitMs: 3000 });
+    assert.equal(streamAfter.json.changed, true);
+    assert.ok(probeCalls >= 1);
+  } finally {
+    await fxFast.cleanup();
+  }
+});
+
+test('6. /ipc/notify 150ms burst coalescing, concurrent refresh/settings & real probe-provisioner-mutex startup', async () => {
+  let probeCount = 0;
+  const fx = await createIsolatedFixture({
+    probeState: () => {
+      probeCount++;
+      return {
+        aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+        aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+        defenderAvailable: false,
+        freeDriveLetters: [],
+        recommendedDriveLetter: fx.ramDrive,
+      };
+    },
+  });
+  const childProcs = [];
+  try {
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 1024, lowSpaceWarnMB: 512 },
+      })
+    );
+
+    // 6a. Burst-coalesce 5 rapid /ipc/notify events + concurrent apply-settings & refresh
+    await fx.apiPost('/api/state');
+    const probesBeforeBurst = probeCount;
+    const seqBefore = (await fx.apiPost('/api/state', { cached: true })).json.seq;
+    const notifyEvents = ['build-start', 'build-end', 'plugin-lock-change', 'projects-change', 'build-start'];
+    const notifyResults = await Promise.all(notifyEvents.map((ev) => fx.ipcNotify({ event: ev })));
+    for (const nr of notifyResults) assert.equal(nr.status, 200);
+
+    await new Promise((r) => setTimeout(r, 350));
+    const probesDuringBurst = probeCount - probesBeforeBurst;
+    assert.ok(probesDuringBurst <= 1, `Expected 5 rapid /ipc/notify calls to coalesce into <=1 refresh probe, got ${probesDuringBurst}`);
+    const seqAfter = (await fx.apiPost('/api/state', { cached: true })).json.seq;
+    assert.ok(seqAfter > seqBefore);
+
+    const [rSet1, rRefresh] = await Promise.all([
+      fx.apiPost('/api/action', { action: 'apply-settings', build: { ccacheMaxSizeMB: 3072, lowSpaceWarnMB: 256 } }),
+      fx.apiPost('/api/action', { action: 'refresh' }),
+    ]);
+    assert.equal(rSet1.status, 200);
+    assert.equal(rRefresh.status, 200);
+    const savedCfg = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
+    assert.equal(savedCfg.build.ccacheMaxSizeMB, 3072);
+    assert.equal(savedCfg.build.lowSpaceWarnMB, 256);
+
+    // 6b. Real cold-PS probe-provisioner-mutex.ps1 in reconcilePendingJobOnStartup (NO mock!)
+    const realAppData = path.join(fx.root, 'realMutexAppData');
+    const realDataDir = path.join(realAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+    fs.mkdirSync(realDataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(realDataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'rebuilding',
+        ownershipMode: 'managed',
+        pendingJob: { requestId: 'real-1', action: 'Rebuild', startedAt: new Date().toISOString(), targetDriveLetter: fx.ramDrive },
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '' },
+      })
+    );
+
+    const holdFlag = path.join(fx.root, 'real_mutex_hold.flag');
+    fs.writeFileSync(holdFlag, 'hold');
+    const holdScript = [
+      `$m = New-Object System.Threading.Mutex($false, 'Local\\Antigravity-CRB-Provisioner-Active')`,
+      `$acq = $false`,
+      `try { $acq = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acq = $true }`,
+      `if (-not $acq) { throw 'Failed to acquire test Local mutex' }`,
+      `[Console]::Out.WriteLine('MUTEX_ACQUIRED')`,
+      `[Console]::Out.Flush()`,
+      `$dl = [DateTime]::UtcNow.AddSeconds(45)`,
+      `while ([System.IO.File]::Exists('${holdFlag.replace(/'/g, "''")}') -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 100 }`,
+      `if ($acq) { try { $m.ReleaseMutex() } catch {} }`,
+      `$m.Dispose()`,
+    ].join('; ');
+    const encHold = Buffer.from(holdScript, 'utf16le').toString('base64');
+    const holder = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encHold], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    childProcs.push(holder);
+
+    await new Promise((resolve, reject) => {
+      let buf = '';
+      let errBuf = '';
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for mutex holder (${errBuf})`)), 15000);
+      holder.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('MUTEX_ACQUIRED')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      holder.stderr.on('data', (c) => { errBuf += c.toString('utf8'); });
+      holder.once('exit', (code) => {
+        clearTimeout(timer);
+        if (!buf.includes('MUTEX_ACQUIRED')) reject(new Error(`Holder exited early (${code}): ${errBuf}`));
+      });
+    });
+
+    const mgrReal = await startManager({
+      appDataDir: realAppData,
+      elevatedDataDir: fx.elevatedDataDir,
+      webPort: 0,
+      uiToken: 't-real',
+      skipAclHardening: true,
+      registerSignalHandlers: false,
+      disableAutoScan: true,
+      probeSystem: async () => ({
+        aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+        aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+        defenderAvailable: false,
+        freeDriveLetters: [],
+      }),
+    });
+    try {
+      // Wait >1s to verify cold-PS probe-provisioner-mutex.ps1 keeps pendingJob intact (no premature fail-open)
+      await new Promise((r) => setTimeout(r, 1200));
+      const duringSnap = await fetch(`http://127.0.0.1:${mgrReal.webPort}/api/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 't-real' },
+        body: JSON.stringify({ cached: true }),
+      }).then((r) => r.json());
+      assert.equal(duringSnap.state.activeJob?.action, 'Rebuild');
+      const midCfg = JSON.parse(fs.readFileSync(path.join(realDataDir, 'config.json'), 'utf8'));
+      assert.ok(midCfg.pendingJob, 'pendingJob must remain preserved while real Local provisioner mutex is held');
+
+      // Release holder and wait for real cold-PS reconcile poll to finalize
+      fs.rmSync(holdFlag, { force: true });
+      let finalized = false;
+      for (let i = 0; i < 120; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        const afterSnap = await fetch(`http://127.0.0.1:${mgrReal.webPort}/api/state`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 't-real' },
+          body: JSON.stringify({ cached: true }),
+        }).then((r) => r.json());
+        if (!afterSnap.state.activeJob && afterSnap.state.config.state === 'active') {
+          finalized = true;
+          break;
+        }
+      }
+      assert.equal(finalized, true, 'Real provisioner mutex release must finalize pendingJob to active');
+    } finally {
+      fs.rmSync(holdFlag, { force: true });
+      await mgrReal.close();
+    }
+  } finally {
+    for (const p of childProcs) { try { p.kill(); } catch {} }
+    await fx.cleanup();
+  }
+});

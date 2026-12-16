@@ -10,7 +10,21 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$agentToolingDir = Join-Path $env:USERPROFILE "Documents\AgentTooling"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$agentToolingDir = $null
+foreach ($cand in @(
+    $env:AGENT_TOOLING_DIR,
+    (Join-Path (Split-Path -Parent $repoRoot) "AgentTooling"),
+    (Join-Path $env:USERPROFILE "Documents\AgentTooling")
+)) {
+    if (-not [string]::IsNullOrWhiteSpace($cand) -and [System.IO.File]::Exists((Join-Path $cand "Sync-RepoProject.ps1"))) {
+        $agentToolingDir = $cand
+        break
+    }
+}
+if ([string]::IsNullOrWhiteSpace($agentToolingDir)) {
+    $agentToolingDir = Join-Path $env:USERPROFILE "Documents\AgentTooling"
+}
 $syncScript = Join-Path $agentToolingDir "Sync-RepoProject.ps1"
 $newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
 $removeScript = Join-Path $agentToolingDir "Remove-RepoProject.ps1"
@@ -168,7 +182,10 @@ $substMapped = $false
 
 try {
     foreach ($req in @($syncScript, $newScript, $removeScript, $protectScript)) {
-        Assert-True ([System.IO.File]::Exists($req)) "Missing AgentTooling script: $req"
+        if (-not [System.IO.File]::Exists($req)) {
+            Write-Host "[SKIP] Optional AgentTooling script not found ('$req'; set AGENT_TOOLING_DIR to enable); skipping AgentToolingWorkflow." -ForegroundColor Yellow
+            exit 0
+        }
     }
 
     Assert-Test "1. Sync-RepoProject.ps1: happy-path rebase, dirty refusal, detached-HEAD refusal & conflict pause" {

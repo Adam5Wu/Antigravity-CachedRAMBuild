@@ -3,7 +3,9 @@
 .SYNOPSIS
     Non-elevated contract & security test of tools/Elevated-AimProvisioner.ps1,
     covering AST High-IL contract, -File parameter binding, strict input/path/ZipSlip/SHA-256 validation,
-    complete <Letter>_* registry schema, multi-disk guard, reboot detection, and M5 alignment guards.
+    pinned AIM binary hashes, admin-only staging ACLs, CAB post-extract guards, Defender volume checks,
+    ShellHWDetection start-type preservation, complete <Letter>_* registry schema, multi-disk guard,
+    reboot detection, provisioner active mutex, and M5 alignment guards.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param()
@@ -132,8 +134,31 @@ function Invoke-ProvisionerCli {
     return [pscustomobject]@{ ExitCode = $ec; Output = $out }
 }
 
+function Invoke-ProvisionerDotSourcedChild {
+    param([string]$BodyScript)
+    $fullScript = @"
+`$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. '$provPath'
+$BodyScript
+"@
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($fullScript))
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded 2>&1 | Out-String)
+        $ec = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return [pscustomobject]@{ ExitCode = $ec; Output = $out }
+}
+
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_" + [Guid]::NewGuid().ToString("N"))
+$testStageBase = Join-Path $testRoot "test_stage_base"
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
+[System.IO.Directory]::CreateDirectory($testStageBase) | Out-Null
 $script:substDrive = Get-FreeTestDriveLetter
 $script:substMapped = $false
 
@@ -174,6 +199,7 @@ try {
 
     # Dot-source Elevated-AimProvisioner.ps1 (dot-source guard skips Invoke-ProvisionerMain)
     . $provPath
+    $origAssertAdminOnlyStagingBase = (Get-Item -LiteralPath "Function:\Assert-AdminOnlyStagingBase").ScriptBlock
 
     Assert-Test "3. Strict input, security, NTFS reparse path chain, ZipSlip & SHA-256 validation" {
         Assert-Equal (Assert-ValidDriveLetter -Letter "r") "R" "Normalize drive letter"
@@ -232,8 +258,14 @@ try {
         Assert-Throws { Assert-StaticCommitHeadroom -SizeGB 8 -Dynamic 0 -FreeVirtualMemoryKB (4L * 1048576L) } "" "Static commit headroom exceeded must throw"
         Assert-StaticCommitHeadroom -SizeGB 8 -Dynamic 1 -FreeVirtualMemoryKB (1L * 1048576L)
 
-        # SHA-256 mismatch rejection
-        Assert-Throws { Install-AimToolkitFromPackage -InstallerPath $regularZip -ExpectedSha256 ("0" * 64) } "SHA-256 mismatch" "SHA-256 mismatch must throw"
+        # SHA-256 mismatch rejection (non-elevated scope overrides Assert-AdminOnlyStagingBase to $testStageBase)
+        try {
+            Set-Item -Path "Function:\Assert-AdminOnlyStagingBase" -Value ([scriptblock]::Create("return '$testStageBase'"))
+            Assert-Throws { Install-AimToolkitFromPackage -InstallerPath $regularZip -ExpectedSha256 ("0" * 64) } "SHA-256 mismatch" "SHA-256 mismatch must throw"
+        }
+        finally {
+            Set-Item -Path "Function:\Assert-AdminOnlyStagingBase" -Value $origAssertAdminOnlyStagingBase
+        }
     }
 
     Assert-Test "4. Complete <Letter>_* registry schema (24 entries) & scoped cleanup names" {
@@ -349,7 +381,7 @@ try {
         $dummyZip = Join-Path $testRoot "dummy_aim.zip"
         [System.IO.File]::WriteAllText($dummyZip, "not-a-real-aim-zip")
 
-        # 6a. -UpdateOnly parameter validation
+        # 6a. -UpdateOnly parameter validation & optional -DriveLetter
         $rNonInstall = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", $substDrive, "-UpdateOnly")
         Assert-Equal $rNonInstall.ExitCode 1 "-UpdateOnly with -Action Mount must fail"
         Assert-True ($rNonInstall.Output -match '-UpdateOnly can only be used with -Action Install') "Unexpected -UpdateOnly non-Install msg: $($rNonInstall.Output)"
@@ -358,25 +390,55 @@ try {
         Assert-Equal $rNoInstaller.ExitCode 1 "-UpdateOnly without -InstallerPath must fail"
         Assert-True ($rNoInstaller.Output -match '-InstallerPath and -ExpectedSha256 are required when -UpdateOnly') "Unexpected -UpdateOnly missing installer msg: $($rNoInstaller.Output)"
 
+        # -UpdateOnly without -DriveLetter reaches Expand-VerifiedAimPackage cleanly (no Invalid -DriveLetter)
+        $rUpdateNoDrive = Invoke-ProvisionerDotSourcedChild @"
+function Assert-AdminOnlyStagingBase { return '$testStageBase' }
+`$Action = 'Install'
+`$DriveLetter = ''
+`$UpdateOnly = `$true
+`$InstallerPath = '$dummyZip'
+`$ExpectedSha256 = '$('0' * 64)'
+try {
+    Invoke-ProvisionerMain -BoundParams @{ UpdateOnly = `$true } | Out-Null
+    throw 'Expected SHA-256 mismatch'
+} catch {
+    if (`$_.Exception.Message -notmatch 'SHA-256 mismatch') { throw "Unexpected error: `$(`$_.Exception.Message)" }
+}
+Write-Output 'UPDATE_NO_DRIVE_OK'
+"@
+        Assert-Equal $rUpdateNoDrive.ExitCode 0 "UpdateOnly without -DriveLetter failed: $($rUpdateNoDrive.Output)"
+        Assert-True ($rUpdateNoDrive.Output -match 'UPDATE_NO_DRIVE_OK') "Expected UPDATE_NO_DRIVE_OK"
+
         # 6b. Fresh Install fails on occupied subst drive, whereas Install -UpdateOnly bypasses occupied-drive check
         $rFreshOcc = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
         Assert-Equal $rFreshOcc.ExitCode 1 "Fresh Install on occupied drive must fail"
         Assert-True ($rFreshOcc.Output -match 'already occupied') "Fresh Install must report already occupied: $($rFreshOcc.Output)"
 
-        $rUpdateOcc = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", $substDrive, "-UpdateOnly", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
-        Assert-Equal $rUpdateOcc.ExitCode 1 "Install -UpdateOnly with bad sha256 fails on SHA-256"
-        Assert-True ($rUpdateOcc.Output -match 'SHA-256 mismatch') "Install -UpdateOnly must bypass occupied drive check and reach SHA-256 check, got: $($rUpdateOcc.Output)"
+        $rUpdateOcc = Invoke-ProvisionerDotSourcedChild @"
+function Assert-AdminOnlyStagingBase { return '$testStageBase' }
+`$Action = 'Install'
+`$DriveLetter = '$substDrive'
+`$UpdateOnly = `$true
+`$InstallerPath = '$dummyZip'
+`$ExpectedSha256 = '$('0' * 64)'
+try {
+    Invoke-ProvisionerMain -BoundParams @{ UpdateOnly = `$true } | Out-Null
+    throw 'Expected SHA-256 mismatch'
+} catch {
+    if (`$_.Exception.Message -notmatch 'SHA-256 mismatch') { throw "Unexpected error: `$(`$_.Exception.Message)" }
+}
+Write-Output 'UPDATE_OCC_OK'
+"@
+        Assert-Equal $rUpdateOcc.ExitCode 0 "Install -UpdateOnly on occupied drive failed: $($rUpdateOcc.Output)"
+        Assert-True ($rUpdateOcc.Output -match 'UPDATE_OCC_OK') "Expected UPDATE_OCC_OK"
 
         # 6c. Rebuild validates inputs and package BEFORE calling Invoke-DismountAimVolume
-        $rRebuildBadSha = Invoke-ProvisionerCli @("-Action", "Rebuild", "-DriveLetter", $substDrive, "-OldDriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
-        Assert-Equal $rRebuildBadSha.ExitCode 1 "Rebuild with bad sha256 must fail"
-        Assert-True ($rRebuildBadSha.Output -match 'SHA-256 mismatch') "Rebuild bad sha256 error: $($rRebuildBadSha.Output)"
-        Assert-True ($rRebuildBadSha.Output -notmatch 'STATUS=UNMOUNTED') "Rebuild must abort BEFORE dismounting old drive when installer validation fails"
+        $rRebuildCli = Invoke-ProvisionerCli @("-Action", "Rebuild", "-DriveLetter", $substDrive, "-OldDriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
+        Assert-Equal $rRebuildCli.ExitCode 1 "Rebuild non-elevated CLI must exit 1"
+        Assert-True ($rRebuildCli.Output -notmatch 'STATUS=UNMOUNTED') "Rebuild must abort BEFORE dismounting old drive"
 
-        # Also verify via isolated dot-sourced child with overridden Invoke-DismountAimVolume
-        $rebuildChild = @"
-`$ErrorActionPreference = 'Stop'
-. '$provPath'
+        $rbRes = Invoke-ProvisionerDotSourcedChild @"
+function Assert-AdminOnlyStagingBase { return '$testStageBase' }
 function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) throw 'DISMOUNT_SHOULD_NOT_BE_CALLED' }
 `$Action = 'Rebuild'
 `$DriveLetter = 'W'
@@ -398,19 +460,15 @@ catch {
 }
 Write-Output 'REBUILD_ORDER_OK'
 "@
-        $encodedRb = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($rebuildChild))
-        $rbOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedRb 2>&1 | Out-String)
-        Assert-Equal $LASTEXITCODE 0 "Rebuild order child failed: $rbOut"
-        Assert-True ($rbOut -match 'REBUILD_ORDER_OK') "Expected REBUILD_ORDER_OK"
+        Assert-Equal $rbRes.ExitCode 0 "Rebuild order child failed: $($rbRes.Output)"
+        Assert-True ($rbRes.Output -match 'REBUILD_ORDER_OK') "Expected REBUILD_ORDER_OK"
 
         # 6d. UninstallAll validates mismatched -DriveLetter/-OldDriveLetter and cleans up AIMtkRD on -UninstallDriver:$false with 0 disks
         $rUninstMismatch = Invoke-ProvisionerCli @("-Action", "UninstallAll", "-DriveLetter", "W", "-OldDriveLetter", "Z")
         Assert-Equal $rUninstMismatch.ExitCode 1 "UninstallAll mismatch must fail"
         Assert-True ($rUninstMismatch.Output -match 'Ambiguous UninstallAll target') "Expected Ambiguous UninstallAll target: $($rUninstMismatch.Output)"
 
-        $uninstChild = @"
-`$ErrorActionPreference = 'Stop'
-. '$provPath'
+        $unRes = Invoke-ProvisionerDotSourcedChild @"
 `$script:cleanedUp = `$false
 function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) }
 function Get-OtherAimDisks { param([string]`$ExcludeDriveLetter) return @() }
@@ -434,10 +492,302 @@ catch {
 if (-not `$refused) { throw 'UninstallAll did not refuse when Get-OtherAimDisks non-empty' }
 Write-Output 'UNINSTALL_GUARD_OK'
 "@
-        $encodedUn = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($uninstChild))
-        $unOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedUn 2>&1 | Out-String)
-        Assert-Equal $LASTEXITCODE 0 "UninstallAll guard child failed: $unOut"
-        Assert-True ($unOut -match 'UNINSTALL_GUARD_OK') "Expected UNINSTALL_GUARD_OK"
+        Assert-Equal $unRes.ExitCode 0 "UninstallAll guard child failed: $($unRes.Output)"
+        Assert-True ($unRes.Output -match 'UNINSTALL_GUARD_OK') "Expected UNINSTALL_GUARD_OK"
+    }
+
+    Assert-Test "7. Pinned AIM binary hashes (pass, tampered config.exe fail, unpinned reject, -AllowUnpinnedAimVersion)" {
+        foreach ($binName in @('config.exe', 'RamDiskUI.exe', 'RamDyn.exe', 'AIMtk-svc.exe', 'AIMtk-Dlg.exe', 'MountImg.exe')) {
+            Assert-True ($script:PinnedAimBinaryHashes.ContainsKey($binName)) "Missing pinned hash for $binName"
+            Assert-True ($script:PinnedAimBinaryHashes[$binName] -match '^[0-9A-F]{64}$') "Invalid SHA-256 format for $binName"
+        }
+
+        $tamperedCfg = Join-Path $testRoot "config.exe"
+        [System.IO.File]::WriteAllText($tamperedCfg, "tampered-config-exe")
+        Assert-Throws { Assert-PinnedAimBinary -FilePath $tamperedCfg -BinaryName 'config.exe' } "AIM_UNPINNED_VERSION" "Tampered config.exe must throw AIM_UNPINNED_VERSION"
+
+        $unpinnedWarn = $null
+        $unpinnedRes = Assert-PinnedAimBinary -FilePath $tamperedCfg -BinaryName 'config.exe' -AllowUnpinned -WarningVariable unpinnedWarn 3>$null
+        Assert-Equal $unpinnedRes $false "AllowUnpinned must return false for unpinned binary"
+        Assert-True (($unpinnedWarn | Out-String) -match 'ALLOW_UNPINNED_AIM') "AllowUnpinned must emit ALLOW_UNPINNED_AIM warning"
+
+        $pinnedChild = Invoke-ProvisionerDotSourcedChild @"
+`$sampleBin = Join-Path '$testRoot' 'pinned_sample.exe'
+[System.IO.File]::WriteAllText(`$sampleBin, 'exact-pinned-payload')
+`$sha = Get-FileSha256Hex -FilePath `$sampleBin
+`$script:PinnedAimBinaryHashes['config.exe'] = `$sha
+if (-not (Assert-PinnedAimBinary -FilePath `$sampleBin -BinaryName 'config.exe')) { throw 'Pinned match should return true' }
+[System.IO.File]::WriteAllText(`$sampleBin, 'tampered-payload')
+`$threw = `$false
+try { Assert-PinnedAimBinary -FilePath `$sampleBin -BinaryName 'config.exe' | Out-Null } catch { `$threw = `$_.Exception.Message -match 'AIM_UNPINNED_VERSION' }
+if (-not `$threw) { throw 'Tampered binary did not fail pinned check' }
+Write-Output 'PIN_PASS_AND_TAMPER_OK'
+"@
+        Assert-Equal $pinnedChild.ExitCode 0 "Pinned hash child failed: $($pinnedChild.Output)"
+        Assert-True ($pinnedChild.Output -match 'PIN_PASS_AND_TAMPER_OK') "Expected PIN_PASS_AND_TAMPER_OK"
+    }
+
+    Assert-Test "8. Real Assert-AdminOnlyStagingBase, hash-after-stage TOCTOU, Assert-SafeExtractedTree & synthetic zip->cab extraction" {
+        # 8a. Real Assert-AdminOnlyStagingBase rejects user-writable temp and reparse points
+        $userTempDir = Join-Path $testRoot "user_writable_stage"
+        [System.IO.Directory]::CreateDirectory($userTempDir) | Out-Null
+        Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $userTempDir) $false "User-writable temp must fail Test-AdminOnlyDirectoryAcl"
+        Assert-Throws { Assert-AdminOnlyStagingBase -CandidatePath $userTempDir -NoFallback } "not admin-only" "Assert-AdminOnlyStagingBase -NoFallback must reject user-writable temp"
+
+        $juncStageTarget = Join-Path $testRoot "stage_junc_target"
+        $juncStageLink = Join-Path $testRoot "stage_junc_link"
+        [System.IO.Directory]::CreateDirectory($juncStageTarget) | Out-Null
+        $null = & cmd /c mklink /J "`"$juncStageLink`"" "`"$juncStageTarget`""
+        try {
+            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $juncStageLink) $false "ReparsePoint must fail Test-AdminOnlyDirectoryAcl"
+        }
+        finally {
+            [System.IO.Directory]::Delete($juncStageLink, $false)
+        }
+
+        # 8b. Assert-SafeExtractedTree rejects ReparsePoint and unexpected ADS on config.exe
+        $extractCheckDir = Join-Path $testRoot "extract_tree_check"
+        [System.IO.Directory]::CreateDirectory($extractCheckDir) | Out-Null
+        $cleanCfg = Join-Path $extractCheckDir "config.exe"
+        [System.IO.File]::WriteAllText($cleanCfg, "MZ-clean")
+        Assert-SafeExtractedTree -ExtractRoot $extractCheckDir
+
+        Set-Content -LiteralPath $cleanCfg -Stream "evil" -Value "ads-payload"
+        Assert-Throws { Assert-SafeExtractedTree -ExtractRoot $extractCheckDir } "alternate data stream" "config.exe with ADS must fail Assert-SafeExtractedTree"
+        Remove-Item -LiteralPath $cleanCfg -Stream "evil"
+
+        $evilSubTarget = Join-Path $testRoot "evil_sub_target"
+        $evilSubJunc = Join-Path $extractCheckDir "sub_link"
+        [System.IO.Directory]::CreateDirectory($evilSubTarget) | Out-Null
+        $null = & cmd /c mklink /J "`"$evilSubJunc`"" "`"$evilSubTarget`""
+        try {
+            Assert-Throws { Assert-SafeExtractedTree -ExtractRoot $extractCheckDir } "ReparsePoint" "ReparsePoint inside extract root must fail"
+        }
+        finally {
+            [System.IO.Directory]::Delete($evilSubJunc, $false)
+        }
+
+        # 8c. Positive-path synthetic zip -> files.cab extraction via makecab.exe + Expand-VerifiedAimPackage
+        $cabSrc = Join-Path $testRoot "cab_src"
+        $cabDrvDir = Join-Path $cabSrc "driver\Win10\x64"
+        [System.IO.Directory]::CreateDirectory($cabDrvDir) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $cabSrc "config.exe"), "MZ-synth-config")
+        [System.IO.File]::WriteAllText((Join-Path $cabSrc "aim_ll.exe"), "MZ-synth-aimll")
+        [System.IO.File]::WriteAllText((Join-Path $cabSrc "aim_cli.exe"), "MZ-synth-aimcli")
+        [System.IO.File]::WriteAllText((Join-Path $cabSrc "aimapi.dll"), "MZ-synth-aimapi")
+        [System.IO.File]::WriteAllText((Join-Path $cabDrvDir "phdskmnt.sys"), "MZ-synth-sys")
+
+        $ddfPath = Join-Path $testRoot "make_synth.ddf"
+        $cabOutDir = Join-Path $testRoot "cab_out"
+        $infOut = Join-Path $testRoot "setup.inf"
+        $rptOut = Join-Path $testRoot "setup.rpt"
+        [System.IO.Directory]::CreateDirectory($cabOutDir) | Out-Null
+        $ddfContent = @"
+.OPTION EXPLICIT
+.Set CabinetNameTemplate=files.cab
+.Set DiskDirectory1=$cabOutDir
+.Set InfFileName=$infOut
+.Set RptFileName=$rptOut
+.Set CompressionType=MSZIP
+.Set Cabinet=ON
+.Set Compress=ON
+"$(Join-Path $cabSrc 'config.exe')" "config.exe"
+"$(Join-Path $cabSrc 'aim_ll.exe')" "aim_ll.exe"
+"$(Join-Path $cabSrc 'aim_cli.exe')" "aim_cli.exe"
+"$(Join-Path $cabSrc 'aimapi.dll')" "aimapi.dll"
+.Set DestinationDir=driver\Win10\x64
+"$(Join-Path $cabDrvDir 'phdskmnt.sys')" "phdskmnt.sys"
+"@
+        [System.IO.File]::WriteAllText($ddfPath, $ddfContent)
+        $makecabExe = Join-Path $env:SystemRoot "System32\makecab.exe"
+        Push-Location -LiteralPath $testRoot
+        try {
+            $mcOut = (& $makecabExe /F $ddfPath 2>&1 | Out-String)
+        }
+        finally {
+            Pop-Location
+        }
+        Assert-Equal $LASTEXITCODE 0 "makecab.exe failed: $mcOut"
+        $synthCab = Join-Path $cabOutDir "files.cab"
+        Assert-True ([System.IO.File]::Exists($synthCab)) "files.cab missing after makecab"
+
+        $synthZip = Join-Path $testRoot "synth_aim.zip"
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zipArch = [System.IO.Compression.ZipFile]::Open($synthZip, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zipArch, $synthCab, "files.cab") | Out-Null
+        }
+        finally {
+            $zipArch.Dispose()
+        }
+        $synthSha = (Get-FileSha256Hex -FilePath $synthZip).ToLowerInvariant()
+
+        # Verify hash-after-stage order: copy happens to $stageDir\installer.zip and only staged file is hashed;
+        # positive path extracts files.cab with expand.exe and cleans up with Remove-StagingDirsSafe.
+        $extractChild = Invoke-ProvisionerDotSourcedChild @"
+function Assert-AdminOnlyStagingBase { return '$testStageBase' }
+function Test-AimAuthenticodeSubject { param([string]`$FilePath, [string]`$ExpectedCommonName) }
+`$script:hashedPaths = New-Object System.Collections.Generic.List[string]
+`$origHashFn = (Get-Item Function:\Get-FileSha256Hex).ScriptBlock
+function Get-FileSha256Hex {
+    param([Parameter(Mandatory=`$true)][string]`$FilePath)
+    `$script:hashedPaths.Add(`$FilePath)
+    return (& `$origHashFn -FilePath `$FilePath)
+}
+
+# 1. Without -AllowUnpinnedAimVersion, synthetic config.exe fails pinned hash check & cleans up staging dirs
+`$failedUnpinned = `$false
+try {
+    Expand-VerifiedAimPackage -InstallerPath '$synthZip' -ExpectedSha256 '$synthSha' | Out-Null
+} catch {
+    `$failedUnpinned = `$_.Exception.Message -match 'AIM_UNPINNED_VERSION'
+}
+if (-not `$failedUnpinned) { throw 'Expected AIM_UNPINNED_VERSION for synthetic config.exe' }
+
+# Verify archive was hashed ONLY after copying into stagingBase (never re-opened at source path)
+`$zipHashes = @(`$script:hashedPaths | Where-Object { `$_.EndsWith('installer.zip') })
+if (`$zipHashes.Count -ne 1 -or (-not `$zipHashes[0].StartsWith('$testStageBase', [System.StringComparison]::OrdinalIgnoreCase))) {
+    throw "Expected single hash on staged installer.zip inside '$testStageBase', got: `$(`$script:hashedPaths -join '; ')"
+}
+
+# 2. With -AllowUnpinnedAimVersion, positive-path extraction succeeds
+`$staged = Expand-VerifiedAimPackage -InstallerPath '$synthZip' -ExpectedSha256 '$synthSha' -AllowUnpinnedAimVersion 3>`$null
+try {
+    if (-not [System.IO.File]::Exists(`$staged.ConfigExe)) { throw 'Missing extracted ConfigExe' }
+    `$sysPath = Join-Path `$staged.ExtractDir 'driver\Win10\x64\phdskmnt.sys'
+    if (-not [System.IO.File]::Exists(`$sysPath)) { throw 'Missing extracted phdskmnt.sys' }
+} finally {
+    Remove-StagingDirsSafe -StagedPackage `$staged
+}
+if ([System.IO.Directory]::Exists(`$staged.StageDir) -or [System.IO.Directory]::Exists(`$staged.ExtractDir)) {
+    throw 'Remove-StagingDirsSafe did not clean up staging dirs'
+}
+Write-Output 'SYNTH_EXTRACT_OK'
+"@
+        Assert-Equal $extractChild.ExitCode 0 "Synthetic extraction child failed: $($extractChild.Output)"
+        Assert-True ($extractChild.Output -match 'SYNTH_EXTRACT_OK') "Expected SYNTH_EXTRACT_OK"
+    }
+
+    Assert-Test "9. Defender drive check, ShellHWDetection start-type preservation, Format-NativeProcessArgument, HKCU reg CRUD & Provisioner mutex" {
+        # 9a. Set-DefenderPathExclusion refuses non-AIM drives
+        $defChild = Invoke-ProvisionerDotSourcedChild @"
+function Test-ActiveAimVolume { param([string]`$DriveLetter) return `$false }
+function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter) return `$false }
+`$refused = `$false
+try {
+    Set-DefenderPathExclusion -DriveLetter 'Z' -Enable | Out-Null
+} catch {
+    `$refused = `$_.Exception.Message -match 'not an active AIM virtual volume'
+}
+if (-not `$refused) { throw 'Set-DefenderPathExclusion did not refuse non-AIM drive' }
+Write-Output 'DEFENDER_GUARD_OK'
+"@
+        Assert-Equal $defChild.ExitCode 0 "Defender guard child failed: $($defChild.Output)"
+        Assert-True ($defChild.Output -match 'DEFENDER_GUARD_OK') "Expected DEFENDER_GUARD_OK"
+
+        # 9b. Format-NativeProcessArgument edge cases
+        Assert-Equal (Format-NativeProcessArgument -Argument "") '""' "Empty arg quoting"
+        Assert-Equal (Format-NativeProcessArgument -Argument "plain") "plain" "Plain arg"
+        Assert-Equal (Format-NativeProcessArgument -Argument "hello world") '"hello world"' "Space arg"
+        Assert-Equal (Format-NativeProcessArgument -Argument 'a"b') '"a\"b"' "Embedded quote"
+        Assert-Equal (Format-NativeProcessArgument -Argument 'C:\my dir\') '"C:\my dir\\"' "Trailing backslash with space"
+        Assert-Equal (Format-NativeProcessArgument -Argument 'a\"b') '"a\\\"b"' "Backslash before quote"
+        Assert-Equal (Format-NativeProcessArguments -Arguments @("p", "", "a b")) 'p "" "a b"' "Joined args"
+
+        # 9c. Write-AimDriveRegistryKeys / Remove-AimDriveRegistryKeys & ShellHWDetection against throwaway HKCU key
+        $hkcuBase = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
+        $hkcuAimSub = "$hkcuBase\AIM-tk"
+        $hkcuShwSub = "$hkcuBase\ShellHWDetection"
+        try {
+            $specW = Write-AimDriveRegistryKeys -DriveLetter 'R' -SizeGB 6 -Dynamic 1 -BlockSizeExp 17 -Label 'TESTHKCU' -RegistryHive CurrentUser -RegistrySubKey $hkcuAimSub
+            Assert-Equal $specW.Entries.Count 24 "HKCU write 24 entries"
+            Write-AimDriveRegistryKeys -DriveLetter 'S' -SizeGB 2 -Dynamic 0 -BlockSizeExp 16 -Label 'OTHER' -RegistryHive CurrentUser -RegistrySubKey $hkcuAimSub | Out-Null
+
+            $deletedR = @(Remove-AimDriveRegistryKeys -DriveLetter 'R' -RegistryHive CurrentUser -RegistrySubKey $hkcuAimSub)
+            Assert-True ($deletedR -contains 'R_DriveSize') "R_DriveSize must be deleted"
+            $hkcuAimKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($hkcuAimSub, $false)
+            try {
+                Assert-Equal ($hkcuAimKey.GetValue('R_DriveSize', $null)) $null "R_DriveSize must be gone"
+                Assert-Equal ([int]($hkcuAimKey.GetValue('S_DriveSize', 0))) 2 "S_DriveSize must remain"
+            }
+            finally {
+                if ($null -ne $hkcuAimKey) { $hkcuAimKey.Close() }
+            }
+
+            # ShellHWDetection start-type preservation (auto=2, demand=3, disabled=4)
+            $shwKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcuShwSub, $true)
+            $shwKey.SetValue('Start', 4, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $shwKey.Close()
+            $savedDisabled = Save-ShellHWDetectionOriginalStart -RegistryHive CurrentUser -AimRegistrySubKey $hkcuAimSub -ShellHwServiceSubKey $hkcuShwSub
+            Assert-Equal $savedDisabled 4 "Saved disabled start type"
+            # Change Start to 3 (demand) and call Save again -> must NOT overwrite saved 4
+            $shwKey2 = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcuShwSub, $true)
+            $shwKey2.SetValue('Start', 3, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $shwKey2.Close()
+            Assert-Equal (Save-ShellHWDetectionOriginalStart -RegistryHive CurrentUser -AimRegistrySubKey $hkcuAimSub -ShellHwServiceSubKey $hkcuShwSub) 4 "Save must preserve first recorded start type"
+
+            $restDis = Restore-ShellHWDetectionOriginalStart -RegistryHive CurrentUser -AimRegistrySubKey $hkcuAimSub -ShellHwServiceSubKey $hkcuShwSub
+            Assert-Equal $restDis.RestoredStart 4 "RestoredStart=4"
+            Assert-Equal $restDis.StartMode 'disabled' "StartMode=disabled"
+            Assert-Equal $restDis.StartedService $false "Disabled must NOT start service"
+            $shwCheckDis = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($hkcuShwSub, $false)
+            Assert-Equal ([int]$shwCheckDis.GetValue('Start', -1)) 4 "HKCU Start must be restored to 4"
+            $shwCheckDis.Close()
+
+            # Auto (2) case
+            $shwKey3 = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcuShwSub, $true)
+            $shwKey3.SetValue('Start', 2, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $shwKey3.Close()
+            Assert-Equal (Save-ShellHWDetectionOriginalStart -RegistryHive CurrentUser -AimRegistrySubKey $hkcuAimSub -ShellHwServiceSubKey $hkcuShwSub) 2 "Saved auto start type"
+            $restAuto = Restore-ShellHWDetectionOriginalStart -RegistryHive CurrentUser -AimRegistrySubKey $hkcuAimSub -ShellHwServiceSubKey $hkcuShwSub
+            Assert-Equal $restAuto.StartMode 'auto' "StartMode=auto"
+            Assert-Equal $restAuto.StartedService $true "Auto must indicate StartedService=true"
+        }
+        finally {
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuBase, $false) } catch {}
+        }
+
+        # 9d. Provisioner active mutex prevents concurrent execution, reports held via probe-provisioner-mutex.ps1, and releases cleanly
+        $curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $probeMutexScript = Join-Path $repoRoot "sidecars\manager\ps\probe-provisioner-mutex.ps1"
+        $mHandle = Enter-ProvisionerActiveMutex -UserSid $curSid
+        $localFallbackMutex = $null
+        try {
+            if ($mHandle.Name -like 'Global\*') {
+                # Non-elevated child cannot reopen Global\ ACL created with Synchronize-only UserSid and falls back to Local\
+                $localCreated = $false
+                $localFallbackMutex = New-Object System.Threading.Mutex($true, "Local\$($script:ProvisionerActiveMutexName)", [ref]$localCreated)
+            }
+            $probeHeld = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $probeMutexScript | Out-String) | ConvertFrom-Json
+            Assert-Equal ([bool]$probeHeld.held) $true "probe-provisioner-mutex.ps1 must see held=true while provisioner mutex is held"
+
+            $secondRes = Invoke-ProvisionerDotSourcedChild @"
+try {
+    Enter-ProvisionerActiveMutex -UserSid '$curSid' | Out-Null
+    throw 'SECOND_MUTEX_SHOULD_FAIL'
+} catch {
+    if (`$_.Exception.Message -notmatch 'already active') { throw "Unexpected error: `$(`$_.Exception.Message)" }
+}
+Write-Output 'MUTEX_BUSY_OK'
+"@
+            Assert-Equal $secondRes.ExitCode 0 "Concurrent provisioner mutex probe failed: $($secondRes.Output)"
+            Assert-True ($secondRes.Output -match 'MUTEX_BUSY_OK') "Expected MUTEX_BUSY_OK"
+        }
+        finally {
+            if ($null -ne $localFallbackMutex) {
+                try { $localFallbackMutex.ReleaseMutex() } catch {}
+                try { $localFallbackMutex.Dispose() } catch {}
+            }
+            Exit-ProvisionerActiveMutex -Handle $mHandle
+        }
+
+        $probeFree = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $probeMutexScript | Out-String) | ConvertFrom-Json
+        Assert-Equal ([bool]$probeFree.held) $false "probe-provisioner-mutex.ps1 must report held=false after release"
+
+        # After release, re-acquire succeeds
+        $mHandle2 = Enter-ProvisionerActiveMutex -UserSid $curSid
+        Exit-ProvisionerActiveMutex -Handle $mHandle2
     }
 }
 finally {

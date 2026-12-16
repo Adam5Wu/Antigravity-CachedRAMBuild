@@ -5,7 +5,7 @@ description: Provision and manage a dynamic AIM NTFS RAMDisk, run zero-SSD-wear 
 
 # Cached RAM Build (`cached-ram-build`)
 
-Provides a dynamic NTFS RAMDisk manager (**AIM Toolkit** via **Elevated Execution**), policy-agnostic NTFS build-directory junction wrappers (`Invoke-CachedBuild.ps1`, `Enter-BuildEnv.ps1`, `Manage-BuildRamDisk.ps1`), pooled `ccache` + PlatformIO `lib_deps` acceleration, Hyper-V Dynamic Memory warm-up, and an Auxiliary Side Pane dashboard for Google Antigravity on Windows.
+Provides a dynamic NTFS RAMDisk manager (**AIM Toolkit** via **Elevated Execution**), policy-agnostic NTFS build-directory junction wrappers (`Invoke-CachedBuild.ps1`, `Enter-BuildEnv.ps1`, `Manage-BuildRamDisk.ps1`), pooled `ccache` + versioned PlatformIO `lib_deps` acceleration, Hyper-V Dynamic Memory warm-up, and an Auxiliary Side Pane dashboard for Google Antigravity on Windows.
 
 ---
 
@@ -17,7 +17,7 @@ Use clickable Antigravity sidecar pills in chat responses when directing the use
   ```markdown
   [Cached RAM Build](sidecar://cached-ram-build/manager/)
   ```
-- Open/toggle **Elevated Execution** (required for `Install`, `Mount`, `Rebuild`, `SetDefenderExclusion`, `Unmount`, `UninstallAll`, or AIM Toolkit updates):
+- Open/toggle **Elevated Execution** (required for `Install`, `Mount`, `Rebuild`, `FinishPostRebootMount`, `SetDefenderExclusion`, `Unmount`, `UninstallAll`, or AIM Toolkit updates):
   ```markdown
   [Elevated Execution](sidecar://elevated-exec/broker/)
   ```
@@ -36,45 +36,64 @@ Use clickable Antigravity sidecar pills in chat responses when directing the use
 
 ## 3. Build & Shell CLI Usage
 
-Relative to this `SKILL.md` file (`<plugin-root>\skills\cached-ram-build\SKILL.md`), the CLI tools live in `<plugin-root>\tools\`:
+Resolve `<plugin-root>` from this `SKILL.md` file's parent plugin directory (`<plugin-root>\skills\cached-ram-build\SKILL.md`, so tools live at `<plugin-root>\tools\...`; the default installed location is `$HOME\.gemini\config\plugins\cached-ram-build`).
+
+### Precedence & Agent Execution Rules
+- **Host-Wrapper Precedence**: If user or workspace instructions specify a host-level build wrapper (for example, `Invoke-ProjectBuild.ps1` in `$HOME\Documents\AgentTooling`), **always use that host wrapper** instead of calling `<plugin-root>\tools\Invoke-CachedBuild.ps1` directly so host-specific policy guards (such as refusing builds in canonical `dev` clones) remain enforced.
+- **Agents Use `Invoke-CachedBuild.ps1` (Not `Enter-BuildEnv.ps1`)**: Each agent `run_command` call executes in a fresh, non-persistent PowerShell session. Always use `Invoke-CachedBuild.ps1` for agent-driven builds; `Enter-BuildEnv.ps1` is strictly for interactive human shells.
+- **Explicit `-AllowSsdFallback` Policy**: If `Invoke-CachedBuild.ps1` fails fast because the configured RAMDisk is `unmounted`, `reboot_required`, `provisioning`, or `rebuilding`, **ask the user first** before passing `-AllowSsdFallback`. Never append `-AllowSsdFallback` silently.
 
 ### Run a Single Accelerated Build (`Invoke-CachedBuild.ps1`)
 ```powershell
-$invoke = "$HOME\.gemini\config\plugins\cached-ram-build\tools\Invoke-CachedBuild.ps1"
+$invoke = "<plugin-root>\tools\Invoke-CachedBuild.ps1"
 
 # Standard build (works on linked git worktrees, git clones, and non-git folders)
 & $invoke -- pio run
 & $invoke -ProjectPath "C:\path\to\project" -- cmake --build build
 
-# Bypass ccache for one run, refresh floating lib_deps, or allow SSD fallback if unmounted
+# Bypass ccache for one run, refresh versioned lib_deps pool, or isolate deps
 & $invoke -NoCache -- pio run
 & $invoke -RefreshDeps -- pio run
-& $invoke -AllowSsdFallback -- pio run
+& $invoke -IsolatedDeps -- pio run
 ```
 - **Dormant behavior**: Passes through cleanly to standard SSD builds (skipping Hyper-V VM warm-up) with a 1-line notice.
-- **Active-unmounted / intermediate state (`unmounted`, `reboot_required`, `provisioning`, `rebuilding`)**: Fails fast unless `-AllowSsdFallback` is passed.
-- **Lightweight upload fast-path**: Pure flash commands (`pio run -t nobuild`, `pio run --disable-auto-clean -t upload/uploadfs/erase`, and `pio_hub4com_rfc2217.py`) skip Hyper-V VM memory warm-up while keeping `.build-locks\` and `/ipc/notify` active.
+- **Active-unmounted / intermediate state (`unmounted`, `reboot_required`, `provisioning`, `rebuilding`)**: Fails fast unless `-AllowSsdFallback` is explicitly authorized by the user.
+- **Compile-Free vs. Upload/Flash Fast-Path**:
+  - **Strictly compile-free commands** (`pio run -t nobuild`, `pio run -t erase`, `pio run -t clean` / `fullclean`, and `pio_hub4com_rfc2217.py`) skip Hyper-V VM memory warm-up while keeping `.build-locks\` and `/ipc/notify` active.
+  - **Upload/flash fast-path** (`pio run --disable-auto-clean -t upload` or `-t uploadfs`) also skips VM warm-up, but disables only PlatformIO's auto-clean — modified `.cpp` files may still compile if out of date.
+- **Concurrency**: Concurrent `Invoke-CachedBuild.ps1` runs on the same project serialize automatically via `Local\Antigravity-CRB-Build-*` (`-BuildLockTimeoutSec`, default `600 s`).
 
-### Interactive Build Shell (`Enter-BuildEnv.ps1`)
-Must be **dot-sourced** so environment overrides, `[RAM:<displayId>]` prompt, `Invoke-VmMemoryWarmup`, and `Exit-BuildEnv` enter the caller's shell scope:
+### Interactive Human Shell (`Enter-BuildEnv.ps1`)
+Strictly for interactive human shells; must be **dot-sourced** (`.`) so `Exit-BuildEnv`, `Invoke-VmMemoryWarmup`, and `[RAM:<displayId>]` prompt enter the caller's session without leaking `StrictMode` or internal helpers:
 ```powershell
-. "$HOME\.gemini\config\plugins\cached-ram-build\tools\Enter-BuildEnv.ps1" -ProjectPath "."
+. "<plugin-root>\tools\Enter-BuildEnv.ps1" -ProjectPath "."
 # ... run pio / cmake / cargo / uv commands ...
 Exit-BuildEnv
 ```
 
 ### Maintenance & Junction Inspection (`Manage-BuildRamDisk.ps1`)
 ```powershell
-$manage = "$HOME\.gemini\config\plugins\cached-ram-build\tools\Manage-BuildRamDisk.ps1"
+$manage = "<plugin-root>\tools\Manage-BuildRamDisk.ps1"
 & $manage                              # Read-only status (usage, junctions, locks, orphans)
 & $manage -Attach -Migrate             # Attach junctions & migrate existing SSD build dirs
-& $manage -Prune                       # Remove unlocked orphan build trees
+& $manage -Prune                       # Remove unlocked orphan build trees & unreferenced pio-libdeps pools
 & $manage -Detach -ProjectPath "."     # Cleanly unlink RAMDisk junctions (works unmounted)
 ```
 
 ---
 
-## 4. RAMDisk-Resident Checkouts Safety Note
+## 4. Diagnostics & Troubleshooting Workflow
+
+1. **Inspect Live Status First (Read-Only)**: When encountering state, junction, or lock errors, run `& "<plugin-root>\tools\Manage-BuildRamDisk.ps1"` (and optionally check `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\config.json`, falling back to `$HOME\.gemini\antigravity\sidecar_data\cached-ram-build\manager\data\config.json`).
+2. **Common Failure Causes**:
+   - **`RAMDisk state is 'unmounted'` / `'reboot_required'`**: Direct the user to `[Cached RAM Build](sidecar://cached-ram-build/manager/)` to click **Remount** or **Finish Mount After Reboot** (or ask before using `-AllowSsdFallback`).
+   - **Active lock / `409 Conflict` / build mutex timeout**: An active `Invoke-CachedBuild.ps1`, an open `Enter-BuildEnv` shell (`Exit-BuildEnv`), or a plugin consumer (`plugins\*\.locks\`) holds the target. Do not force-delete lock files manually; dead locks are automatically verified via Win32 `GetProcessTimes`.
+   - **Exit `1223`**: User denied Click-1 or Windows UAC in `[Elevated Execution](sidecar://elevated-exec/broker/)` — report cleanly and ask whether to retry.
+   - **Exit `1202`–`1206` / `1460`**: Session locked (`1202`), `elevated-exec` broker stopped (`1203`) or runner missing (`1204`), SHA-256/arg validation failure (`1205`/`1206`), or Click-1 timeout (`1460`) — direct user to `[Elevated Execution](sidecar://elevated-exec/broker/)`.
+
+---
+
+## 5. RAMDisk-Resident Checkouts Safety Note
 
 - `Invoke-CachedBuild.ps1` and `Enter-BuildEnv.ps1` work cleanly even when `-ProjectPath` itself resides on the RAMDisk (e.g., an ephemeral detached-HEAD checkout under `<ActiveRamDrive>:\worktrees\...`), and still surface live `Building…` / `Shell Open` hard locks and build sizes on the dashboard.
 - **Safety rules for RAMDisk-resident worktrees**:

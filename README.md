@@ -1,6 +1,6 @@
 # Antigravity Cached RAM Build (`cached-ram-build`)
 
-A generalized, policy-agnostic **Google Antigravity Sidecar Plugin** that provisions and manages a dynamic NTFS RAMDisk on Windows (via **AIM Toolkit** + **`Antigravity-ElevatedExecution`**) and accelerates C/C++, PlatformIO, CMake, Cargo/Rust, Meson, and Python/`uv` builds with NTFS build-directory junctions, pooled `ccache`, pooled PlatformIO `lib_deps`, and automatic Hyper-V Dynamic Memory warm-up.
+A generalized, policy-agnostic **Google Antigravity Sidecar Plugin** that provisions and manages a dynamic NTFS RAMDisk on Windows (via **AIM Toolkit** + **`Antigravity-ElevatedExecution`**) and accelerates C/C++, PlatformIO, CMake, Cargo/Rust, Meson, and Python/`uv` builds with NTFS build-directory junctions, pooled `ccache`, versioned PlatformIO `lib_deps` pooling, and automatic Hyper-V Dynamic Memory warm-up.
 
 <p align="center">
   <picture>
@@ -14,29 +14,41 @@ A generalized, policy-agnostic **Google Antigravity Sidecar Plugin** that provis
 
 ---
 
+## Quick Start
+
+1. **Register the plugin** (non-elevated): `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1`
+2. **Open the side panel** in Antigravity: `[Cached RAM Build](sidecar://cached-ram-build/manager/)`
+3. **Adopt or provision**: Adopt an existing AIM virtual disk (0 UAC, 0 wipes) or click **Install & Mount** (single `elevated-exec` UAC cycle).
+4. **Run an accelerated build**: `& "$HOME\.gemini\config\plugins\cached-ram-build\tools\Invoke-CachedBuild.ps1" -- pio run`
+5. **Inspect status anytime** (read-only): `& "$HOME\.gemini\config\plugins\cached-ram-build\tools\Manage-BuildRamDisk.ps1"`
+
+---
+
 ## Architecture & Lifecycle
 
 ```mermaid
 flowchart LR
-    CLI["Invoke-CachedBuild.ps1 & Enter-BuildEnv.ps1\n(Policy-Agnostic Build Wrapper + Hard Locks)"]
-    Mgr["sidecars/manager/main.mjs\n(SidecarApp + Loopback IPC + Cursor Long-Poll + Scanner)"]
-    UI["Auxiliary Side Pane UI\n(Dormant/Adopt, Active, Unmounted, Reboot, Settings)"]
+    CLI["CLI Wrappers\n(Invoke-CachedBuild / Enter-BuildEnv / Manage-BuildRamDisk)"]
+    Mgr["Sidecar Manager (ESM)\n(sidecars/manager/main.mjs + ps/*.ps1)"]
+    UI["Auxiliary Side Pane UI\n(Dormant, Active, Unmounted, Reboot, Settings)"]
     Elev["elevated-exec/broker\n(Click-1 + Windows UAC + High-IL Runner)"]
-    Prov["tools/Elevated-AimProvisioner.ps1\n(Self-Contained High-IL AIM Toolkit Provisioner)"]
-    RAM["RAMDisk (<Drive>:\<RootSubfolder>\)"]
+    Prov["tools/Elevated-AimProvisioner.ps1\n(Self-Contained High-IL AIM Provisioner)"]
+    RAM["RAMDisk (<Drive>:\\[<RootSubfolder>\\])"]
 
-    CLI -- "Read config.json / POST /ipc/notify" --> Mgr
-    CLI -- "NTFS Junctions + Env Overrides" --> RAM
+    CLI -- "config.json / projects.json + POST /ipc/notify" --> Mgr
+    CLI -- "NTFS Junctions + Env Overrides + Build Mutex" --> RAM
     Mgr <-- "window.sidecar.fetch + POST /api/stream" --> UI
     Mgr -- "POST /ipc/requests (Bearer + SSE)" --> Elev
     Elev -- "Click-1 + UAC" --> Prov
     Prov -- "Session-0 AIMtkRD Mount & Format" --> RAM
 ```
 
-- **Dormant by Default**: Registering `cached-ram-build` makes zero disk or registry changes.
+- **Dormant by Default**: Registering `cached-ram-build` makes zero disk, service, or `HKLM` registry changes. In `dormant` mode, `Invoke-CachedBuild.ps1` passes through cleanly to standard SSD builds.
 - **Zero-UAC Adoption**: Automatically detects pre-existing AIM virtual disks (`HKLM:\SOFTWARE\AIM-tk` + CIM `VEN_ARSENAL&PROD_VIRTUAL`) and lets you adopt them with 0 UAC prompts and 0 wipes, preserving unrelated directories via customizable `rootSubfolder`.
-- **Single-UAC Provisioning**: Downloads & verifies AIM Toolkit from SourceForge (`sha256sum`, `bytes`, ZIP `files.cab` ZipSlip check, or offline `.zip`/`.cab`), optionally installs `ccache` in user space (Scoop or GitHub release zip), and runs a single `elevated-exec` UAC cycle using `Elevated-AimProvisioner.ps1`.
-- **3-Tier Settings Smart Diff**: Live dirty-field highlighting (`Reset` / snapshot protection against `/api/stream`), classifying changes into **Instant** (0 UAC, 0 wipe; including atomic `rootSubfolder` moves + `.pio\libdeps` junction relinking), **Elevated In-Place** (UAC, 0 wipe — Defender exclusion when Windows Defender is present), or **Destructive Volume Rebuild** (explicit wipe confirmation + automatic junction relinking).
+- **Single-UAC Provisioning**: Downloads and verifies AIM Toolkit from SourceForge (or an offline `.zip`/`.cab`), enforces Authenticode signatures on signed Arsenal/Microsoft components plus a pinned SHA-256 manifest on unsigned AIM binaries, optionally installs `ccache` in user space, and executes `Elevated-AimProvisioner.ps1` over `elevated-exec`.
+- **3-Tier Settings Smart Diff**: Classifies edits into **Instant** (0 UAC, 0 wipe; including **transactional `MoveRootSubfolder`** with same-volume directory renames, reverse `undoMoves` rollback on failure, and junction relinking — not an OS-level atomic multi-directory rename), **Elevated In-Place** (UAC, 0 wipe — Defender exclusion toggle on verified active AIM volumes), or **Destructive Volume Rebuild** (explicit confirmation modal + automatic junction relinking + `pendingPostRebootMount` recovery if `REBOOT_REQUIRED`).
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for schemas, state machine, concurrency/locking internals, versioned `pio-libdeps` pooling, and Side Pane UI details, and [`docs/SECURITY.md`](docs/SECURITY.md) for the trust boundary and threat model.
 
 ---
 
@@ -44,7 +56,7 @@ flowchart LR
 
 - **Windows 10 / 11 (x64 or arm64)** with **Windows PowerShell 5.1**
 - **Google Antigravity** (provides `agy-node.cmd` and `sidecar_sdk`)
-- **`Antigravity-ElevatedExecution` (`elevated-exec`)** installed and running (required only for installing/modifying/unmounting `managed` AIM volumes; not required for `adopted` disks or dormant pass-through builds)
+- **`Antigravity-ElevatedExecution` (`elevated-exec`)** installed and running (required only for installing, modifying, mounting, or unmounting `managed` AIM volumes; not required for `adopted` disks or dormant pass-through builds)
 
 ---
 
@@ -56,12 +68,14 @@ Run `Register-Plugin.ps1` from a repository checkout:
 # Self-contained install into $HOME\.gemini\config\plugins\cached-ram-build
 .\Register-Plugin.ps1
 
-# Active development install (links sidecars/manager/main.mjs AND creates a tools/ NTFS junction)
+# Active development install (links sidecars/manager/main.mjs, prunes stale copied sidecar files, and junctions tools/)
 .\Register-Plugin.ps1 -LinkSource
 
-# Optional: install thin forwarding shims into $HOME\Documents\AgentTooling
+# Optional: install thin WIN11DEV forwarding shims into $HOME\Documents\AgentTooling
 .\Register-Plugin.ps1 -LinkSource -InstallAgentToolingShims
 ```
+
+`Register-Plugin.ps1` dynamically mirrors `tools\` (including `tools\lib\`), `sidecars\manager\` (including `actions\`, `ps\`), `assets\`, `skills\cached-ram-build\`, and `docs\`, pruning stale destination files. Outside `$HOME\.gemini\config\plugins\`, it refuses to modify or prune existing non-empty directories unless they already contain a `cached-ram-build` `plugin.json` or `-Force` is passed.
 
 ---
 
@@ -69,54 +83,128 @@ Run `Register-Plugin.ps1` from a repository checkout:
 
 Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` in Antigravity:
 
-- **Dormant / Adoption**: Streamlined `Prerequisites` strip separating manual `elevated-exec` setup (with direct README link) from auto-installed `AIM Toolkit` and `ccache` status (version or `will auto-install`), detected AIM disk card (`Adopt <Drive>:\` / `Create New…`), paired volume & cache inputs, reactive `ccache` install checkbox with trade-off callout, opt-in AIM update toggle, collapsible offline `.zip`/`.cab` override, and live phased progress log.
-- **Active Dashboard**:
-  - Stacked usage bar (**Active Builds** | **Shared Caches** | **Plugin Data** *(when > 0)* | **Other / External** *(when > 0)* | **Free**) computed lazily via `lstat` without double-counting junctions.
-  - Live `ccache` stats (`Cache: X MB / Y MB · Hit rate: Z%`, `—` at 0 lookups).
-  - Active Builds list with stack chips, `Building…` / `Shell Open` hard-lock badges, `Orphan` badges, and **zero-shift 2-click `1.5 s` receding-bar Delete** (250 ms anti-double-click guard; deletes RAM tree and cleanly unlinks SSD junctions).
-  - Conditional **Plugin Consumers** section listing `<RamRoot>\plugins\<name>\` usage, `In Use` PID locks, and 2-click Delete when unlocked.
-  - Offline-safe 2-click **Clear Caches** (clears compiler + `temp\*` caches only, preserving `ccache.conf`, `temp\`, `pio-libdeps\`, and `plugins\`).
-- **`UNMOUNTED` & `REBOOT_REQUIRED`**: Clear diagnostics, `Remount` / `Recheck`, and `Go Dormant`.
-- **Settings**: Compact paired **RAMDisk Volume** inputs (`Drive Letter` + `Volume Label`, `Size` + `Block Size`), **Volume Security** Defender toggle, checkbox-titled **`ccache`** and **`Hyper-V VM Memory Warm-Up`** group boxes that enable/disable their contained settings, Windows UAC shield icons on elevated operations, 3-tier smart diff, `adopted` volume lock + `Manage Volume`, destructive Rebuild modal blocked by any live build/plugin lock, separate 2-click **Clear Deps (`pio-libdeps`)**, optional AIM Toolkit update, and 2-step **Remove** with multi-disk driver uninstall guard.
+- **Dormant / Adoption**: Prerequisites strip (`elevated-exec`, `AIM Toolkit`, `ccache`), detected AIM disk adoption card, paired volume & cache inputs, optional AIM update toggle (with explicit opt-in checkbox if installing/updating an unpinned AIM release), collapsible offline `.zip`/`.cab` override, and live phased progress log.
+- **Active Dashboard**: Stacked usage bar (`lstat` without following junctions), live `ccache` hit-rate/size stats, Active Builds list with stack chips, `Building…` / `Shell Open` hard-lock badges, `Orphan` badges, conditional **Plugin Consumers** list (`In Use` PID locks), 2-click `1.5 s` Delete, and offline-safe 2-click **Clear Caches**.
+- **Settings, `UNMOUNTED` & `REBOOT_REQUIRED`**: 3-tier smart diff with floating action dock (`#floating-dock`), `Finish Mount After Reboot` recovery when `pendingPostRebootMount` is recorded, separate 2-click **Clear Deps (`pio-libdeps`)**, AIM update, and 2-step **Remove** / **Disconnect**.
 
 ---
 
-## Build & Shell CLI Reference
+## CLI Flag Reference
 
-| Script | Purpose | Key Flags |
-|---|---|---|
-| `tools\Invoke-CachedBuild.ps1` | Run build command inside RAMDisk-backed env | `-ProjectPath`, `-BuildDirs`, `-AllowSsdFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-Stats`, `-SkipMemWarmup`, `-- <cmd>` |
-| `tools\Enter-BuildEnv.ps1` | Dot-source interactive RAMDisk shell (`Exit-BuildEnv`) | `-ProjectPath`, `-BuildDirs`, `-AllowSsdFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps` |
-| `tools\Manage-BuildRamDisk.ps1` | Read-only status, attach/migrate, prune orphans, detach | `-Attach`, `-Migrate`, `-Prune`, `-Detach`, `-ProjectPath`, `-SearchRoots` |
+All CLI scripts live under `<plugin-root>\tools\` (default `$HOME\.gemini\config\plugins\cached-ram-build\tools\`). Projects are keyed uniformly at depth 2: linked Git worktrees use `<safeRepo>\<safeWtId>` (automatically disambiguated as `<safeRepo>\<safeWtId>-<hash8>` on cross-repo/sanitization collisions), standard Git clones use `_projects\<safeRepo>-<hash8>`, and non-Git folders use `_projects\<safeFolder>-<hash8>`.
 
-Supports linked Git worktrees (`<safeRepo>\<safeWtId>`), standard Git clones (`_projects\<safeRepo>-<hash8>`), and non-Git folders (`_projects\<safeFolder>-<hash8>`), automatically sanitizing spaces and invalid path characters in RAMDisk segments.
+| Script | Flag | Type / Default | Description |
+|---|---|---|---|
+| `tools\Invoke-CachedBuild.ps1` | `-ProjectPath` *(alias `-WorktreePath`)* | `string` (`""` = CWD) | Target project directory (Git worktree, Git clone, or folder). |
+| | `-BuildDirs` | `string[]` (`@()`) | Additional relative build directories to junction onto RAMDisk (beyond auto-detected stack dirs, `.git/config` `rambuild.buildDir`/`worktree.buildDir`, and `extraDefaultBuildDirs`). |
+| | `-AllowSsdFallback` | `switch` | Allows SSD build execution when RAMDisk is configured active but currently `unmounted`, `reboot_required`, `provisioning`, or `rebuilding`. |
+| | `-NoCache` | `switch` | Disables compiler caches (`CCACHE_DISABLE=1`, suppresses `RUSTC_WRAPPER`/`SCCACHE_DIR`, skips `pio_build_cache.py`) across active, dormant, and SSD-fallback modes. |
+| | `-RefreshDeps` | `switch` | Populates a fresh versioned `pio-libdeps` generation (`<depsHash>-g*`) and atomically updates `<depsHash>.active.json` without disrupting sibling worktree builds. |
+| | `-IsolatedDeps` | `switch` | Bypasses shared `pio-libdeps` pooling and unlinks any live pooled `.pio\libdeps\<env>\<lib>` junctions for this project. |
+| | `-Stats` | `switch` | Always prints the `[ccache]` hit/miss/size summary line after the build even when `total == 0`. |
+| | `-SkipMemWarmup` | `switch` | Skips Hyper-V Dynamic Memory warm-up for this invocation. |
+| | `-MemWarmupTriggerMB` | `Nullable[int]` (`$null`) | Overrides `build.vmWarmupTriggerMB` (minimum free commit floor before warm-up triggers). |
+| | `-MemWarmupTargetMB` | `Nullable[int]` (`$null`) | Overrides `build.vmWarmupTargetMB` (commit target during Hyper-V balloon warm-up). |
+| | `-RamDiskRoot` | `string` (`""`) | Explicit RAMDisk root override (bypasses `config.json` active/dormant lookup for this run). |
+| | `-BuildLockTimeoutSec` | `int` (`600`) | Seconds to wait on the per-project build serialization mutex (`0` = fail fast, `< 0` = wait indefinitely). |
+| | `-- <Command>` | `string[]` | Command and arguments to execute inside the build environment (supports MSVCRT-safe forwarding for embedded quotes and empty args). |
+| `tools\Enter-BuildEnv.ps1` | *(must dot-source `.`)* | — | Enters an isolated interactive build shell (`Exit-BuildEnv`, `Invoke-VmMemoryWarmup`, `[RAM:<displayId>]` prompt) without leaking `StrictMode`, `$ErrorActionPreference`, or internal helpers. Holds the per-project build mutex only during setup so nested `Invoke-CachedBuild.ps1` calls work without deadlock. |
+| | `-ProjectPath` *(alias `-WorktreePath`)* | `string` (`""` = CWD) | Target project directory. |
+| | `-BuildDirs` | `string[]` (`@()`) | Additional relative build directories to junction onto RAMDisk. |
+| | `-AllowSsdFallback` | `switch` | Allows entering an SSD-fallback shell when active RAMDisk is unavailable. |
+| | `-NoCache` | `switch` | Sets `CCACHE_DISABLE=1` and suppresses `RUSTC_WRAPPER`/`SCCACHE_DIR`. |
+| | `-RefreshDeps` | `switch` | Refreshes versioned `pio-libdeps` pool on shell entry. |
+| | `-IsolatedDeps` | `switch` | Unlinks pooled `pio-libdeps` junctions for this project. |
+| | `-RamDiskRoot` | `string` (`""`) | Explicit RAMDisk root override. |
+| | `-BuildLockTimeoutSec` | `int` (`600`) | Seconds to wait on the per-project build serialization mutex during setup. |
+| `tools\Manage-BuildRamDisk.ps1` | *(default, no action switches)* | — | Strictly read-only status report (RAMDisk mount/space, usage breakdown, junction health, live `.build-locks\`, and orphans). |
+| | `-Attach` | `switch` | Attaches missing RAMDisk build junctions and heals dangling ones for discovered projects. |
+| | `-Migrate` | `switch` | Combined with `-Attach`: moves existing non-empty SSD build directories onto the active RAMDisk before linking. |
+| | `-Prune` | `switch` | Removes unlocked orphaned `<RamRoot>\builds\<lvl1>\<lvl2>` trees and runs unreferenced `pio-libdeps` pool GC. |
+| | `-Detach` | `switch` | Unlinks RAMDisk junctions and removes `!! Manual Build Readme !!.md` (works in dormant/unmounted states; blocked by live locks). |
+| | `-ProjectPath` *(alias `-WorktreePath`)* | `string` (`""`) | Scopes `-Attach`, `-Detach`, or status inspection to a single project. |
+| | `-BuildDirs` | `string[]` (`@()`) | Additional relative build directories to consider during status/attach/detach. |
+| | `-RamDiskRoot` | `string` (`""`) | Explicit RAMDisk root override. |
+| | `-SearchRoots` *(alias `-CentralRoot`)* | `string[]` (`@()`) | Additional parent directories to scan for Git repositories/worktrees during discovery. |
+| | `-PassThru` | `switch` | Emits the structured `[pscustomobject]` result to the pipeline (suppressed by default to avoid noisy dual console output). |
+| `Register-Plugin.ps1` | `-PluginRoot` *(alias `-PluginDir`)* | `string` (`$HOME\.gemini\config\plugins\cached-ram-build`) | Target Antigravity plugin installation directory (guarded against overwriting non-CRB non-empty directories). |
+| | `-LinkSource` | `switch` | Development mode: points `sidecar.json` at repo `main.mjs`, prunes stale copied sidecar files, and creates an NTFS junction for `tools\`. |
+| | `-InstallAgentToolingShims` | `switch` | Installs guarded `Invoke-ProjectBuild.ps1` / `Enter-BuildEnv.ps1` forwarding shims into `-AgentToolingDir`. |
+| | `-AgentToolingDir` | `string` (`$HOME\Documents\AgentTooling`) | Target directory for `AgentTooling` forwarding shims. |
+| | `-Force` | `switch` | Overrides `-PluginRoot` safety guard and unrelated-script shim overwrite guard. |
 
 ---
 
-## External Plugin Consumer Contract (`<RamRoot>\plugins\<pluginName>\`)
+## Locking, Concurrency & External Consumer Contracts
 
-Sibling Antigravity plugins (such as `serial-monitor`) can safely store high-churn logs or caches on the active RAMDisk without cross-plugin RPC:
-
-1. **Read-Only Discovery**: Read `config.json` from `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\config.json` (fallback `%USERPROFILE%\.gemini\antigravity\...`). Target `<Drive>:\[<RootSubfolder>\]\plugins\<safePluginName>\` only when `state === "active"`, `pendingJob == null`, and the root is mounted & writable.
-2. **Check-After-Publish Lock Ordering**:
-   - Atomically write `<RamRoot>\plugins\<safePluginName>\.locks\<pid>-<startFileTimeUtc>.json` **first** (`startFileTimeUtc` serialized as an exact 64-bit decimal string from Win32 `FILETIME`, matching filename `<pid>-<startFileTimeUtc>.json`), then **re-read `config.json`** and abort/unlink if `state !== "active"` or `pendingJob != null`.
-   - `main.mjs` mirrors this ordering by publishing `config.pendingJob` **first** before scanning `.build-locks\` and `plugins\*\.locks\`, rolling back `pendingJob` if any live lock exists.
-3. **Live Dashboard Updates**: Send best-effort 200 ms loopback `POST http://127.0.0.1:<port>/ipc/notify` (Bearer token from `DATA_DIR\runtime.json`) with `{"event":"plugin-lock-change","plugin":"<safePluginName>"}`.
+- **Lifecycle & Serialization Guards**:
+  - **`.build-locks\` & `plugins\*\.locks\`**: Process-scoped lifecycle locks written as `<pid>-<startFileTimeUtc>-<kind>-<nonce8>.json` (`kind`: `"build"` or `"shell"`) under `<RamRoot>\builds\<projectKey>\.build-locks\`, or `<pid>-<startFileTimeUtc>.json` under `<RamRoot>\plugins\<pluginName>\.locks\`. They protect active trees from destructive sidecar operations (`Delete`, `Rebuild`, `MoveRootSubfolder`, `Clear Caches`, `Clear Deps`, `Prune Orphans`, `Unmount`).
+  - **Per-Project Build Serialization**: `Invoke-CachedBuild.ps1` acquires a named mutex `Local\Antigravity-CRB-Build-<sha256_16(projectKey)>` for the entire build so two builds on the same project serialize cleanly instead of racing on `.pio` / `build` artifacts. `Enter-BuildEnv.ps1` holds this mutex only during initial setup, allowing nested `Invoke-CachedBuild.ps1` invocations inside an open build shell without deadlock.
+  - **Win32 `GetProcessTimes` Liveness**: Both PowerShell (`CrbNativeProc`) and the sidecar (`ps/query-locks.ps1`) query `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess` (`STILL_ACTIVE = 259`) + `GetProcessTimes` for exact 64-bit UTC `FILETIME` identity matching. On `ERROR_ACCESS_DENIED` (e.g., elevated/protected lock holders) or unreadable `GetProcessTimes`, liveness **fails closed** (`Alive = true, Unverified = true`) and locks are never auto-pruned. Read-only queries never delete files on disk.
+- **External Plugin Consumers**:
+  - **Data Consumers (e.g., `Antigravity-ESPRemoteSerial` / `serial-monitor`)**: Read `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\config.json` read-only (`schemaVersion === 1`, `state === "active"`, `pendingJob === null`), target `<RamRoot>\plugins\<pluginName>\`, write `<pid>-<startFileTimeUtc>.json` into `.locks\` **first**, re-read `config.json` to abort/unlink if `pendingJob != null` or `state !== "active"` (check-after-publish), and send best-effort loopback `POST /ipc/notify` (`event: "plugin-lock-change"`).
+  - **Tooling Consumers (e.g., `AgentTooling`)**: Dot-source `$HOME\.gemini\config\plugins\cached-ram-build\tools\_RamBuildCommon.ps1` (which serves as a backward-compatible facade over `tools\lib\*.ps1`).
 
 ---
 
 ## Programmatic Tests
 
-Run the non-elevated programmatic verification suite (never touches live `R:\` or live plugin registrations):
+Run the non-elevated verification suite from the repository root:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1
 ```
 
+> **Note on Transient Test Artifacts**: `Run-ProgrammaticChecks.ps1` is strictly non-elevated and **never modifies live `R:\`, `HKLM`, or live Antigravity plugin registrations**. During execution, individual suites create temporary `subst` drives, NTFS directory junctions, and throwaway Git worktrees/registries (`HKCU:\Software\CachedRamBuildTest`) inside `%TEMP%` and clean them up upon completion. Optional sibling-repo suites (`CrossPluginSynergy`, `AgentToolingWorkflow`) emit `[SKIP]` cleanly when sibling repos are absent.
+
+---
+
+## Uninstallation / Removal
+
+1. **Unmount & Remove RAMDisk / Driver (if managed)**:
+   - Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` -> **Settings** -> **Remove RAMDisk** (check **Uninstall AIM Toolkit driver** if no other AIM virtual disks exist), **or** click **Disconnect** if `adopted` / `reboot_required`.
+   - Alternatively, detach project junctions from any project via `Manage-BuildRamDisk.ps1 -Detach`.
+2. **Remove Plugin Bundle & Data**:
+   ```powershell
+   # Remove registered plugin directory (default location)
+   Remove-Item -LiteralPath "$HOME\.gemini\config\plugins\cached-ram-build" -Recurse -Force -ErrorAction SilentlyContinue
+
+   # Optional: remove persisted sidecar config, projects registry, and cached portable tools
+   $appData = if ($env:ANTIGRAVITY_APP_DATA_DIR) { $env:ANTIGRAVITY_APP_DATA_DIR } else { "$HOME\.gemini\antigravity" }
+   Remove-Item -LiteralPath (Join-Path $appData "sidecar_data\cached-ram-build") -Recurse -Force -ErrorAction SilentlyContinue
+   ```
+   *(If you installed `AgentTooling` forwarding shims with `-InstallAgentToolingShims`, also delete `Invoke-ProjectBuild.ps1` / `Enter-BuildEnv.ps1` from `$HOME\Documents\AgentTooling` if no longer wanted.)*
+
 ---
 
 ## Troubleshooting
 
-- **Missing `elevated-exec`**: Install/start `Antigravity-ElevatedExecution` and open `[Elevated Execution](sidecar://elevated-exec/broker/)` to verify its runner is installed.
-- **Active build fails with `RAMDisk state is 'unmounted'`**: Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` to remount, or pass `-AllowSsdFallback` to `Invoke-CachedBuild.ps1` for an emergency SSD build.
-- **Delete / Rebuild / Uninstall blocked by a lock**: Close the active `Invoke-CachedBuild.ps1` build, run `Exit-BuildEnv` in any open build shell, or stop the holding plugin consumer shown in `Plugin Consumers` (PID displayed in badge tooltip). Dead process locks are auto-pruned via Win32 `GetProcessTimes` `FILETIME` verification.
+- **Missing `elevated-exec`**: Install/start `Antigravity-ElevatedExecution` and open `[Elevated Execution](sidecar://elevated-exec/broker/)` to verify its High-IL runner is installed.
+- **Active build fails with `RAMDisk state is 'unmounted'`**: Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` to click **Remount** (or **Finish Mount After Reboot** after an upgrade/rebuild reboot), or explicitly authorize `-AllowSsdFallback` on `Invoke-CachedBuild.ps1` for an emergency SSD build.
+- **Operation blocked by a lock**: Close the active `Invoke-CachedBuild.ps1` build, run `Exit-BuildEnv` in any open build shell, or stop the holding plugin consumer shown in **Plugin Consumers** (PID displayed in badge tooltip).
+- **Elevation denied (`1223`)**: User declined Click-1 or Windows UAC; sidecar preserves existing junctions and rolls back `pendingJob` cleanly.
+
+---
+
+## Repository Layout
+
+```text
+Antigravity-CachedRAMBuild/
+├── plugin.json, LICENSE, README.md, CHANGELOG.md
+├── Register-Plugin.ps1            # Dynamic plugin bundler, -LinkSource dev mode & shim installer
+├── assets/                        # Plugin logo and Dark/Light Side Pane screenshots
+├── docs/                          # ARCHITECTURE.md and SECURITY.md
+├── sidecars/manager/              # Modular ESM backend, actions/, ps/*.ps1, Auxiliary Side Pane UI
+├── skills/cached-ram-build/       # Canonical agent skill (SKILL.md)
+├── tests/                         # Non-elevated programmatic verification suites
+└── tools/                         # CLI wrappers, High-IL provisioner, pio_build_cache.py, lib/*.ps1
+```
+
+---
+
+## Documentation
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Config/project schemas, state machine, locking/concurrency model, versioned `pio-libdeps` pool, and IPC/UI internals
+- [`docs/SECURITY.md`](docs/SECURITY.md) — Privilege boundaries, AIM binary verification/pinning, staging ACLs, TOCTOU/traversal defenses, and validation model
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v1.0.0` – `v1.2.0`)
+- [`skills/cached-ram-build/SKILL.md`](skills/cached-ram-build/SKILL.md) — Agent usage instructions and diagnostic workflow

@@ -145,6 +145,10 @@
               <label for="inst-local-aim"><span>Local <code>.zip</code> or <code>.cab</code> Path</span></label>
               <input type="text" id="inst-local-aim" placeholder="Optional: C:\path\to\AIMtk.zip or files.cab" />
             </div>
+            <label class="check-row compact">
+              <input type="checkbox" id="inst-allow-unpinned" />
+              <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
+            </label>
           </details>
 
           <div class="btn-row">
@@ -208,6 +212,10 @@
             <span class="summary-badge warn">Offline</span>
           </div>
           <p id="unmounted-diag" class="muted-note"></p>
+          <label id="unmounted-unpinned-wrap" class="check-row compact hidden">
+            <input type="checkbox" id="unmounted-allow-unpinned" />
+            <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
+          </label>
           <div id="unmounted-managed-actions" class="btn-row wrap-row hidden">
             <button id="btn-remount" type="button" class="btn primary">
               <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
@@ -230,11 +238,19 @@
             <span class="card-title">Reboot Required</span>
             <span class="summary-badge warn">Pending Restart</span>
           </div>
-          <p class="muted-note">
+          <p id="reboot-diag" class="muted-note">
             Windows must reboot before the AIM Toolkit <code>phdskmnt</code> driver can mount the configured RAMDisk volume.
             After rebooting, click <strong>Recheck Now</strong> to activate the dashboard.
           </p>
+          <label id="reboot-unpinned-wrap" class="check-row compact hidden">
+            <input type="checkbox" id="reboot-allow-unpinned" />
+            <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
+          </label>
           <div class="btn-row wrap-row">
+            <button id="btn-finish-post-reboot-mount" type="button" class="btn primary hidden">
+              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <span>Finish Mount After Reboot</span>
+            </button>
             <button id="btn-recheck-reboot" type="button" class="btn primary">Recheck</button>
             <button id="btn-reboot-dormant" type="button" class="btn secondary">Go Dormant</button>
           </div>
@@ -396,6 +412,10 @@
             <div>
               <div class="row-title">AIM Toolkit Update Available</div>
               <div id="settings-aim-update-note" class="muted-note"></div>
+              <label class="check-row compact">
+                <input type="checkbox" id="set-update-allow-unpinned" />
+                <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
+              </label>
             </div>
             <button id="btn-settings-update-aim" type="button" class="btn secondary">
               <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
@@ -459,6 +479,10 @@
         <label class="check-row">
           <input type="checkbox" id="rebuild-force-dismount" />
           <span>Force dismount if open handles remain (<code>aim_ll.exe -D</code>)</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="rebuild-allow-unpinned" />
+          <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
         </label>
         <div class="btn-row">
           <button id="btn-confirm-rebuild" type="button" class="btn danger">

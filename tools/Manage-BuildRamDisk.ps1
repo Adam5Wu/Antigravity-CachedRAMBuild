@@ -72,7 +72,10 @@ param(
     [AllowEmptyCollection()]
     [AllowEmptyString()]
     [AllowNull()]
-    [string[]]$SearchRoots = @()
+    [string[]]$SearchRoots = @(),
+
+    [Parameter(Mandatory = $false)]
+    [switch]$PassThru
 )
 
 Set-StrictMode -Version Latest
@@ -499,26 +502,29 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
     Write-Host "    Actions   : -Attach [-Migrate] | -Prune | -Detach" -ForegroundColor DarkGray
 
     $global:LASTEXITCODE = 0
-    return [pscustomobject]@{
-        Mode              = "Status"
-        State             = $ramCfg.State
-        IsDormant         = $ramCfg.IsDormant
-        RamDiskRoot       = $targetRamRoot
-        Available         = $mounted
-        TotalMB           = $totalMB
-        FreeMB            = $freeMB
-        BuildsMB          = $buildsMB
-        CacheMB           = $cacheMB
-        PluginsMB         = $pluginsMB
-        TempMB            = $tempMB
-        ProjectsSeen      = $existingProjects.Count
-        LiveJunctions     = $liveJunctions
-        DanglingJunctions = $danglingJunctions
-        LiveLocks         = $liveLocksCount
-        OrphanCount       = $orphans.Count
-        OrphanMB          = $orphanMB
-        OrphanPaths       = @($orphans | ForEach-Object { $_.FullPath })
+    if ($PassThru) {
+        return [pscustomobject]@{
+            Mode              = "Status"
+            State             = $ramCfg.State
+            IsDormant         = $ramCfg.IsDormant
+            RamDiskRoot       = $targetRamRoot
+            Available         = $mounted
+            TotalMB           = $totalMB
+            FreeMB            = $freeMB
+            BuildsMB          = $buildsMB
+            CacheMB           = $cacheMB
+            PluginsMB         = $pluginsMB
+            TempMB            = $tempMB
+            ProjectsSeen      = $existingProjects.Count
+            LiveJunctions     = $liveJunctions
+            DanglingJunctions = $danglingJunctions
+            LiveLocks         = $liveLocksCount
+            OrphanCount       = $orphans.Count
+            OrphanMB          = $orphanMB
+            OrphanPaths       = @($orphans | ForEach-Object { $_.FullPath })
+        }
     }
+    return
 }
 
 # ==============================================================================
@@ -605,13 +611,16 @@ if ($Detach) {
 
     Write-Host "==> Detached $detachedCount RAMDisk junction(s) across $($existingProjects.Count) project(s) (skipped locked: $skippedLockedCount). Source files untouched." -ForegroundColor Green
     $global:LASTEXITCODE = 0
-    return [pscustomobject]@{
-        Mode               = "Detach"
-        RamDiskRoot        = $targetRamRoot
-        ProjectsSeen       = $existingProjects.Count
-        DetachedCount      = $detachedCount
-        SkippedLockedCount = $skippedLockedCount
+    if ($PassThru) {
+        return [pscustomobject]@{
+            Mode               = "Detach"
+            RamDiskRoot        = $targetRamRoot
+            ProjectsSeen       = $existingProjects.Count
+            DetachedCount      = $detachedCount
+            SkippedLockedCount = $skippedLockedCount
+        }
     }
+    return
 }
 
 # ==============================================================================
@@ -627,16 +636,19 @@ if (-not $ramCfg.IsActive) {
         Write-Warning "$($ramCfg.BlockingReason) Skipping maintenance action."
     }
     $global:LASTEXITCODE = 0
-    return [pscustomobject]@{
-        Mode               = $modeName
-        RamDiskRoot        = $targetRamRoot
-        Available          = $false
-        ProjectsSeen       = $existingProjects.Count
-        AttachedCount      = 0
-        PrunedCount        = 0
-        PrunedMB           = 0.0
-        SkippedLockedCount = 0
+    if ($PassThru) {
+        return [pscustomobject]@{
+            Mode               = $modeName
+            RamDiskRoot        = $targetRamRoot
+            Available          = $false
+            ProjectsSeen       = $existingProjects.Count
+            AttachedCount      = 0
+            PrunedCount        = 0
+            PrunedMB           = 0.0
+            SkippedLockedCount = 0
+        }
     }
+    return
 }
 
 Ensure-RamDiskBaseLayout -RamDiskRoot $targetRamRoot -CcacheMaxSizeMB $ramCfg.CcacheMaxSizeMB | Out-Null
@@ -738,6 +750,22 @@ if ($Prune) {
     if ($prunedCount -eq 0 -and $skippedLockedCount -eq 0) {
         Write-Host "==> No orphaned RAMDisk build trees found under '$(Join-CrbPath $targetRamRoot "builds")'." -ForegroundColor Green
     }
+
+    try {
+        if (-not (Test-Path -LiteralPath "Function:\Invoke-PioLibDepsPoolGc")) {
+            $pioDepsLib = Join-CrbPath $PSScriptRoot "lib\CrbPioDeps.ps1"
+            if ([System.IO.File]::Exists($pioDepsLib)) {
+                . $pioDepsLib
+            }
+        }
+        if (Test-Path -LiteralPath "Function:\Invoke-PioLibDepsPoolGc") {
+            $prunedPoolGens = Invoke-PioLibDepsPoolGc -RamDiskRoot $targetRamRoot
+            if ($prunedPoolGens -gt 0) {
+                Write-Host "    Pruned $prunedPoolGens unreferenced pio-libdeps pool generation(s)." -ForegroundColor Yellow
+            }
+        }
+    }
+    catch {}
 }
 
 if (($attachedCount -gt 0) -or ($prunedCount -gt 0)) {
@@ -746,13 +774,15 @@ if (($attachedCount -gt 0) -or ($prunedCount -gt 0)) {
 
 $prunedMB = [math]::Round($prunedBytes / 1MB, 1)
 $global:LASTEXITCODE = 0
-return [pscustomobject]@{
-    Mode               = $modeName
-    RamDiskRoot        = $targetRamRoot
-    Available          = $true
-    ProjectsSeen       = $existingProjects.Count
-    AttachedCount      = $attachedCount
-    PrunedCount        = $prunedCount
-    PrunedMB           = $prunedMB
-    SkippedLockedCount = $skippedLockedCount
+if ($PassThru) {
+    return [pscustomobject]@{
+        Mode               = $modeName
+        RamDiskRoot        = $targetRamRoot
+        Available          = $true
+        ProjectsSeen       = $existingProjects.Count
+        AttachedCount      = $attachedCount
+        PrunedCount        = $prunedCount
+        PrunedMB           = $prunedMB
+        SkippedLockedCount = $skippedLockedCount
+    }
 }

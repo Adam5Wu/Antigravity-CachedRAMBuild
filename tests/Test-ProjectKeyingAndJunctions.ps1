@@ -384,27 +384,68 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
         try {
             $rawJson = [System.IO.File]::ReadAllText($bLock.LockPath)
             Assert-True ($rawJson -match '"startFileTimeUtc"\s*:\s*"\d+"') "startFileTimeUtc must be serialized as JSON string: $rawJson"
-            Assert-Equal ([System.IO.Path]::GetFileName($bLock.LockPath)) "$($bLock.Pid)-$($bLock.StartFileTimeUtc).json" "Lock filename mismatch"
+            $bLockFileName = [System.IO.Path]::GetFileName($bLock.LockPath)
+            Assert-True ($bLockFileName -match "^$([regex]::Escape([string]$bLock.Pid))-$([regex]::Escape([string]$bLock.StartFileTimeUtc))-build-[0-9a-f]{8}\.json$") "Lock filename mismatch: $bLockFileName"
+            Assert-True ([string]$bLock.Nonce -match '^[0-9a-f]{8}$') "Lock nonce mismatch: $($bLock.Nonce)"
 
+            # Legacy <pid>-<ft>.json + new nested <pid>-<ft>-<kind>-<nonce8>.json compatibility
             $locks = @(Get-RamBuildLocks -RamBuildRoot $ramBuildRoot)
-            Assert-True ($locks.Count -ge 2) "Expected >= 2 live locks"
+            Assert-True ($locks.Count -ge 2) "Expected >= 2 live locks (new + legacy)"
 
             $reusedPath = Join-Path $locksDir "${livePid}-111111111111111111.json"
             $deadPath = Join-Path $locksDir "999999-222222222222222222.json"
+            $deadNewPath = Join-Path $locksDir "999999-222222222222222222-shell-deadbeef.json"
             $badNamePath = Join-Path $locksDir "badname.json"
 
             [System.IO.File]::WriteAllText($reusedPath, "{`"pid`":$livePid,`"startFileTimeUtc`":`"111111111111111111`",`"kind`":`"build`"}")
             [System.IO.File]::WriteAllText($deadPath, "{`"pid`":999999,`"startFileTimeUtc`":`"222222222222222222`",`"kind`":`"build`"}")
+            [System.IO.File]::WriteAllText($deadNewPath, "{corrupt")
             [System.IO.File]::WriteAllText($badNamePath, "{corrupt")
             [System.IO.File]::WriteAllText($sleeperLockPath, "{corrupt")
 
             $prunedRes = @(Get-RamBuildLocks -RamBuildRoot $ramBuildRoot -PruneDead)
             Assert-True (-not [System.IO.File]::Exists($reusedPath)) "PID-reused mismatch lock must be pruned"
-            Assert-True (-not [System.IO.File]::Exists($deadPath)) "Dead PID lock must be pruned"
+            Assert-True (-not [System.IO.File]::Exists($deadPath)) "Dead PID legacy lock must be pruned"
+            Assert-True (-not [System.IO.File]::Exists($deadNewPath)) "Dead PID new-format filename-fallback lock must be pruned"
             Assert-True ([System.IO.File]::Exists($badNamePath)) "Unparseable filename must be preserved"
             Assert-True ([System.IO.File]::Exists($sleeperLockPath)) "Corrupt JSON with live <pid>-<ft> filename must be preserved"
             $hasCorruptLive = @($prunedRes | Where-Object { $_.Pid -eq $livePid -and $_.StartFileTimeUtc -eq $liveFt })
             Assert-Equal $hasCorruptLive.Count 1 "Filename fallback must recognize live lock"
+
+            # Nested build-in-shell lock isolation (same $PID): Enter-BuildEnv + Invoke-CachedBuild
+            $nestedChild = @"
+`$ErrorActionPreference = 'Stop'
+. '$enterScript' -ProjectPath '$wtDir'
+try {
+    `$shellLocksBefore = @(Get-ChildItem -LiteralPath '$locksDir' -Filter "`$PID-*-shell-*.json")
+    if (`$shellLocksBefore.Count -ne 1) { throw "Expected 1 shell lock before nested build, got `$(`$shellLocksBefore.Count)" }
+    `$shellLockName = `$shellLocksBefore[0].Name
+    & '$invokeScript' -ProjectPath '$wtDir' -SkipMemWarmup -- cmd /c 'echo NESTED_OK' | Out-Null
+    if (`$LASTEXITCODE -ne 0) { throw "Nested Invoke-CachedBuild failed with exit `$LASTEXITCODE" }
+    `$shellLocksAfter = @(Get-ChildItem -LiteralPath '$locksDir' -Filter "`$PID-*-shell-*.json")
+    if (`$shellLocksAfter.Count -ne 1 -or `$shellLocksAfter[0].Name -ne `$shellLockName) {
+        throw "Nested Invoke-CachedBuild clobbered or deleted shell lock!"
+    }
+    `$buildLocksLeft = @(Get-ChildItem -LiteralPath '$locksDir' -Filter "`$PID-*-build-*.json")
+    if (`$buildLocksLeft.Count -ne 0) { throw "Nested build lock not cleaned up" }
+}
+finally {
+    if (Get-Command Exit-BuildEnv -ErrorAction SilentlyContinue) { Exit-BuildEnv }
+}
+Write-Output 'NESTED_LOCK_OK'
+"@
+            $encNested = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($nestedChild))
+            $prevEapNested = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                $nestedOut = (& (Join-Path $PSHOME "powershell.exe") -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encNested 2>&1 | Out-String)
+                $nestedEc = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $prevEapNested
+            }
+            Assert-Equal $nestedEc 0 "Nested build-in-shell child failed: $nestedOut"
+            Assert-True ($nestedOut -match 'NESTED_LOCK_OK') "Expected NESTED_LOCK_OK: $nestedOut"
 
             Remove-Item -LiteralPath $badNamePath -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $sleeperLockPath -Force -ErrorAction SilentlyContinue
@@ -718,7 +759,7 @@ Write-Output 'SHIM_SYNERGY_OK'
         $psExe = Join-Path $PSHOME "powershell.exe"
         $invokeViaPs9 = {
             param([string]$CmdLine)
-            $wrapped = "& { $CmdLine } 3>&1`nif (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
+            $wrapped = "`$ErrorActionPreference = 'Stop'`n& { $CmdLine } 3>&1`nif (`$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
             $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($wrapped))
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $psExe
@@ -1176,6 +1217,356 @@ Write-Output "CP936_UTF8_REGRESSION_OK"
             Remove-Item -LiteralPath $childPs1 -Force -ErrorAction SilentlyContinue
             Remove-DirectoryTreeSafe -Path $utf8WtParent
             Remove-DirectoryTreeSafe -Path $utf8Central
+        }
+    }
+
+    Assert-Test "11. Enter-BuildEnv non-dot-source throw, zero global scope leakage & Exit-BuildEnv cleanup" {
+        Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
+        $psExe = Join-Path $PSHOME "powershell.exe"
+
+        # 11a. Non-dot-sourced invocation fails fast immediately
+        $prevEap11 = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $nonDotOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $enterScript -ProjectPath $wtDir 2>&1 | Out-String)
+            $nonDotEc = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevEap11
+        }
+        Assert-True ($nonDotEc -ne 0) "Invoking Enter-BuildEnv with -File (not dot-sourced) must exit non-zero"
+        Assert-True ($nonDotOut -match 'must be dot-sourced') "Expected 'must be dot-sourced' error: $nonDotOut"
+
+        # 11b. Zero global leakage of StrictMode, ErrorActionPreference, vars, or internal helpers; Exit-BuildEnv removes both globals
+        $isoScript = @"
+`$ErrorActionPreference = 'Continue'
+function prompt { 'BASE> ' }
+`$preFuncs = @(Get-ChildItem Function:\ | ForEach-Object { `$_.Name })
+`$preVars = @(Get-Variable -Scope Global | ForEach-Object { `$_.Name })
+
+. '$enterScript' -ProjectPath '$wtDir'
+
+if (`$ErrorActionPreference -ne 'Continue') {
+    throw "Enter-BuildEnv leaked ErrorActionPreference='`$ErrorActionPreference'"
+}
+# StrictMode must NOT be enabled in caller scope (uninitialized variable evaluates to null without throwing)
+`$strictCheck = `$crb_nonexistent_var_probe_xyz
+if (`$null -ne `$strictCheck) { throw 'Unexpected probe value' }
+
+foreach (`$helper in @('Get-ProjectRamContext', 'Acquire-RamBuildLock', 'Prepare-ProjectBuildEnv', 'Save-CrbEnvSnapshot', 'Invoke-WithProjectBuildMutex')) {
+    if (Test-Path -LiteralPath "Function:\`$helper") {
+        throw "Enter-BuildEnv leaked helper function '`$helper' into caller scope!"
+    }
+}
+if (-not (Test-Path -LiteralPath 'Function:\global:Invoke-VmMemoryWarmup')) {
+    throw 'Invoke-VmMemoryWarmup not exported globally'
+}
+if (-not (Test-Path -LiteralPath 'Function:\global:Exit-BuildEnv')) {
+    throw 'Exit-BuildEnv not exported globally'
+}
+
+Exit-BuildEnv
+
+if (Test-Path -LiteralPath 'Function:\global:Invoke-VmMemoryWarmup') {
+    throw 'Exit-BuildEnv did not remove Function:\global:Invoke-VmMemoryWarmup'
+}
+if (Test-Path -LiteralPath 'Function:\global:Exit-BuildEnv') {
+    throw 'Exit-BuildEnv did not remove Function:\global:Exit-BuildEnv'
+}
+if ((prompt) -ne 'BASE> ') {
+    throw 'Exit-BuildEnv did not restore base prompt'
+}
+Write-Output 'SCOPE_ISOLATION_OK'
+"@
+        $encIso = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($isoScript))
+        $prevEapIso = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $isoOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encIso 2>&1 | Out-String)
+            $isoEc = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevEapIso
+        }
+        Assert-Equal $isoEc 0 "Enter-BuildEnv scope isolation failed: $isoOut"
+        Assert-True ($isoOut -match 'SCOPE_ISOLATION_OK') "Expected SCOPE_ISOLATION_OK: $isoOut"
+
+        # 11c. Enter-BuildEnv throws a catchable terminating error under caller $ErrorActionPreference='Continue'
+        # when pendingJob != null or volume unmounted, leaving caller $ErrorActionPreference unchanged.
+        Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder "" -PendingJob @{ requestId = "r-catch"; action = "Rebuild" }
+        $catchScript = @"
+`$ErrorActionPreference = 'Continue'
+`$caughtMsg = ''
+try {
+    . '$enterScript' -ProjectPath '$wtDir'
+    throw 'ENTER_SHOULD_HAVE_THROWN'
+}
+catch {
+    `$caughtMsg = `$_.Exception.Message
+}
+if (`$ErrorActionPreference -ne 'Continue') {
+    throw "Enter-BuildEnv catch leaked ErrorActionPreference='`$ErrorActionPreference'"
+}
+if (`$caughtMsg -notmatch 'Rebuild|in progress') {
+    throw "Unexpected caught message: `$caughtMsg"
+}
+Write-Output 'CATCHABLE_THROW_OK'
+"@
+        $encCatch = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($catchScript))
+        $prevEapCatch = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $catchOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encCatch 2>&1 | Out-String)
+            $catchEc = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevEapCatch
+        }
+        Assert-Equal $catchEc 0 "Enter-BuildEnv catchable throw under Continue failed: $catchOut"
+        Assert-True ($catchOut -match 'CATCHABLE_THROW_OK') "Expected CATCHABLE_THROW_OK: $catchOut"
+        Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
+    }
+
+    Assert-Test "12. Win32 GetProcessTimes & fail-closed AccessDenied lock liveness" {
+        $selfInfo = Get-ProcessLivenessInfo -ProcessId $PID
+        Assert-True $selfInfo.Exists "Current process must exist"
+        Assert-True $selfInfo.Alive "Current process must be alive"
+        Assert-Equal $selfInfo.Unverified $false "Current process must be verified"
+        Assert-True ([string]$selfInfo.StartFileTimeUtc -match '^\d+$') "StartFileTimeUtc must be decimal FILETIME"
+        Assert-True (Test-VerifiedProcessAlive -ProcessId $PID -ExpectedStartFileTimeUtc $selfInfo.StartFileTimeUtc) "Test-VerifiedProcessAlive must return true for self"
+        Assert-Equal (Test-VerifiedProcessAlive -ProcessId $PID -ExpectedStartFileTimeUtc "111111111111111111") $false "Mismatched FILETIME must return false"
+
+        $deadInfo = Get-ProcessLivenessInfo -ProcessId 999999
+        Assert-Equal $deadInfo.Exists $false "Dead PID 999999 must not exist"
+        Assert-Equal $deadInfo.Alive $false "Dead PID 999999 must not be alive"
+
+        # Probe protected System PID 4 if AccessDenied (Win32Error=5) -> fail-closed Alive=true, Unverified=true
+        $sysInfo = Get-ProcessLivenessInfo -ProcessId 4
+        if ($sysInfo.Win32Error -eq 5) {
+            Assert-True ($sysInfo.Alive -and $sysInfo.Unverified) "AccessDenied PID 4 must fail closed (Alive=true, Unverified=true)"
+        }
+
+        # Mocked AccessDenied unverified process in Get-RamBuildLocks -PruneDead must NEVER prune lock
+        $ramBuildRoot = "${ramDrive}:\builds\My-Repo\feat-1"
+        $locksDir = Join-Path $ramBuildRoot ".build-locks"
+        [System.IO.Directory]::CreateDirectory($locksDir) | Out-Null
+        $accessDeniedLock = Join-Path $locksDir "4242-133789000000000000-build-a1b2c3d4.json"
+        [System.IO.File]::WriteAllText($accessDeniedLock, '{"pid":4242,"startFileTimeUtc":"133789000000000000","kind":"build","nonce":"a1b2c3d4","command":"elevated"}')
+        try {
+            $failClosedChild = @"
+`$ErrorActionPreference = 'Stop'
+. '$commonScript'
+function Get-ProcessLivenessInfo {
+    param([Nullable[int]]`$ProcessId = `$null)
+    return [pscustomobject]@{
+        ProcessId        = [int]`$ProcessId
+        Exists           = `$true
+        Alive            = `$true
+        Unverified       = `$true
+        StartFileTimeUtc = `$null
+        Win32Error       = 5
+    }
+}
+`$found = @(Get-RamBuildLocks -RamBuildRoot '$ramBuildRoot' -PruneDead)
+if (`$found.Count -ne 1 -or `$found[0].Pid -ne 4242) {
+    throw "Expected 1 fail-closed lock for PID 4242, got `$(`$found.Count)"
+}
+if (-not [System.IO.File]::Exists('$accessDeniedLock')) {
+    throw 'AccessDenied lock was erroneously pruned!'
+}
+Write-Output 'FAIL_CLOSED_OK'
+"@
+            $encFc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($failClosedChild))
+            $fcOut = (& (Join-Path $PSHOME "powershell.exe") -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encFc 2>&1 | Out-String)
+            Assert-Equal $LASTEXITCODE 0 "Fail-closed child failed: $fcOut"
+            Assert-True ($fcOut -match 'FAIL_CLOSED_OK') "Expected FAIL_CLOSED_OK: $fcOut"
+        }
+        finally {
+            Remove-Item -LiteralPath $accessDeniedLock -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Assert-Test "13. Per-project build mutex serialization (fast-fail timeout=0 & wait) + non-blocking Enter-BuildEnv" {
+        Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
+        $psExe = Join-Path $PSHOME "powershell.exe"
+        $ctx13 = Get-ProjectRamContext -Path $wtDir
+        $ramWtRoot = Get-ProjectRamBuildRoot -ProjectKey $ctx13.ProjectKey -RamDiskRoot "${ramDrive}:\"
+        $locksDir = Join-Path $ramWtRoot ".build-locks"
+
+        $holdSentinel = Join-Path $testRoot "bg_hold_13.flag"
+        $bgHoldPs1 = Join-Path $testRoot "bg_hold_13.ps1"
+        [System.IO.File]::WriteAllText($holdSentinel, "hold")
+        [System.IO.File]::WriteAllText($bgHoldPs1, "`$deadline = [DateTime]::UtcNow.AddSeconds(60)`nwhile ([System.IO.File]::Exists('$holdSentinel') -and ([DateTime]::UtcNow -lt `$deadline)) { Start-Sleep -Milliseconds 150 }`n")
+        $bgCmd = "& '$invokeScript' -ProjectPath '$wtDir' -SkipMemWarmup -- '$psExe' -NoProfile -ExecutionPolicy Bypass -File '$bgHoldPs1'"
+        $encBg = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($bgCmd))
+        $psiBg = New-Object System.Diagnostics.ProcessStartInfo
+        $psiBg.FileName = $psExe
+        $psiBg.Arguments = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encBg"
+        $psiBg.UseShellExecute = $false
+        $psiBg.RedirectStandardOutput = $true
+        $psiBg.RedirectStandardError = $true
+        $psiBg.CreateNoWindow = $true
+        $bgProc = [System.Diagnostics.Process]::Start($psiBg)
+        $spawnedProcs.Add($bgProc)
+        $bgOutTask = $bgProc.StandardOutput.ReadToEndAsync()
+        $bgErrTask = $bgProc.StandardError.ReadToEndAsync()
+
+        $waitProc = $null
+        try {
+            # Wait until background build acquires its build lock
+            $lockReady = $false
+            for ($i = 0; $i -lt 150; $i++) {
+                $curLocks = @(Get-ChildItem -LiteralPath $locksDir -Filter "*-build-*.json" -ErrorAction SilentlyContinue)
+                if ($curLocks.Count -gt 0) {
+                    $lockReady = $true
+                    break
+                }
+                if ($bgProc.HasExited) {
+                    $bOut = $bgOutTask.GetAwaiter().GetResult()
+                    $bErr = $bgErrTask.GetAwaiter().GetResult()
+                    throw "Background build exited early ($($bgProc.ExitCode)) before acquiring lock in '$locksDir'.`nOUT: $bOut`nERR: $bErr"
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            Assert-True $lockReady "Background build did not acquire build lock within 15s (locksDir=$locksDir)"
+
+            # BuildLockTimeoutSec=0 must fail fast while active build holds mutex
+            $fastFailScript = "& '$invokeScript' -ProjectPath '$wtDir' -SkipMemWarmup -BuildLockTimeoutSec 0 -- cmd /c 'echo SHOULD_NOT_RUN'"
+            $encFast = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($fastFailScript))
+            $prevEap13a = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                $fastOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encFast 2>&1 | Out-String)
+                $fastEc = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $prevEap13a
+            }
+            Assert-True ($fastEc -ne 0) "BuildLockTimeoutSec=0 must fail fast while build mutex is held: $fastOut"
+            Assert-True ($fastOut -match 'Another build is already active') "Expected mutex contention message: $fastOut"
+            Assert-True ($fastOut -notmatch 'SHOULD_NOT_RUN') "Contended build should not have run"
+
+            # Waiting build (timeout=30s) starts asynchronously while bgProc STILL holds mutex,
+            # logs waiting message, then completes cleanly once we release $holdSentinel.
+            $waitOutFile = Join-Path $testRoot "wait13_out.txt"
+            $waitErrFile = Join-Path $testRoot "wait13_err.txt"
+            $waitScript = "& '$invokeScript' -ProjectPath '$wtDir' -SkipMemWarmup -BuildLockTimeoutSec 30 -- cmd /c 'echo SERIALIZED_OK'"
+            $encWait = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($waitScript))
+            $waitProc = Start-Process -FilePath $psExe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encWait) -NoNewWindow -PassThru -RedirectStandardOutput $waitOutFile -RedirectStandardError $waitErrFile
+            $null = $waitProc.Handle
+            $spawnedProcs.Add($waitProc)
+
+            $readShared = {
+                param([string]$FilePath)
+                if (-not [System.IO.File]::Exists($FilePath)) { return "" }
+                $fs = $null
+                $sr = $null
+                try {
+                    $fs = New-Object System.IO.FileStream($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                    $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+                    return $sr.ReadToEnd()
+                }
+                catch { return "" }
+                finally {
+                    if ($null -ne $sr) { $sr.Dispose() }
+                    elseif ($null -ne $fs) { $fs.Dispose() }
+                }
+            }
+
+            $sawWaiting = $false
+            $waitStart = [DateTime]::UtcNow
+            while (([DateTime]::UtcNow - $waitStart).TotalSeconds -lt 25) {
+                $curTxt = (& $readShared $waitOutFile) + "`n" + (& $readShared $waitErrFile)
+                if ($curTxt -match 'Waiting for active build') {
+                    $sawWaiting = $true
+                    break
+                }
+                if ($waitProc.HasExited) { break }
+                Start-Sleep -Milliseconds 100
+            }
+
+            # Release background holder so $waitProc finishes cleanly
+            Remove-Item -LiteralPath $holdSentinel -Force -ErrorAction SilentlyContinue
+            $waitProc.WaitForExit(15000) | Out-Null
+            $waitOut = ((& $readShared $waitOutFile) + "`n" + (& $readShared $waitErrFile)).Trim()
+            Assert-Equal $waitProc.ExitCode 0 "Serialized build failed (sawWaiting=$sawWaiting): $waitOut"
+            Assert-True ($waitOut -match 'Waiting for active build') "Expected waiting log message: $waitOut"
+            Assert-True ($waitOut -match 'SERIALIZED_OK') "Expected SERIALIZED_OK: $waitOut"
+        }
+        finally {
+            Remove-Item -LiteralPath $holdSentinel -Force -ErrorAction SilentlyContinue
+            if ($null -ne $waitProc -and (-not $waitProc.HasExited)) {
+                try { $waitProc.Kill() } catch {}
+            }
+            if (-not $bgProc.WaitForExit(10000)) {
+                try { $bgProc.Kill() } catch {}
+            }
+        }
+    }
+
+    Assert-Test "14. Worktree key collision disambiguation (-hash8), legacy sourcePath fallback & sticky removal transition" {
+        Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
+        $colRoot = Join-Path $testRoot "collision_suite"
+        $repoA = Join-Path $colRoot "dirA\SameApp"
+        $repoB = Join-Path $colRoot "dirB\SameApp"
+        $wtA = Join-Path $colRoot "wtA\feat-x"
+        $wtB = Join-Path $colRoot "wtB\feat-x"
+
+        foreach ($d in @($repoA, $repoB, (Split-Path -Parent $wtA), (Split-Path -Parent $wtB))) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+
+        try {
+            foreach ($r in @($repoA, $repoB)) {
+                $null = & git -C $r init
+                $null = & git -C $r -c user.name="Test" -c user.email="test@example.com" -c commit.gpgsign=false commit --allow-empty -m "init"
+            }
+            $null = & git -C $repoA worktree add $wtA -b "feat/x"
+            if ($LASTEXITCODE -ne 0) { throw "git worktree add wtA failed" }
+            $null = & git -C $repoB worktree add $wtB -b "feat/x"
+            if ($LASTEXITCODE -ne 0) { throw "git worktree add wtB failed" }
+
+            $ctxA = Get-ProjectRamContext -Path $wtA -RamDiskRoot "${ramDrive}:\"
+            Assert-Equal $ctxA.ProjectKey "SameApp\feat-x" "First worktree gets canonical key"
+            $ramBuildA = Get-ProjectRamBuildRoot -ProjectKey $ctxA.ProjectKey -RamDiskRoot "${ramDrive}:\"
+            Write-ProjectRamMeta -ProjectContext $ctxA -RamBuildRoot $ramBuildA -Stack "Generic" | Out-Null
+            Upsert-CrbProjectEntry -ProjectContext $ctxA -RamRoot "${ramDrive}:\" -JunctionedDirs @() -Stack "Generic" | Out-Null
+
+            # Second repo with identical <safeRepo>\<safeWtId> collides and disambiguates deterministically
+            $ctxB = Get-ProjectRamContext -Path $wtB -RamDiskRoot "${ramDrive}:\"
+            Assert-True ($ctxB.ProjectKey -match '^SameApp\\feat-x-[0-9a-f]{8}$') "Colliding worktree must disambiguate with -hash8: $($ctxB.ProjectKey)"
+            Assert-True ($ctxB.SafePoolProject -match '^SameApp-[0-9a-f]{8}$') "Colliding pool project must disambiguate: $($ctxB.SafePoolProject)"
+            Upsert-CrbProjectEntry -ProjectContext $ctxB -RamRoot "${ramDrive}:\" -JunctionedDirs @() -Stack "Generic" | Out-Null
+
+            # Sticky removal transition: even after wtA is removed from projects.json & RAMDisk, wtB keeps its disambiguated key
+            Remove-CrbProjectEntry -ProjectKey $ctxA.ProjectKey | Out-Null
+            Remove-DirectoryTreeSafe -Path $ramBuildA
+            $ctxBSticky = Get-ProjectRamContext -Path $wtB -RamDiskRoot "${ramDrive}:\"
+            Assert-Equal $ctxBSticky.ProjectKey $ctxB.ProjectKey "Disambiguated key must stay sticky after colliding worktree removal"
+
+            # Legacy pre-v1.2.0 entry (gitCommonDir omitted/$null) falls back to sourcePath-only collision check
+            Remove-CrbProjectEntry -ProjectKey $ctxB.ProjectKey | Out-Null
+            $projectsPath = Get-CrbProjectsPath
+            $legacyStore = [ordered]@{
+                schemaVersion = 1
+                projects      = [ordered]@{
+                    "SameApp\feat-x" = [ordered]@{
+                        projectKey = "SameApp\feat-x"
+                        kind       = "git-worktree"
+                        name       = "SameApp"
+                        worktreeId = "feat-x"
+                        sourcePath = $wtA
+                        ramRoot    = "${ramDrive}:\"
+                    }
+                }
+            }
+            Write-TextFileAtomicUtf8NoBom -Path $projectsPath -Content (($legacyStore | ConvertTo-Json -Depth 6) + "`n")
+            $ctxBLegacyCol = Get-ProjectRamContext -Path $wtB -RamDiskRoot "${ramDrive}:\"
+            Assert-Equal $ctxBLegacyCol.ProjectKey $ctxB.ProjectKey "Legacy sourcePath-only entry without gitCommonDir must still trigger disambiguation"
+            Remove-CrbProjectEntry -ProjectKey "SameApp\feat-x" | Out-Null
+        }
+        finally {
+            Remove-DirectoryTreeSafe -Path $colRoot
         }
     }
 }

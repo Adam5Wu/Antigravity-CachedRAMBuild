@@ -16,6 +16,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 function Resolve-AgyNodeCommand {
+    if (-not [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH) -and [System.IO.File]::Exists($env:AGY_NODE_PATH)) {
+        return $env:AGY_NODE_PATH
+    }
     $cmd = Get-Command "agy-node.cmd" -ErrorAction SilentlyContinue
     if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
         return $cmd.Source
@@ -24,15 +27,24 @@ function Resolve-AgyNodeCommand {
     if ([System.IO.File]::Exists($fallback)) {
         return $fallback
     }
-    throw "agy-node.cmd was not found on PATH or at '$fallback'."
+    throw "agy-node.cmd was not found on PATH or at '$fallback' (set AGY_NODE_PATH to override)."
 }
 
 function Resolve-SidecarLoaderUri {
-    $loaderPath = Join-Path $env:USERPROFILE ".gemini\antigravity\lib\node_modules\sidecar_sdk\register_loader.js"
-    if (-not [System.IO.File]::Exists($loaderPath)) {
-        throw "sidecar_sdk register_loader.js not found at '$loaderPath'."
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
+        $candidates.Add($env:SIDECAR_SDK_LOADER)
     }
-    return ([System.Uri]$loaderPath).AbsoluteUri
+    if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_APP_DATA_DIR)) {
+        $candidates.Add((Join-Path $env:ANTIGRAVITY_APP_DATA_DIR "lib\node_modules\sidecar_sdk\register_loader.js"))
+    }
+    $candidates.Add((Join-Path $env:USERPROFILE ".gemini\antigravity\lib\node_modules\sidecar_sdk\register_loader.js"))
+    foreach ($lp in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($lp) -and [System.IO.File]::Exists($lp)) {
+            return ([System.Uri]$lp).AbsoluteUri
+        }
+    }
+    throw "sidecar_sdk register_loader.js was not found (checked SIDECAR_SDK_LOADER, ANTIGRAVITY_APP_DATA_DIR, and standard user path)."
 }
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -67,9 +79,14 @@ $allSuites = @(
         Path = Join-Path $testsDir "Test-ProvisionerContract.ps1"
     },
     [pscustomobject]@{
-        Name = "ManagerSidecar"
-        Kind = "mjs"
-        Path = Join-Path $testsDir "Test-ManagerSidecar.mjs"
+        Name = "Registration"
+        Kind = "ps1"
+        Path = Join-Path $testsDir "Test-Registration.ps1"
+    },
+    [pscustomobject]@{
+        Name    = "ManagerSidecar"
+        Kind    = "mjs-glob"
+        Pattern = "Test-Sidecar*.mjs"
     },
     [pscustomobject]@{
         Name = "CrossPluginSynergy"
@@ -85,8 +102,10 @@ $allSuites = @(
 
 $onlySet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($item in @($Only)) {
-    if (-not [string]::IsNullOrWhiteSpace([string]$item)) {
-        [void]$onlySet.Add(([string]$item).Trim())
+    foreach ($part in ([string]$item -split ',')) {
+        if (-not [string]::IsNullOrWhiteSpace($part)) {
+            [void]$onlySet.Add($part.Trim())
+        }
     }
 }
 
@@ -105,9 +124,18 @@ if ($selectedSuites.Count -eq 0) {
     throw "No test suites matched -Only filter ($($Only -join ', '))."
 }
 
+$savedPsModuleCache = $env:PSModuleAnalysisCachePath
+$addedPsModuleCache = $false
+if ([string]::IsNullOrWhiteSpace($savedPsModuleCache)) {
+    $env:PSModuleAnalysisCachePath = Join-Path ([System.IO.Path]::GetTempPath()) "crb_ps_module_analysis_cache"
+    $addedPsModuleCache = $true
+}
+
 $results = New-Object System.Collections.Generic.List[object]
 $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
 $anyFailed = $false
+
+try {
 
 foreach ($suite in $selectedSuites) {
     Write-Host ""
@@ -115,7 +143,21 @@ foreach ($suite in $selectedSuites) {
     Write-Host ("  Running Suite: {0}" -f $suite.Name) -ForegroundColor Cyan
     Write-Host "========================================================================" -ForegroundColor Cyan
 
-    if (-not [System.IO.File]::Exists($suite.Path)) {
+    if ($suite.Kind -eq "mjs-glob") {
+        $matchedFiles = @(Get-ChildItem -LiteralPath $testsDir -Filter $suite.Pattern -File -ErrorAction SilentlyContinue | Sort-Object Name)
+        if ($matchedFiles.Count -eq 0) {
+            Write-Host ("[FAIL] Missing test files matching: {0}" -f (Join-Path $testsDir $suite.Pattern)) -ForegroundColor Red
+            $results.Add([pscustomobject]@{
+                Name     = $suite.Name
+                Status   = "MISSING"
+                Duration = "0.00s"
+                ExitCode = 1
+            })
+            $anyFailed = $true
+            continue
+        }
+    }
+    elseif (-not [System.IO.File]::Exists($suite.Path)) {
         Write-Host ("[FAIL] Missing test file: {0}" -f $suite.Path) -ForegroundColor Red
         $results.Add([pscustomobject]@{
             Name     = $suite.Name
@@ -129,23 +171,54 @@ foreach ($suite in $selectedSuites) {
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $exitCode = 1
+    $sawSkip = $false
+    $sawPassOrFail = $false
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
         if ($suite.Kind -eq "ps1") {
-            & $psExe -NoProfile -ExecutionPolicy Bypass -File $suite.Path
+            & $psExe -NoProfile -ExecutionPolicy Bypass -File $suite.Path 2>&1 | ForEach-Object {
+                $line = $_.ToString()
+                if ($line -match '^\[SKIP\]') { $sawSkip = $true }
+                if ($line -match '^\[(PASS|FAIL)\]') { $sawPassOrFail = $true }
+                Write-Host $line
+            }
+            $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        }
+        elseif ($suite.Kind -eq "mjs-glob") {
+            $exitCode = 0
+            foreach ($mf in $matchedFiles) {
+                Write-Host ("  -> {0}" -f $mf.Name) -ForegroundColor DarkCyan
+                & $agyNode "--import=$loaderUri" --test $mf.FullName 2>&1 | ForEach-Object {
+                    Write-Host $_.ToString()
+                }
+                $subExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+                if ($subExit -ne 0) {
+                    $exitCode = $subExit
+                }
+            }
         }
         else {
-            & $agyNode "--import=$loaderUri" --test $suite.Path
+            & $agyNode "--import=$loaderUri" --test $suite.Path 2>&1 | ForEach-Object {
+                Write-Host $_.ToString()
+            }
+            $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
         }
-        $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
     }
     finally {
         $ErrorActionPreference = $prevEap
         $sw.Stop()
     }
 
-    $status = if ($exitCode -eq 0) { "PASS" } else { "FAIL" }
+    $status = if ($exitCode -ne 0) {
+        "FAIL"
+    }
+    elseif ($sawSkip -and (-not $sawPassOrFail)) {
+        "SKIP"
+    }
+    else {
+        "PASS"
+    }
     if ($exitCode -ne 0) {
         $anyFailed = $true
     }
@@ -156,8 +229,11 @@ foreach ($suite in $selectedSuites) {
         ExitCode = $exitCode
     })
 
-    if ($exitCode -eq 0) {
+    if ($status -eq "PASS") {
         Write-Host ("==> {0}: PASS ({1:N2}s)" -f $suite.Name, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+    }
+    elseif ($status -eq "SKIP") {
+        Write-Host ("==> {0}: SKIP ({1:N2}s)" -f $suite.Name, $sw.Elapsed.TotalSeconds) -ForegroundColor Yellow
     }
     else {
         Write-Host ("==> {0}: FAIL (exit {1}, {2:N2}s)" -f $suite.Name, $exitCode, $sw.Elapsed.TotalSeconds) -ForegroundColor Red
@@ -165,6 +241,15 @@ foreach ($suite in $selectedSuites) {
 }
 
 $overallSw.Stop()
+}
+finally {
+    if ($addedPsModuleCache) {
+        Remove-Item Env:\PSModuleAnalysisCachePath -ErrorAction SilentlyContinue
+    }
+    elseif ($null -ne $savedPsModuleCache) {
+        $env:PSModuleAnalysisCachePath = $savedPsModuleCache
+    }
+}
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Cyan
 Write-Host ("  Programmatic Checks Summary (Total: {0:N2}s)" -f $overallSw.Elapsed.TotalSeconds) -ForegroundColor Cyan

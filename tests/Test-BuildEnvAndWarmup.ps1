@@ -595,6 +595,271 @@ print("PY_ADAPTER_OK")
         $remainingLocks = @(Get-ChildItem -LiteralPath $locksDirCheck -Filter "*.json" -File -ErrorAction SilentlyContinue)
         Assert-Equal $remainingLocks.Count 0 "Active mode must release .build-locks after command failure"
     }
+
+    Assert-Test "8. Versioned pio-libdeps -RefreshDeps pool swap, lazy GC & -IsolatedDeps unlink" {
+        $ramRoot = "${ramDrive}:\"
+        $poolProj = "shared-pio-pool-proj"
+        $wt1Root = Join-Path $testRoot "pool_wt1"
+        $wt2Root = Join-Path $testRoot "pool_wt2"
+        foreach ($d in @($wt1Root, $wt2Root)) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $d "platformio.ini"), "[env:esp01]`nlib_deps = FakeLib`n")
+        }
+
+        $ctx1 = Get-ProjectRamContext -Path $wt1Root
+        $ctx2 = Get-ProjectRamContext -Path $wt2Root
+        $rb1 = Get-ProjectRamBuildRoot -ProjectKey $ctx1.ProjectKey -RamDiskRoot $ramRoot
+        $rb2 = Get-ProjectRamBuildRoot -ProjectKey $ctx2.ProjectKey -RamDiskRoot $ramRoot
+        [System.IO.Directory]::CreateDirectory($rb1) | Out-Null
+        [System.IO.Directory]::CreateDirectory($rb2) | Out-Null
+
+        $depsHash = "cafebabe00112233"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        foreach ($pair in @(@($wt1Root, $rb1), @($wt2Root, $rb2))) {
+            $iniP = Join-Path $pair[0] "platformio.ini"
+            $iniF = New-Object System.IO.FileInfo($iniP)
+            $cObj = [ordered]@{
+                depsHash = $depsHash
+                hasDeps  = $true
+                envNames = @("esp01")
+                files    = @([ordered]@{ path = (Resolve-NormalizedPath -Path $iniP); mtimeUtcTicks = $iniF.LastWriteTimeUtc.Ticks; length = $iniF.Length })
+            }
+            [System.IO.File]::WriteAllText((Join-Path $pair[1] ".depshash-cache.json"), ($cObj | ConvertTo-Json -Depth 6), $utf8NoBom)
+        }
+
+        $shimDir = Join-Path $testRoot "pio_shim_refresh"
+        [System.IO.Directory]::CreateDirectory($shimDir) | Out-Null
+        $markerFile = Join-Path $shimDir "gen_seq.txt"
+        [System.IO.File]::WriteAllText($markerFile, "v1", $utf8NoBom)
+        $pioCmd = Join-Path $shimDir "pio.cmd"
+        $pioBat = @"
+@echo off
+if "%1"=="pkg" (
+  if "%2"=="install" (
+    mkdir "%PLATFORMIO_LIBDEPS_DIR%\esp01\LibOne" 2>nul
+    type "$markerFile">"%PLATFORMIO_LIBDEPS_DIR%\esp01\LibOne\ver.txt"
+    echo int-ok>"%PLATFORMIO_LIBDEPS_DIR%\esp01\integrity.dat"
+    exit /b 0
+  )
+)
+echo Unexpected pio args: %* 1>&2
+exit /b 1
+"@
+        [System.IO.File]::WriteAllText($pioCmd, $pioBat, [System.Text.Encoding]::ASCII)
+
+        $savedPath = $env:PATH
+        try {
+            $env:PATH = "$shimDir;$savedPath"
+
+            # Initial sync populates gen1 via .active.json + <depsHash>-g*
+            $res1 = Sync-PioLibDepsPool -ProjectRoot $wt1Root -PoolProject $poolProj -RamBuildRoot $rb1 -RamDiskRoot $ramRoot
+            Assert-True ([bool]$res1.Pooled) "Initial pool sync must succeed"
+            Assert-True ([bool]$res1.PopulatedNow) "Initial pool sync must populate gen1"
+            $gen1Root = $res1.PoolRoot
+            Assert-True ((Split-Path -Leaf $gen1Root) -match "^${depsHash}-g\d{14}-[0-9a-f]{4}$") "Gen1 name must match <depsHash>-g*: $gen1Root"
+            Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $rb1 ".pio\libdeps\esp01\LibOne\ver.txt")).Trim()) "v1" "wt1 must see v1"
+
+            # Sibling wt2 attaches to gen1
+            $res2 = Sync-PioLibDepsPool -ProjectRoot $wt2Root -PoolProject $poolProj -RamBuildRoot $rb2 -RamDiskRoot $ramRoot
+            Assert-Equal $res2.PoolRoot $gen1Root "wt2 must reuse gen1 before refresh"
+            Assert-True (-not [bool]$res2.PopulatedNow) "wt2 must not repopulate gen1"
+
+            # Create an unreferenced stale generation that should be GC'd
+            $projPoolBase = Join-Path $ramRoot "cache\deps\pio-libdeps\$poolProj"
+            $staleGen = Join-Path $projPoolBase "${depsHash}-g20200101000000-0000"
+            [System.IO.Directory]::CreateDirectory($staleGen) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $staleGen ".ready"), "old")
+
+            # RefreshDeps creates gen2 and swaps .active.json atomically WITHOUT breaking sibling wt2's live gen1 junctions
+            [System.IO.File]::WriteAllText($markerFile, "v2", $utf8NoBom)
+            $resRef = Sync-PioLibDepsPool -ProjectRoot $wt1Root -PoolProject $poolProj -RamBuildRoot $rb1 -RamDiskRoot $ramRoot -RefreshDeps
+            Assert-True ([bool]$resRef.PopulatedNow) "RefreshDeps must populate gen2"
+            $gen2Root = $resRef.PoolRoot
+            Assert-True ($gen2Root -ne $gen1Root) "RefreshDeps must create a new generation directory"
+            Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $rb1 ".pio\libdeps\esp01\LibOne\ver.txt")).Trim()) "v2" "wt1 must now point to v2"
+            # Sibling wt2 junction still points to live gen1! (lazy GC preserved gen1 because wt2 still has live junctions to it)
+            Assert-True ([System.IO.Directory]::Exists($gen1Root)) "gen1 must survive while sibling wt2 holds live junction"
+            Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $rb2 ".pio\libdeps\esp01\LibOne\ver.txt")).Trim()) "v1" "wt2 must still read v1 intact"
+            Assert-True (-not [System.IO.Directory]::Exists($staleGen)) "Unreferenced stale generation must be removed by lazy GC"
+
+            $ptrRaw = [System.IO.File]::ReadAllText((Join-Path $projPoolBase "$depsHash.active.json"), $utf8NoBom) | ConvertFrom-Json
+            Assert-Equal $ptrRaw.generationDir (Split-Path -Leaf $gen2Root) ".active.json must point to gen2"
+
+            # -IsolatedDeps unlinks live pooled junctions on wt2, making gen1 unreferenced so explicit GC cleans it up
+            $isoWt2 = Sync-PioLibDepsPool -ProjectRoot $wt2Root -PoolProject $poolProj -RamBuildRoot $rb2 -RamDiskRoot $ramRoot -IsolatedDeps
+            Assert-Equal $isoWt2.Pooled $false "IsolatedDeps Pooled must be false"
+            Assert-Equal $isoWt2.Reason "IsolatedDeps" "IsolatedDeps Reason mismatch"
+            Assert-True (-not (Test-PathEntryExists -Path (Join-Path $rb2 ".pio\libdeps\esp01\LibOne"))) "-IsolatedDeps must unlink live pooled junctions"
+
+            $gcRemoved = Invoke-PioLibDepsPoolGc -RamDiskRoot $ramRoot -PoolProject $poolProj
+            Assert-True ($gcRemoved -ge 1) "GC after unlinking wt2 must prune gen1"
+            Assert-True (-not [System.IO.Directory]::Exists($gen1Root)) "gen1 must be deleted once no live junctions reference it"
+            Assert-True ([System.IO.Directory]::Exists($gen2Root)) "gen2 (.active.json) must be preserved by GC"
+        }
+        finally {
+            $env:PATH = $savedPath
+        }
+    }
+
+    Assert-Test "9. Get-PioDepsFingerprint stderr noise resilience & corrupt JSON warning" {
+        $fpProj = Join-Path $testRoot "fp_stderr_proj"
+        $fpRamBuild = Join-Path $testRoot "fp_ram_build"
+        $fpRamTemp = Join-Path $testRoot "fp_ram_temp"
+        [System.IO.Directory]::CreateDirectory($fpProj) | Out-Null
+        [System.IO.Directory]::CreateDirectory($fpRamBuild) | Out-Null
+        [System.IO.Directory]::CreateDirectory($fpRamTemp) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $fpProj "platformio.ini"), "[env:esp01]`nlib_deps = AlphaLib`n")
+
+        $shimNoise = Join-Path $testRoot "pio_shim_noise"
+        [System.IO.Directory]::CreateDirectory($shimNoise) | Out-Null
+        $jsonOut = '[["platformio", []], ["env:esp01", [["board", "esp01_1m"], ["lib_deps", ["AlphaLib"]]]]]'
+        $noiseCmd = Join-Path $shimNoise "pio.cmd"
+        [System.IO.File]::WriteAllText($noiseCmd, "@echo off`r`necho Warning! Deprecated PlatformIO notice 1>&2`r`necho $jsonOut`r`nexit /b 0`r`n", [System.Text.Encoding]::ASCII)
+
+        $savedPath = $env:PATH
+        try {
+            $env:PATH = "$shimNoise;$savedPath"
+            $fpOk = Get-PioDepsFingerprint -ProjectRoot $fpProj -RamBuildRoot $fpRamBuild -RamTempDir $fpRamTemp
+            Assert-True ($null -ne $fpOk) "Get-PioDepsFingerprint must succeed when pio emits stderr warnings alongside valid JSON"
+            Assert-True ([bool]$fpOk.HasDeps) "HasDeps must be true"
+            Assert-True ($fpOk.EnvNames -contains "esp01") "EnvNames must include esp01"
+
+            # Corrupt JSON on stdout returns $null + emits warning
+            $cacheP = Join-Path $fpRamBuild ".depshash-cache.json"
+            Remove-Item -LiteralPath $cacheP -Force -ErrorAction SilentlyContinue
+            [System.IO.File]::WriteAllText($noiseCmd, "@echo off`r`necho {not-json`r`nexit /b 0`r`n", [System.Text.Encoding]::ASCII)
+            $warnings = @()
+            $fpBad = Get-PioDepsFingerprint -ProjectRoot $fpProj -RamBuildRoot $fpRamBuild -RamTempDir $fpRamTemp -WarningVariable warnings 3>$null
+            Assert-True ($null -eq $fpBad) "Corrupt pio JSON must return null"
+            Assert-True (@($warnings).Count -ge 1) "Corrupt pio JSON must emit warning"
+        }
+        finally {
+            $env:PATH = $savedPath
+        }
+    }
+
+    Assert-Test "10. Invoke-CachedBuild omitted Command, -NoCache parity (incl. RUSTC_WRAPPER) & MSVCRT native args" {
+        $psExe = Join-Path $PSHOME "powershell.exe"
+        $invokeScript = Join-Path $toolsDir "Invoke-CachedBuild.ps1"
+        $pyExe = Resolve-AnyPython
+        $dataDir = Get-CrbDataDir
+        [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
+        $cfgPath = Join-Path $dataDir "config.json"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+        $runInvoke = {
+            param([string]$ScriptLine)
+            $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ScriptLine))
+            $prevLocalEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                $txt = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc 2>&1 | Out-String)
+                $ec = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $prevLocalEap
+            }
+            return [pscustomobject]@{ ExitCode = $ec; Output = $txt }
+        }
+
+        # 10a. Omitted Command friendly error
+        $rNoCmd = & $runInvoke "& '$invokeScript' -ProjectPath '$projRoot'; exit `$LASTEXITCODE"
+        Assert-True ($rNoCmd.ExitCode -ne 0) "Omitted Command must exit non-zero"
+        Assert-True ($rNoCmd.Output -match 'No build command provided\.') "Omitted Command must print friendly message: $($rNoCmd.Output)"
+
+        # 10b. -NoCache parity across Dormant, SSD-fallback, and Active RAMDisk (incl. RUSTC_WRAPPER suppression)
+        $envProbe = "import json, os; print(json.dumps({'CCACHE_DISABLE': os.environ.get('CCACHE_DISABLE'), 'RUSTC_WRAPPER': os.environ.get('RUSTC_WRAPPER'), 'SCCACHE_DIR': os.environ.get('SCCACHE_DIR')}))"
+        $checkNoCacheMode = {
+            param([string]$Label, [string]$ModeFlag, [string]$ExtraFlag = "")
+            $cmdLine = "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = 'C:\fake-sccache'; & '$invokeScript' -ProjectPath '$projRoot' -NoCache $ExtraFlag -- '$pyExe' -c `"$envProbe`"; exit `$LASTEXITCODE"
+            $res = & $runInvoke $cmdLine
+            Assert-Equal $res.ExitCode 0 "$Label -NoCache python probe failed ($($res.ExitCode)): $($res.Output)"
+            $jsonLine = ($res.Output -split "`r?`n" | Where-Object { $_.Trim() -match '^\{.*\}$' } | Select-Object -Last 1)
+            Assert-True (-not [string]::IsNullOrWhiteSpace($jsonLine)) "$Label missing JSON line: $($res.Output)"
+            $parsed = $jsonLine | ConvertFrom-Json
+            Assert-Equal $parsed.CCACHE_DISABLE "1" "$Label -NoCache must set CCACHE_DISABLE=1"
+            Assert-True ($null -eq $parsed.RUSTC_WRAPPER) "$Label -NoCache must clear RUSTC_WRAPPER (got '$($parsed.RUSTC_WRAPPER)')"
+            Assert-True ($null -eq $parsed.SCCACHE_DIR) "$Label -NoCache must clear SCCACHE_DIR (got '$($parsed.SCCACHE_DIR)')"
+        }
+
+        # Dormant
+        $dormCfg = [ordered]@{ schemaVersion = 1; state = "dormant"; ownershipMode = "managed"; pendingJob = $null; volume = [ordered]@{ driveLetter = $null }; build = [ordered]@{ rootSubfolder = ""; ccacheEnabled = $true } }
+        [System.IO.File]::WriteAllText($cfgPath, (($dormCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+        & $checkNoCacheMode "Dormant" "dormant"
+
+        # Active-unavailable SSD fallback (nonexistent drive Z? use free unmapped letter)
+        $missingDrive = Get-FreeTestDriveLetter -ExcludeLetters @($ramDrive)
+        $fallbackCfg = [ordered]@{ schemaVersion = 1; state = "active"; ownershipMode = "managed"; pendingJob = $null; volume = [ordered]@{ driveLetter = $missingDrive }; build = [ordered]@{ rootSubfolder = ""; ccacheEnabled = $true } }
+        [System.IO.File]::WriteAllText($cfgPath, (($fallbackCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+        & $checkNoCacheMode "SSD-Fallback" "fallback" "-AllowSsdFallback -SkipMemWarmup"
+
+        # Active RAMDisk
+        $actCfg = [ordered]@{ schemaVersion = 1; state = "active"; ownershipMode = "managed"; pendingJob = $null; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ rootSubfolder = ""; ccacheEnabled = $true; pioLibDepsPoolEnabled = $false } }
+        [System.IO.File]::WriteAllText($cfgPath, (($actCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+        & $checkNoCacheMode "Active" "active" "-SkipMemWarmup"
+
+        # 10c. MSVCRT native arg forwarding with empty string "" and embedded quote a"b
+        $argProbeScript = Join-Path $testRoot "argv_probe.py"
+        [System.IO.File]::WriteAllText($argProbeScript, "import json, sys`nprint(json.dumps(sys.argv[1:]))`n", $utf8NoBom)
+        $rArgv = & $runInvoke "& '$invokeScript' -ProjectPath '$projRoot' -SkipMemWarmup -- '$pyExe' '$argProbeScript' '' 'a`"b' 'space val'; exit `$LASTEXITCODE"
+        Assert-Equal $rArgv.ExitCode 0 "MSVCRT arg probe failed: $($rArgv.Output)"
+        $argvJson = ($rArgv.Output -split "`r?`n" | Where-Object { $_.Trim() -match '^\[.*\]$' } | Select-Object -Last 1)
+        Assert-True (-not [string]::IsNullOrWhiteSpace($argvJson)) "Missing argv JSON output: $($rArgv.Output)"
+        $gotArgs = ConvertFrom-Json -InputObject $argvJson
+        Assert-Equal $gotArgs.Count 3 "Expected 3 preserved native args"
+        Assert-Equal $gotArgs[0] "" "Empty string arg must be preserved verbatim"
+        Assert-Equal $gotArgs[1] 'a"b' "Embedded quote arg must be preserved verbatim"
+        Assert-Equal $gotArgs[2] "space val" "Spaced arg must be preserved verbatim"
+
+        # 10d. Native C# Main(string[] args) probe with standalone 'C:\a b\' (whitespace + trailing backslash, no quotes)
+        $csProbeExe = Join-Path $testRoot "CSharpArgProbe.exe"
+        $csSrc = @'
+using System;
+public static class CSharpArgProbe {
+    public static int Main(string[] args) {
+        Console.WriteLine("ARGC=" + args.Length);
+        for (int i = 0; i < args.Length; i++) {
+            Console.WriteLine("ARG" + i + "=" + args[i]);
+        }
+        return 0;
+    }
+}
+'@
+        Add-Type -TypeDefinition $csSrc -OutputAssembly $csProbeExe -OutputType ConsoleApplication
+        $rCs = & $runInvoke "& '$invokeScript' -ProjectPath '$projRoot' -SkipMemWarmup -- '$csProbeExe' 'C:\a b\' '' 'x`"y'; exit `$LASTEXITCODE"
+        Assert-Equal $rCs.ExitCode 0 "C# native arg probe failed: $($rCs.Output)"
+        $csLines = @($rCs.Output -split "`r?`n" | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_ -ne "" })
+        Assert-True ($csLines -contains "ARGC=3") "Expected ARGC=3 in C# probe output: $($rCs.Output)"
+        Assert-True ($csLines -contains "ARG0=C:\a b\") "Expected standalone 'C:\a b\' preserved verbatim: $($rCs.Output)"
+        Assert-True ($csLines -contains "ARG1=") "Expected empty ARG1 preserved: $($rCs.Output)"
+        Assert-True ($csLines -contains 'ARG2=x"y') "Expected embedded-quote ARG2 preserved: $($rCs.Output)"
+    }
+
+    Assert-Test "11. Test-LightweightBuildCommand ctest/cmake -V & Manage-BuildRamDisk -PassThru" {
+        Assert-True (-not (Test-LightweightBuildCommand -CommandTokens @("ctest", "-V"))) "ctest -V must NOT be treated as lightweight"
+        Assert-True (-not (Test-LightweightBuildCommand -CommandTokens @("cmake", "--build", "build", "-V"))) "cmake --build build -V must NOT be treated as lightweight"
+        Assert-True (Test-LightweightBuildCommand -CommandTokens @("ctest", "--version")) "ctest --version must be lightweight"
+        Assert-True (Test-LightweightBuildCommand -CommandTokens @("git", "-C", "repo", "--help")) "git -C repo --help must be lightweight"
+
+        $manageScript = Join-Path $toolsDir "Manage-BuildRamDisk.ps1"
+        $dataDir = Get-CrbDataDir
+        [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
+        $cfgPath = Join-Path $dataDir "config.json"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $actCfg = [ordered]@{ schemaVersion = 1; state = "active"; ownershipMode = "managed"; pendingJob = $null; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ rootSubfolder = "" } }
+        [System.IO.File]::WriteAllText($cfgPath, (($actCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+
+        $noPass = & $manageScript
+        Assert-True ($null -eq $noPass) "Manage-BuildRamDisk without -PassThru must not emit pipeline objects"
+
+        $withPass = & $manageScript -PassThru
+        Assert-True ($null -ne $withPass) "Manage-BuildRamDisk -PassThru must return a status object"
+        Assert-Equal $withPass.Mode "Status" "PassThru Mode mismatch"
+        Assert-Equal $withPass.Available $true "PassThru Available mismatch"
+        Assert-True ($null -ne $withPass.ProjectsSeen) "PassThru must include ProjectsSeen"
+        Assert-True ($null -ne $withPass.OrphanCount) "PassThru must include OrphanCount"
+        Assert-True ($null -ne $withPass.LiveLocks) "PassThru must include LiveLocks"
+    }
 }
 finally {
     if ($substMapped) {

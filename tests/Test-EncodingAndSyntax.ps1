@@ -31,6 +31,9 @@ function Assert-Check {
 }
 
 function Resolve-AgyNodeCommand {
+    if (-not [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH) -and [System.IO.File]::Exists($env:AGY_NODE_PATH)) {
+        return $env:AGY_NODE_PATH
+    }
     $cmd = Get-Command "agy-node.cmd" -ErrorAction SilentlyContinue
     if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
         return $cmd.Source

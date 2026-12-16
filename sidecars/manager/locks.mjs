@@ -1,0 +1,314 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { readJsonSafe, runPowerShellJson, stripBom } from './fsSafe.mjs';
+import { PLUGIN_NAME_RE } from './config.mjs';
+
+const NEW_LOCK_NAME_RE = /^(\d+)-(\d+)-(build|shell)-([0-9a-f]{8})\.json$/i;
+const LEGACY_LOCK_NAME_RE = /^(\d+)-(\d+)\.json$/;
+
+export function isPidAliveBasic(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function extractLockMetadataFromFile(filePath, fileName) {
+  let pid = 0;
+  let startFileTimeUtc = null;
+  let kind = 'build';
+  let nonce = null;
+  let startedAt = null;
+  let command = '';
+  let plugin = null;
+  let reason = '';
+  let parsedOk = false;
+
+  const fnNewMatch = fileName.match(NEW_LOCK_NAME_RE);
+  if (fnNewMatch) {
+    kind = fnNewMatch[3].toLowerCase();
+    nonce = fnNewMatch[4].toLowerCase();
+  }
+
+  try {
+    const rawText = stripBom(fs.readFileSync(filePath, 'utf8'));
+    if (rawText.trim()) {
+      // Preserve exact 64-bit decimal digits for startFileTimeUtc before JSON.parse
+      const ftRegexMatch = rawText.match(/"startFileTimeUtc"\s*:\s*"?(\d+)"?/);
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object') {
+        const pVal = Number(parsed.pid);
+        const ftVal = ftRegexMatch
+          ? ftRegexMatch[1]
+          : parsed.startFileTimeUtc != null
+            ? String(parsed.startFileTimeUtc)
+            : '';
+        if (Number.isInteger(pVal) && pVal > 0 && /^\d+$/.test(ftVal)) {
+          pid = pVal;
+          startFileTimeUtc = ftVal;
+          if (typeof parsed.kind === 'string' && parsed.kind.trim()) kind = parsed.kind.trim();
+          if (typeof parsed.nonce === 'string' && parsed.nonce.trim()) nonce = parsed.nonce.trim();
+          if (typeof parsed.startedAt === 'string') startedAt = parsed.startedAt;
+          if (typeof parsed.command === 'string') command = parsed.command;
+          if (typeof parsed.plugin === 'string') plugin = parsed.plugin;
+          if (typeof parsed.reason === 'string') reason = parsed.reason;
+          parsedOk = true;
+        }
+      }
+    }
+  } catch {
+    parsedOk = false;
+  }
+
+  if (!parsedOk) {
+    const m = fnNewMatch || fileName.match(LEGACY_LOCK_NAME_RE);
+    if (!m) {
+      return { parseable: false, filePath, fileName };
+    }
+    pid = Number(m[1]);
+    startFileTimeUtc = m[2];
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return { parseable: false, filePath, fileName };
+    }
+  }
+
+  return {
+    parseable: true,
+    filePath,
+    fileName,
+    pid,
+    startFileTimeUtc,
+    kind,
+    nonce,
+    startedAt,
+    command,
+    plugin,
+    reason,
+  };
+}
+
+function normalizeLivenessEntry(val) {
+  if (typeof val === 'string' && /^\d+$/.test(val)) {
+    return { alive: true, unverified: false, startFileTimeUtc: val };
+  }
+  if (val && typeof val === 'object') {
+    const alive = Boolean(val.alive);
+    const unverified = Boolean(val.unverified);
+    const ft = typeof val.startFileTimeUtc === 'string' && /^\d+$/.test(val.startFileTimeUtc) ? val.startFileTimeUtc : null;
+    return { alive, unverified, startFileTimeUtc: ft };
+  }
+  return { alive: false, unverified: false, startFileTimeUtc: null };
+}
+
+export async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, psDir, dataDir } = {}) {
+  const uniquePids = [...new Set(pids.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p > 0))];
+  if (uniquePids.length === 0) return new Map();
+
+  if (typeof resolveProcessStartTimes === 'function') {
+    const res = await resolveProcessStartTimes(uniquePids);
+    const m = new Map();
+    if (res instanceof Map) {
+      for (const [k, v] of res.entries()) {
+        m.set(Number(k), normalizeLivenessEntry(v));
+      }
+    } else if (res && typeof res === 'object') {
+      for (const [k, v] of Object.entries(res)) {
+        if (v != null) m.set(Number(k), normalizeLivenessEntry(v));
+      }
+    }
+    return m;
+  }
+
+  const parsed = await runPowerShellJson('query-locks.ps1', { pids: uniquePids }, { psDir, dataDir, timeoutMs: 25000 });
+  const result = new Map();
+  if (parsed && typeof parsed === 'object') {
+    for (const [k, v] of Object.entries(parsed)) {
+      const numPid = Number(k);
+      if (Number.isInteger(numPid) && numPid > 0) {
+        result.set(numPid, normalizeLivenessEntry(v));
+      }
+    }
+  }
+  return result;
+}
+
+function readLockDirFiles(locksDir, baseMeta) {
+  if (!fs.existsSync(locksDir)) return [];
+  let files = [];
+  try {
+    files = fs.readdirSync(locksDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const f of files) {
+    if (!f.isFile() || !f.name.endsWith('.json') || f.name.includes('.tmp.')) continue;
+    const info = extractLockMetadataFromFile(path.join(locksDir, f.name), f.name);
+    out.push({ ...info, ...baseMeta });
+  }
+  return out;
+}
+
+function isBuildProjectOrphan(ramBuildRoot, projectKey, projectsStore) {
+  const meta = readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null);
+  const stored = projectsStore?.projects?.[projectKey] || null;
+  const sourcePath = meta?.sourcePath || stored?.sourcePath || '';
+  return !sourcePath || !fs.existsSync(sourcePath);
+}
+
+function collectLockCandidates(ramRoot, { scope = 'volume', targetKey = null, readProjectsSync = null } = {}) {
+  const buildLockFiles = [];
+  const pluginLockFiles = [];
+  if (!ramRoot || !fs.existsSync(ramRoot)) {
+    return { buildLockFiles, pluginLockFiles };
+  }
+
+  const scanBuildLocks = scope === 'volume' || scope === 'builds' || scope === 'orphans' || scope === 'project';
+  const scanPluginLocks = scope === 'volume' || scope === 'plugin';
+
+  if (scanBuildLocks) {
+    if (scope === 'project' && targetKey) {
+      const locksDir = path.join(ramRoot, 'builds', targetKey, '.build-locks');
+      buildLockFiles.push(...readLockDirFiles(locksDir, { projectKey: targetKey, scope: 'build' }));
+    } else {
+      const buildsDir = path.join(ramRoot, 'builds');
+      if (fs.existsSync(buildsDir)) {
+        const projectsStore = scope === 'orphans' && typeof readProjectsSync === 'function' ? readProjectsSync() : null;
+        let lvl1 = [];
+        try {
+          lvl1 = fs.readdirSync(buildsDir, { withFileTypes: true });
+        } catch {}
+        for (const d1 of lvl1) {
+          if (!d1.isDirectory() || d1.isSymbolicLink()) continue;
+          const p1 = path.join(buildsDir, d1.name);
+          let lvl2 = [];
+          try {
+            lvl2 = fs.readdirSync(p1, { withFileTypes: true });
+          } catch {}
+          for (const d2 of lvl2) {
+            if (!d2.isDirectory() || d2.isSymbolicLink()) continue;
+            const projectKey = `${d1.name}\\${d2.name}`;
+            const ramBuildRoot = path.join(p1, d2.name);
+            if (scope === 'orphans' && !isBuildProjectOrphan(ramBuildRoot, projectKey, projectsStore)) {
+              continue;
+            }
+            const locksDir = path.join(ramBuildRoot, '.build-locks');
+            buildLockFiles.push(...readLockDirFiles(locksDir, { projectKey, scope: 'build' }));
+          }
+        }
+      }
+    }
+  }
+
+  if (scanPluginLocks) {
+    if (scope === 'plugin' && targetKey) {
+      if (PLUGIN_NAME_RE.test(targetKey)) {
+        const locksDir = path.join(ramRoot, 'plugins', targetKey, '.locks');
+        pluginLockFiles.push(...readLockDirFiles(locksDir, { pluginName: targetKey, scope: 'plugin' }));
+      }
+    } else {
+      const pluginsDir = path.join(ramRoot, 'plugins');
+      if (fs.existsSync(pluginsDir)) {
+        let pDirs = [];
+        try {
+          pDirs = fs.readdirSync(pluginsDir, { withFileTypes: true });
+        } catch {}
+        for (const pd of pDirs) {
+          if (!pd.isDirectory() || pd.isSymbolicLink() || !PLUGIN_NAME_RE.test(pd.name)) continue;
+          const locksDir = path.join(pluginsDir, pd.name, '.locks');
+          pluginLockFiles.push(...readLockDirFiles(locksDir, { pluginName: pd.name, scope: 'plugin' }));
+        }
+      }
+    }
+  }
+
+  return { buildLockFiles, pluginLockFiles };
+}
+
+async function evaluateLockCandidates(allFiles, opts = {}) {
+  const buildLocksByKey = new Map();
+  const pluginLocksByName = new Map();
+  const allLiveLocks = [];
+  const deadLocks = [];
+
+  if (allFiles.length === 0) {
+    return { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks };
+  }
+
+  const candidatePids = [];
+  const aliveCandidates = [];
+  for (const item of allFiles) {
+    if (!item.parseable) continue; // NEVER auto-prune unparseable files
+    if (!isPidAliveBasic(item.pid)) {
+      deadLocks.push(item);
+      continue;
+    }
+    candidatePids.push(item.pid);
+    aliveCandidates.push(item);
+  }
+
+  if (aliveCandidates.length === 0) {
+    return { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks };
+  }
+
+  const livenessMap = await resolveProcessStartTimesBatch(candidatePids, opts);
+  for (const item of aliveCandidates) {
+    const info = livenessMap.get(item.pid) || { alive: false, unverified: false, startFileTimeUtc: null };
+    const isVerifiedLive = info.alive && info.startFileTimeUtc && info.startFileTimeUtc === item.startFileTimeUtc;
+    const isFailClosedLive = info.alive && info.unverified;
+
+    if (isVerifiedLive || isFailClosedLive) {
+      const liveEntry = { ...item, unverified: Boolean(isFailClosedLive) };
+      allLiveLocks.push(liveEntry);
+      if (item.scope === 'build') {
+        if (!buildLocksByKey.has(item.projectKey)) buildLocksByKey.set(item.projectKey, []);
+        buildLocksByKey.get(item.projectKey).push(liveEntry);
+      } else {
+        if (!pluginLocksByName.has(item.pluginName)) pluginLocksByName.set(item.pluginName, []);
+        pluginLocksByName.get(item.pluginName).push(liveEntry);
+      }
+    } else {
+      deadLocks.push(item);
+    }
+  }
+
+  return { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks };
+}
+
+// Pure read-only lock scan — NEVER deletes files on disk.
+export async function scanLocks(ramRoot, opts = {}) {
+  const { buildLockFiles, pluginLockFiles } = collectLockCandidates(ramRoot, opts);
+  const { buildLocksByKey, pluginLocksByName, allLiveLocks } = await evaluateLockCandidates(
+    [...buildLockFiles, ...pluginLockFiles],
+    opts
+  );
+  return { buildLocksByKey, pluginLocksByName, allLiveLocks };
+}
+
+// Explicit mutating lock pruning — deletes only confirmed-dead/recycled parseable locks, never AccessDenied or unparseable files.
+export async function pruneDeadLocks(ramRoot, opts = {}) {
+  const { buildLockFiles, pluginLockFiles } = collectLockCandidates(ramRoot, opts);
+  const { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks } = await evaluateLockCandidates(
+    [...buildLockFiles, ...pluginLockFiles],
+    opts
+  );
+  let pruned = 0;
+  for (const dead of deadLocks) {
+    try {
+      fs.rmSync(dead.filePath, { force: true });
+      pruned++;
+    } catch {}
+  }
+  return { buildLocksByKey, pluginLocksByName, allLiveLocks, pruned };
+}
+
+export function formatLockConflict(lock, verb = 'complete operation') {
+  const holder = lock.scope === 'plugin' ? `plugin '${lock.pluginName}'` : `build '${lock.projectKey}'`;
+  const kindPart = lock.kind ? ` (${lock.kind})` : '';
+  const unverifiedPart = lock.unverified ? ' [unverified: access denied]' : '';
+  return `Cannot ${verb}: blocked by active lock held by ${holder} (PID ${lock.pid}${kindPart})${unverifiedPart}.`;
+}
