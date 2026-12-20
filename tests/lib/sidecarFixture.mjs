@@ -440,7 +440,7 @@ export function parseHtmlDom(html) {
   };
 }
 
-export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
+export async function createAppJsHarness({ initialSnap, actionHandler, fakeTimers = false } = {}) {
   const appJsCode = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'app.js'), 'utf8');
   const elements = new Map();
   const fieldRows = new Map();
@@ -465,9 +465,12 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
       checked: false,
       disabled: false,
       textContent: '',
+      scrollTop: 0,
+      scrollHeight: 120,
+      offsetWidth: 300,
       get innerHTML() { return _innerHtml; },
       set innerHTML(v) { _innerHtml = String(v ?? ''); if (_innerHtml === '') children.length = 0; },
-      style: {},
+      style: { setProperty(k, v) { this[k] = v; } },
       dataset: {},
       children,
       classList: makeClassList(),
@@ -475,6 +478,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
       appendChild: (c) => { children.push(c); return c; },
       append: (...c) => children.push(...c),
       remove: () => {},
+      contains: (other) => other === el || children.includes(other),
       querySelector: (sel) => (sel === '.clear-audit-label' ? el._lbl || null : null),
       addEventListener: (t, fn) => {
         if (!listeners.has(t)) listeners.set(t, []);
@@ -542,8 +546,57 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
     },
   };
 
+  let fakeNow = 0;
+  let nextTimerId = 1;
+  const scheduledTimers = new Map();
+  const timerSetTimeout = fakeTimers
+    ? (fn, ms = 0) => {
+        const id = nextTimerId++;
+        scheduledTimers.set(id, { id, fn, at: fakeNow + Math.max(0, Number(ms) || 0) });
+        return id;
+      }
+    : setTimeout;
+  const timerClearTimeout = fakeTimers
+    ? (id) => {
+        scheduledTimers.delete(id);
+      }
+    : clearTimeout;
+  const advanceTimers = async (ms) => {
+    if (!fakeTimers) {
+      await new Promise((r) => setTimeout(r, ms));
+      return;
+    }
+    const target = fakeNow + Math.max(0, Number(ms) || 0);
+    while (true) {
+      let earliest = null;
+      for (const t of scheduledTimers.values()) {
+        if (t.at <= target && (!earliest || t.at < earliest.at || (t.at === earliest.at && t.id < earliest.id))) {
+          earliest = t;
+        }
+      }
+      if (!earliest) break;
+      fakeNow = earliest.at;
+      scheduledTimers.delete(earliest.id);
+      await earliest.fn();
+    }
+    fakeNow = target;
+  };
+
   const ctx = vm.createContext({
-    console, setTimeout, clearTimeout, Date, Map, Set, Array, Number, String, Boolean, Math, JSON, Error, Headers,
+    console,
+    setTimeout: timerSetTimeout,
+    clearTimeout: timerClearTimeout,
+    Date,
+    Map,
+    Set,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Math,
+    JSON,
+    Error,
+    Headers,
     AbortController,
     ResizeObserver: class { observe() {} },
     MutationObserver: class { observe() {} },
@@ -579,6 +632,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
     fieldRows,
     getEl,
     postedActions,
+    advanceTimers,
     getSnap: () => snapObj,
     setSnap: (next) => { snapObj = next; },
     pushStream: async (nextSnap) => {

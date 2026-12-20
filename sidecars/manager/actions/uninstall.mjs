@@ -113,10 +113,10 @@ export function createUninstallActions({
             action: provAction,
             phase: 'unmounting',
             message: isCleanUninstall
-              ? '1. Downloading verified AIM Toolkit for clean uninstall…'
+              ? 'Preparing clean uninstall of AIM Toolkit…'
               : uninstallDriver
-                ? '1. Unmounting RAMDisk & uninstalling AIM Toolkit (High IL)…'
-                : '1. Unmounting RAMDisk (High IL)…',
+                ? 'Preparing RAMDisk & AIM Toolkit removal…'
+                : 'Preparing RAMDisk removal…',
           });
 
           const psArgs = ['-Action', provAction, '-OldDriveLetter', prevCfg.volume.driveLetter, '-WaitTimeoutSec', '30'];
@@ -187,15 +187,23 @@ export function createUninstallActions({
           setJobProgress({
             action: provAction,
             phase: 'detaching',
-            message: '2. Detaching tracked project junctions…',
+            elevatedState: null,
+            message: 'Detaching tracked project junctions…',
           });
           await detachAllProjects(ramRoot);
 
-          clearActiveUiJob();
+          setJobProgress({
+            action: provAction,
+            phase: 'finalizing',
+            elevatedState: null,
+            message: 'Refreshing environment state…',
+          });
           await elevatedClient.refreshWindowsExplorerVolumeCache(null, prevCfg.volume.driveLetter);
           await resetToDormant(prevCfg.build);
           const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-          bumpSeq();
+          clearActiveUiJob();
+          snap.activeJob = null;
+          snap.seq = bumpSeq();
           return { ok: true, state: snap };
         } finally {
           if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {

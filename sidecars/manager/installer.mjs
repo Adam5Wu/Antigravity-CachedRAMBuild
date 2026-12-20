@@ -236,8 +236,8 @@ export function createInstaller({
   async function downloadAndVerifyAimZip({ downloadUrl, expectedBytes, expectedSha, label }) {
     setJobProgress({
       phase: 'downloading-aim',
-      message: `2. Downloading AIM Toolkit (${label})…`,
-      logLine: `Downloading ${downloadUrl}…`,
+      message: `Downloading AIM Toolkit (${label})…`,
+      logLine: `Source: ${downloadUrl}`,
     });
 
     const dlResp = await fetchFn(downloadUrl, {
@@ -269,12 +269,12 @@ export function createInstaller({
           if (pct !== lastPct && (now - lastProgressAt >= DOWNLOAD_PROGRESS_THROTTLE_MS || received >= expectedBytes)) {
             lastProgressAt = now;
             lastPct = pct;
-            setJobProgress({ message: `2. Downloading AIM Toolkit (${pct}%)…` });
+            setJobProgress({ message: `Downloading AIM Toolkit (${pct}%)…`, replaceLastLog: true });
           }
         }
       }
       if (expectedBytes && lastPct < 100 && received >= expectedBytes) {
-        setJobProgress({ message: '2. Downloading AIM Toolkit (100%)…' });
+        setJobProgress({ message: 'Downloading AIM Toolkit (100%)…', replaceLastLog: true });
       }
     } else {
       const ab = await dlResp.arrayBuffer();
@@ -424,7 +424,7 @@ export function createInstaller({
 
     setJobProgress({
       phase: 'downloading-aim',
-      message: '2. Resolving latest AIM Toolkit release from SourceForge…',
+      message: 'Resolving latest AIM Toolkit release from SourceForge…',
       logLine: 'Fetching best_release.json…',
     });
     const metaResp = await fetchFn(SOURCEFORGE_BEST_RELEASE_URL, {
@@ -464,7 +464,7 @@ export function createInstaller({
   async function installCcacheNonElevated() {
     setJobProgress({
       phase: 'installing-ccache',
-      message: '3. Installing ccache (user-space)…',
+      message: 'Installing ccache (user-space)…',
       logLine: 'Checking Scoop for ccache install…',
     });
     const scoopPs1 = path.join(os.homedir(), 'scoop', 'shims', 'scoop.ps1');

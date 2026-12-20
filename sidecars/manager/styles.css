@@ -814,22 +814,54 @@ code, pre, .mono {
 }
 
 /* ---------- Job Progress & Settings Footer ---------- */
-.job-phase-text {
-  font-size: 12px;
-  font-weight: 500;
+.dock-job-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dock-job-close {
+  width: 22px;
+  height: 22px;
+  color: var(--crb-fg-muted);
 }
 
 .job-log {
   margin: 0;
-  padding: 7px;
-  max-height: 150px;
+  padding: 6px 8px;
+  height: calc(5 * 1.45em + 14px);
+  min-height: calc(5 * 1.45em + 14px);
+  max-height: calc(5 * 1.45em + 14px);
   overflow-y: auto;
+  overflow-x: hidden;
   border-radius: var(--r-sm);
   background: var(--crb-field);
   border: 1px solid var(--crb-border);
   font-size: 11px;
+  line-height: 1.45;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
+  user-select: text;
+}
+
+.dock-job-autoclose-track {
+  height: 3px;
+  width: 100%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--crb-fg) 12%, transparent);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.dock-job-autoclose-bar {
+  height: 100%;
+  width: 100%;
+  border-radius: inherit;
+  background: var(--crb-success);
+  transform-origin: left center;
+  transform: scaleX(1);
 }
 
 .settings-top-bar {
@@ -990,6 +1022,56 @@ code, pre, .mono {
     0 12px 30px rgba(0, 0, 0, 0.72),
     0 0 18px color-mix(in srgb, var(--crb-info) 28%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-complete {
+  background: color-mix(in srgb, var(--crb-success) 8%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-success) 60%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-success) 20%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-complete {
+  background: color-mix(in srgb, var(--crb-success) 12%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-success) 26%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-complete.is-reboot {
+  background: color-mix(in srgb, var(--crb-warning) 9%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-warning) 62%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-complete.is-reboot {
+  background: color-mix(in srgb, var(--crb-warning) 13%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-warning) 26%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-reboot .dock-job-autoclose-bar {
+  background: var(--crb-warning);
+}
+
+.dock-job-popover.is-autoclose-running .dock-job-autoclose-bar {
+  animation: crb-recede var(--crb-job-autoclose-ms, 5000ms) linear forwards;
+}
+
+.dock-job-popover.is-autoclose-paused .dock-job-autoclose-bar {
+  animation: none;
+  transform: scaleX(1);
+  transition: transform 140ms ease-out;
 }
 
 .rebuild-popover {

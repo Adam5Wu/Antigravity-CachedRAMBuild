@@ -51,7 +51,12 @@ export function createSettingsActions({
       setLastErrorBanner(err.message);
       throw err;
     }
-    clearActiveUiJob();
+    setJobProgress({
+      action: 'SetDefenderExclusion',
+      phase: 'finalizing',
+      elevatedState: null,
+      message: 'Refreshing environment state…',
+    });
   }
 
   async function applySettings(rawPayload = {}) {
@@ -237,6 +242,16 @@ export function createSettingsActions({
               throw err;
             }
 
+            setJobProgress({
+              action: 'Rebuild',
+              phase: 'finalizing',
+              elevatedState: null,
+              message:
+                oldRamRoot && !elevRes.rebootRequired
+                  ? 'Relinking project junctions & refreshing state…'
+                  : 'Refreshing environment state…',
+            });
+
             const newRamRoot = computeRamRoot(nextDrive, nextBuild.rootSubfolder);
             if (elevRes.rebootRequired) {
               scanner.setRebootRequiredWhileMounted(Boolean(fs.existsSync(`${nextDrive}:\\`)));
@@ -305,9 +320,10 @@ export function createSettingsActions({
               }));
             }
 
-            clearActiveUiJob();
             const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-            bumpSeq();
+            clearActiveUiJob();
+            snap.activeJob = null;
+            snap.seq = bumpSeq();
             return { ok: true, tier: 'rebuild', rebootRequired: elevRes.rebootRequired, state: snap };
           } finally {
             if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
@@ -444,7 +460,9 @@ export function createSettingsActions({
     }
 
     const snap = await buildStateSnapshot({ refreshScan: true });
-    bumpSeq();
+    clearActiveUiJob();
+    snap.activeJob = null;
+    snap.seq = bumpSeq();
     return { ok: true, tier: appliedTier, state: snap };
   }
 

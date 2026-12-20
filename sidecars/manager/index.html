@@ -461,10 +461,19 @@
       <div id="dock-job-popover" class="card dock-popover dock-job-popover hidden" role="status" aria-live="polite">
         <div class="card-header">
           <span id="dock-job-title" class="card-title">Running Operation</span>
-          <span id="dock-job-elev-badge" class="summary-badge info hidden"></span>
+          <div class="dock-job-header-actions">
+            <span id="dock-job-elev-badge" class="summary-badge info hidden"></span>
+            <button id="btn-dismiss-dock-job" type="button" class="icon-btn dock-job-close hidden" title="Dismiss log" aria-label="Dismiss log">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
+            </button>
+          </div>
         </div>
-        <div id="dock-job-phase-text" class="job-phase-text"></div>
-        <pre id="dock-job-log-output" class="job-log hidden"></pre>
+        <pre id="dock-job-log-output" class="job-log"></pre>
+        <div id="dock-job-autoclose-track" class="dock-job-autoclose-track hidden" aria-hidden="true">
+          <div id="dock-job-autoclose-bar" class="dock-job-autoclose-bar"></div>
+        </div>
       </div>
 
       <!-- Destructive Rebuild Confirmation Overlay (Settings) -->

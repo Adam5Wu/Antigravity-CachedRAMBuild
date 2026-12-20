@@ -135,6 +135,13 @@ export function createInstallActions({
         throw err;
       }
 
+      setJobProgress({
+        action: actionName,
+        phase: 'finalizing',
+        elevatedState: null,
+        message: 'Refreshing environment state…',
+      });
+
       const nextState = elevRes.rebootRequired ? 'reboot_required' : 'active';
       scanner.setRebootRequiredWhileMounted(elevRes.rebootRequired && fs.existsSync(`${driveLetter}:\\`));
 
@@ -186,9 +193,10 @@ export function createInstallActions({
         },
       }));
 
-      clearActiveUiJob();
       const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-      bumpSeq();
+      clearActiveUiJob();
+      snap.activeJob = null;
+      snap.seq = bumpSeq();
       return { ok: true, rebootRequired: elevRes.rebootRequired, state: snap };
     } finally {
       if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
@@ -335,7 +343,7 @@ export function createInstallActions({
         setJobProgress({
           action: isAimUpdateOnly ? 'UpdateAim' : 'Install',
           phase: 'checking',
-          message: '1. Checking prerequisites…',
+          message: 'Checking prerequisites…',
         });
 
         let installerInfo = null;
@@ -423,6 +431,13 @@ export function createInstallActions({
             err.outcome = elevRes.outcome;
             throw err;
           }
+
+          setJobProgress({
+            action: isAimUpdateOnly ? 'UpdateAim' : 'Install',
+            phase: 'finalizing',
+            elevatedState: null,
+            message: 'Refreshing environment state…',
+          });
 
           const nextAimVersion = installerInfo?.version || sys?.aimToolkit?.version || prevCfg.volume.aimVersion;
           const preservedOwnership = isAimUpdateOnly ? prevCfg.ownershipMode : 'managed';
@@ -512,9 +527,10 @@ export function createInstallActions({
             }));
           }
 
-          clearActiveUiJob();
           const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-          bumpSeq();
+          clearActiveUiJob();
+          snap.activeJob = null;
+          snap.seq = bumpSeq();
           return { ok: true, rebootRequired: elevRes.rebootRequired, state: snap };
         } catch (err) {
           if (err?.code !== 'AIM_PINNED_UNAVAILABLE' && err?.code !== 'AIM_TRUST_CONFIRM_REQUIRED') {

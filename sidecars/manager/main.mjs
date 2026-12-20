@@ -141,7 +141,31 @@ export async function startManager(options = {}) {
   let backgroundRefreshPromise = null;
   let closed = false;
   let activeUiJob = null;
+  let lastJobLogReplaceable = false;
   let lastErrorBanner = null;
+
+  function clearActiveUiJob() {
+    activeUiJob = null;
+    lastJobLogReplaceable = false;
+  }
+
+  function appendJobLogLine(line, { replaceLast = false } = {}) {
+    if (!activeUiJob) return;
+    const text = String(line ?? '').trim();
+    if (!text) return;
+    const logs = activeUiJob.logs;
+    if (replaceLast && lastJobLogReplaceable && logs.length > 0) {
+      logs[logs.length - 1] = text;
+      return;
+    }
+    if (logs.length > 0 && logs[logs.length - 1] === text) {
+      lastJobLogReplaceable = Boolean(replaceLast);
+      return;
+    }
+    logs.push(text);
+    while (logs.length > 200) logs.shift();
+    lastJobLogReplaceable = Boolean(replaceLast);
+  }
 
   function bumpSeq() {
     stateSeq += 1;
@@ -153,23 +177,26 @@ export async function startManager(options = {}) {
     return stateSeq;
   }
 
-  function setJobProgress(patch) {
+  function setJobProgress(patch = {}) {
+    const { logLine, replaceLastLog = false, ...rest } = patch;
     if (!activeUiJob) {
       activeUiJob = {
-        action: patch.action || 'job',
-        phase: patch.phase || '',
-        message: patch.message || '',
+        action: rest.action || 'job',
+        phase: rest.phase || '',
+        message: rest.message || '',
         logs: [],
         elevatedState: null,
         startedAt: new Date().toISOString(),
         error: null,
       };
+      lastJobLogReplaceable = false;
     }
-    Object.assign(activeUiJob, patch);
-    if (patch.logLine) {
-      activeUiJob.logs.push(patch.logLine);
-      if (activeUiJob.logs.length > 200) activeUiJob.logs.shift();
-      delete activeUiJob.logLine;
+    Object.assign(activeUiJob, rest);
+    if (rest.message) {
+      appendJobLogLine(rest.message, { replaceLast: Boolean(replaceLastLog) });
+    }
+    if (logLine) {
+      appendJobLogLine(logLine, { replaceLast: false });
     }
     bumpSeq();
   }
@@ -212,9 +239,7 @@ export async function startManager(options = {}) {
     scanner,
     getActiveUiJob: () => activeUiJob,
     setJobProgress,
-    clearActiveUiJob: () => {
-      activeUiJob = null;
-    },
+    clearActiveUiJob,
     bumpSeq,
     isClosed: () => closed,
     userSidOpt: options.userSid,
@@ -351,9 +376,7 @@ export async function startManager(options = {}) {
     elevatedClient,
     buildStateSnapshot,
     setJobProgress,
-    clearActiveUiJob: () => {
-      activeUiJob = null;
-    },
+    clearActiveUiJob,
     setLastErrorBanner: (msg) => {
       lastErrorBanner = msg;
     },

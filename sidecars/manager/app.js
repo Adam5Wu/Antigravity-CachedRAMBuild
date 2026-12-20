@@ -9,6 +9,7 @@
   const CONFIRM_TIMEOUT_MS = 1500;
   const DOCK_ERROR_AUTOCLOSE_MS = 5000;
   const DOCK_ERROR_RESUME_MIN_MS = 1500;
+  const DOCK_JOB_AUTOCLOSE_MS = 5000;
   const DELAYED_PROGRESS_MS = 200;
   const ELEV_INSTALL_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#installation--registration';
   const ELEV_RUNNER_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#step-2--one-time-elevated-runner-bootstrap-administrator-powershell';
@@ -29,6 +30,10 @@
     rebuildConfirmOpen: false,
     aimTrustModal: null, // { action, payload, opOpts, trust, resolutionPlan, code, selectedOptionId, optionCards }
     activeOp: null, // { action, title, message, lockView, progressVisible, progressTimerId, isSettingsApply }
+    jobProgress: null, // { status, title, elevatedState, initialLine, serverLines, extraLines, outcome, timerId }
+    jobPopoverHovered: false,
+    jobPopoverFocused: false,
+    lastRenderedJobLogText: null,
     dockError: null, // { title, message, persistent, timerId, remainingMs, startedAt, paused }
     lastSeenServerError: null,
     initialized: false,
@@ -621,6 +626,7 @@
       progressDelayMs = null,
       title = 'Running Operation',
       initialMessage = 'Working…',
+      completionMessage = null,
       errorTitle = 'Operation Failed',
       persistentError = false,
       isSettingsApply = false,
@@ -631,6 +637,7 @@
 
     if (ui.actionBusy) return { ok: false, busy: true };
     if (clearPriorError) clearDockError({ sync: false });
+    if (ui.jobProgress?.status === 'completed') clearJobProgress({ sync: false });
 
     ui.actionBusy = true;
     const op = {
@@ -675,6 +682,17 @@
     }
 
     if (res?.ok) {
+      const completionLine =
+        typeof completionMessage === 'function'
+          ? completionMessage(res)
+          : completionMessage ||
+            (res.rebootRequired
+              ? 'Operation complete — reboot required to finish.'
+              : 'Operation completed.');
+      const keptPopover = completeJobProgress({
+        outcome: res.rebootRequired ? 'reboot' : 'success',
+        completionLine,
+      });
       if (typeof onSuccessBeforeApply === 'function') {
         onSuccessBeforeApply(res);
       }
@@ -685,7 +703,7 @@
         syncJobProgressView(ui.snapshot);
         syncViewLockUi();
       }
-      if (successToast) showToast(successToast);
+      if (successToast && !keptPopover) showToast(successToast);
       return res;
     }
 
@@ -693,6 +711,7 @@
       (res?.code === 'AIM_TRUST_CONFIRM_REQUIRED' && (res?.trust || res?.resolutionPlan)) ||
       (res?.code === 'AIM_PINNED_UNAVAILABLE' && res?.resolutionPlan)
     ) {
+      clearJobProgress({ sync: false });
       if (res?.trust && ui.snapshot) {
         const prereqs = ui.snapshot.prerequisites || {};
         const aimToolkit = prereqs.aimToolkit || {};
@@ -723,6 +742,7 @@
       return res;
     }
 
+    clearJobProgress({ sync: false });
     const errMsg = res?.error || `${errorTitle}.`;
     if (op.lockView && ui.snapshot?.activeJob && !/Another action\b.*in progress/i.test(errMsg)) {
       ui.snapshot = { ...ui.snapshot, activeJob: null };
@@ -1553,52 +1573,243 @@
     }
   }
 
-  function renderJobProgress({ card, titleEl, phaseEl, badgeEl, logEl }, job, defaultTitle = 'Running Operation') {
-    if (!card) return;
-    if (!job) {
+  function computeJobLogLines(jp) {
+    if (!jp) return [];
+    const lines = [];
+    const pushUnique = (raw) => {
+      const text = String(raw ?? '').trim();
+      if (!text) return;
+      if (lines.length === 0 || lines[lines.length - 1] !== text) {
+        lines.push(text);
+      }
+    };
+    const serverLines = Array.isArray(jp.serverLines) ? jp.serverLines : [];
+    const firstServer = serverLines.length > 0 ? String(serverLines[0] ?? '').trim() : '';
+    if (jp.initialLine && (!firstServer || firstServer !== String(jp.initialLine).trim())) {
+      pushUnique(jp.initialLine);
+    }
+    for (const line of serverLines) pushUnique(line);
+    for (const line of Array.isArray(jp.extraLines) ? jp.extraLines : []) pushUnique(line);
+    return lines;
+  }
+
+  function clearJobProgressTimer() {
+    if (ui.jobProgress?.timerId) {
+      clearTimeout(ui.jobProgress.timerId);
+      ui.jobProgress.timerId = null;
+    }
+  }
+
+  function isJobAutoCloseHeld() {
+    return Boolean(ui.jobPopoverHovered || ui.jobPopoverFocused);
+  }
+
+  function clearJobProgress({ sync = true } = {}) {
+    clearJobProgressTimer();
+    ui.jobProgress = null;
+    ui.jobPopoverHovered = false;
+    ui.jobPopoverFocused = false;
+    ui.lastRenderedJobLogText = null;
+    const card = $('dock-job-popover');
+    if (card) {
       card.classList.add('hidden');
+      card.classList.remove('is-complete', 'is-reboot', 'is-autoclose-running', 'is-autoclose-paused');
+    }
+    $('dock-job-autoclose-track')?.classList.add('hidden');
+    $('btn-dismiss-dock-job')?.classList.add('hidden');
+    const logEl = $('dock-job-log-output');
+    if (logEl) {
+      logEl.textContent = '';
+    }
+    if (sync) syncFloatingDock();
+  }
+
+  function startJobAutoCloseCountdown() {
+    const jp = ui.jobProgress;
+    if (!jp || jp.status !== 'completed') return;
+    clearJobProgressTimer();
+    const card = $('dock-job-popover');
+    if (card) {
+      if (typeof card.style?.setProperty === 'function') {
+        card.style.setProperty('--crb-job-autoclose-ms', `${DOCK_JOB_AUTOCLOSE_MS}ms`);
+      }
+      card.classList.remove('is-autoclose-running', 'is-autoclose-paused');
+      if (isJobAutoCloseHeld()) {
+        card.classList.add('is-autoclose-paused');
+        return;
+      }
+      const bar = $('dock-job-autoclose-bar');
+      if (bar) void bar.offsetWidth;
+      card.classList.add('is-autoclose-running');
+    } else if (isJobAutoCloseHeld()) {
       return;
     }
-    card.classList.remove('hidden');
-    if (titleEl) {
-      titleEl.textContent = formatJobTitle(job.action, defaultTitle);
+    jp.timerId = setTimeout(() => {
+      if (ui.jobProgress === jp) {
+        clearJobProgress();
+      }
+    }, DOCK_JOB_AUTOCLOSE_MS);
+  }
+
+  function pauseAndResetJobAutoClose() {
+    const jp = ui.jobProgress;
+    if (!jp || jp.status !== 'completed') return;
+    clearJobProgressTimer();
+    const card = $('dock-job-popover');
+    if (card) {
+      card.classList.remove('is-autoclose-running');
+      card.classList.add('is-autoclose-paused');
     }
-    if (phaseEl) phaseEl.textContent = job.message || '';
+  }
+
+  function renderJobProgressState() {
+    const card = $('dock-job-popover');
+    if (!card) return;
+    const jp = ui.jobProgress;
+    if (!jp) {
+      card.classList.add('hidden');
+      card.classList.remove('is-complete', 'is-reboot', 'is-autoclose-running', 'is-autoclose-paused');
+      $('dock-job-autoclose-track')?.classList.add('hidden');
+      $('btn-dismiss-dock-job')?.classList.add('hidden');
+      return;
+    }
+
+    const isComplete = jp.status === 'completed';
+    const isReboot = isComplete && jp.outcome === 'reboot';
+    card.classList.remove('hidden');
+    card.classList.toggle('is-complete', isComplete);
+    card.classList.toggle('is-reboot', isReboot);
+
+    const titleEl = $('dock-job-title');
+    if (titleEl) {
+      titleEl.textContent = jp.title || 'Running Operation';
+    }
+
+    const badgeEl = $('dock-job-elev-badge');
     if (badgeEl) {
-      if (job.elevatedState) {
-        badgeEl.textContent = job.elevatedState;
+      if (isComplete) {
+        badgeEl.textContent = isReboot ? 'Reboot Required' : 'Done';
+        badgeEl.className = `summary-badge ${isReboot ? 'warn' : 'live'}`;
+        badgeEl.classList.remove('hidden');
+      } else if (jp.elevatedState) {
+        badgeEl.textContent = jp.elevatedState;
+        badgeEl.className = 'summary-badge info';
         badgeEl.classList.remove('hidden');
       } else {
         badgeEl.classList.add('hidden');
       }
     }
+
+    $('btn-dismiss-dock-job')?.classList.toggle('hidden', !isComplete);
+    $('dock-job-autoclose-track')?.classList.toggle('hidden', !isComplete);
+
+    const logEl = $('dock-job-log-output');
     if (logEl) {
-      const logs = job.logs || [];
-      logEl.classList.toggle('hidden', logs.length === 0);
-      logEl.textContent = logs.join('\n');
-      logEl.scrollTop = logEl.scrollHeight;
+      const nextText = computeJobLogLines(jp).join('\n');
+      if (nextText !== ui.lastRenderedJobLogText) {
+        ui.lastRenderedJobLogText = nextText;
+        logEl.textContent = nextText;
+        logEl.scrollTop = logEl.scrollHeight;
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (ui.jobProgress === jp) {
+              logEl.scrollTop = logEl.scrollHeight;
+            }
+          });
+        }
+      }
     }
+  }
+
+  function completeJobProgress({ outcome = 'success', completionLine = 'Operation completed.' } = {}) {
+    const jp = ui.jobProgress;
+    if (!jp) return false;
+    jp.status = 'completed';
+    jp.outcome = outcome;
+    jp.elevatedState = null;
+    const text = String(completionLine ?? '').trim();
+    if (text) {
+      jp.extraLines = [...(Array.isArray(jp.extraLines) ? jp.extraLines : []), text];
+    }
+    renderJobProgressState();
+    startJobAutoCloseCountdown();
+    syncFloatingDock();
+    return true;
   }
 
   function syncJobProgressView(snap) {
     const serverJob = snap?.activeJob || null;
-    const dockJob =
-      serverJob ||
-      (ui.activeOp?.progressVisible
-        ? { action: ui.activeOp.title, message: ui.activeOp.message, elevatedState: null, logs: [] }
-        : null);
+    if (serverJob) {
+      const serverLines =
+        Array.isArray(serverJob.logs) && serverJob.logs.length > 0
+          ? [...serverJob.logs]
+          : serverJob.message
+            ? [String(serverJob.message)]
+            : [];
+      const title = formatJobTitle(serverJob.action, ui.activeOp?.title || 'Running Operation');
+      if (!ui.jobProgress || ui.jobProgress.status === 'completed') {
+        clearJobProgressTimer();
+        ui.jobProgress = {
+          status: 'running',
+          title,
+          elevatedState: serverJob.elevatedState || null,
+          initialLine: ui.activeOp?.message || '',
+          serverLines,
+          extraLines: [],
+          outcome: null,
+          timerId: null,
+        };
+      } else {
+        ui.jobProgress.status = 'running';
+        ui.jobProgress.title = title;
+        ui.jobProgress.elevatedState = serverJob.elevatedState || null;
+        if (serverLines.length > 0) {
+          ui.jobProgress.serverLines = serverLines;
+        }
+      }
+      renderJobProgressState();
+      return;
+    }
 
-    renderJobProgress(
-      {
-        card: $('dock-job-popover'),
-        titleEl: $('dock-job-title'),
-        phaseEl: $('dock-job-phase-text'),
-        badgeEl: $('dock-job-elev-badge'),
-        logEl: $('dock-job-log-output'),
-      },
-      dockJob,
-      ui.activeOp?.title || 'Running Operation'
-    );
+    if (ui.activeOp?.progressVisible) {
+      if (!ui.jobProgress || ui.jobProgress.status === 'completed') {
+        clearJobProgressTimer();
+        ui.jobProgress = {
+          status: 'running',
+          title: ui.activeOp.title || 'Running Operation',
+          elevatedState: null,
+          initialLine: ui.activeOp.message || '',
+          serverLines: [],
+          extraLines: [],
+          outcome: null,
+          timerId: null,
+        };
+      }
+      renderJobProgressState();
+      return;
+    }
+
+    if (ui.jobProgress?.status === 'running' && !ui.activeOp) {
+      if (snap?.lastError) {
+        clearJobProgress({ sync: false });
+        return;
+      }
+      completeJobProgress({
+        outcome: snap?.config?.state === 'reboot_required' ? 'reboot' : 'success',
+        completionLine:
+          snap?.config?.state === 'reboot_required'
+            ? 'Operation complete — reboot required to finish.'
+            : 'Operation completed.',
+      });
+      return;
+    }
+
+    if (ui.jobProgress?.status === 'completed') {
+      renderJobProgressState();
+      return;
+    }
+
+    renderJobProgressState();
   }
 
   function applySnapshot(snap) {
@@ -1773,6 +1984,34 @@
     clearDockError();
   });
 
+  $('dock-job-popover')?.addEventListener('mouseenter', () => {
+    ui.jobPopoverHovered = true;
+    pauseAndResetJobAutoClose();
+  });
+  $('dock-job-popover')?.addEventListener('mouseleave', () => {
+    ui.jobPopoverHovered = false;
+    if (ui.jobProgress?.status === 'completed' && !isJobAutoCloseHeld()) {
+      startJobAutoCloseCountdown();
+    }
+  });
+  $('dock-job-popover')?.addEventListener('focusin', () => {
+    ui.jobPopoverFocused = true;
+    pauseAndResetJobAutoClose();
+  });
+  $('dock-job-popover')?.addEventListener('focusout', (e) => {
+    const card = $('dock-job-popover');
+    if (card && e?.relatedTarget && typeof card.contains === 'function' && card.contains(e.relatedTarget)) {
+      return;
+    }
+    ui.jobPopoverFocused = false;
+    if (ui.jobProgress?.status === 'completed' && !isJobAutoCloseHeld()) {
+      startJobAutoCloseCountdown();
+    }
+  });
+  $('btn-dismiss-dock-job')?.addEventListener('click', () => {
+    clearJobProgress();
+  });
+
   $('btn-refresh').addEventListener('click', () => {
     if (isViewLocked()) return;
     runOperation('refresh', {}, { errorTitle: 'Failed to Refresh' });
@@ -1879,7 +2118,11 @@
       lockView: true,
       progressDelayMs: 0,
       title: 'Installing RAMDisk',
-      initialMessage: '1. Checking prerequisites…',
+      initialMessage: 'Checking prerequisites…',
+      completionMessage: (res) =>
+        res?.rebootRequired
+          ? 'AIM Toolkit installed — reboot required to mount RAMDisk.'
+          : 'RAMDisk installed and mounted.',
       errorTitle: 'Failed to Install RAMDisk',
       persistentError: false,
     };
@@ -1912,6 +2155,8 @@
         progressDelayMs: 0,
         title: 'Remounting RAMDisk',
         initialMessage: 'Preparing RAMDisk remount…',
+        completionMessage: (res) =>
+          res?.rebootRequired ? 'Reboot required to finish remount.' : 'RAMDisk remounted.',
         errorTitle: 'Failed to Remount RAMDisk',
         persistentError: false,
       }
@@ -1927,6 +2172,8 @@
         progressDelayMs: 0,
         title: 'Mounting RAMDisk',
         initialMessage: 'Mounting RAMDisk after reboot…',
+        completionMessage: (res) =>
+          res?.rebootRequired ? 'Reboot required to finish mount.' : 'RAMDisk mounted.',
         errorTitle: 'Failed to Finish Post-Reboot Mount',
         persistentError: false,
       }
@@ -1953,6 +2200,7 @@
         progressDelayMs: DELAYED_PROGRESS_MS,
         title: 'Returning to Dormant',
         initialMessage: 'Detaching tracked project junctions…',
+        completionMessage: 'Returned to Dormant state.',
         errorTitle: 'Failed to Return to Dormant',
         persistentError: false,
         onSuccessBeforeApply: () => {
@@ -1971,6 +2219,7 @@
         progressDelayMs: DELAYED_PROGRESS_MS,
         title: 'Disconnecting RAMDisk',
         initialMessage: 'Detaching tracked project junctions…',
+        completionMessage: 'RAMDisk disconnected. Returned to Dormant state.',
         errorTitle: 'Failed to Disconnect RAMDisk',
         persistentError: false,
         onSuccessBeforeApply: () => {
@@ -1989,6 +2238,7 @@
         progressDelayMs: DELAYED_PROGRESS_MS,
         title: 'Returning to Dormant',
         initialMessage: 'Detaching tracked project junctions…',
+        completionMessage: 'Returned to Dormant state.',
         errorTitle: 'Failed to Return to Dormant',
         persistentError: false,
         onSuccessBeforeApply: () => {
@@ -2155,6 +2405,7 @@
         : subfolderDirty
           ? 'Moving RAMDisk root subfolder & relinking junctions…'
           : 'Applying settings…',
+      completionMessage: secDirty ? 'Windows Defender exclusion updated.' : 'Settings applied.',
       errorTitle: 'Failed to Apply Settings',
       persistentError: true,
       isSettingsApply: true,
@@ -2181,14 +2432,17 @@
     ui.rebuildConfirmOpen = false;
     $('rebuild-modal')?.classList.add('hidden');
 
-    const res = await runOperation('apply-settings', payload, {
+    await runOperation('apply-settings', payload, {
       lockView: true,
       progressDelayMs: 0,
       title: 'Rebuild',
       initialMessage: 'Starting RAMDisk rebuild…',
+      completionMessage: (okRes) =>
+        okRes?.rebootRequired ? 'Reboot required to finish rebuild.' : 'RAMDisk rebuilt successfully.',
       errorTitle: 'Failed to Apply Settings',
       persistentError: true,
       isSettingsApply: true,
+      successToast: 'RAMDisk rebuilt successfully.',
       onSuccessBeforeApply: (okRes) => {
         ui.dirtyFields.clear();
         ui.draftValues.clear();
@@ -2198,9 +2452,6 @@
         }
       },
     });
-    if (res?.ok) {
-      showToast(res.rebootRequired ? 'Reboot required to finish rebuild.' : 'RAMDisk rebuilt successfully.');
-    }
   });
 
   $('btn-clear-pooled-deps').addEventListener('click', () => {
@@ -2213,6 +2464,7 @@
           progressDelayMs: DELAYED_PROGRESS_MS,
           title: 'Clearing Pooled Dependencies',
           initialMessage: 'Clearing pooled PlatformIO libraries & junctions…',
+          completionMessage: 'Cleared pooled PlatformIO dependencies.',
           errorTitle: 'Failed to Clear Pooled Dependencies',
           persistentError: false,
           successToast: 'Cleared pooled PlatformIO dependencies.',
@@ -2233,7 +2485,7 @@
       recomputeSettingsDirtyUi();
       return;
     }
-    const res = await runOperation(
+    await runOperation(
       'update-aim',
       {
         updateAim: true,
@@ -2244,9 +2496,12 @@
         lockView: true,
         progressDelayMs: 0,
         title: 'Updating AIM Toolkit',
-        initialMessage: '1. Checking prerequisites…',
+        initialMessage: 'Checking prerequisites…',
+        completionMessage: (okRes) =>
+          okRes?.rebootRequired ? 'AIM Toolkit updated — reboot required.' : 'AIM Toolkit updated.',
         errorTitle: 'Failed to Update AIM Toolkit',
         persistentError: false,
+        successToast: 'AIM Toolkit updated.',
         onSuccessBeforeApply: (okRes) => {
           if (okRes?.rebootRequired) {
             ui.settingsOpen = false;
@@ -2254,9 +2509,6 @@
         },
       }
     );
-    if (res?.ok && !res.rebootRequired) {
-      showToast('AIM Toolkit updated.');
-    }
   });
 
   $('btn-uninstall').addEventListener('click', () => {
@@ -2276,7 +2528,14 @@
             : 'Removing RAMDisk',
         initialMessage: isAdopted
           ? 'Detaching tracked project junctions…'
-          : 'Detaching tracked junctions & preparing unmount…',
+          : uninstallDriver
+            ? 'Preparing RAMDisk & AIM Toolkit removal…'
+            : 'Preparing RAMDisk removal…',
+        completionMessage: isAdopted
+          ? 'RAMDisk disconnected. Returned to Dormant state.'
+          : uninstallDriver
+            ? 'RAMDisk and AIM Toolkit removed. Returned to Dormant state.'
+            : 'RAMDisk removed. Returned to Dormant state.',
         errorTitle: isAdopted ? 'Failed to Disconnect RAMDisk' : 'Failed to Remove RAMDisk',
         persistentError: false,
         successToast: 'Returned to Dormant state.',
@@ -2368,6 +2627,8 @@
       }
       if (ui.rebuildConfirmOpen) {
         setRebuildConfirmOpen(false);
+      } else if (!ui.aimTrustModal && ui.jobProgress?.status === 'completed') {
+        clearJobProgress();
       }
     }
   });

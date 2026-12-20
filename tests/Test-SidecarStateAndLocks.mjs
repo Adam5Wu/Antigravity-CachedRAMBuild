@@ -470,6 +470,18 @@ test('5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fas
     const c = dom.getById(childId);
     assert.ok(c && c.isDescendantOf(dockEl), `#${childId} must be nested inside #floating-dock`);
   }
+  assert.equal(dom.getById('dock-job-phase-text'), null, '#dock-job-phase-text must be replaced by append-only log box');
+  const jobPopEl = dom.getById('dock-job-popover');
+  for (const jobChildId of ['dock-job-log-output', 'dock-job-autoclose-track', 'dock-job-autoclose-bar', 'btn-dismiss-dock-job']) {
+    const jc = dom.getById(jobChildId);
+    assert.ok(jc && jc.isDescendantOf(jobPopEl), `#${jobChildId} must be nested inside #dock-job-popover`);
+  }
+  const stylesCss = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'styles.css'), 'utf8');
+  assert.match(stylesCss, /\.job-log\s*\{[^}]*height:\s*calc\(5 \* 1\.45em \+ 14px\)/s);
+  assert.match(stylesCss, /\.job-log\s*\{[^}]*overflow-x:\s*hidden/s);
+  assert.match(stylesCss, /\.job-log\s*\{[^}]*white-space:\s*pre-wrap/s);
+  assert.match(stylesCss, /\.dock-job-popover\.is-autoclose-running\s+\.dock-job-autoclose-bar/);
+  assert.match(stylesCss, /\.dock-job-popover\.is-autoclose-paused\s+\.dock-job-autoclose-bar/);
   for (const removedId of [
     'inst-allow-unpinned',
     'unmounted-allow-unpinned',
@@ -1191,4 +1203,193 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(hSet.postedActions.at(-1).aimSource, 'latest');
   assert.equal(hSet.postedActions.at(-1).allowUnpinnedInstaller, true);
+});
+
+test('8. Progress log UX: unnumbered messages, append-only auto-scroll log, no snap-back & hover-reset auto-close bar', async () => {
+  // 8a. Zero numeric index prefixes in progress messages across backend & frontend
+  const progressSources = [
+    'sidecars/manager/app.js',
+    'sidecars/manager/elevatedClient.mjs',
+    'sidecars/manager/installer.mjs',
+    'sidecars/manager/actions/install.mjs',
+    'sidecars/manager/actions/uninstall.mjs',
+    'sidecars/manager/actions/settings.mjs',
+  ];
+  for (const rel of progressSources) {
+    const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    const bad = text.match(/['"`]\s*[1-6]\.\s+(?:Checking|Downloading|Resolving|Installing|Awaiting|Provisioning|Unmounting|Detaching)/g);
+    assert.equal(bad, null, `Found legacy numeric index prefix in ${rel}: ${JSON.stringify(bad)}`);
+  }
+
+  // 8b. Append-only log, no duplicate initialMessage, no snap-back on intermediate null activeJob, completion + hover pause/reset/restart
+  let resolveInstall;
+  const installPromise = new Promise((r) => { resolveInstall = r; });
+  const h = await createAppJsHarness({
+    fakeTimers: true,
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'dormant',
+        ownershipMode: 'managed',
+        volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: { installed: false, pinnedVersion: '20260420' },
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      detectedAimDisks: [],
+      freeDriveLetters: ['R'],
+      recommendedDriveLetter: 'R',
+      scan: { mounted: false, builds: [], plugins: [] },
+    },
+    actionHandler: async (payload) => {
+      if (payload.action === 'install') {
+        await installPromise;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            state: {
+              ...h.getSnap(),
+              seq: 5,
+              config: { ...h.getSnap().config, state: 'active', volume: { ...h.getSnap().config.volume, driveLetter: 'R' } },
+              activeJob: null,
+            },
+          }),
+        };
+      }
+      return null;
+    },
+  });
+
+  h.getEl('toast-banner').classList.add('hidden');
+  const clickPromise = h.getEl('btn-install').dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+
+  const logEl = h.getEl('dock-job-log-output');
+  const card = h.getEl('dock-job-popover');
+  const track = h.getEl('dock-job-autoclose-track');
+  const dismissBtn = h.getEl('btn-dismiss-dock-job');
+
+  assert.equal(card.classList.contains('hidden'), false);
+  assert.equal(logEl.textContent, 'Checking prerequisites…');
+  assert.equal(logEl.scrollTop, logEl.scrollHeight);
+
+  // Server sends accumulated logs matching initialMessage (must NOT duplicate first line)
+  logEl.scrollHeight = 240;
+  await h.pushStream({
+    ...h.getSnap(),
+    seq: 2,
+    activeJob: {
+      action: 'Install',
+      phase: 'downloading-aim',
+      message: 'Downloading AIM Toolkit (100%)…',
+      elevatedState: null,
+      logs: [
+        'Checking prerequisites…',
+        'Downloading AIM Toolkit (100%)…',
+        'Source: https://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip',
+      ],
+    },
+  });
+  const lines2 = logEl.textContent.split('\n');
+  assert.deepEqual(lines2, [
+    'Checking prerequisites…',
+    'Downloading AIM Toolkit (100%)…',
+    'Source: https://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip',
+  ]);
+  assert.equal(logEl.scrollTop, 240);
+
+  // Intermediate stream snapshot with activeJob: null while action is still in flight must NOT snap back to initialMessage
+  await h.pushStream({ ...h.getSnap(), seq: 3, activeJob: null });
+  assert.deepEqual(logEl.textContent.split('\n'), lines2, 'Intermediate null activeJob must not revert log to first line');
+
+  // Resolve install -> transitions to complete with receding countdown bar and unlocked view
+  logEl.scrollHeight = 320;
+  resolveInstall();
+  await clickPromise;
+  assert.equal(card.classList.contains('hidden'), false);
+  assert.equal(card.classList.contains('is-complete'), true);
+  assert.equal(card.classList.contains('is-autoclose-running'), true);
+  assert.equal(track.classList.contains('hidden'), false);
+  assert.equal(dismissBtn.classList.contains('hidden'), false);
+  assert.equal(h.getEl('main-scroll').classList.contains('is-view-locked'), false);
+  assert.equal(h.getEl('toast-banner').classList.contains('hidden'), true, 'Completion log popover must suppress overlapping toast');
+  assert.match(logEl.textContent, /RAMDisk installed and mounted\./);
+  assert.equal(logEl.scrollTop, 320);
+
+  // Subsequent stream update preserves completed log & does not reset user scroll
+  logEl.scrollTop = 42;
+  await h.pushStream({ ...h.getSnap(), seq: 6, activeJob: null });
+  assert.equal(card.classList.contains('hidden'), false);
+  assert.equal(logEl.scrollTop, 42, 'Unchanged completed log must preserve user scroll position');
+
+  // Hover pauses & resets countdown; stays open past 5000ms
+  await h.advanceTimers(3000);
+  await card.dispatch('mouseenter');
+  assert.equal(card.classList.contains('is-autoclose-running'), false);
+  assert.equal(card.classList.contains('is-autoclose-paused'), true);
+  await h.advanceTimers(7000);
+  assert.equal(card.classList.contains('hidden'), false, 'Hovered completed log must stay open');
+
+  // Mouse leave restarts full 5000ms countdown
+  await card.dispatch('mouseleave');
+  assert.equal(card.classList.contains('is-autoclose-running'), true);
+  assert.equal(card.classList.contains('is-autoclose-paused'), false);
+  await h.advanceTimers(4900);
+  assert.equal(card.classList.contains('hidden'), false, 'Log must remain visible before full 5000ms restart elapses');
+  await h.advanceTimers(100);
+  assert.equal(card.classList.contains('hidden'), true, 'Log must close after full 5000ms countdown');
+
+  // Hovering while running starts paused upon completion until mouseleave; dismiss closes immediately
+  let resolveRemount;
+  const remountPromise = new Promise((r) => { resolveRemount = r; });
+  const h2 = await createAppJsHarness({
+    fakeTimers: true,
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'unmounted',
+        ownershipMode: 'managed',
+        volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: { installed: true, installedVersion: '20260420' },
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      freeDriveLetters: ['R'],
+      scan: { mounted: false, builds: [], plugins: [] },
+    },
+    actionHandler: async (payload) => {
+      if (payload.action === 'mount') {
+        await remountPromise;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            state: { ...h2.getSnap(), seq: 2, config: { ...h2.getSnap().config, state: 'active' }, activeJob: null },
+          }),
+        };
+      }
+      return null;
+    },
+  });
+  const remountClick = h2.getEl('btn-remount').dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+  await h2.getEl('dock-job-popover').dispatch('mouseenter');
+  resolveRemount();
+  await remountClick;
+  assert.equal(h2.getEl('dock-job-popover').classList.contains('is-autoclose-paused'), true);
+  await h2.advanceTimers(10000);
+  assert.equal(h2.getEl('dock-job-popover').classList.contains('hidden'), false);
+  await h2.getEl('btn-dismiss-dock-job').dispatch('click');
+  assert.equal(h2.getEl('dock-job-popover').classList.contains('hidden'), true);
 });

@@ -608,7 +608,10 @@ test('7. Backend activeUiJob tracking for Unmount and SetDefenderExclusion', asy
 
     const defP = fxJob.apiPost('/api/action', { action: 'apply-settings', volume: { defenderExclusion: true } });
     await enteredJobP;
-    assert.equal((await fxJob.apiPost('/api/state', { cached: true })).json.state.activeJob?.action, 'SetDefenderExclusion');
+    const defJob = (await fxJob.apiPost('/api/state', { cached: true })).json.state.activeJob;
+    assert.equal(defJob?.action, 'SetDefenderExclusion');
+    assert.ok(Array.isArray(defJob?.logs) && defJob.logs.length >= 1, 'activeJob.logs must accumulate progress lines');
+    assert.equal(defJob.logs.some((l) => /^[1-6]\.\s/.test(l)), false, 'activeJob.logs must not contain numeric index prefixes');
     releaseJob();
     assert.equal((await defP).status, 200);
     assert.equal((await fxJob.apiPost('/api/state', { cached: true })).json.state.activeJob, null);
@@ -630,7 +633,10 @@ test('7. Backend activeUiJob tracking for Unmount and SetDefenderExclusion', asy
     });
     const unmP = fxJob.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
     await enteredUnmP;
-    assert.equal((await fxJob.apiPost('/api/state', { cached: true })).json.state.activeJob?.action, 'Unmount');
+    const unmJob = (await fxJob.apiPost('/api/state', { cached: true })).json.state.activeJob;
+    assert.equal(unmJob?.action, 'Unmount');
+    assert.ok(Array.isArray(unmJob?.logs) && unmJob.logs.length >= 1, 'Unmount activeJob.logs must accumulate progress lines');
+    assert.equal(unmJob.logs.some((l) => /^[1-6]\.\s/.test(l)), false, 'Unmount activeJob.logs must not contain numeric index prefixes');
     releaseUnm();
     assert.equal((await unmP).status, 200);
     assert.equal((await fxJob.apiPost('/api/state', { cached: true })).json.state.activeJob, null);

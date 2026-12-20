@@ -231,12 +231,12 @@ export function createElevatedClient({
               FinishPostRebootMount: 'Mounting RAMDisk after reboot (High IL)…',
             };
             const curJob = getActiveUiJob();
-            const runningMsg = runningMsgMap[curJob?.action] || '6. Provisioning RAMDisk (High IL)…';
+            const runningMsg = runningMsgMap[curJob?.action] || 'Provisioning RAMDisk (High IL)…';
             const msg =
               st === 'AWAITING_CLICK1'
-                ? '4. Awaiting Click-1 Approval in Elevated Execution…'
+                ? 'Awaiting Click-1 Approval in Elevated Execution…'
                 : st === 'AWAITING_UAC'
-                  ? '5. Awaiting Windows UAC prompt…'
+                  ? 'Awaiting Windows UAC prompt…'
                   : st === 'RUNNING'
                     ? runningMsg
                     : `Queued (${st})…`;
