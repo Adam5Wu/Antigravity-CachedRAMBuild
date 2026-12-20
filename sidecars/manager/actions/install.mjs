@@ -65,9 +65,7 @@ export function createInstallActions({
       '-UserSid',
       userSid,
     ];
-    if (sys?.defenderAvailable) {
-      psArgs.push('-SetDefenderExclusion', defenderExclusion ? '1' : '0');
-    }
+    psArgs.push('-SetDefenderExclusion', sys?.defenderAvailable && defenderExclusion ? '1' : '0');
     let installerInfo = null;
     try {
       if (trustPre?.cleanReinstall) {
@@ -388,7 +386,7 @@ export function createInstallActions({
               String(blockSizeExp)
             );
             if (userSid) psArgs.push('-UserSid', userSid);
-            if (sys?.defenderAvailable) psArgs.push('-SetDefenderExclusion', defenderExclusion ? '1' : '0');
+            psArgs.push('-SetDefenderExclusion', sys?.defenderAvailable && defenderExclusion ? '1' : '0');
           }
           if (installerInfo) {
             psArgs.push('-InstallerPath', installerInfo.installerPath, '-ExpectedSha256', installerInfo.sha256);

@@ -179,7 +179,7 @@ export function createSettingsActions({
             '-UserSid',
             userSid,
           ];
-          if (sys?.defenderAvailable) psArgs.push('-SetDefenderExclusion', nextDefender ? '1' : '0');
+          psArgs.push('-SetDefenderExclusion', sys?.defenderAvailable && nextDefender ? '1' : '0');
           let installerInfo = null;
           try {
             if (trustPre?.cleanReinstall) {

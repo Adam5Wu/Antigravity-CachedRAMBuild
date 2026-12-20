@@ -353,6 +353,57 @@ try {
         Assert-Equal $backingOther[0].DriveLetter 'S' "Expected S finding when backing image path precedes S:"
 
         Assert-True (Test-CommandLineMatchesDrive -CommandLine '"D:\Tools\RamDyn.exe" R:' -DriveLetter 'R') "Matches R:"
+
+        # Regression: two-step aim_ll.exe -l -> -l -u <hex> enumeration feeds Get-AimListDisks & Test-ActiveAimVolume
+        $twoStepAimDir = Join-Path $testRoot "fake_aim_twostep"
+        [System.IO.Directory]::CreateDirectory($twoStepAimDir) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $twoStepAimDir 'aim_ll.exe'), 'MZ-fake')
+        $twoStepChild = Invoke-ProvisionerDotSourcedChild @"
+`$script:DefaultAimInstallDir = '$twoStepAimDir'
+function Invoke-NativeProcess {
+    param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0)
+    `$argStr = (`$Arguments -join ' ')
+    if (`$argStr -eq '-l') {
+        return [pscustomobject]@{ ExitCode = 0; StdOut = "Device number 000000`r`nDevice number 000001`r`n2 devices found.`r`n"; StdErr = '' }
+    }
+    if (`$argStr -eq '-l -u 000000') {
+        return [pscustomobject]@{ ExitCode = 0; StdOut = "Device is \\.\PhysicalDrive1`r`n  Mounted at R:\`r`n"; StdErr = '' }
+    }
+    if (`$argStr -eq '-l -u 000001') {
+        return [pscustomobject]@{ ExitCode = 0; StdOut = "No volumes attached. Disk could be offline or not partitioned.`r`n"; StdErr = '' }
+    }
+    return [pscustomobject]@{ ExitCode = 1; StdOut = ''; StdErr = "unexpected args: `$argStr" }
+}
+function Get-CimAimDisks {
+    param([string]`$ExcludeDriveUpper='')
+    return @([pscustomobject]@{ Source = 'CimDiskDrive'; DriveLetter = 'R'; Detail = 'Arsenal virtual disk \\.\PHYSICALDRIVE1 at R:' })
+}
+function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @() }
+function Get-AimRegistryDisks { param([string]`$ExcludeDriveUpper='', [hashtable]`$RegistrySnapshot=`$null) return @() }
+
+`$fullOut = Get-AimLlFullListOutput -AimLlPath (Join-Path `$script:DefaultAimInstallDir 'aim_ll.exe')
+`$dev0Matches = [regex]::Matches(`$fullOut, '(?im)^\s*Device\s+number\s+000000\b')
+if (`$dev0Matches.Count -ne 1) { throw "Expected Device number 000000 exactly once, got `$(`$dev0Matches.Count): `$fullOut" }
+`$listFindings = @(Get-AimListDisks -ExcludeDriveUpper '' -AimListOutput `$fullOut)
+if ((@(`$listFindings | Where-Object { `$_.Source -eq 'AimLlMounted' -and `$_.DriveLetter -eq 'R' })).Count -ne 1) {
+    throw 'Expected AimLlMounted finding for R'
+}
+`$otherListFindings = @(Get-AimListDisks -ExcludeDriveUpper 'R' -AimListOutput `$fullOut)
+if ((@(`$otherListFindings | Where-Object { `$_.Source -eq 'AimLlDevice' })).Count -ne 1) {
+    throw 'Expected AimLlDevice finding for drive-letterless unit 000001 when excluding R'
+}
+if (-not (Test-ActiveAimVolume -DriveLetter 'R')) {
+    throw 'Test-ActiveAimVolume must return true for R when aim_ll -l -u and CIM both report R'
+}
+# Verify Test-AimRebootRequired queries Get-Service when -PhdskmntStatus is omitted (no [string]=null coercion bug)
+function Get-Service { param([string]`$Name='', [string]`$ErrorAction='') return [pscustomobject]@{ Status = 'Running' } }
+if (Test-AimRebootRequired -MountSucceeded:`$false -PendingFileRenameOperations @() -PhdskmntPnpErrorCodes @()) {
+    throw 'Test-AimRebootRequired must return false when mocked phdskmnt service is Running'
+}
+Write-Output 'TWO_STEP_AIMLL_OK'
+"@
+        Assert-Equal $twoStepChild.ExitCode 0 "Two-step aim_ll enumeration child failed: $($twoStepChild.Output)"
+        Assert-True ($twoStepChild.Output -match 'TWO_STEP_AIMLL_OK') "Expected TWO_STEP_AIMLL_OK"
         Assert-True (-not (Test-CommandLineMatchesDrive -CommandLine '"D:\Tools\RamDyn.exe" R:' -DriveLetter 'D')) "Must NOT match executable D:"
         Assert-True (-not (Test-CommandLineMatchesDrive -CommandLine '"D:\Tools\RamDyn.exe" R:' -DriveLetter 'S')) "Must NOT match S:"
         Assert-True (Test-CommandLineMatchesDrive -CommandLine 'R:' -DriveLetter 'R') "Bare drive arg preserved"
@@ -1232,6 +1283,37 @@ if (`$null -eq `$ak -or `$null -ne `$ak.GetValue('R_DriveSize', `$null) -or `$nu
 Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
 `$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
 if (`$null -ne `$ak2) { `$ak2.Close(); throw 'Full clean teardown must remove AIM-tk key' }
+
+# Verify staged teardown dismounts both drive-lettered (000000 -> -d -m <free>:) and drive-letterless (000001 -> -d -u 000001) units
+`$testFreeLtr = @('Y','X','W','V','U','T','S','M','N') | Where-Object { -not [System.IO.Directory]::Exists(`$_ + ':\') } | Select-Object -First 1
+if (-not `$testFreeLtr) { throw 'No free drive letter available for staged teardown mock test' }
+function Get-CimInstance { param([string]`$ClassName='', [string]`$Filter='', [string]`$ErrorAction='') return @() }
+`$script:dismountArgs = New-Object System.Collections.Generic.List[string]
+function Invoke-NativeProcess {
+    param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0)
+    `$script:nativeCalls.Add(`$FilePath)
+    `$argStr = (`$Arguments -join ' ')
+    if (`$argStr -eq '-l') {
+        return [pscustomobject]@{ ExitCode = 0; StdOut = "Device number 000000`r`nDevice number 000001`r`n2 devices found.`r`n"; StdErr = '' }
+    }
+    if (`$argStr -eq '-l -u 000000') {
+        return [pscustomobject]@{ ExitCode = 0; StdOut = "  Mounted at `${testFreeLtr}:\`r`n"; StdErr = '' }
+    }
+    if (`$argStr -eq '-l -u 000001') {
+        return [pscustomobject]@{ ExitCode = 0; StdOut = "No volumes attached.`r`n"; StdErr = '' }
+    }
+    if (`$argStr -like '-d *') {
+        `$script:dismountArgs.Add(`$argStr)
+    }
+    return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+}
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
+if (`$script:dismountArgs -notcontains "-d -m `${testFreeLtr}:") {
+    throw ("Expected -d -m `${testFreeLtr}: in staged teardown dismount args, got: " + (`$script:dismountArgs -join ', '))
+}
+if (`$script:dismountArgs -notcontains '-d -u 000001') {
+    throw ("Expected -d -u 000001 in staged teardown dismount args, got: " + (`$script:dismountArgs -join ', '))
+}
 
 # Verify Invoke-AimActionUninstallAll with -CleanReinstall calls Expand-VerifiedAimPackage BEFORE Get-OtherAimDisks
 # and passes staged aim_ll.exe -l output via -AimListOutput (never executing on-disk aim_ll.exe)

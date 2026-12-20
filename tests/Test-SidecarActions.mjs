@@ -1083,6 +1083,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     assert.equal(rAutoSeedPass.status, 200, 'Exact pinned unrecorded match must proceed with zero 409 modal');
     assert.equal(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'), false);
     assert.equal(fx.elevRequests[0].args.includes('-CleanReinstall'), false);
+    assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-SetDefenderExclusion') + 1], '0', 'install with defenderAvailable:false must pass -SetDefenderExclusion 0');
 
     // Clean re-install latest on Mount forwards -CleanReinstall, -AllowUnpinnedInstaller, banner, and persists pendingPostRebootMount on REBOOT_REQUIRED
     const cfgPath = path.join(fx.handle.dataDir, 'config.json');
@@ -1120,6 +1121,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall'));
     assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
     assert.ok(fx.elevRequests[0].args.includes('-ForceDismount'));
+    assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-SetDefenderExclusion') + 1], '0', 'mount with defenderAvailable:false must pass -SetDefenderExclusion 0');
     assert.ok(String(fx.elevRequests[0].reason || '').includes(CLEAN_REINSTALL_WARNING_BANNER));
     assert.equal(rMountClean.json.state.config.state, 'reboot_required');
     assert.ok(rMountClean.json.state.config.pendingPostRebootMount, 'CleanReinstall REBOOT_REQUIRED on Mount must persist pendingPostRebootMount');
@@ -1149,6 +1151,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     });
     assert.equal(rRebClean.status, 200);
     assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall'));
+    assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-SetDefenderExclusion') + 1], '0', 'rebuild with defenderAvailable:false must pass -SetDefenderExclusion 0');
     assert.ok(String(fx.elevRequests[0].reason || '').includes(CLEAN_REINSTALL_WARNING_BANNER));
     assert.equal(fs.existsSync(path.join(fx.handle.dataDir, 'downloads', 'AIMtk.zip')), false);
 

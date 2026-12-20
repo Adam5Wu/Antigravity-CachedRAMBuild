@@ -987,6 +987,55 @@ function Get-AimRegistryDisks {
     return @($findings.ToArray())
 }
 
+function Get-AimLlFullListOutput {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$AimLlPath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($AimLlPath) -or (-not [System.IO.File]::Exists($AimLlPath))) {
+        return ''
+    }
+
+    $res = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @('-l') -TimeoutMs 15000
+    $summary = ($res.StdOut + "`n" + $res.StdErr).Trim()
+    if ([string]::IsNullOrWhiteSpace($summary)) {
+        return ''
+    }
+
+    # Bare `aim_ll.exe -l` prints only device numbers ("Device number 000000") and total count.
+    # Query each device with `-l -u <hex>` to retrieve mount points ("Mounted at R:\").
+    $devNums = New-Object System.Collections.Generic.List[string]
+    $seenDevs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($m in [regex]::Matches($summary, '(?im)^\s*Device\s+number\s+([0-9a-f]{1,8})\b')) {
+        $dn = $m.Groups[1].Value
+        if ($seenDevs.Add($dn)) {
+            $devNums.Add($dn)
+        }
+    }
+
+    if ($devNums.Count -eq 0) {
+        return $summary
+    }
+
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($dn in $devNums) {
+        $detailRes = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @('-l', '-u', $dn) -TimeoutMs 15000
+        $detailTxt = ($detailRes.StdOut + "`n" + $detailRes.StdErr).Trim()
+        [void]$sb.AppendLine("Device number ${dn}")
+        if (-not [string]::IsNullOrWhiteSpace($detailTxt)) {
+            [void]$sb.AppendLine($detailTxt)
+        }
+    }
+    foreach ($sLine in ($summary -split "\r?\n")) {
+        if (-not [string]::IsNullOrWhiteSpace($sLine) -and ($sLine -notmatch '^\s*Device\s+number\s+')) {
+            [void]$sb.AppendLine($sLine.Trim())
+        }
+    }
+    return $sb.ToString()
+}
+
 function Get-AimListDisks {
     [CmdletBinding()]
     param(
@@ -1002,11 +1051,10 @@ function Get-AimListDisks {
 
     $findings = New-Object System.Collections.Generic.List[pscustomobject]
 
-    if ($null -eq $AimListOutput) {
+    if (-not $PSBoundParameters.ContainsKey('AimListOutput')) {
         $aimLl = [System.IO.Path]::Combine($script:DefaultAimInstallDir, 'aim_ll.exe')
         if ([System.IO.File]::Exists($aimLl)) {
-            $res = Invoke-NativeProcess -FilePath $aimLl -Arguments @('-l') -TimeoutMs 15000
-            $AimListOutput = ($res.StdOut + "`n" + $res.StdErr)
+            $AimListOutput = Get-AimLlFullListOutput -AimLlPath $aimLl
         }
         else {
             $AimListOutput = ''
@@ -1014,7 +1062,7 @@ function Get-AimListDisks {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($AimListOutput)) {
-        $mountedMatches = [regex]::Matches($AimListOutput, '(?im)Mounted at\s+([A-Za-z]):\\')
+        $mountedMatches = [regex]::Matches($AimListOutput, '(?im)Mounted at\s+([A-Za-z]):\\?')
         $foundLetters = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($m in $mountedMatches) {
             $ml = $m.Groups[1].Value.ToUpperInvariant()
@@ -1210,16 +1258,24 @@ function Get-OtherAimDisks {
     $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $candidates = New-Object System.Collections.Generic.List[pscustomobject]
-    foreach ($f in @(Get-AimRegistryDisks -ExcludeDriveUpper $excludeUpper -RegistrySnapshot $RegistrySnapshot)) {
+    $regParams = @{ ExcludeDriveUpper = $excludeUpper }
+    if ($PSBoundParameters.ContainsKey('RegistrySnapshot')) { $regParams['RegistrySnapshot'] = $RegistrySnapshot }
+    foreach ($f in @(Get-AimRegistryDisks @regParams)) {
         $candidates.Add($f)
     }
-    foreach ($f in @(Get-AimListDisks -ExcludeDriveUpper $excludeUpper -AimListOutput $AimListOutput)) {
+    $listParams = @{ ExcludeDriveUpper = $excludeUpper }
+    if ($PSBoundParameters.ContainsKey('AimListOutput')) { $listParams['AimListOutput'] = $AimListOutput }
+    foreach ($f in @(Get-AimListDisks @listParams)) {
         $candidates.Add($f)
     }
-    foreach ($f in @(Get-CimAimDisks -ExcludeDriveUpper $excludeUpper -CimVirtualDisks $CimVirtualDisks)) {
+    $cimParams = @{ ExcludeDriveUpper = $excludeUpper }
+    if ($PSBoundParameters.ContainsKey('CimVirtualDisks')) { $cimParams['CimVirtualDisks'] = $CimVirtualDisks }
+    foreach ($f in @(Get-CimAimDisks @cimParams)) {
         $candidates.Add($f)
     }
-    foreach ($f in @(Get-RamDynProcessDisks -ExcludeDriveUpper $excludeUpper -RamDynCommandLines $RamDynCommandLines)) {
+    $rdParams = @{ ExcludeDriveUpper = $excludeUpper }
+    if ($PSBoundParameters.ContainsKey('RamDynCommandLines')) { $rdParams['RamDynCommandLines'] = $RamDynCommandLines }
+    foreach ($f in @(Get-RamDynProcessDisks @rdParams)) {
         $candidates.Add($f)
     }
 
@@ -1287,7 +1343,7 @@ function Test-AimRebootRequired {
     }
 
     # 3. Mount failed: check if phdskmnt driver is not running or PnP reports ConfigManagerErrorCode=14 (CM_PROB_NEED_RESTART)
-    if ($null -eq $PhdskmntStatus) {
+    if (-not $PSBoundParameters.ContainsKey('PhdskmntStatus')) {
         $drvSvc = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
         $PhdskmntStatus = if ($null -ne $drvSvc) { [string]$drvSvc.Status } else { 'Missing' }
     }
@@ -2916,9 +2972,9 @@ function Invoke-DismountAimVolume {
 
     $aimListed = $false
     if ($aimLlExists) {
-        $listRes = Invoke-NativeProcess -FilePath $aimLl -Arguments @('-l') -TimeoutMs 15000
+        $listRes = Invoke-NativeProcess -FilePath $aimLl -Arguments @('-l', '-m', "${upper}:") -TimeoutMs 15000
         $listText = ($listRes.StdOut + "`n" + $listRes.StdErr)
-        if ($listText -match "(?im)Mounted at\s+${upper}:\\") {
+        if ($listRes.ExitCode -eq 0 -and ($listText -match "(?im)Mounted at\s+${upper}:\\?" -or $listText -match '(?im)Device is\s+\\\\\?\\')) {
             $aimListed = $true
         }
     }
@@ -3114,7 +3170,7 @@ function Invoke-MountAimVolume {
     Test-TrimEnabledWarning
 
     if ($DefenderExclusionFlag -eq 1) {
-        Set-DefenderPathExclusion -DriveLetter $upper -Enable:$true -NonFatal | Out-Null
+        Set-DefenderPathExclusion -DriveLetter $upper -Enable:$true -NonFatal -AllowRegisteredAim | Out-Null
     }
 
     [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${upper}:")
@@ -3344,17 +3400,17 @@ function Invoke-StagedCleanAimTeardown {
     $mountedLetters = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $unitOnlyIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 
-    $listRes = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('-l') -TimeoutMs 15000
-    $listText = ($listRes.StdOut + "`n" + $listRes.StdErr)
+    $listText = Get-AimLlFullListOutput -AimLlPath $stagedAimLl
     if (-not [string]::IsNullOrWhiteSpace($listText)) {
-        foreach ($m in [regex]::Matches($listText, '(?im)Mounted at\s+([A-Za-z]):\\')) {
+        foreach ($m in [regex]::Matches($listText, '(?im)Mounted at\s+([A-Za-z]):\\?')) {
             [void]$mountedLetters.Add($m.Groups[1].Value.ToUpperInvariant())
         }
-        $blocks = $listText -split '(?im)(?=^\s*Unit\s+\d+)'
+        $blocks = $listText -split '(?im)(?=^\s*(?:Device\s+number\s+[0-9a-f]+|Unit\s+\d+))'
         foreach ($blk in $blocks) {
-            $um = [regex]::Match($blk, '(?im)^\s*Unit\s+(\d+)')
-            if ($um.Success -and ($blk -notmatch '(?im)Mounted at\s+[A-Za-z]:\\')) {
-                [void]$unitOnlyIds.Add($um.Groups[1].Value)
+            $um = [regex]::Match($blk, '(?im)^\s*(?:Device\s+number\s+([0-9a-f]{1,8})|Unit\s+(\d+))')
+            if ($um.Success -and ($blk -notmatch '(?im)Mounted at\s+[A-Za-z]:\\?')) {
+                $uid = if ($um.Groups[1].Success) { $um.Groups[1].Value } else { $um.Groups[2].Value }
+                [void]$unitOnlyIds.Add($uid)
             }
         }
     }
@@ -3826,8 +3882,7 @@ function Invoke-AimActionUninstallAll {
             if (-not [System.IO.File]::Exists($stagedAimLl)) {
                 throw "Verified staged aim_ll.exe missing at '${stagedAimLl}'."
             }
-            $stagedListRes = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('-l') -TimeoutMs 15000
-            $stagedListOut = ($stagedListRes.StdOut + "`n" + $stagedListRes.StdErr)
+            $stagedListOut = Get-AimLlFullListOutput -AimLlPath $stagedAimLl
             $otherDisksBefore = @(Get-OtherAimDisks -ExcludeDriveLetter $targetUpper -AimListOutput $stagedListOut)
             if ($otherDisksBefore.Count -gt 0) {
                 $desc = ($otherDisksBefore | ForEach-Object { "$($_.Source):$($_.DriveLetter) ($($_.Detail))" }) -join '; '
