@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import {
+  badRequest,
   computeRamRoot,
   conflictError,
   createDefaultConfig,
@@ -135,10 +136,14 @@ export function createUninstallActions({
                   aimLatest,
                   affectedDisks: trustPre.affectedDisks || [],
                   alreadyInstalled: true,
+                  actionName: 'uninstall',
                 });
                 throw planErr;
               }
               throw dlErr;
+            }
+            if (installerInfo && !installerInfo.isPinned && trustPre.allowUnpinnedInstaller !== true) {
+              throw badRequest('Unpinned AIM Toolkit installer requires allowUnpinnedInstaller: true.');
             }
             psArgs.push(
               '-InstallerPath',

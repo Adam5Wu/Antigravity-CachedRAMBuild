@@ -200,6 +200,9 @@ export function createSettingsActions({
                 }
                 throw dlErr;
               }
+              if (installerInfo && !installerInfo.isPinned && trustPre.allowUnpinnedInstaller !== true) {
+                throw badRequest('Unpinned AIM Toolkit installer requires allowUnpinnedInstaller: true.');
+              }
               psArgs.push(
                 '-InstallerPath',
                 installerInfo.installerPath,

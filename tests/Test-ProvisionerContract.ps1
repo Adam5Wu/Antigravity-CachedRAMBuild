@@ -1204,12 +1204,24 @@ if (-not `$threwBad) { throw 'Mismatched unrecorded install must throw AIM_TRUST
 Write-AimDriveRegistryKeys -DriveLetter 'R' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'CRB' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
 Write-AimDriveRegistryKeys -DriveLetter 'S' -SizeGB 2 -Dynamic 1 -BlockSizeExp 17 -Label 'EXT' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
 `$fakePkg = [pscustomobject]@{ StageDir = `$stageExt; ExtractDir = `$stageExt }
-function Invoke-NativeProcess { param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0) return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' } }
-function Get-CimAimDisks { param([string]`$ExcludeDriveLetter='') return @() }
-function Get-RamDynProcessDisks { param([string]`$ExcludeDriveLetter='') return @() }
+if (-not (Get-Command Get-CimAimDisks).Parameters.ContainsKey('ExcludeDriveUpper')) { throw 'Get-CimAimDisks must declare -ExcludeDriveUpper' }
+if (-not (Get-Command Get-RamDynProcessDisks).Parameters.ContainsKey('ExcludeDriveUpper')) { throw 'Get-RamDynProcessDisks must declare -ExcludeDriveUpper' }
+`$script:nativeCalls = New-Object System.Collections.Generic.List[string]
+function Invoke-NativeProcess {
+    param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0)
+    `$script:nativeCalls.Add(`$FilePath)
+    return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+}
+function Get-CimAimDisks { param([string]`$ExcludeDriveUpper='') return @() }
+function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @() }
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
 
 Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -CleanupDriveLetter 'R' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
+foreach (`$cp in `$script:nativeCalls) {
+    if (`$cp.StartsWith(`$aimDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Invoke-StagedCleanAimTeardown executed on-disk binary: `$cp"
+    }
+}
 if (([System.IO.Directory]::GetFileSystemEntries(`$aimDir)).Count -ne 0) { throw 'AimInstallDir was not purged by staged teardown' }
 `$ak = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
 if (`$null -eq `$ak -or `$null -ne `$ak.GetValue('R_DriveSize', `$null) -or `$null -eq `$ak.GetValue('S_DriveSize', `$null)) {
@@ -1220,6 +1232,47 @@ if (`$null -eq `$ak -or `$null -ne `$ak.GetValue('R_DriveSize', `$null) -or `$nu
 Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
 `$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
 if (`$null -ne `$ak2) { `$ak2.Close(); throw 'Full clean teardown must remove AIM-tk key' }
+
+# Verify Invoke-AimActionUninstallAll with -CleanReinstall calls Expand-VerifiedAimPackage BEFORE Get-OtherAimDisks
+# and passes staged aim_ll.exe -l output via -AimListOutput (never executing on-disk aim_ll.exe)
+`$script:callOrder = New-Object System.Collections.Generic.List[string]
+`$script:sawStagedAimList = `$false
+`$script:nativeCalls.Clear()
+function Expand-VerifiedAimPackage {
+    param([string]`$InstallerPath, [string]`$ExpectedSha256, [switch]`$AllowUnpinnedInstaller)
+    `$script:callOrder.Add('Expand')
+    return [pscustomobject]@{ StageDir = `$stageExt; ExtractDir = `$stageExt; ConfigExe = (Join-Path `$stageExt 'config.exe'); ArchiveSha256 = ('0' * 64) }
+}
+function Get-OtherAimDisks {
+    param([string]`$ExcludeDriveLetter='', [string]`$AimListOutput=`$null)
+    `$script:callOrder.Add('GetOther')
+    if (`$null -ne `$AimListOutput) { `$script:sawStagedAimList = `$true }
+    return @()
+}
+function Invoke-StagedCleanAimTeardown {
+    param([pscustomobject]`$StagedPackage, [string]`$ScExe, [switch]`$Force, [bool]`$PreserveExternalAimConfig=`$false, [string]`$CleanupDriveLetter='')
+    `$script:callOrder.Add('Teardown')
+}
+function Test-AimRebootRequired { param([bool]`$MountSucceeded=`$false) return `$false }
+`$InstallerPath = `$stageExt
+`$ExpectedSha256 = ('0' * 64)
+`$AllowUnpinnedInstaller = `$false
+`$CleanReinstall = `$true
+`$ForceDismount = `$false
+`$DriveLetter = ''
+`$OldDriveLetter = 'R'
+`$UninstallDriver = `$true
+`$rcUninst = Invoke-AimActionUninstallAll -ScExe 'sc.exe' -BoundParams @{ UninstallDriver = `$true }
+if (`$rcUninst -ne 0) { throw "Invoke-AimActionUninstallAll clean teardown returned `$rcUninst" }
+if (`$script:callOrder.Count -lt 3 -or `$script:callOrder[0] -ne 'Expand' -or `$script:callOrder[1] -ne 'GetOther' -or `$script:callOrder[2] -ne 'Teardown') {
+    throw ("Unexpected UninstallAll clean call order: " + (`$script:callOrder -join ' -> '))
+}
+if (-not `$script:sawStagedAimList) { throw 'Get-OtherAimDisks must receive -AimListOutput from staged aim_ll.exe' }
+foreach (`$cp in `$script:nativeCalls) {
+    if (`$cp.StartsWith(`$aimDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Invoke-AimActionUninstallAll clean teardown executed on-disk binary: `$cp"
+    }
+}
 Write-Output 'CLEAN_REINSTALL_CONTRACT_OK'
 "@
             Assert-Equal $seedChild.ExitCode 0 "Clean reinstall contract child failed: $($seedChild.Output)"

@@ -275,7 +275,7 @@ if ($aimBinsOk) {
                     })
                 }
             }
-            return $diffList
+            return ,$diffList
         }
 
         $recordValid = $false

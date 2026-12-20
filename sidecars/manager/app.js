@@ -2273,6 +2273,9 @@
     } else if (selected?.id === 'clean_uninstall') {
       nextPayload.aimTrustResolution = 'clean_uninstall';
       nextPayload.confirmCleanReinstall = true;
+      if (selected.allowUnpinned) {
+        nextPayload.allowUnpinnedInstaller = true;
+      }
       nextPayload.forceDismount = forceDismountChecked;
     } else if (selected?.id === 'install_latest') {
       nextPayload.aimSource = 'latest';

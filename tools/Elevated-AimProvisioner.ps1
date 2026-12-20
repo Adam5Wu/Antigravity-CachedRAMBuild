@@ -3359,12 +3359,12 @@ function Invoke-StagedCleanAimTeardown {
         }
     }
 
-    foreach ($cf in @(Get-CimAimDisks -ExcludeDriveLetter '')) {
+    foreach ($cf in @(Get-CimAimDisks -ExcludeDriveUpper '')) {
         if (-not [string]::IsNullOrWhiteSpace($cf.DriveLetter)) {
             [void]$mountedLetters.Add($cf.DriveLetter.ToUpperInvariant())
         }
     }
-    foreach ($pf in @(Get-RamDynProcessDisks -ExcludeDriveLetter '')) {
+    foreach ($pf in @(Get-RamDynProcessDisks -ExcludeDriveUpper '')) {
         if (-not [string]::IsNullOrWhiteSpace($pf.DriveLetter)) {
             [void]$mountedLetters.Add($pf.DriveLetter.ToUpperInvariant())
         }
@@ -3535,6 +3535,7 @@ function Invoke-AimActionInstall {
                 $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
                 $validSid = Assert-ValidUserSid -Sid $UserSid
                 Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
+                Assert-DriveUnoccupied -DriveLetter $driveUpper -MessagePrefix 'Target drive'
             }
 
             Invoke-StagedCleanAimTeardown `
@@ -3816,17 +3817,23 @@ function Invoke-AimActionUninstallAll {
     $targetUpper = Resolve-TargetDriveLetter -DriveLetter $DriveLetter -OldDriveLetter $OldDriveLetter -ActionName 'UninstallAll'
 
     if ($shouldUninstallDriver -and $CleanReinstall) {
-        $otherDisksBefore = @(Get-OtherAimDisks -ExcludeDriveLetter $targetUpper)
-        if ($otherDisksBefore.Count -gt 0) {
-            $desc = ($otherDisksBefore | ForEach-Object { "$($_.Source):$($_.DriveLetter) ($($_.Detail))" }) -join '; '
-            throw "Refusing driver uninstall: other AIM RAMDisk(s) remain active or registered: ${desc}"
-        }
-
         $stagedPkg = Expand-VerifiedAimPackage `
             -InstallerPath $InstallerPath `
             -ExpectedSha256 $ExpectedSha256 `
             -AllowUnpinnedInstaller:$AllowUnpinnedInstaller
         try {
+            $stagedAimLl = [System.IO.Path]::Combine([string]$stagedPkg.ExtractDir, 'aim_ll.exe')
+            if (-not [System.IO.File]::Exists($stagedAimLl)) {
+                throw "Verified staged aim_ll.exe missing at '${stagedAimLl}'."
+            }
+            $stagedListRes = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('-l') -TimeoutMs 15000
+            $stagedListOut = ($stagedListRes.StdOut + "`n" + $stagedListRes.StdErr)
+            $otherDisksBefore = @(Get-OtherAimDisks -ExcludeDriveLetter $targetUpper -AimListOutput $stagedListOut)
+            if ($otherDisksBefore.Count -gt 0) {
+                $desc = ($otherDisksBefore | ForEach-Object { "$($_.Source):$($_.DriveLetter) ($($_.Detail))" }) -join '; '
+                throw "Refusing driver uninstall: other AIM RAMDisk(s) remain active or registered: ${desc}"
+            }
+
             Invoke-StagedCleanAimTeardown `
                 -StagedPackage $stagedPkg `
                 -ScExe $ScExe `

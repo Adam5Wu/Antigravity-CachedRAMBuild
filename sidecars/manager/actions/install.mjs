@@ -88,6 +88,9 @@ export function createInstallActions({
           }
           throw dlErr;
         }
+        if (installerInfo && !installerInfo.isPinned && trustPre.allowUnpinnedInstaller !== true) {
+          throw badRequest('Unpinned AIM Toolkit installer requires allowUnpinnedInstaller: true.');
+        }
         psArgs.push(
           '-InstallerPath',
           installerInfo.installerPath,
@@ -352,7 +355,7 @@ export function createInstallActions({
                   error: dlErr,
                   aimLatest,
                   affectedDisks: affected,
-                  alreadyInstalled: Boolean(sys?.aimToolkit?.installed),
+                  alreadyInstalled: Boolean(sys?.aimToolkit?.installed) && isCleanReinstall,
                 });
                 throw planErr;
               }
@@ -516,7 +519,9 @@ export function createInstallActions({
           bumpSeq();
           return { ok: true, rebootRequired: elevRes.rebootRequired, state: snap };
         } catch (err) {
-          setLastErrorBanner(err.message);
+          if (err?.code !== 'AIM_PINNED_UNAVAILABLE' && err?.code !== 'AIM_TRUST_CONFIRM_REQUIRED') {
+            setLastErrorBanner(err.message);
+          }
           throw err;
         } finally {
           if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {

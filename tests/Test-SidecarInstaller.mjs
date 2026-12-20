@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   buildStoredZip,
   createIsolatedFixture,
@@ -13,6 +16,7 @@ import {
   computeManifestSha256,
   createInstaller,
 } from '../sidecars/manager/installer.mjs';
+import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import {
   UNPINNED_INSTALLER_WARNING_BANNER,
   TRUST_REFRESH_WARNING_BANNER,
@@ -556,5 +560,50 @@ test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTar
     assert.equal(fx.elevRequests[0].args.includes('-AllowUnpinnedAimVersion'), false);
   } finally {
     await fx.cleanup();
+  }
+});
+
+test('3. inspect-aim-cab.ps1 extracts real makecab.exe CAB cleanly under StrictMode Latest', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-cab-e2e-'));
+  try {
+    const srcDir = path.join(tmpDir, 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    const fileContents = {
+      'aim_ll.exe': 'synthetic-aim-ll',
+      'aim_cli.exe': 'synthetic-aim-cli',
+      'aimapi.dll': 'synthetic-aimapi',
+      'RamDyn.exe': 'synthetic-ramdyn',
+    };
+    for (const [name, text] of Object.entries(fileContents)) {
+      fs.writeFileSync(path.join(srcDir, name), text);
+    }
+
+    const cabPath = path.join(tmpDir, 'files.cab');
+    const ddfPath = path.join(tmpDir, 'make.ddf');
+    const ddfLines = [
+      '.OPTION EXPLICIT',
+      `.Set CabinetNameTemplate=files.cab`,
+      `.Set DiskDirectory1=${tmpDir}`,
+      '.Set Cabinet=on',
+      '.Set Compress=off',
+      ...Object.keys(fileContents).map((n) => `"${path.join(srcDir, n)}" "${n}"`),
+    ];
+    fs.writeFileSync(ddfPath, ddfLines.join('\r\n'));
+
+    execFileSync('makecab.exe', ['/F', ddfPath], { cwd: tmpDir, windowsHide: true });
+    assert.ok(fs.existsSync(cabPath), 'makecab.exe must produce files.cab');
+
+    const psDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'sidecars', 'manager', 'ps');
+    const res = await runPowerShellJson('inspect-aim-cab.ps1', { cabPath }, { psDir, dataDir: tmpDir, timeoutMs: 30000 });
+    assert.equal(res.ok, true, `inspect-aim-cab.ps1 failed: ${JSON.stringify(res)}`);
+    assert.equal(res.signatureValid, false, 'unsigned synthetic binaries must report signatureValid: false');
+    assert.ok(Array.isArray(res.signatureErrors) && res.signatureErrors.length >= 3);
+    for (const [name, text] of Object.entries(fileContents)) {
+      const expected = crypto.createHash('sha256').update(text).digest('hex').toUpperCase();
+      assert.equal(res.files[name.toLowerCase()], expected, `SHA-256 mismatch for ${name}`);
+    }
+    assert.equal(res.manifestSha256, computeManifestSha256(res.files));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

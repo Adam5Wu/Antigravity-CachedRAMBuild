@@ -1152,7 +1152,17 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     assert.ok(String(fx.elevRequests[0].reason || '').includes(CLEAN_REINSTALL_WARNING_BANNER));
     assert.equal(fs.existsSync(path.join(fx.handle.dataDir, 'downloads', 'AIMtk.zip')), false);
 
-    // Clean uninstall forwards -CleanReinstall & CLEAN_UNINSTALL_WARNING_BANNER
+    // mount with clean_reinstall_latest and allowUnpinnedInstaller: false -> HTTP 400 (while managed disk exists)
+    const rCleanReinstNoUnpin = await fx.apiPost('/api/action', {
+      action: 'mount',
+      aimTrustResolution: 'clean_reinstall_latest',
+      confirmCleanReinstall: true,
+      allowUnpinnedInstaller: false,
+    });
+    assert.equal(rCleanReinstNoUnpin.status, 400);
+    assert.match(rCleanReinstNoUnpin.json.error, /allowUnpinnedInstaller/i);
+
+    // Clean uninstall forwards -CleanReinstall & CLEAN_UNINSTALL_WARNING_BANNER (and handles AIM_PINNED_UNAVAILABLE -> unpinned latest)
     fx.setFetchImpl(async (url) => {
       if (url === sfUrl) {
         return {
@@ -1162,6 +1172,9 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
             release: { filename: '/20260501/AIMtk.zip', sha256sum: latestSha, bytes: latestZip.length, url: latestUrl },
           }),
         };
+      }
+      if (url === latestUrl) {
+        return { ok: true, status: 200, arrayBuffer: async () => latestZip };
       }
       if (url === PINNED_AIM_RELEASE.url) {
         return { ok: false, status: 404 };
@@ -1177,9 +1190,46 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     });
     assert.equal(rCleanUninst409.status, 409);
     assert.equal(rCleanUninst409.json.code, 'AIM_PINNED_UNAVAILABLE');
+    assert.equal(rCleanUninst409.json.resolutionPlan?.defaultOption, 'clean_uninstall');
+    assert.equal(rCleanUninst409.json.resolutionPlan?.options?.[0]?.allowUnpinned, true);
     assert.equal(fx.elevRequests.length, 0);
+
+    // Retry clean_uninstall with allowUnpinnedInstaller: true -> downloads latest and forwards -CleanReinstall -AllowUnpinnedInstaller
+    fx.elevRequests.length = 0;
+    const rCleanUninstLatest = await fx.apiPost('/api/action', {
+      action: 'uninstall',
+      uninstallDriver: true,
+      aimTrustResolution: 'clean_uninstall',
+      confirmCleanReinstall: true,
+      allowUnpinnedInstaller: true,
+    });
+    assert.equal(rCleanUninstLatest.status, 200, `clean_uninstall latest failed: ${JSON.stringify(rCleanUninstLatest.json)}`);
+    assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall'));
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
+    assert.ok(String(fx.elevRequests[0].reason || '').includes(CLEAN_UNINSTALL_WARNING_BANNER));
+
+    // update-aim pinned 404 -> 409 AIM_PINNED_UNAVAILABLE with defaultOption: 'install_latest' and clean lastError; retry latest -> 200
+    fx.elevRequests.length = 0;
+    const rUpdPin404 = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'pinned',
+    });
+    assert.equal(rUpdPin404.status, 409);
+    assert.equal(rUpdPin404.json.code, 'AIM_PINNED_UNAVAILABLE');
+    assert.equal(rUpdPin404.json.resolutionPlan?.defaultOption, 'install_latest');
+    const stAfter409 = await fx.apiPost('/api/state', { cached: true });
+    assert.equal(stAfter409.json.state.lastError || null, null, '409 AIM_PINNED_UNAVAILABLE must not pollute lastError');
+
+    const rUpdLatestOk = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'latest',
+      allowUnpinnedInstaller: true,
+    });
+    assert.equal(rUpdLatestOk.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
     assert.ok(pinnedBytes.length === PINNED_AIM_RELEASE.bytes);
-    void CLEAN_UNINSTALL_WARNING_BANNER;
   } finally {
     await fx.cleanup();
   }

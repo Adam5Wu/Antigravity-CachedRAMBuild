@@ -96,7 +96,21 @@ function makeCleanReinstallLatestOption({ latestVersion, isDefault = false }) {
   };
 }
 
-function makeCleanUninstallOption({ isDefault = false }) {
+function makeCleanUninstallOption({ isDefault = false, useLatest = false, latestVersion = null }) {
+  if (useLatest) {
+    const verLabel = latestVersion ? `v${latestVersion}` : 'latest SourceForge release';
+    return {
+      id: 'clean_uninstall',
+      label: `Download ${verLabel} & verified clean uninstall (unpinned)`,
+      description: `Downloads ${verLabel} (unpinned), verifies Arsenal/WHQL Authenticode, tears down via staged verified binaries (never executes on-disk config.exe), and purges C:\\Program Files\\AIM Toolkit.`,
+      confirmCheckboxLabel: `I understand ${verLabel} is unpinned (unsigned utilities) and all files on the RAMDisk will be lost`,
+      submitButtonLabel: `Clean Uninstall (${verLabel})`,
+      buttonVariant: 'danger',
+      destructive: true,
+      discouraged: false,
+      allowUnpinned: true,
+    };
+  }
   return {
     id: 'clean_uninstall',
     label: 'Verified clean uninstall (via staged binaries)',
@@ -173,7 +187,7 @@ export function buildTrustResolutionPlan({
               isDefault: true,
             })
           );
-          options.push(makeCleanUninstallOption({}));
+          options.push(makeCleanUninstallOption({ useLatest: true, latestVersion: latestVer }));
           defaultOption = 'trust_current';
         } else {
           options.push(
@@ -191,7 +205,7 @@ export function buildTrustResolutionPlan({
         headline = `Installed AIM Toolkit v${pinnedVer} drifted from HKLM, and upstream v${pinnedVer} also changed on SourceForge.`;
         detail = 'Our pinned trust anchor is no longer available upstream. Clean re-installing the latest release is recommended.';
         if (isUninstall) {
-          options.push(makeCleanUninstallOption({ isDefault: true }));
+          options.push(makeCleanUninstallOption({ isDefault: true, useLatest: true, latestVersion: latestVer }));
           options.push(
             makeTrustCurrentOption({
               label: 'Explicitly trust current installation',
@@ -383,12 +397,22 @@ export function buildTrustResolutionPlan({
   };
 }
 
-export function buildPinnedUnavailablePlan({ error, aimLatest = null, affectedDisks = [], alreadyInstalled = false }) {
+export function buildPinnedUnavailablePlan({
+  error,
+  aimLatest = null,
+  affectedDisks = [],
+  alreadyInstalled = false,
+  actionName = '',
+}) {
   const pinnedVer = PINNED_AIM_RELEASE.version;
   const latestVer = aimLatest?.version || null;
   const latestLabel = latestVer ? `v${latestVer}` : 'latest SourceForge release';
   const options = [];
-  if (alreadyInstalled) {
+  let defaultOption = alreadyInstalled ? 'clean_reinstall_latest' : 'install_latest';
+  if (actionName === 'uninstall') {
+    options.push(makeCleanUninstallOption({ isDefault: true, useLatest: true, latestVersion: latestVer }));
+    defaultOption = 'clean_uninstall';
+  } else if (alreadyInstalled) {
     options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer, isDefault: true }));
   } else {
     options.push({
@@ -412,7 +436,7 @@ export function buildPinnedUnavailablePlan({ error, aimLatest = null, affectedDi
     pinnedVersion: pinnedVer,
     latestVersion: latestVer,
     upstreamStatus: 'pinned_unavailable',
-    defaultOption: alreadyInstalled ? 'clean_reinstall_latest' : 'install_latest',
+    defaultOption,
     options,
     affectedDisks,
     hasMountedDisks: affectedDisks.some((d) => d.mounted),
@@ -473,11 +497,24 @@ export async function preflightInstalledAimTrust(scanner, rawPayload = {}, ctx =
     if (resolution === 'clean_uninstall' && actionName !== 'uninstall') {
       throw badRequest("aimTrustResolution 'clean_uninstall' is only valid for uninstall.");
     }
+    if (resolution === 'clean_reinstall_latest' && !allowUnpinnedInstaller) {
+      throw badRequest("aimTrustResolution 'clean_reinstall_latest' requires allowUnpinnedInstaller: true.");
+    }
     return {
       mode: resolution,
       cleanReinstall: true,
-      aimSource: resolution === 'clean_reinstall_latest' ? 'latest' : 'pinned',
-      allowUnpinnedInstaller: resolution === 'clean_reinstall_latest' ? allowUnpinnedInstaller : false,
+      aimSource:
+        resolution === 'clean_reinstall_latest'
+          ? 'latest'
+          : resolution === 'clean_uninstall'
+            ? allowUnpinnedInstaller
+              ? 'latest'
+              : 'pinned'
+            : 'pinned',
+      allowUnpinnedInstaller:
+        resolution === 'clean_reinstall_latest' || resolution === 'clean_uninstall'
+          ? Boolean(allowUnpinnedInstaller)
+          : false,
       forceDismount,
       refreshTrustedAimHashes: false,
       expectedInstalledDigest: '',
