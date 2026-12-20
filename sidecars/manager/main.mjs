@@ -253,6 +253,13 @@ export async function startManager(options = {}) {
       (d) => !activeDriveUpper || String(d.driveLetter).toUpperCase() !== activeDriveUpper
     );
 
+    const latestVer = aimLatest?.version || null;
+    const pinnedUpstreamMismatch = Boolean(
+      latestVer === PINNED_AIM_RELEASE.version &&
+        ((aimLatest?.sha256 && aimLatest.sha256 !== PINNED_AIM_RELEASE.sha256) ||
+          (aimLatest?.bytes !== null && aimLatest?.bytes !== undefined && aimLatest.bytes !== PINNED_AIM_RELEASE.bytes))
+    );
+
     return {
       seq: stateSeq,
       config,
@@ -262,7 +269,8 @@ export async function startManager(options = {}) {
           ...sys.aimToolkit,
           installedVersion: installedVer,
           pinnedVersion: PINNED_AIM_RELEASE.version,
-          latestVersion: aimLatest?.version || null,
+          latestVersion: latestVer,
+          pinnedUpstreamMismatch,
           updateTargetVersion,
           updateTargetPinned,
           updateAvailable,

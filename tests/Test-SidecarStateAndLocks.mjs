@@ -945,8 +945,13 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
     },
   });
 
-  // renderPrereqs surfaces pinned update target
+  // renderPrereqs surfaces pinned update target & dynamic #inst-aim-source options
   assert.match(hDorm.getEl('dormant-update-aim-label').textContent, /20260420 \(pinned\)/);
+  assert.deepEqual(
+    hDorm.getEl('inst-aim-source').children.map((o) => o.value),
+    ['pinned', 'latest', 'local']
+  );
+  assert.match(hDorm.getEl('inst-aim-source').children[1].textContent, /v20990101/);
   assert.equal(hDorm.getEl('inst-local-aim-wrap').classList.contains('hidden'), true);
   assert.equal(hDorm.getEl('inst-aim-source-warning').classList.contains('hidden'), true);
 
@@ -954,6 +959,7 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   await hDorm.getEl('inst-aim-source').dispatch('change');
   assert.equal(hDorm.getEl('inst-local-aim-wrap').classList.contains('hidden'), true);
   assert.equal(hDorm.getEl('inst-aim-source-warning').classList.contains('hidden'), false);
+  assert.match(hDorm.getEl('inst-aim-source-warning').textContent, /v20990101/);
   await hDorm.getEl('btn-install').dispatch('click');
   assert.equal(hDorm.postedActions.at(-1).aimSource, 'latest');
   assert.equal(hDorm.postedActions.at(-1).allowUnpinnedInstaller, true);
@@ -1003,6 +1009,47 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   assert.equal(hDorm.postedActions.at(-1).aimTrustResolution, 'trust_current');
   assert.equal(hDorm.postedActions.at(-1).refreshTrustedAimHashes, true);
   assert.equal(hDorm.postedActions.at(-1).expectedInstalledDigest, digestA);
+
+  // Dynamic #inst-aim-source hides 'latest' when latestVersion === pinnedVersion and re-shows on pinnedUpstreamMismatch
+  hDorm.getEl('inst-aim-source').value = 'latest';
+  await hDorm.pushStream({
+    ...hDorm.getSnap(),
+    seq: 2,
+    prerequisites: {
+      ...hDorm.getSnap().prerequisites,
+      aimToolkit: {
+        ...hDorm.getSnap().prerequisites.aimToolkit,
+        latestVersion: '20260420',
+        pinnedUpstreamMismatch: false,
+      },
+    },
+  });
+  assert.deepEqual(
+    hDorm.getEl('inst-aim-source').children.map((o) => o.value),
+    ['pinned', 'local']
+  );
+  assert.match(hDorm.getEl('inst-aim-source').children[0].textContent, /v20260420.*latest/i);
+  assert.equal(hDorm.getEl('inst-aim-source').value, 'pinned');
+  assert.equal(hDorm.getEl('inst-aim-source-warning').classList.contains('hidden'), true);
+
+  await hDorm.pushStream({
+    ...hDorm.getSnap(),
+    seq: 3,
+    prerequisites: {
+      ...hDorm.getSnap().prerequisites,
+      aimToolkit: {
+        ...hDorm.getSnap().prerequisites.aimToolkit,
+        latestVersion: '20260420',
+        pinnedUpstreamMismatch: true,
+      },
+    },
+  });
+  assert.deepEqual(
+    hDorm.getEl('inst-aim-source').children.map((o) => o.value),
+    ['pinned', 'latest', 'local']
+  );
+  assert.match(hDorm.getEl('inst-aim-source').children[1].textContent, /v20260420.*re-uploaded, unpinned/i);
+  assert.equal(hDorm.getEl('inst-aim-source-warning').classList.contains('hidden'), false);
 
   // 7b. Settings conditional Update AIM + unified reactive 409 on Rebuild & Uninstall
   let setMode = 'rebuild409';

@@ -368,6 +368,7 @@ test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTar
     const stOld = await fx.apiPost('/api/state');
     assert.equal(stOld.json.state.prerequisites.aimToolkit.pinnedVersion, '20260420');
     assert.equal(stOld.json.state.prerequisites.aimToolkit.latestVersion, '20990101');
+    assert.equal(stOld.json.state.prerequisites.aimToolkit.pinnedUpstreamMismatch, false);
     assert.equal(stOld.json.state.prerequisites.aimToolkit.updateTargetVersion, '20260420');
     assert.equal(stOld.json.state.prerequisites.aimToolkit.updateTargetPinned, true);
     assert.equal(stOld.json.state.prerequisites.aimToolkit.updateAvailable, true);
@@ -395,6 +396,36 @@ test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTar
     assert.equal(stCur.json.state.prerequisites.aimToolkit.updateTargetVersion, null);
     assert.equal(stCur.json.state.prerequisites.aimToolkit.updateTargetPinned, false);
     assert.equal(stCur.json.state.prerequisites.aimToolkit.updateAvailable, false);
+
+    // 2b-ii. pinnedUpstreamMismatch false when best_release.json matches exact pinned 20260420 digest+bytes, true when digest differs
+    for (const expectMismatch of [false, true]) {
+      const fxMis = await createIsolatedFixture({ mountSubst: false });
+      try {
+        const repSha = expectMismatch ? 'f'.repeat(64) : PINNED_AIM_RELEASE.sha256;
+        fxMis.setFetchImpl(async (url) => {
+          if (url === sfUrl) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                release: {
+                  filename: '/20260420/AIMtk.zip',
+                  sha256sum: repSha,
+                  bytes: PINNED_AIM_RELEASE.bytes,
+                  url: PINNED_AIM_RELEASE.url,
+                },
+              }),
+            };
+          }
+          return { ok: false, status: 404 };
+        });
+        const stMis = await fxMis.apiPost('/api/state');
+        assert.equal(stMis.json.state.prerequisites.aimToolkit.latestVersion, '20260420');
+        assert.equal(stMis.json.state.prerequisites.aimToolkit.pinnedUpstreamMismatch, expectMismatch);
+      } finally {
+        await fxMis.cleanup();
+      }
+    }
 
     // 2c. Direct acquireAimInstaller unit tests: pinned fetches PINNED_AIM_RELEASE.url even when best_release.json points to 20990101
     const dlDir = path.join(fx.root, 'unitDownloads');

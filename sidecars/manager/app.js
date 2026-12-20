@@ -1193,20 +1193,75 @@
     }
   }
 
-  function syncDormantAimSourceUi() {
+  function populateDormantAimSourceOptions(snap) {
+    const sel = $('inst-aim-source');
+    if (!sel) return;
+    const aim = snap?.prerequisites?.aimToolkit || {};
+    const pinnedVer = aim.pinnedVersion || '20260420';
+    const latestVer = aim.latestVersion || null;
+    const pinnedMismatch = Boolean(aim.pinnedUpstreamMismatch);
+    const hasUnpinnedLatest = Boolean((latestVer && latestVer !== pinnedVer) || pinnedMismatch);
+    const prevVal = sel.value || 'pinned';
+
+    const options = [
+      {
+        value: 'pinned',
+        label: pinnedMismatch
+          ? `Pinned release v${pinnedVer} (upstream digest changed)`
+          : latestVer === pinnedVer
+            ? `Pinned release v${pinnedVer} (Recommended \u00b7 latest)`
+            : `Pinned release v${pinnedVer} (Recommended)`,
+      },
+    ];
+    if (hasUnpinnedLatest) {
+      options.push({
+        value: 'latest',
+        label: pinnedMismatch
+          ? `Latest SourceForge release v${latestVer} (re-uploaded, unpinned)`
+          : `Latest SourceForge release v${latestVer} (unpinned)`,
+      });
+    }
+    options.push({
+      value: 'local',
+      label: 'Local .zip or .cab installer (unpinned)',
+    });
+
+    sel.innerHTML = '';
+    for (const optDef of options) {
+      const opt = document.createElement('option');
+      opt.value = optDef.value;
+      opt.textContent = optDef.label;
+      sel.appendChild(opt);
+    }
+    sel.value = options.some((o) => o.value === prevVal) ? prevVal : 'pinned';
+  }
+
+  function syncDormantAimSourceUi(snap = ui.snapshot) {
     const aimSource = $('inst-aim-source')?.value || 'pinned';
+    const aim = snap?.prerequisites?.aimToolkit || {};
+    const pinnedVer = aim.pinnedVersion || '20260420';
+    const latestVer = aim.latestVersion || null;
+    const pinnedMismatch = Boolean(aim.pinnedUpstreamMismatch);
     $('inst-local-aim-wrap')?.classList.toggle('hidden', aimSource !== 'local');
     const warnEl = $('inst-aim-source-warning');
     if (warnEl) {
-      if (aimSource === 'pinned') {
-        warnEl.classList.add('hidden');
-        warnEl.textContent = '';
-      } else {
+      if (aimSource === 'local') {
         warnEl.classList.remove('hidden');
         warnEl.textContent =
-          aimSource === 'local'
-            ? 'Local .zip/.cab installers are unpinned. Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.'
-            : 'Latest SourceForge releases beyond v20260420 are unpinned. Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.';
+          'Local .zip/.cab installers are unpinned. Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.';
+      } else if (aimSource === 'latest') {
+        warnEl.classList.remove('hidden');
+        warnEl.textContent = pinnedMismatch
+          ? `SourceForge re-uploaded v${latestVer} with a different digest than our pinned v${pinnedVer} archive (unpinned). Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.`
+          : latestVer
+            ? `Latest SourceForge release v${latestVer} is newer than pinned release v${pinnedVer} (unpinned). Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.`
+            : `Latest SourceForge releases beyond v${pinnedVer} are unpinned. Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.`;
+      } else if (pinnedMismatch) {
+        warnEl.classList.remove('hidden');
+        warnEl.textContent = `SourceForge currently serves a different digest for v${pinnedVer} than our pinned anchor. If a fresh download is required, Install will prompt you to install the latest unpinned release.`;
+      } else {
+        warnEl.classList.add('hidden');
+        warnEl.textContent = '';
       }
     }
   }
@@ -1301,7 +1356,8 @@
 
     const elevReady = Boolean(snap.prerequisites?.elevatedExec?.ready);
     $('btn-install').disabled = !elevReady || Boolean(snap.activeJob);
-    syncDormantAimSourceUi();
+    populateDormantAimSourceOptions(snap);
+    syncDormantAimSourceUi(snap);
   }
 
   function renderActiveDashboard(snap) {
