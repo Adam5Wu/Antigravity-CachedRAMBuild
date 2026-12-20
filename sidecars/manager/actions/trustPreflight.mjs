@@ -23,18 +23,18 @@ export function buildAffectedDisksSummary(sys, cfg = null, scan = null, actionNa
     let impactSummary;
     if (isManaged) {
       if (isUninstall) {
-        impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB, CRB managed): will be unmounted and removed; all files in RAM will be lost.`;
+        impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB): will be removed and all files on it will be lost.`;
       } else {
-        impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB, CRB managed): active builds, caches, and plugin data in RAM will be wiped, then remounted cleanly.`;
+        impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB): builds, caches, and plugin data will be cleared, then remounted.`;
       }
     } else if (persistentConfig) {
       if (isUninstall) {
-        impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB, external persistent config): will be unmounted; all files in RAM will be lost.`;
+        impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB, saved in registry): will be unmounted and all files on it will be lost.`;
       } else {
-        impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB, external persistent config): all files in RAM will be lost, then the drive letter will remount empty (HKLM config preserved).`;
+        impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB, saved in registry): files will be lost, then drive remounts empty.`;
       }
     } else {
-      impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB, external ephemeral / no HKLM config): all files in RAM AND the drive letter will be lost.`;
+      impactSummary = `${driveLetter}:\\ (${label}, ${sizeGB} GB, temporary): files and drive letter will be lost (no saved registry setting).`;
     }
 
     return {
@@ -56,9 +56,6 @@ function makeTrustCurrentOption({ label, description, discouraged = false, isDef
     id: 'trust_current',
     label,
     description,
-    confirmCheckboxLabel: discouraged
-      ? 'I understand these binaries contradict the official release and still want to trust them in HKLM'
-      : 'Trust current on-disk AIM Toolkit binaries and record their digests in HKLM',
     submitButtonLabel: discouraged ? 'Trust Anyway' : 'Trust & Continue',
     buttonVariant: discouraged ? 'warn' : isDefault ? 'primary' : 'warn',
     destructive: false,
@@ -70,10 +67,9 @@ function makeTrustCurrentOption({ label, description, discouraged = false, isDef
 function makeCleanReinstallPinnedOption({ isDefault = false }) {
   return {
     id: 'clean_reinstall_pinned',
-    label: `Clean re-install pinned v${PINNED_AIM_RELEASE.version} (Recommended)`,
-    description: `Downloads verified v${PINNED_AIM_RELEASE.version}, tears down using staged verified binaries, purges C:\\Program Files\\AIM Toolkit, and reinstalls.`,
-    confirmCheckboxLabel: `I understand all files on mounted AIM RAMDisks will be lost during clean re-install of v${PINNED_AIM_RELEASE.version}`,
-    submitButtonLabel: `Clean Re-install v${PINNED_AIM_RELEASE.version}`,
+    label: `Clean reinstall v${PINNED_AIM_RELEASE.version} (Recommended)`,
+    description: 'Replaces AIM Toolkit using a freshly downloaded verified installer without running local files.',
+    submitButtonLabel: `Clean Reinstall v${PINNED_AIM_RELEASE.version}`,
     buttonVariant: 'danger',
     destructive: true,
     discouraged: false,
@@ -82,13 +78,12 @@ function makeCleanReinstallPinnedOption({ isDefault = false }) {
 }
 
 function makeCleanReinstallLatestOption({ latestVersion, isDefault = false }) {
-  const verLabel = latestVersion ? `v${latestVersion}` : 'latest SourceForge release';
+  const verLabel = latestVersion ? `v${latestVersion}` : 'latest release';
   return {
     id: 'clean_reinstall_latest',
-    label: `Download ${verLabel} & clean re-install (unpinned)`,
-    description: `Downloads ${verLabel} (unpinned), tears down using staged verified binaries, purges C:\\Program Files\\AIM Toolkit, and reinstalls.`,
-    confirmCheckboxLabel: `I understand ${verLabel} is unpinned (unsigned utilities) and all files on mounted AIM RAMDisks will be lost`,
-    submitButtonLabel: `Clean Re-install ${verLabel}`,
+    label: `Clean reinstall ${verLabel} (unverified)`,
+    description: 'Removes the current AIM Toolkit folder and installs the latest release from SourceForge.',
+    submitButtonLabel: `Clean Reinstall ${verLabel}`,
     buttonVariant: 'danger',
     destructive: true,
     discouraged: false,
@@ -98,12 +93,11 @@ function makeCleanReinstallLatestOption({ latestVersion, isDefault = false }) {
 
 function makeCleanUninstallOption({ isDefault = false, useLatest = false, latestVersion = null }) {
   if (useLatest) {
-    const verLabel = latestVersion ? `v${latestVersion}` : 'latest SourceForge release';
+    const verLabel = latestVersion ? `v${latestVersion}` : 'latest release';
     return {
       id: 'clean_uninstall',
-      label: `Download ${verLabel} & verified clean uninstall (unpinned)`,
-      description: `Downloads ${verLabel} (unpinned), verifies Arsenal/WHQL Authenticode, tears down via staged verified binaries (never executes on-disk config.exe), and purges C:\\Program Files\\AIM Toolkit.`,
-      confirmCheckboxLabel: `I understand ${verLabel} is unpinned (unsigned utilities) and all files on the RAMDisk will be lost`,
+      label: `Clean uninstall using ${verLabel} (unverified)`,
+      description: `Downloads ${verLabel} from SourceForge, checks official driver signatures, and removes AIM Toolkit without running local files.`,
       submitButtonLabel: `Clean Uninstall (${verLabel})`,
       buttonVariant: 'danger',
       destructive: true,
@@ -113,10 +107,9 @@ function makeCleanUninstallOption({ isDefault = false, useLatest = false, latest
   }
   return {
     id: 'clean_uninstall',
-    label: 'Verified clean uninstall (via staged binaries)',
+    label: 'Clean uninstall (Recommended)',
     description:
-      'Downloads verified AIM Toolkit, dismounts disks and removes the driver using staged verified binaries (never executes on-disk config.exe), and purges C:\\Program Files\\AIM Toolkit.',
-    confirmCheckboxLabel: 'I understand all files on the RAMDisk will be lost and AIM Toolkit will be cleanly uninstalled',
+      'Uses a freshly downloaded verified copy to remove the driver and AIM Toolkit folder without running local files.',
     submitButtonLabel: 'Clean Uninstall',
     buttonVariant: 'danger',
     destructive: true,
@@ -153,10 +146,10 @@ export function buildTrustResolutionPlan({
     const sigErrs =
       Array.isArray(trust.signatureErrors) && trust.signatureErrors.length > 0
         ? trust.signatureErrors.join('; ')
-        : 'Authenticode verification failed.';
-    headline = `AIM Toolkit signed binary failed Authenticode verification: ${sigErrs}`;
+        : 'Driver signature check failed.';
+    headline = `AIM Toolkit failed driver signature verification: ${sigErrs}`;
     detail =
-      'Arsenal/WHQL Authenticode checks cannot be bypassed. Do NOT run the on-disk uninstaller; use a verified clean re-install or clean uninstall instead.';
+      'Official driver signature checks cannot be skipped. Reinstall or uninstall using a fresh download instead.';
     if (isUninstall) {
       options.push(makeCleanUninstallOption({ isDefault: true }));
       defaultOption = 'clean_uninstall';
@@ -173,17 +166,17 @@ export function buildTrustResolutionPlan({
       const isUnrecorded = trust?.status === 'unrecorded';
       if (isUnrecorded) {
         severity = 'warn';
-        headline = `Upstream AIM Toolkit v${pinnedVer} appears to have changed (or was removed) on SourceForge.`;
+        headline = `AIM Toolkit v${pinnedVer} changed on SourceForge and is not yet trusted here.`;
         detail =
-          'Our pinned archive anchor no longer matches SourceForge, and no HKLM trust record exists yet. You can explicitly trust your current installation or switch to the latest SourceForge release.';
+          'Our verified copy no longer matches SourceForge. Trust your installed copy or reinstall the latest release.';
         if (Array.isArray(upstreamCheck.changedFilesVsUpstream)) {
           diffFiles = upstreamCheck.changedFilesVsUpstream;
         }
         if (isUninstall) {
           options.push(
             makeTrustCurrentOption({
-              label: 'Trust current installation & continue',
-              description: 'Records the current on-disk binary digests into HKLM.',
+              label: 'Trust current installation (Recommended)',
+              description: 'Saves checksums for your installed files and continues.',
               isDefault: true,
             })
           );
@@ -192,8 +185,8 @@ export function buildTrustResolutionPlan({
         } else {
           options.push(
             makeTrustCurrentOption({
-              label: 'Explicitly trust current installation (Default)',
-              description: 'Records the current on-disk binary digests into HKLM and continues without reinstalling.',
+              label: 'Trust current installation (Recommended)',
+              description: 'Saves checksums for your installed files and continues without reinstalling.',
               isDefault: true,
             })
           );
@@ -202,14 +195,14 @@ export function buildTrustResolutionPlan({
         }
       } else {
         severity = 'error';
-        headline = `Installed AIM Toolkit v${pinnedVer} drifted from HKLM, and upstream v${pinnedVer} also changed on SourceForge.`;
-        detail = 'Our pinned trust anchor is no longer available upstream. Clean re-installing the latest release is recommended.';
+        headline = `Installed AIM Toolkit v${pinnedVer} changed locally, and v${pinnedVer} also changed on SourceForge.`;
+        detail = 'Our verified copy is no longer available on SourceForge. Clean reinstalling the latest release is recommended.';
         if (isUninstall) {
           options.push(makeCleanUninstallOption({ isDefault: true, useLatest: true, latestVersion: latestVer }));
           options.push(
             makeTrustCurrentOption({
-              label: 'Explicitly trust current installation',
-              description: 'Refreshes the HKLM trusted record with the current on-disk binaries.',
+              label: 'Trust current installation (not recommended)',
+              description: 'Updates the saved checksums to match your current files.',
               discouraged: true,
             })
           );
@@ -218,8 +211,8 @@ export function buildTrustResolutionPlan({
           options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer, isDefault: true }));
           options.push(
             makeTrustCurrentOption({
-              label: 'Explicitly trust current installation',
-              description: 'Refreshes the HKLM trusted record with the current on-disk binaries.',
+              label: 'Trust current installation (not recommended)',
+              description: 'Updates the saved checksums to match your current files.',
               discouraged: true,
             })
           );
@@ -229,17 +222,17 @@ export function buildTrustResolutionPlan({
     } else {
       scenario = 'pinned_mismatch_upstream_unchanged';
       severity = 'error';
-      headline = `Installed AIM Toolkit binaries do NOT match official pinned v${pinnedVer} — possible tampering or corruption.`;
+      headline = `Installed AIM Toolkit files do not match official v${pinnedVer}.`;
       detail =
         upstreamCheck?.status === 'pinned_unchanged'
-          ? `Confirmed SourceForge still serves the unchanged pinned v${pinnedVer} archive, so the files in C:\\Program Files\\AIM Toolkit do not match what v${pinnedVer} claims to be. Do NOT run the on-disk uninstaller.`
-          : `On-disk files contradict official pinned v${pinnedVer}. Because C:\\Program Files\\AIM Toolkit is admin-writable only, treat unexpected changes as suspicious and avoid running the on-disk uninstaller.`;
+          ? `SourceForge still serves the original v${pinnedVer}, so local files were unexpectedly modified or corrupted.`
+          : `Local files do not match the official v${pinnedVer} release and may have been modified or corrupted.`;
       if (isUninstall) {
         options.push(makeCleanUninstallOption({ isDefault: true }));
         options.push(
           makeTrustCurrentOption({
-            label: 'Explicitly trust current installation (discouraged)',
-            description: 'Records the mismatched on-disk binaries into HKLM before running on-disk config.exe.',
+            label: 'Trust current installation (not recommended)',
+            description: 'Only choose this if you intentionally changed these files.',
             discouraged: true,
           })
         );
@@ -251,8 +244,8 @@ export function buildTrustResolutionPlan({
         }
         options.push(
           makeTrustCurrentOption({
-            label: 'Explicitly trust current installation (highly discouraged)',
-            description: 'Only choose this if you personally modified or verified these exact files.',
+            label: 'Trust current installation (not recommended)',
+            description: 'Only choose this if you intentionally changed these files.',
             discouraged: true,
           })
         );
@@ -262,13 +255,13 @@ export function buildTrustResolutionPlan({
   } else if (upstreamCheck?.status === 'matched') {
     scenario = 'other_version_upstream_matched';
     severity = 'warn';
-    headline = `Current installation verified to match official AIM Toolkit v${installedVer} on SourceForge.`;
-    detail = `Installed v${installedVer} is not our pinned release (v${pinnedVer}), but every on-disk binary matches SourceForge's official v${installedVer} package with valid Arsenal/WHQL signatures.`;
+    headline = `Installed AIM Toolkit v${installedVer} matches the official SourceForge release.`;
+    detail = `v${installedVer} is different from our verified release (v${pinnedVer}), but every file matches SourceForge and has valid driver signatures.`;
     if (isUninstall) {
       options.push(
         makeTrustCurrentOption({
-          label: `Trust verified v${installedVer} & continue`,
-          description: 'Records the verified digests into HKLM and proceeds with uninstall.',
+          label: `Trust v${installedVer} & continue (Recommended)`,
+          description: 'Saves checksums for your installed files and continues with uninstall.',
           isDefault: true,
         })
       );
@@ -277,8 +270,8 @@ export function buildTrustResolutionPlan({
     } else {
       options.push(
         makeTrustCurrentOption({
-          label: `Trust verified v${installedVer} & continue (Recommended)`,
-          description: 'Records the verified digests into HKLM and proceeds without reinstalling.',
+          label: `Trust v${installedVer} & continue (Recommended)`,
+          description: 'Saves checksums for your installed files and continues without reinstalling.',
           isDefault: true,
         })
       );
@@ -291,8 +284,8 @@ export function buildTrustResolutionPlan({
   } else if (upstreamCheck?.status === 'mismatched') {
     scenario = 'other_version_upstream_mismatched';
     severity = 'error';
-    headline = `Installed AIM Toolkit binaries do NOT match official SourceForge v${installedVer || '?'} — possible tampering or corruption.`;
-    detail = `On-disk files in C:\\Program Files\\AIM Toolkit do not match the official v${installedVer} archive on SourceForge. Do NOT run the on-disk uninstaller.`;
+    headline = `Installed AIM Toolkit files do not match official v${installedVer || '?'}.`;
+    detail = `Local files do not match the official v${installedVer} download on SourceForge and may have been modified or corrupted.`;
     if (Array.isArray(upstreamCheck.changedFiles) && upstreamCheck.changedFiles.length > 0) {
       diffFiles = upstreamCheck.changedFiles;
     }
@@ -300,8 +293,8 @@ export function buildTrustResolutionPlan({
       options.push(makeCleanUninstallOption({ isDefault: true }));
       options.push(
         makeTrustCurrentOption({
-          label: 'Explicitly trust current installation (discouraged)',
-          description: 'Records the mismatched on-disk binaries into HKLM before running on-disk config.exe.',
+          label: 'Trust current installation (not recommended)',
+          description: 'Only choose this if you intentionally changed these files.',
           discouraged: true,
         })
       );
@@ -313,8 +306,8 @@ export function buildTrustResolutionPlan({
       }
       options.push(
         makeTrustCurrentOption({
-          label: 'Explicitly trust current installation (highly discouraged)',
-          description: 'Only choose this if you personally modified or verified these exact files.',
+          label: 'Trust current installation (not recommended)',
+          description: 'Only choose this if you intentionally changed these files.',
           discouraged: true,
         })
       );
@@ -326,17 +319,17 @@ export function buildTrustResolutionPlan({
     const verText = installedVer ? `v${installedVer}` : 'unknown version';
     const isUnrecorded = trust?.status === 'unrecorded';
     headline = isUnrecorded
-      ? `Installed AIM Toolkit (${verText}) has no HKLM trust record and could not be verified against SourceForge.`
-      : `Installed AIM Toolkit (${verText}) drifted from the HKLM trusted record (${trust?.recordedVersion || '?'} → ${installedVer || '?'}).`;
+      ? `Installed AIM Toolkit (${verText}) is not trusted yet and could not be checked on SourceForge.`
+      : `Installed AIM Toolkit files changed (${trust?.recordedVersion || '?'} \u2192 ${installedVer || '?'}).`;
     detail = isUnrecorded
-      ? `Unable to spot-fetch ${verText} from SourceForge right now. You can trust the current installation or clean re-install pinned v${pinnedVer}.`
-      : `On-disk binaries differ from your recorded HKLM trust store. Review the changed files before choosing how to proceed.`;
+      ? `Could not download ${verText} from SourceForge to check it. Trust your installed copy or clean reinstall v${pinnedVer}.`
+      : 'Installed files differ from the saved checksums. Review the changed files before continuing.';
     if (isUninstall) {
       if (isUnrecorded) {
         options.push(
           makeTrustCurrentOption({
-            label: 'Trust current installation & continue',
-            description: 'Records the current on-disk binary digests into HKLM.',
+            label: 'Trust current installation (Recommended)',
+            description: 'Saves checksums for your installed files and continues.',
             isDefault: true,
           })
         );
@@ -346,8 +339,8 @@ export function buildTrustResolutionPlan({
         options.push(makeCleanUninstallOption({ isDefault: true }));
         options.push(
           makeTrustCurrentOption({
-            label: 'Trust current installation & continue',
-            description: 'Refreshes the HKLM trusted record with the current on-disk binaries.',
+            label: 'Trust current installation',
+            description: 'Updates the saved checksums to match your current files.',
           })
         );
         defaultOption = 'clean_uninstall';
@@ -355,8 +348,8 @@ export function buildTrustResolutionPlan({
     } else if (isUnrecorded) {
       options.push(
         makeTrustCurrentOption({
-          label: 'Trust current installation & continue',
-          description: 'Records the current on-disk binary digests into HKLM.',
+          label: 'Trust current installation (Recommended)',
+          description: 'Saves checksums for your installed files and continues.',
           isDefault: true,
         })
       );
@@ -372,8 +365,8 @@ export function buildTrustResolutionPlan({
       }
       options.push(
         makeTrustCurrentOption({
-          label: 'Trust current installation & refresh HKLM digests',
-          description: 'Refreshes the HKLM trusted record with the current on-disk binaries.',
+          label: 'Trust current installation',
+          description: 'Updates the saved checksums to match your current files.',
         })
       );
       defaultOption = 'clean_reinstall_pinned';
@@ -406,7 +399,7 @@ export function buildPinnedUnavailablePlan({
 }) {
   const pinnedVer = PINNED_AIM_RELEASE.version;
   const latestVer = aimLatest?.version || null;
-  const latestLabel = latestVer ? `v${latestVer}` : 'latest SourceForge release';
+  const latestLabel = latestVer ? `v${latestVer}` : 'latest release';
   const options = [];
   let defaultOption = alreadyInstalled ? 'clean_reinstall_latest' : 'install_latest';
   if (actionName === 'uninstall') {
@@ -417,9 +410,8 @@ export function buildPinnedUnavailablePlan({
   } else {
     options.push({
       id: 'install_latest',
-      label: `Download & install ${latestLabel} (unpinned)`,
-      description: `Downloads ${latestLabel} from SourceForge, verifies Arsenal/WHQL Authenticode, installs it, and records its binary digests in HKLM.`,
-      confirmCheckboxLabel: `I understand pinned v${pinnedVer} is unavailable and ${latestLabel} is unpinned (unsigned utilities)`,
+      label: `Install latest ${latestLabel} (unverified)`,
+      description: 'Downloads the latest SourceForge release, checks official driver signatures, and saves its checksums.',
       submitButtonLabel: `Install ${latestLabel}`,
       buttonVariant: 'warn',
       destructive: false,
@@ -430,8 +422,8 @@ export function buildPinnedUnavailablePlan({
   return {
     scenario: 'pinned_unavailable',
     severity: 'warn',
-    headline: `Pinned AIM Toolkit v${pinnedVer} could not be fetched as trusted from SourceForge.`,
-    detail: error?.message || `The pinned v${pinnedVer} archive was removed or modified upstream.`,
+    headline: `Verified AIM Toolkit v${pinnedVer} is no longer available on SourceForge.`,
+    detail: 'The download was removed or modified upstream.',
     installedVersion: null,
     pinnedVersion: pinnedVer,
     latestVersion: latestVer,

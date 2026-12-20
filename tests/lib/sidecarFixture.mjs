@@ -490,7 +490,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
     'set-dynamic', 'set-defender', 'set-ccache-enabled', 'set-warmup-enabled', 'set-manual-readme',
     'inst-dynamic', 'inst-defender', 'inst-ccache', 'dormant-update-aim',
     'chk-uninstall-driver', 'rebuild-force-dismount',
-    'set-update-confirm-unpinned', 'aim-trust-confirm-check', 'aim-trust-force-dismount',
+    'set-update-confirm-unpinned', 'aim-trust-force-dismount',
   ]);
   const getEl = (id) => {
     if (!elements.has(id)) {
@@ -499,6 +499,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
       if (checkboxIds.has(id)) el.type = 'checkbox';
       if (id === 'inst-aim-source') el.value = 'pinned';
       elements.set(id, el);
+      if (id === 'btn-confirm-aim-trust') el._lbl = getEl('btn-confirm-aim-trust-label');
     }
     return elements.get(id);
   };

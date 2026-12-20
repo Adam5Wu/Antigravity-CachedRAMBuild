@@ -258,7 +258,7 @@
       const nameEl = document.createElement('span');
       nameEl.className = 'trust-diff-name';
       const shortDigest = trust?.manifestSha256 ? String(trust.manifestSha256).slice(0, 12) : 'unknown';
-      nameEl.textContent = `Manifest ${shortDigest}\u2026`;
+      nameEl.textContent = `Checksum ${shortDigest}\u2026`;
       const kindEl = document.createElement('span');
       kindEl.className = `trust-diff-kind ${trust?.status === 'drifted' ? 'modified' : 'added'}`;
       kindEl.textContent = trust?.status || 'unrecorded';
@@ -286,9 +286,9 @@
 
   function formatTrustSummaryText(trust) {
     if (trust?.status === 'unrecorded') {
-      return `No HKLM trust record exists for installed AIM Toolkit v${trust.installedVersion || '?'}. Confirming will record the current on-disk binary digests into HKLM.`;
+      return `AIM Toolkit v${trust.installedVersion || '?'} is not trusted yet. Confirming will save checksums for your installed files.`;
     }
-    return `On-disk AIM Toolkit binaries differ from the HKLM trusted record (${trust?.recordedVersion || '?'} \u2192 ${trust?.installedVersion || '?'}). Confirming will refresh the HKLM digests.`;
+    return `Installed AIM Toolkit files changed (${trust?.recordedVersion || '?'} \u2192 ${trust?.installedVersion || '?'}). Confirming will update the saved checksums.`;
   }
 
   function getSelectedTrustOption() {
@@ -318,15 +318,15 @@
         disksWrap.textContent = '';
         disksWrap.className = 'callout warn';
         if (disks.length === 0) {
-          disksWrap.textContent = 'No active AIM RAMDisks detected; no RAMDisk files will be lost.';
+          disksWrap.textContent = 'No active RAMDisks will be affected.';
         } else {
           const titleLine = document.createElement('div');
-          titleLine.textContent = `Pre-existing RAMDisks affected (${disks.length}):`;
+          titleLine.textContent = `RAMDisks that will be wiped (${disks.length}):`;
           disksWrap.appendChild(titleLine);
           for (const d of disks) {
             const line = document.createElement('div');
             line.className = 'trust-disk-item';
-            line.textContent = `\u2022 ${d.impactSummary || `${d.driveLetter}:\\ (${d.sizeGB} GB): all files in RAM will be lost.`}`;
+            line.textContent = `\u2022 ${d.impactSummary || `${d.driveLetter}:\\ (${d.sizeGB} GB): all files will be lost.`}`;
             disksWrap.appendChild(line);
           }
         }
@@ -344,23 +344,19 @@
       $('aim-trust-force-dismount').checked = false;
     }
 
-    const chk = $('aim-trust-confirm-check');
-    if (chk) chk.checked = false;
-    const chkLbl = $('aim-trust-confirm-label');
-    if (chkLbl) {
-      chkLbl.textContent =
-        selected?.confirmCheckboxLabel || 'Trust on-disk AIM Toolkit binaries and refresh HKLM digests';
-    }
+    disarmConfirm();
 
     const btn = $('btn-confirm-aim-trust');
     const btnLbl = $('btn-confirm-aim-trust-label');
+    const labelText = selected?.submitButtonLabel || 'Trust & Continue';
     if (btnLbl) {
-      btnLbl.textContent = selected?.submitButtonLabel || 'Trust & Continue';
+      btnLbl.textContent = labelText;
+      if (btnLbl.dataset) btnLbl.dataset.idleLabel = labelText;
     }
     if (btn) {
       const variant = selected?.buttonVariant || 'warn';
-      btn.className = `btn ${variant}`;
-      btn.disabled = true;
+      btn.className = `btn ${variant} clear-audit-btn`;
+      btn.disabled = isOperationLocked();
     }
   }
 
@@ -383,9 +379,8 @@
       options: [
         {
           id: 'trust_current',
-          label: 'Trust current on-disk AIM Toolkit binaries',
-          description: 'Records the current binary digests into HKLM.',
-          confirmCheckboxLabel: 'Trust on-disk AIM Toolkit binaries and refresh HKLM digests',
+          label: 'Trust current installation',
+          description: 'Saves checksums for your installed files.',
           submitButtonLabel: 'Trust & Continue',
           buttonVariant: 'warn',
           destructive: false,
@@ -413,8 +408,8 @@
     if (titleEl) {
       const heading =
         code === 'AIM_PINNED_UNAVAILABLE'
-          ? 'Pinned AIM Toolkit Unavailable'
-          : 'Confirm AIM Toolkit Binary Trust';
+          ? 'Verified AIM Toolkit Unavailable'
+          : 'Verify AIM Toolkit';
       titleEl.textContent = opOpts?.title ? `${heading} \u2014 ${opOpts.title}` : heading;
     }
 
@@ -490,10 +485,9 @@
 
   function closeAimTrustModal() {
     if (!ui.aimTrustModal) return;
+    disarmConfirm();
     ui.aimTrustModal = null;
-    if ($('aim-trust-confirm-check')) $('aim-trust-confirm-check').checked = false;
     if ($('aim-trust-force-dismount')) $('aim-trust-force-dismount').checked = false;
-    if ($('btn-confirm-aim-trust')) $('btn-confirm-aim-trust').disabled = true;
     syncViewLockUi();
   }
 
@@ -547,8 +541,11 @@
     if ($('btn-refresh')) $('btn-refresh').disabled = viewLocked;
     if ($('btn-settings')) $('btn-settings').disabled = opLocked;
 
-    if (viewLocked && ui.armedConfirm) {
+    if (ui.armedConfirm && (opLocked || (viewLocked && ui.armedConfirm.role !== 'aim-trust-confirm'))) {
       disarmConfirm();
+    }
+    if (ui.aimTrustModal && $('btn-confirm-aim-trust')) {
+      $('btn-confirm-aim-trust').disabled = opLocked;
     }
 
     // Dormant view controls
@@ -1016,13 +1013,13 @@
       updateRow.classList.remove('hidden');
       const targetVer = aimPrereq.updateTargetVersion;
       if (aimPrereq.updateTargetPinned) {
-        $('settings-aim-update-note').textContent = `Update available: ${aimPrereq.installedVersion} \u2192 ${targetVer || '20260420'} (pinned, reboot may be required).`;
+        $('settings-aim-update-note').textContent = `Update available: ${aimPrereq.installedVersion} \u2192 ${targetVer || '20260420'} (verified, reboot may be required).`;
         updateUnpinnedWrap?.classList.add('hidden');
         if (updateUnpinnedChk) updateUnpinnedChk.checked = false;
       } else {
         $('settings-aim-update-note').textContent = `Installed ${aimPrereq.installedVersion} \u2192 Latest ${targetVer} (reboot may be required).`;
         if (updateUnpinnedCallout) {
-          updateUnpinnedCallout.textContent = `v${targetVer} is newer than pinned release v20260420 (unsigned binaries).`;
+          updateUnpinnedCallout.textContent = `v${targetVer} is newer than our verified v20260420 release. Official driver signatures are still checked before install.`;
         }
         updateUnpinnedWrap?.classList.remove('hidden');
       }
@@ -1148,15 +1145,15 @@
           name: 'AIM Toolkit',
           text: aim.installed
             ? aim.updateAvailable
-              ? `${aim.installedVersion} \u2192 ${targetVer}${targetPinned ? ' (pinned)' : ''}`
+              ? `${aim.installedVersion} \u2192 ${targetVer}${targetPinned ? ' (verified)' : ''}`
               : `${aim.installedVersion || 'Installed'}`
             : 'will auto-install',
           cls: aim.installed ? 'live' : 'info',
           title: aim.installed
             ? aim.updateAvailable
-              ? `Installed ${aim.installedVersion}, update target ${targetVer}${targetPinned ? ' (pinned)' : ' (latest unpinned)'}`
+              ? `Installed ${aim.installedVersion}, update target ${targetVer}${targetPinned ? ' (verified)' : ' (latest unverified)'}`
               : `Installed (${aim.installedVersion || 'detected'})`
-            : 'Downloads and installs pinned release automatically from SourceForge',
+            : 'Downloads and installs the verified release automatically from SourceForge',
         },
         {
           name: 'ccache',
@@ -1186,7 +1183,7 @@
       updateRow.classList.remove('hidden');
       const targetVer = aim.updateTargetVersion;
       const targetPinned = Boolean(aim.updateTargetPinned);
-      $('dormant-update-aim-label').textContent = `Update AIM Toolkit (${aim.installedVersion} \u2192 ${targetVer}${targetPinned ? ' (pinned)' : ''}, reboot may be required)`;
+      $('dormant-update-aim-label').textContent = `Update AIM Toolkit (${aim.installedVersion} \u2192 ${targetVer}${targetPinned ? ' (verified)' : ''}, reboot may be required)`;
     } else {
       updateRow.classList.add('hidden');
       $('dormant-update-aim').checked = false;
@@ -1207,23 +1204,23 @@
       {
         value: 'pinned',
         label: pinnedMismatch
-          ? `Pinned release v${pinnedVer} (upstream digest changed)`
+          ? `Verified v${pinnedVer} (changed on SourceForge)`
           : latestVer === pinnedVer
-            ? `Pinned release v${pinnedVer} (Recommended \u00b7 latest)`
-            : `Pinned release v${pinnedVer} (Recommended)`,
+            ? `Verified v${pinnedVer} (Recommended \u00b7 latest)`
+            : `Verified v${pinnedVer} (Recommended)`,
       },
     ];
     if (hasUnpinnedLatest) {
       options.push({
         value: 'latest',
         label: pinnedMismatch
-          ? `Latest SourceForge release v${latestVer} (re-uploaded, unpinned)`
-          : `Latest SourceForge release v${latestVer} (unpinned)`,
+          ? `Latest v${latestVer} (re-uploaded, unverified)`
+          : `Latest v${latestVer} (unverified)`,
       });
     }
     options.push({
       value: 'local',
-      label: 'Local .zip or .cab installer (unpinned)',
+      label: 'Local .zip or .cab file',
     });
 
     sel.innerHTML = '';
@@ -1248,17 +1245,17 @@
       if (aimSource === 'local') {
         warnEl.classList.remove('hidden');
         warnEl.textContent =
-          'Local .zip/.cab installers are unpinned. Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.';
+          'Local installers are not pre-verified. Official driver signatures are still checked before install.';
       } else if (aimSource === 'latest') {
         warnEl.classList.remove('hidden');
         warnEl.textContent = pinnedMismatch
-          ? `SourceForge re-uploaded v${latestVer} with a different digest than our pinned v${pinnedVer} archive (unpinned). Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.`
+          ? `SourceForge replaced v${latestVer} with a different file. Official driver signatures are still checked before install.`
           : latestVer
-            ? `Latest SourceForge release v${latestVer} is newer than pinned release v${pinnedVer} (unpinned). Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.`
-            : `Latest SourceForge releases beyond v${pinnedVer} are unpinned. Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.`;
+            ? `v${latestVer} is newer than our verified v${pinnedVer} release. Official driver signatures are still checked before install.`
+            : `Releases newer than v${pinnedVer} are not pre-verified. Official driver signatures are still checked before install.`;
       } else if (pinnedMismatch) {
         warnEl.classList.remove('hidden');
-        warnEl.textContent = `SourceForge currently serves a different digest for v${pinnedVer} than our pinned anchor. If a fresh download is required, Install will prompt you to install the latest unpinned release.`;
+        warnEl.textContent = `SourceForge changed the file for v${pinnedVer}. If a download is needed, Install will ask before using the updated release.`;
       } else {
         warnEl.classList.add('hidden');
         warnEl.textContent = '';
@@ -2299,50 +2296,49 @@
     });
   });
 
-  $('aim-trust-confirm-check')?.addEventListener('change', () => {
-    const btn = $('btn-confirm-aim-trust');
-    if (btn) btn.disabled = !$('aim-trust-confirm-check').checked || isOperationLocked();
-  });
-
   $('btn-cancel-aim-trust')?.addEventListener('click', () => {
     closeAimTrustModal();
   });
 
-  $('btn-confirm-aim-trust')?.addEventListener('click', async () => {
+  $('btn-confirm-aim-trust')?.addEventListener('click', () => {
     if (!ui.aimTrustModal || isOperationLocked()) return;
-    if (!$('aim-trust-confirm-check')?.checked) return;
-    const { action, payload, opOpts, trust } = ui.aimTrustModal;
-    const selected = getSelectedTrustOption();
-    const forceDismountChecked = Boolean($('aim-trust-force-dismount')?.checked);
-    closeAimTrustModal();
+    const selectedOpt = getSelectedTrustOption();
+    const optKey = selectedOpt?.id || 'default';
+    handleTwoClickConfirm($('btn-confirm-aim-trust'), 'aim-trust-confirm', optKey, async () => {
+      if (!ui.aimTrustModal || isOperationLocked()) return;
+      const { action, payload, opOpts, trust } = ui.aimTrustModal;
+      const selected = getSelectedTrustOption();
+      const forceDismountChecked = Boolean($('aim-trust-force-dismount')?.checked);
+      closeAimTrustModal();
 
-    const nextPayload = { ...payload };
-    if (selected?.id === 'clean_reinstall_pinned') {
-      nextPayload.aimTrustResolution = 'clean_reinstall_pinned';
-      nextPayload.confirmCleanReinstall = true;
-      nextPayload.forceDismount = forceDismountChecked;
-    } else if (selected?.id === 'clean_reinstall_latest') {
-      nextPayload.aimTrustResolution = 'clean_reinstall_latest';
-      nextPayload.confirmCleanReinstall = true;
-      nextPayload.allowUnpinnedInstaller = true;
-      nextPayload.forceDismount = forceDismountChecked;
-    } else if (selected?.id === 'clean_uninstall') {
-      nextPayload.aimTrustResolution = 'clean_uninstall';
-      nextPayload.confirmCleanReinstall = true;
-      if (selected.allowUnpinned) {
+      const nextPayload = { ...payload };
+      if (selected?.id === 'clean_reinstall_pinned') {
+        nextPayload.aimTrustResolution = 'clean_reinstall_pinned';
+        nextPayload.confirmCleanReinstall = true;
+        nextPayload.forceDismount = forceDismountChecked;
+      } else if (selected?.id === 'clean_reinstall_latest') {
+        nextPayload.aimTrustResolution = 'clean_reinstall_latest';
+        nextPayload.confirmCleanReinstall = true;
         nextPayload.allowUnpinnedInstaller = true;
+        nextPayload.forceDismount = forceDismountChecked;
+      } else if (selected?.id === 'clean_uninstall') {
+        nextPayload.aimTrustResolution = 'clean_uninstall';
+        nextPayload.confirmCleanReinstall = true;
+        if (selected.allowUnpinned) {
+          nextPayload.allowUnpinnedInstaller = true;
+        }
+        nextPayload.forceDismount = forceDismountChecked;
+      } else if (selected?.id === 'install_latest') {
+        nextPayload.aimSource = 'latest';
+        nextPayload.allowUnpinnedInstaller = true;
+      } else {
+        nextPayload.aimTrustResolution = 'trust_current';
+        nextPayload.refreshTrustedAimHashes = true;
+        nextPayload.expectedInstalledDigest = String(trust?.manifestSha256 || '').toUpperCase();
       }
-      nextPayload.forceDismount = forceDismountChecked;
-    } else if (selected?.id === 'install_latest') {
-      nextPayload.aimSource = 'latest';
-      nextPayload.allowUnpinnedInstaller = true;
-    } else {
-      nextPayload.aimTrustResolution = 'trust_current';
-      nextPayload.refreshTrustedAimHashes = true;
-      nextPayload.expectedInstalledDigest = String(trust?.manifestSha256 || '').toUpperCase();
-    }
 
-    await runOperation(action, nextPayload, opOpts);
+      await runOperation(action, nextPayload, opOpts);
+    });
   });
 
   // ---------- Visibility & Lifecycle Management ----------

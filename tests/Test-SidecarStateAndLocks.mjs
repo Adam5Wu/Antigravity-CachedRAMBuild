@@ -499,8 +499,6 @@ test('5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fas
     'aim-trust-disks-warning',
     'aim-trust-force-dismount-wrap',
     'aim-trust-force-dismount',
-    'aim-trust-confirm-check',
-    'aim-trust-confirm-label',
     'btn-confirm-aim-trust',
     'btn-confirm-aim-trust-label',
     'btn-cancel-aim-trust',
@@ -508,6 +506,15 @@ test('5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fas
     assert.ok(dom.getById(reqId), `index.html must define #${reqId}`);
   }
   assert.equal(dom.getById('rebuild-trust-section'), null, 'Legacy inline #rebuild-trust-section must be unified into #aim-trust-modal');
+  assert.equal(dom.getById('aim-trust-confirm-check'), null, '#aim-trust-confirm-check must be replaced by two-click proceed button');
+  assert.equal(dom.getById('aim-trust-confirm-label'), null, '#aim-trust-confirm-label must be removed');
+  assert.equal(dom.getById('btn-confirm-aim-trust').classes.has('clear-audit-btn'), true, '#btn-confirm-aim-trust must use two-click .clear-audit-btn');
+  assert.equal(indexHtml.includes('<summary>Advanced</summary>'), true, 'Advanced details summary must not repeat AIM Toolkit Source');
+  assert.equal(indexHtml.includes('Advanced (AIM Toolkit Source)'), false, 'Legacy redundant Advanced summary must be removed');
+  assert.equal(dom.getById('aim-trust-modal-title').innerHtml().trim(), 'Verify AIM Toolkit');
+  assert.equal(dom.getById('aim-trust-diff-heading').innerHtml().trim(), 'Changed Files');
+  assert.equal(dom.getById('rebuild-modal').innerHtml().includes('aim_ll.exe -D'), false, '#rebuild-modal must not mention aim_ll.exe -D');
+  assert.equal(dom.getById('aim-trust-modal').innerHtml().includes('aim_ll.exe -D'), false, '#aim-trust-modal must not mention aim_ll.exe -D');
   assert.equal(dom.getById('inst-local-aim').isDescendantOf(dom.getById('install-form-card')), true, '#inst-local-aim must stay inside Dormant #install-form-card');
   assert.equal(dom.getById('inst-local-aim').isDescendantOf(dom.getById('view-settings')), false, '#inst-local-aim must not be inside Settings');
   const checkFields = dom.findAll((n) => n.classes.has('field-row') && n.classes.has('check-field'));
@@ -847,7 +854,6 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
         id: 'clean_reinstall_pinned',
         label: 'Clean re-install pinned v20260420',
         description: 'Reinstalls pinned release.',
-        confirmCheckboxLabel: 'I understand RAMDisk files will be lost',
         submitButtonLabel: 'Clean Re-install v20260420',
         buttonVariant: 'danger',
         destructive: true,
@@ -856,7 +862,6 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
         id: 'trust_current',
         label: 'Explicitly trust current installation (highly discouraged)',
         description: 'Records current hashes.',
-        confirmCheckboxLabel: 'Trust anyway',
         submitButtonLabel: 'Trust Anyway',
         buttonVariant: 'warn',
         destructive: false,
@@ -889,7 +894,6 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
         id: 'install_latest',
         label: 'Download & install v20260501 (unpinned)',
         description: 'Installs latest.',
-        confirmCheckboxLabel: 'Understand unpinned latest',
         submitButtonLabel: 'Install v20260501',
         buttonVariant: 'warn',
         destructive: false,
@@ -946,7 +950,7 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   });
 
   // renderPrereqs surfaces pinned update target & dynamic #inst-aim-source options
-  assert.match(hDorm.getEl('dormant-update-aim-label').textContent, /20260420 \(pinned\)/);
+  assert.match(hDorm.getEl('dormant-update-aim-label').textContent, /20260420 \(verified\)/);
   assert.deepEqual(
     hDorm.getEl('inst-aim-source').children.map((o) => o.value),
     ['pinned', 'latest', 'local']
@@ -989,22 +993,33 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   assert.equal(hDorm.getEl('aim-trust-modal').classList.contains('hidden'), false);
   assert.equal(hDorm.getEl('aim-trust-disks-warning').classList.contains('hidden'), false);
   assert.equal(hDorm.getEl('aim-trust-force-dismount-wrap').classList.contains('hidden'), false);
-  assert.equal(hDorm.getEl('btn-confirm-aim-trust').disabled, true);
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust').disabled, false);
   assert.equal(hDorm.getEl('btn-confirm-aim-trust-label').textContent, 'Clean Re-install v20260420');
 
-  // Switch radio to trust_current -> hides RAMDisk warning & force dismount, resets checkbox
-  hDorm.getEl('aim-trust-confirm-check').checked = true;
-  await hDorm.getEl('aim-trust-confirm-check').dispatch('change');
+  // First click arms two-click button (does not submit yet); switching radio disarms & resets label
+  const postCountBeforeArm = hDorm.postedActions.length;
+  await hDorm.getEl('btn-confirm-aim-trust').dispatch('click');
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust').classList.contains('armed'), true);
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust-label').textContent, 'Confirm');
+  assert.equal(hDorm.postedActions.length, postCountBeforeArm);
+
+  // Switch radio to trust_current -> disarms button, hides RAMDisk warning & force dismount
   const trustRadio = hDorm.getEl('aim-trust-options').children[1].children[0];
   await trustRadio.dispatch('change');
   assert.equal(hDorm.getEl('aim-trust-disks-warning').classList.contains('hidden'), true);
   assert.equal(hDorm.getEl('aim-trust-force-dismount-wrap').classList.contains('hidden'), true);
-  assert.equal(hDorm.getEl('aim-trust-confirm-check').checked, false);
-  assert.equal(hDorm.getEl('btn-confirm-aim-trust').disabled, true);
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust').classList.contains('armed'), false);
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust-label').textContent, 'Trust Anyway');
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust').disabled, false);
 
-  hDorm.getEl('aim-trust-confirm-check').checked = true;
-  await hDorm.getEl('aim-trust-confirm-check').dispatch('change');
+  // Two-click confirm: click 1 arms, stream refresh keeps it armed, click 2 after guard window submits
   await hDorm.getEl('btn-confirm-aim-trust').dispatch('click');
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust').classList.contains('armed'), true);
+  await hDorm.pushStream({ ...hDorm.getSnap(), seq: 2 });
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust').classList.contains('armed'), true, 'Stream refresh must not disarm active #btn-confirm-aim-trust');
+  await new Promise((r) => setTimeout(r, 270));
+  await hDorm.getEl('btn-confirm-aim-trust').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
   assert.equal(hDorm.postedActions.at(-1).action, 'install');
   assert.equal(hDorm.postedActions.at(-1).aimTrustResolution, 'trust_current');
   assert.equal(hDorm.postedActions.at(-1).refreshTrustedAimHashes, true);
@@ -1014,7 +1029,7 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   hDorm.getEl('inst-aim-source').value = 'latest';
   await hDorm.pushStream({
     ...hDorm.getSnap(),
-    seq: 2,
+    seq: 3,
     prerequisites: {
       ...hDorm.getSnap().prerequisites,
       aimToolkit: {
@@ -1034,7 +1049,7 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
 
   await hDorm.pushStream({
     ...hDorm.getSnap(),
-    seq: 3,
+    seq: 4,
     prerequisites: {
       ...hDorm.getSnap().prerequisites,
       aimToolkit: {
@@ -1048,7 +1063,7 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
     hDorm.getEl('inst-aim-source').children.map((o) => o.value),
     ['pinned', 'latest', 'local']
   );
-  assert.match(hDorm.getEl('inst-aim-source').children[1].textContent, /v20260420.*re-uploaded, unpinned/i);
+  assert.match(hDorm.getEl('inst-aim-source').children[1].textContent, /v20260420.*re-uploaded, unverified/i);
   assert.equal(hDorm.getEl('inst-aim-source-warning').classList.contains('hidden'), false);
 
   // 7b. Settings conditional Update AIM + unified reactive 409 on Rebuild & Uninstall
@@ -1141,9 +1156,11 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   assert.equal(hSet.getEl('aim-trust-modal').classList.contains('hidden'), false);
   assert.equal(hSet.getEl('dock-error-popover').classList.contains('hidden'), true);
   hSet.getEl('aim-trust-force-dismount').checked = true;
-  hSet.getEl('aim-trust-confirm-check').checked = true;
-  await hSet.getEl('aim-trust-confirm-check').dispatch('change');
   await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
+  assert.equal(hSet.getEl('btn-confirm-aim-trust').classList.contains('armed'), true);
+  await new Promise((r) => setTimeout(r, 270));
+  await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
   assert.equal(hSet.postedActions.at(-1).action, 'apply-settings');
   assert.equal(hSet.postedActions.at(-1).aimTrustResolution, 'clean_reinstall_pinned');
   assert.equal(hSet.postedActions.at(-1).confirmCleanReinstall, true);
@@ -1166,10 +1183,12 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   setMode = 'pinUnavail';
   await hSet.getEl('btn-settings-update-aim').dispatch('click');
   assert.equal(hSet.getEl('aim-trust-modal').classList.contains('hidden'), false);
-  assert.match(hSet.getEl('aim-trust-modal-title').textContent, /Pinned AIM Toolkit Unavailable/);
-  hSet.getEl('aim-trust-confirm-check').checked = true;
-  await hSet.getEl('aim-trust-confirm-check').dispatch('change');
+  assert.match(hSet.getEl('aim-trust-modal-title').textContent, /Verified AIM Toolkit Unavailable/);
   await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
+  assert.equal(hSet.getEl('btn-confirm-aim-trust').classList.contains('armed'), true);
+  await new Promise((r) => setTimeout(r, 270));
+  await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
   assert.equal(hSet.postedActions.at(-1).aimSource, 'latest');
   assert.equal(hSet.postedActions.at(-1).allowUnpinnedInstaller, true);
 });

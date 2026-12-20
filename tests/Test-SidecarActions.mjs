@@ -961,9 +961,9 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     { usedBytes: 1e9 },
     'mount'
   );
-  assert.match(disks[0].impactSummary, /CRB managed.*wiped.*remounted/i);
-  assert.match(disks[1].impactSummary, /external persistent config.*remount empty/i);
-  assert.match(disks[2].impactSummary, /external ephemeral.*drive letter will be lost/i);
+  assert.match(disks[0].impactSummary, /builds, caches, and plugin data will be cleared, then remounted/i);
+  assert.match(disks[1].impactSummary, /saved in registry.*drive remounts empty/i);
+  assert.match(disks[2].impactSummary, /temporary.*files and drive letter will be lost.*no saved registry setting/i);
 
   // 10b. buildTrustResolutionPlan decision tree
   const planPinMismatch = buildTrustResolutionPlan({
@@ -1000,7 +1000,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
   assert.equal(planOtherMatched.scenario, 'other_version_upstream_matched');
   assert.equal(planOtherMatched.severity, 'warn');
   assert.equal(planOtherMatched.defaultOption, 'trust_current');
-  assert.match(planOtherMatched.headline, /verified to match official/i);
+  assert.match(planOtherMatched.headline, /matches the official SourceForge release/i);
 
   const planOtherMismatch = buildTrustResolutionPlan({
     trust: { status: 'unrecorded', installedVersion: '20251022', changedFiles: [] },

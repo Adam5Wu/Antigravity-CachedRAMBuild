@@ -140,12 +140,12 @@
           </div>
 
           <details class="advanced-details">
-            <summary>Advanced (AIM Toolkit Source)</summary>
+            <summary>Advanced</summary>
             <div class="field-row">
               <label for="inst-aim-source">AIM Toolkit Source</label>
               <select id="inst-aim-source">
-                <option value="pinned" selected>Pinned release v20260420 (Recommended)</option>
-                <option value="local">Local .zip or .cab installer (unpinned)</option>
+                <option value="pinned" selected>Verified v20260420 (Recommended)</option>
+                <option value="local">Local .zip or .cab file</option>
               </select>
             </div>
             <div id="inst-local-aim-wrap" class="field-row hidden">
@@ -412,7 +412,7 @@
                 <div id="set-update-unpinned-callout" class="callout warn"></div>
                 <label class="check-row compact">
                   <input type="checkbox" id="set-update-confirm-unpinned" />
-                  <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
+                  <span>Allow unverified AIM Toolkit release</span>
                 </label>
               </div>
             </div>
@@ -477,7 +477,7 @@
         <div id="rebuild-lock-blocker" class="callout error hidden"></div>
         <label class="check-row">
           <input type="checkbox" id="rebuild-force-dismount" />
-          <span>Force dismount if open handles remain (<code>aim_ll.exe -D</code>)</span>
+          <span>Force unmount if files are still open</span>
         </label>
         <div class="btn-row">
           <button id="btn-confirm-rebuild" type="button" class="btn danger">
@@ -491,26 +491,23 @@
       <!-- Shared Pre-Escalation AIM Trust & Clean Re-install Resolution Modal -->
       <div id="aim-trust-modal" class="card danger-card dock-popover rebuild-popover hidden" role="dialog" aria-labelledby="aim-trust-modal-title">
         <div class="card-header">
-          <span id="aim-trust-modal-title" class="card-title">Confirm AIM Toolkit Binary Trust</span>
+          <span id="aim-trust-modal-title" class="card-title">Verify AIM Toolkit</span>
         </div>
         <div id="aim-trust-summary" class="callout warn"></div>
         <div id="aim-trust-detail" class="muted-note hidden"></div>
-        <div id="aim-trust-diff-heading" class="form-section-label hidden">Binary Differences</div>
+        <div id="aim-trust-diff-heading" class="form-section-label hidden">Changed Files</div>
         <div id="aim-trust-diff-list" class="trust-diff-list muted-note hidden"></div>
         <div id="aim-trust-options" class="trust-options-list" role="radiogroup" aria-label="Resolution options"></div>
         <div id="aim-trust-disks-warning" class="callout warn hidden"></div>
         <label id="aim-trust-force-dismount-wrap" class="check-row compact hidden">
           <input type="checkbox" id="aim-trust-force-dismount" />
-          <span>Force dismount if open handles remain (<code>aim_ll.exe -D</code>)</span>
-        </label>
-        <label class="check-row">
-          <input type="checkbox" id="aim-trust-confirm-check" />
-          <span id="aim-trust-confirm-label">Trust on-disk AIM Toolkit binaries and refresh HKLM digests</span>
+          <span>Force unmount if files are still open</span>
         </label>
         <div class="btn-row">
-          <button id="btn-confirm-aim-trust" type="button" class="btn warn" disabled>
+          <button id="btn-confirm-aim-trust" type="button" class="btn warn clear-audit-btn" data-confirm-role="aim-trust-confirm">
+            <span class="clear-audit-progress"></span>
             <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
-            <span id="btn-confirm-aim-trust-label">Trust &amp; Continue</span>
+            <span class="clear-audit-label" id="btn-confirm-aim-trust-label" data-idle-label="Trust &amp; Continue">Trust &amp; Continue</span>
           </button>
           <button id="btn-cancel-aim-trust" type="button" class="btn secondary">Cancel</button>
         </div>
