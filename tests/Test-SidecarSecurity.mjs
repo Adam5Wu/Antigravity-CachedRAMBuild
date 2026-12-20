@@ -14,11 +14,13 @@ import {
 import { startManager, ensureDirSync, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import {
   normalizeConfig,
+  validateAimSource,
   validateCcachePath,
   validateExtraDefaultBuildDirs,
   validatePluginName,
   validateProjectKey,
   validateApplySettings,
+  validateTrustRefreshParams,
 } from '../sidecars/manager/config.mjs';
 import { toPublicElevatedExecPrereq } from '../sidecars/manager/elevatedClient.mjs';
 import { isSubPath, moveDirSameVolume, readJsonSafe, writeAtomicUtf8, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
@@ -455,6 +457,130 @@ test('5. Live HTTP secret isolation, UNC/relative path 400 guards & CRB_PS_ARGS_
     );
     const actualWritten = fs.readFileSync(unicodeTarget, 'utf8');
     assert.equal(actualWritten, expectedPayload, 'CRB_PS_ARGS_B64 must preserve U+2019 typographic apostrophe verbatim');
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('6. Model 5B config/security validators: validateAimSource, validateTrustRefreshParams, allowUnpinnedInstaller & UNC ordering', async () => {
+  // 6a. validateAimSource
+  assert.equal(validateAimSource(undefined), 'pinned');
+  assert.equal(validateAimSource(undefined, 'local'), 'local');
+  assert.equal(validateAimSource('pinned'), 'pinned');
+  assert.equal(validateAimSource('latest'), 'latest');
+  assert.equal(validateAimSource('local'), 'local');
+  for (const badSrc of [null, 123, '', 'custom', 'PINNED']) {
+    assert.throws(() => validateAimSource(badSrc), { httpStatus: 400 }, `Expected 400 for aimSource=${JSON.stringify(badSrc)}`);
+  }
+
+  // 6b. validateTrustRefreshParams
+  assert.deepEqual(validateTrustRefreshParams({}), { refreshTrustedAimHashes: false, expectedInstalledDigest: '' });
+  const lower64 = 'a1b2c3d4'.repeat(8);
+  assert.deepEqual(
+    validateTrustRefreshParams({ refreshTrustedAimHashes: true, expectedInstalledDigest: ` ${lower64} ` }),
+    { refreshTrustedAimHashes: true, expectedInstalledDigest: lower64.toUpperCase() }
+  );
+  for (const badBool of ['true', 1, 0, null]) {
+    assert.throws(() => validateTrustRefreshParams({ refreshTrustedAimHashes: badBool }), { httpStatus: 400 });
+  }
+  for (const badDig of [undefined, null, '', 'abc', 'g'.repeat(64), 'a'.repeat(63), 123]) {
+    assert.throws(
+      () => validateTrustRefreshParams({ refreshTrustedAimHashes: true, expectedInstalledDigest: badDig }),
+      { httpStatus: 400 },
+      `Expected 400 for refresh=true with digest=${JSON.stringify(badDig)}`
+    );
+  }
+  assert.throws(
+    () => validateTrustRefreshParams({ refreshTrustedAimHashes: false, expectedInstalledDigest: lower64 }),
+    { httpStatus: 400 }
+  );
+
+  // 6c. normalizeConfig drops legacy pendingPostRebootMount.allowUnpinnedAim
+  const norm = normalizeConfig({
+    state: 'reboot_required',
+    pendingPostRebootMount: {
+      driveLetter: 'r',
+      sizeGB: 4,
+      dynamic: true,
+      blockSizeExp: 17,
+      label: 'RAMBUILD',
+      defenderExclusion: false,
+      allowUnpinnedAim: true,
+    },
+  });
+  assert.equal('allowUnpinnedAim' in norm.pendingPostRebootMount, false);
+
+  // 6d. HTTP /api/action install security guards: UNC ahead of aimSource/allowUnpinnedInstaller, strict booleans, aimSource conflicts
+  const fx = await createIsolatedFixture({ mountSubst: false });
+  try {
+    fx.setProbeState({
+      aimToolkit: {
+        installed: true,
+        version: '20260420',
+        rebootPending: false,
+        trust: {
+          status: 'signature_invalid',
+          installedVersion: '20260420',
+          manifestSha256: 'A'.repeat(64),
+          signatureErrors: ['Tampered aim_ll.exe'],
+          changedFiles: [],
+        },
+      },
+      aimDisks: [],
+      defenderAvailable: false,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+
+    // UNC rejection runs ahead of aimSource conflicts and allowUnpinnedInstaller type checks
+    const rUncFirst = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      aimSource: 'pinned',
+      localInstallerPath: '\\\\server\\share\\AIMtk.zip',
+      allowUnpinnedInstaller: 'true',
+      installCcache: false,
+    });
+    assert.equal(rUncFirst.status, 400);
+    assert.match(rUncFirst.json.error, /UNC/i);
+
+    for (const badAllow of ['true', 'false', 1, 0, null]) {
+      const rBadAllow = await fx.apiPost('/api/action', {
+        action: 'install',
+        driveLetter: fx.ramDrive,
+        allowUnpinnedInstaller: badAllow,
+        installCcache: false,
+      });
+      assert.equal(rBadAllow.status, 400);
+    }
+
+    const rPinWithLocal = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      aimSource: 'pinned',
+      localInstallerPath: 'C:\\Temp\\AIMtk.zip',
+      installCcache: false,
+    });
+    assert.equal(rPinWithLocal.status, 400);
+
+    const rLocalEmpty = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      aimSource: 'local',
+      localInstallerPath: '   ',
+      installCcache: false,
+    });
+    assert.equal(rLocalEmpty.status, 400);
+
+    // install reusing existing AIM fails closed (409) when signature_invalid
+    const rSigBad = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      installCcache: false,
+    });
+    assert.equal(rSigBad.status, 409);
+    assert.match(rSigBad.json.error, /Authenticode/i);
+    assert.equal(fx.elevRequests.length, 0);
   } finally {
     await fx.cleanup();
   }

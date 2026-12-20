@@ -27,6 +27,7 @@
     actionBusy: false,
     armedConfirm: null, // { el, role, key, armedAt, timerId }
     rebuildConfirmOpen: false,
+    aimTrustModal: null, // { action, payload, opOpts, trust }
     activeOp: null, // { action, title, message, lockView, progressVisible, progressTimerId, isSettingsApply }
     dockError: null, // { title, message, persistent, timerId, remainingMs, startedAt, paused }
     lastSeenServerError: null,
@@ -78,10 +79,16 @@
     try {
       data = await res.json();
     } catch {
-      throw new Error(`HTTP ${res.status}`);
+      const err = new Error(`HTTP ${res.status}`);
+      err.httpStatus = res.status;
+      throw err;
     }
     if (!res.ok) {
-      throw new Error(data?.error || `HTTP ${res.status}`);
+      const err = new Error(data?.error || `HTTP ${res.status}`);
+      err.httpStatus = res.status;
+      err.code = data?.code ?? null;
+      err.trust = data?.trust ?? null;
+      throw err;
     }
     return data;
   }
@@ -236,7 +243,153 @@
   }
 
   function isViewLocked() {
-    return Boolean(ui.rebuildConfirmOpen || isOperationLocked());
+    return Boolean(ui.rebuildConfirmOpen || ui.aimTrustModal || isOperationLocked());
+  }
+
+  function renderTrustDiffList(containerEl, trust) {
+    if (!containerEl) return;
+    containerEl.innerHTML = '';
+    containerEl.textContent = '';
+    const changes = Array.isArray(trust?.changedFiles) ? trust.changedFiles : [];
+    if (changes.length === 0) {
+      const row = document.createElement('div');
+      row.className = 'trust-diff-row';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'trust-diff-name';
+      const shortDigest = trust?.manifestSha256 ? String(trust.manifestSha256).slice(0, 12) : 'unknown';
+      nameEl.textContent = `Manifest ${shortDigest}\u2026`;
+      const kindEl = document.createElement('span');
+      kindEl.className = `trust-diff-kind ${trust?.status === 'drifted' ? 'modified' : 'added'}`;
+      kindEl.textContent = trust?.status || 'unrecorded';
+      row.append(nameEl, kindEl);
+      containerEl.appendChild(row);
+      return;
+    }
+    for (const ch of changes) {
+      const row = document.createElement('div');
+      row.className = 'trust-diff-row';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'trust-diff-name';
+      nameEl.textContent = ch.name;
+      const kindEl = document.createElement('span');
+      const kind = ch.kind || 'modified';
+      kindEl.className = `trust-diff-kind ${kind}`;
+      kindEl.textContent = kind;
+      if (ch.recordedSha256 || ch.actualSha256) {
+        row.title = `${ch.recordedSha256 || 'none'} \u2192 ${ch.actualSha256 || 'none'}`;
+      }
+      row.append(nameEl, kindEl);
+      containerEl.appendChild(row);
+    }
+  }
+
+  function formatTrustSummaryText(trust) {
+    if (trust?.status === 'unrecorded') {
+      return `No HKLM trust record exists for installed AIM Toolkit v${trust.installedVersion || '?'}. Confirming will record the current on-disk binary digests into HKLM.`;
+    }
+    return `On-disk AIM Toolkit binaries differ from the HKLM trusted record (${trust?.recordedVersion || '?'} \u2192 ${trust?.installedVersion || '?'}). Confirming will refresh the HKLM digests.`;
+  }
+
+  function populateRebuildTrustSection(snap) {
+    const trust = snap?.prerequisites?.aimToolkit?.trust || null;
+    const sec = $('rebuild-trust-section');
+    const callout = $('rebuild-trust-callout');
+    const diffEl = $('rebuild-trust-diff');
+    const confirmWrap = $('rebuild-trust-confirm-wrap');
+    const confirmChk = $('rebuild-confirm-trust-refresh');
+
+    if (!trust || trust.status === 'verified' || trust.status === 'not_installed') {
+      sec?.classList.add('hidden');
+      if (confirmChk) confirmChk.checked = false;
+      return { blocked: false, needsRefresh: false, trust: null };
+    }
+
+    sec?.classList.remove('hidden');
+    if (trust.status === 'signature_invalid') {
+      const sigErrs =
+        Array.isArray(trust.signatureErrors) && trust.signatureErrors.length > 0
+          ? trust.signatureErrors.join('; ')
+          : 'Authenticode verification failed.';
+      if (callout) {
+        callout.className = 'callout error';
+        callout.textContent = `AIM Toolkit signed binary failed Authenticode verification: ${sigErrs}`;
+      }
+      diffEl?.classList.add('hidden');
+      confirmWrap?.classList.add('hidden');
+      if (confirmChk) confirmChk.checked = false;
+      return { blocked: true, needsRefresh: false, trust };
+    }
+
+    if (callout) {
+      callout.className = 'callout warn';
+      callout.textContent = formatTrustSummaryText(trust);
+    }
+    diffEl?.classList.remove('hidden');
+    renderTrustDiffList(diffEl, trust);
+    confirmWrap?.classList.remove('hidden');
+    return { blocked: false, needsRefresh: true, trust };
+  }
+
+  function syncRebuildConfirmButtonState() {
+    const btn = $('btn-confirm-rebuild');
+    if (!btn) return;
+    const blockerEl = $('rebuild-lock-blocker');
+    const hasLockBlocker = Boolean(blockerEl && !blockerEl.classList.contains('hidden'));
+    const trust = ui.snapshot?.prerequisites?.aimToolkit?.trust || null;
+    const sigBlocked = trust?.status === 'signature_invalid';
+    const needsTrustConfirm = trust?.status === 'unrecorded' || trust?.status === 'drifted';
+    const trustConfirmed = !needsTrustConfirm || Boolean($('rebuild-confirm-trust-refresh')?.checked);
+    btn.disabled = isOperationLocked() || hasLockBlocker || sigBlocked || !trustConfirmed;
+  }
+
+  function openAimTrustModal({ action, payload = {}, opOpts = {}, trust }) {
+    clearDockError({ sync: false });
+    ui.aimTrustModal = { action, payload: { ...payload }, opOpts: { ...opOpts }, trust };
+    const titleEl = $('aim-trust-modal-title');
+    if (titleEl) {
+      titleEl.textContent = opOpts?.title
+        ? `Confirm AIM Toolkit Binary Trust \u2014 ${opOpts.title}`
+        : 'Confirm AIM Toolkit Binary Trust';
+    }
+    const summaryEl = $('aim-trust-summary');
+    if (summaryEl) {
+      summaryEl.className = 'callout warn';
+      summaryEl.textContent = formatTrustSummaryText(trust);
+    }
+    renderTrustDiffList($('aim-trust-diff-list'), trust);
+    const chk = $('aim-trust-confirm-check');
+    if (chk) chk.checked = false;
+    const btn = $('btn-confirm-aim-trust');
+    if (btn) btn.disabled = true;
+    syncViewLockUi();
+  }
+
+  function closeAimTrustModal() {
+    if (!ui.aimTrustModal) return;
+    ui.aimTrustModal = null;
+    if ($('aim-trust-confirm-check')) $('aim-trust-confirm-check').checked = false;
+    if ($('btn-confirm-aim-trust')) $('btn-confirm-aim-trust').disabled = true;
+    syncViewLockUi();
+  }
+
+  function runTrustGatedOperation(action, payload = {}, opts = {}) {
+    const trust = ui.snapshot?.prerequisites?.aimToolkit?.trust || null;
+    if (trust?.status === 'signature_invalid') {
+      const sigErrs =
+        Array.isArray(trust.signatureErrors) && trust.signatureErrors.length > 0
+          ? trust.signatureErrors.join('; ')
+          : 'Authenticode verification failed.';
+      showDockError(`AIM Toolkit signed binary failed Authenticode verification: ${sigErrs}`, {
+        title: opts?.errorTitle || 'Operation Failed',
+        persistent: Boolean(opts?.persistentError),
+      });
+      return Promise.resolve({ ok: false, error: sigErrs });
+    }
+    if (trust?.status === 'unrecorded' || trust?.status === 'drifted') {
+      openAimTrustModal({ action, payload, opOpts: opts, trust });
+      return Promise.resolve({ ok: false, pendingTrustConfirm: true });
+    }
+    return runOperation(action, payload, opts);
   }
 
   function formatJobTitle(action, fallback = 'Running Operation') {
@@ -263,13 +416,16 @@
     const showRebuild = Boolean(ui.settingsOpen && ui.rebuildConfirmOpen);
     $('rebuild-modal')?.classList.toggle('hidden', !showRebuild);
 
+    const showAimTrust = Boolean(ui.aimTrustModal);
+    $('aim-trust-modal')?.classList.toggle('hidden', !showAimTrust);
+
     const showError = Boolean(ui.dockError);
     $('dock-error-popover')?.classList.toggle('hidden', !showError);
 
     const jobPop = $('dock-job-popover');
     const showJob = Boolean(jobPop && !jobPop.classList.contains('hidden'));
 
-    const showDock = showSettingsFooter || showRebuild || showError || showJob;
+    const showDock = showSettingsFooter || showRebuild || showAimTrust || showError || showJob;
     $('floating-dock')?.classList.toggle('hidden', !showDock);
   }
 
@@ -302,8 +458,8 @@
       'inst-defender',
       'inst-subfolder',
       'inst-ccache-size',
+      'inst-aim-source',
       'inst-local-aim',
-      'inst-allow-unpinned',
       'dormant-update-aim',
     ];
     for (const id of dormantIds) {
@@ -316,13 +472,11 @@
     // Unmounted & Reboot view controls
     const simpleIds = [
       'btn-remount',
-      'unmounted-allow-unpinned',
       'btn-unmounted-settings',
       'btn-unmounted-dormant',
       'btn-recheck-unmounted',
       'btn-disconnect-unmounted',
       'btn-finish-post-reboot-mount',
-      'reboot-allow-unpinned',
       'btn-recheck-reboot',
       'btn-reboot-dormant',
     ];
@@ -400,7 +554,13 @@
     try {
       res = await apiPostJson('/api/action', { action, ...payload });
     } catch (err) {
-      res = { ok: false, error: err.message };
+      res = {
+        ok: false,
+        error: err.message,
+        code: err.code ?? null,
+        trust: err.trust ?? null,
+        httpStatus: err.httpStatus ?? null,
+      };
     } finally {
       if (op.progressTimerId) clearTimeout(op.progressTimerId);
       ui.activeOp = null;
@@ -419,6 +579,35 @@
         syncViewLockUi();
       }
       if (successToast) showToast(successToast);
+      return res;
+    }
+
+    if (res?.code === 'AIM_TRUST_CONFIRM_REQUIRED' && res?.trust) {
+      if (ui.snapshot) {
+        const prereqs = ui.snapshot.prerequisites || {};
+        const aimToolkit = prereqs.aimToolkit || {};
+        ui.snapshot = {
+          ...ui.snapshot,
+          prerequisites: {
+            ...prereqs,
+            aimToolkit: {
+              ...aimToolkit,
+              trust: res.trust,
+            },
+          },
+        };
+      }
+      syncJobProgressView(ui.snapshot);
+      if (action === 'apply-settings' && payload?.confirmRebuild) {
+        if ($('rebuild-confirm-trust-refresh')) $('rebuild-confirm-trust-refresh').checked = false;
+        populateRebuildTrustSection(
+          ui.snapshot || { prerequisites: { aimToolkit: { trust: res.trust } } }
+        );
+        syncRebuildConfirmButtonState();
+        setRebuildConfirmOpen(true);
+        return res;
+      }
+      openAimTrustModal({ action, payload, opOpts: opts, trust: res.trust });
       return res;
     }
 
@@ -587,9 +776,15 @@
     const hasBuildLocks = (snap.scan?.builds || []).some((b) => b.locked);
     const depsBaseDisabled = (snap.scan?.pioLibdepsBytes || 0) === 0 || hasBuildLocks;
     if ($('btn-clear-pooled-deps')) $('btn-clear-pooled-deps').disabled = maintenanceDisabled || depsBaseDisabled;
-    if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = maintenanceDisabled;
-    if ($('set-update-allow-unpinned')) $('set-update-allow-unpinned').disabled = maintenanceDisabled;
+    const aimPrereq = snap.prerequisites?.aimToolkit || {};
+    const updateNeedsConfirm = Boolean(aimPrereq.installed && aimPrereq.updateAvailable && !aimPrereq.updateTargetPinned);
+    const updateConfirmed = !updateNeedsConfirm || Boolean($('set-update-confirm-unpinned')?.checked);
+    if ($('set-update-confirm-unpinned')) $('set-update-confirm-unpinned').disabled = maintenanceDisabled;
+    if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = maintenanceDisabled || !updateConfirmed;
     if ($('btn-uninstall')) $('btn-uninstall').disabled = maintenanceDisabled;
+    if (ui.rebuildConfirmOpen) {
+      syncRebuildConfirmButtonState();
+    }
     const otherDisks = Number(snap.otherAimDisksCount || 0);
     if ($('chk-uninstall-driver')) {
       $('chk-uninstall-driver').disabled = maintenanceDisabled || otherDisks > 0;
@@ -699,11 +894,27 @@
     // Optional AIM Update row
     const aimPrereq = snap.prerequisites?.aimToolkit || {};
     const updateRow = $('settings-aim-update-row');
+    const updateUnpinnedWrap = $('set-update-unpinned-wrap');
+    const updateUnpinnedChk = $('set-update-confirm-unpinned');
+    const updateUnpinnedCallout = $('set-update-unpinned-callout');
     if (aimPrereq.installed && aimPrereq.updateAvailable) {
       updateRow.classList.remove('hidden');
-      $('settings-aim-update-note').textContent = `Installed ${aimPrereq.installedVersion} → Latest ${aimPrereq.latestVersion} (reboot may be required).`;
+      const targetVer = aimPrereq.updateTargetVersion;
+      if (aimPrereq.updateTargetPinned) {
+        $('settings-aim-update-note').textContent = `Update available: ${aimPrereq.installedVersion} \u2192 ${targetVer || '20260420'} (pinned, reboot may be required).`;
+        updateUnpinnedWrap?.classList.add('hidden');
+        if (updateUnpinnedChk) updateUnpinnedChk.checked = false;
+      } else {
+        $('settings-aim-update-note').textContent = `Installed ${aimPrereq.installedVersion} \u2192 Latest ${targetVer} (reboot may be required).`;
+        if (updateUnpinnedCallout) {
+          updateUnpinnedCallout.textContent = `v${targetVer} is newer than pinned release v20260420 (unsigned binaries).`;
+        }
+        updateUnpinnedWrap?.classList.remove('hidden');
+      }
     } else {
       updateRow.classList.add('hidden');
+      updateUnpinnedWrap?.classList.add('hidden');
+      if (updateUnpinnedChk) updateUnpinnedChk.checked = false;
     }
 
     // Uninstall / Disconnect section
@@ -815,20 +1026,22 @@
 
     if (autoList) {
       autoList.innerHTML = '';
+      const targetVer = aim.updateTargetVersion;
+      const targetPinned = Boolean(aim.updateTargetPinned);
       const autoRows = [
         {
           name: 'AIM Toolkit',
           text: aim.installed
             ? aim.updateAvailable
-              ? `${aim.installedVersion} \u2192 ${aim.latestVersion}`
+              ? `${aim.installedVersion} \u2192 ${targetVer}${targetPinned ? ' (pinned)' : ''}`
               : `${aim.installedVersion || 'Installed'}`
             : 'will auto-install',
           cls: aim.installed ? 'live' : 'info',
           title: aim.installed
             ? aim.updateAvailable
-              ? `Installed ${aim.installedVersion}, latest ${aim.latestVersion}`
+              ? `Installed ${aim.installedVersion}, update target ${targetVer}${targetPinned ? ' (pinned)' : ' (latest unpinned)'}`
               : `Installed (${aim.installedVersion || 'detected'})`
-            : 'Downloads and installs automatically from SourceForge',
+            : 'Downloads and installs pinned release automatically from SourceForge',
         },
         {
           name: 'ccache',
@@ -856,10 +1069,30 @@
     const updateRow = $('dormant-update-aim-row');
     if (aim.installed && aim.updateAvailable) {
       updateRow.classList.remove('hidden');
-      $('dormant-update-aim-label').textContent = `Update AIM Toolkit (${aim.installedVersion} → ${aim.latestVersion}, reboot may be required)`;
+      const targetVer = aim.updateTargetVersion;
+      const targetPinned = Boolean(aim.updateTargetPinned);
+      $('dormant-update-aim-label').textContent = `Update AIM Toolkit (${aim.installedVersion} \u2192 ${targetVer}${targetPinned ? ' (pinned)' : ''}, reboot may be required)`;
     } else {
       updateRow.classList.add('hidden');
       $('dormant-update-aim').checked = false;
+    }
+  }
+
+  function syncDormantAimSourceUi() {
+    const aimSource = $('inst-aim-source')?.value || 'pinned';
+    $('inst-local-aim-wrap')?.classList.toggle('hidden', aimSource !== 'local');
+    const warnEl = $('inst-aim-source-warning');
+    if (warnEl) {
+      if (aimSource === 'pinned') {
+        warnEl.classList.add('hidden');
+        warnEl.textContent = '';
+      } else {
+        warnEl.classList.remove('hidden');
+        warnEl.textContent =
+          aimSource === 'local'
+            ? 'Local .zip/.cab installers are unpinned. Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.'
+            : 'Latest SourceForge releases beyond v20260420 are unpinned. Unsigned AIM utilities (config.exe, RamDiskUI.exe, RamDyn.exe) will be trusted in HKLM upon install; Arsenal/WHQL Authenticode remains enforced.';
+      }
     }
   }
 
@@ -953,6 +1186,7 @@
 
     const elevReady = Boolean(snap.prerequisites?.elevatedExec?.ready);
     $('btn-install').disabled = !elevReady || Boolean(snap.activeJob);
+    syncDormantAimSourceUi();
   }
 
   function renderActiveDashboard(snap) {
@@ -1280,6 +1514,10 @@
 
     if (ui.settingsOpen) {
       populateSettingsFromSnapshot(snap, false);
+      if (ui.rebuildConfirmOpen) {
+        populateRebuildTrustSection(snap);
+        syncRebuildConfirmButtonState();
+      }
     } else if (cfg.state === 'dormant') {
       renderDormant(snap);
     } else if (cfg.state === 'active') {
@@ -1289,7 +1527,6 @@
       $('unmounted-diag').textContent = showTransientFallback
         ? `RAMDisk state is '${cfg.state}' with no active job running. Click Recheck Volume, Open Settings, or Return to Dormant to recover.`
         : `Configured drive ${cfg.volume.driveLetter || '?'}:\\ is currently offline or missing.`;
-      $('unmounted-unpinned-wrap')?.classList.toggle('hidden', isAdopted);
       $('unmounted-managed-actions').classList.toggle('hidden', isAdopted);
       $('unmounted-adopted-actions').classList.toggle('hidden', !isAdopted);
     } else if (cfg.state === 'reboot_required') {
@@ -1301,11 +1538,6 @@
           : 'Windows must reboot before the AIM Toolkit phdskmnt driver can mount the configured RAMDisk volume. After rebooting, click Recheck to activate the dashboard.';
       }
       $('btn-finish-post-reboot-mount')?.classList.toggle('hidden', !postReboot);
-      $('reboot-unpinned-wrap')?.classList.toggle('hidden', !postReboot);
-      const rebootUnpinnedEl = $('reboot-allow-unpinned');
-      if (postReboot && rebootUnpinnedEl && !rebootUnpinnedEl.dataset.userEdited) {
-        rebootUnpinnedEl.checked = Boolean(postReboot.allowUnpinnedAim);
-      }
     }
 
     syncViewLockUi();
@@ -1443,33 +1675,55 @@
     }
   });
 
+  $('inst-aim-source')?.addEventListener('change', () => {
+    syncDormantAimSourceUi();
+  });
+
   $('btn-install').addEventListener('click', () => {
     if (isViewLocked()) return;
-    return runOperation(
-      'install',
-      {
-        driveLetter: $('inst-drive').value,
-        sizeGB: Number($('inst-size').value),
-        blockSizeExp: Number($('inst-block').value),
-        label: $('inst-label').value.trim(),
-        dynamic: $('inst-dynamic').checked,
-        defenderExclusion: $('inst-defender').checked,
-        rootSubfolder: $('inst-subfolder').value.trim(),
-        ccacheMaxSizeMB: Number($('inst-ccache-size').value),
-        installCcache: $('inst-ccache').checked && !$('inst-ccache').disabled,
-        updateAim: $('dormant-update-aim').checked,
-        localInstallerPath: $('inst-local-aim').value.trim(),
-        allowUnpinnedAim: Boolean($('inst-allow-unpinned')?.checked),
-      },
-      {
-        lockView: true,
-        progressDelayMs: 0,
-        title: 'Installing RAMDisk',
-        initialMessage: '1. Checking prerequisites…',
-        errorTitle: 'Failed to Install RAMDisk',
-        persistentError: false,
-      }
-    );
+    const aimSource = $('inst-aim-source')?.value || 'pinned';
+    const localInstallerPath = aimSource === 'local' ? ($('inst-local-aim')?.value.trim() || '') : '';
+    if (aimSource === 'local' && !localInstallerPath) {
+      showDockError('Please provide a local .zip or .cab AIM Toolkit installer path.', {
+        title: 'Failed to Install RAMDisk',
+        persistent: false,
+      });
+      return;
+    }
+    const updateAim = Boolean($('dormant-update-aim')?.checked);
+    const payload = {
+      driveLetter: $('inst-drive').value,
+      sizeGB: Number($('inst-size').value),
+      blockSizeExp: Number($('inst-block').value),
+      label: $('inst-label').value.trim(),
+      dynamic: $('inst-dynamic').checked,
+      defenderExclusion: $('inst-defender').checked,
+      rootSubfolder: $('inst-subfolder').value.trim(),
+      ccacheMaxSizeMB: Number($('inst-ccache-size').value),
+      installCcache: $('inst-ccache').checked && !$('inst-ccache').disabled,
+      updateAim,
+      aimSource,
+      allowUnpinnedInstaller: aimSource !== 'pinned',
+    };
+    if (aimSource === 'local') {
+      payload.localInstallerPath = localInstallerPath;
+    }
+    const opOpts = {
+      lockView: true,
+      progressDelayMs: 0,
+      title: 'Installing RAMDisk',
+      initialMessage: '1. Checking prerequisites…',
+      errorTitle: 'Failed to Install RAMDisk',
+      persistentError: false,
+    };
+    const reusingExistingAim =
+      Boolean(ui.snapshot?.prerequisites?.aimToolkit?.installed) &&
+      !updateAim &&
+      aimSource === 'pinned';
+    if (reusingExistingAim) {
+      return runTrustGatedOperation('install', payload, opOpts);
+    }
+    return runOperation('install', payload, opOpts);
   });
 
   $('btn-clear-caches').addEventListener('click', () => {
@@ -1483,9 +1737,9 @@
   );
   $('btn-remount').addEventListener('click', () => {
     if (isViewLocked()) return;
-    return runOperation(
+    return runTrustGatedOperation(
       'mount',
-      { allowUnpinnedAim: Boolean($('unmounted-allow-unpinned')?.checked) },
+      {},
       {
         lockView: true,
         progressDelayMs: 0,
@@ -1496,14 +1750,11 @@
       }
     );
   });
-  $('reboot-allow-unpinned')?.addEventListener('change', () => {
-    if ($('reboot-allow-unpinned')) $('reboot-allow-unpinned').dataset.userEdited = '1';
-  });
   $('btn-finish-post-reboot-mount')?.addEventListener('click', () => {
     if (isViewLocked()) return;
-    return runOperation(
+    return runTrustGatedOperation(
       'finish-post-reboot-mount',
-      { allowUnpinnedAim: Boolean($('reboot-allow-unpinned')?.checked) },
+      {},
       {
         lockView: true,
         progressDelayMs: 0,
@@ -1511,9 +1762,6 @@
         initialMessage: 'Mounting RAMDisk after reboot…',
         errorTitle: 'Failed to Finish Post-Reboot Mount',
         persistentError: false,
-        onSuccessBeforeApply: () => {
-          if ($('reboot-allow-unpinned')) delete $('reboot-allow-unpinned').dataset.userEdited;
-        },
       }
     );
   });
@@ -1721,11 +1969,12 @@
           : `Blocked: build '${lockedBuild.projectKey}' holds an active lock (PID ${lockedBuild.locks[0].pid}).`;
         blockerEl.textContent = msg;
         blockerEl.classList.remove('hidden');
-        $('btn-confirm-rebuild').disabled = true;
       } else {
         blockerEl.classList.add('hidden');
-        $('btn-confirm-rebuild').disabled = false;
       }
+      if ($('rebuild-confirm-trust-refresh')) $('rebuild-confirm-trust-refresh').checked = false;
+      populateRebuildTrustSection(ui.snapshot);
+      syncRebuildConfirmButtonState();
       setRebuildConfirmOpen(true);
       return;
     }
@@ -1753,6 +2002,10 @@
     });
   });
 
+  $('rebuild-confirm-trust-refresh')?.addEventListener('change', () => {
+    syncRebuildConfirmButtonState();
+  });
+
   $('btn-cancel-rebuild').addEventListener('click', () => {
     setRebuildConfirmOpen(false);
   });
@@ -1763,8 +2016,16 @@
       ...collectSettingsPayload(),
       confirmRebuild: true,
       forceDismount: $('rebuild-force-dismount').checked,
-      allowUnpinnedAim: Boolean($('rebuild-allow-unpinned')?.checked),
     };
+    const trust = ui.snapshot?.prerequisites?.aimToolkit?.trust || null;
+    if (trust && (trust.status === 'unrecorded' || trust.status === 'drifted')) {
+      if (!$('rebuild-confirm-trust-refresh')?.checked) {
+        syncRebuildConfirmButtonState();
+        return;
+      }
+      payload.refreshTrustedAimHashes = true;
+      payload.expectedInstalledDigest = String(trust.manifestSha256 || '').toUpperCase();
+    }
     ui.rebuildConfirmOpen = false;
     $('rebuild-modal')?.classList.add('hidden');
 
@@ -1808,13 +2069,24 @@
     });
   });
 
+  $('set-update-confirm-unpinned')?.addEventListener('change', () => {
+    recomputeSettingsDirtyUi();
+  });
+
   $('btn-settings-update-aim').addEventListener('click', async () => {
     if (isViewLocked()) return;
+    const aimPrereq = ui.snapshot?.prerequisites?.aimToolkit || {};
+    const isPinnedTarget = Boolean(aimPrereq.updateTargetPinned);
+    if (!isPinnedTarget && !$('set-update-confirm-unpinned')?.checked) {
+      recomputeSettingsDirtyUi();
+      return;
+    }
     const res = await runOperation(
       'update-aim',
       {
         updateAim: true,
-        allowUnpinnedAim: Boolean($('set-update-allow-unpinned')?.checked),
+        aimSource: isPinnedTarget ? 'pinned' : 'latest',
+        allowUnpinnedInstaller: !isPinnedTarget,
       },
       {
         lockView: true,
@@ -1842,33 +2114,59 @@
         !isAdopted &&
         !$('uninstall-driver-wrap').classList.contains('hidden') &&
         $('chk-uninstall-driver').checked;
-      await runOperation(
-        'uninstall',
-        { uninstallDriver },
-        {
-          lockView: true,
-          progressDelayMs: 0,
-          title: isAdopted
-            ? 'Disconnecting RAMDisk'
-            : uninstallDriver
-              ? 'Removing RAMDisk & Driver'
-              : 'Removing RAMDisk',
-          initialMessage: isAdopted
-            ? 'Detaching tracked project junctions…'
-            : 'Detaching tracked junctions & preparing unmount…',
-          errorTitle: isAdopted ? 'Failed to Disconnect RAMDisk' : 'Failed to Remove RAMDisk',
-          persistentError: false,
-          successToast: 'Returned to Dormant state.',
-          onSuccessBeforeApply: () => {
-            ui.settingsOpen = false;
-            ui.dirtyFields.clear();
-            ui.draftValues.clear();
-            clearDockError({ sync: false });
-            delete $('adopt-root-subfolder').dataset.userEdited;
-          },
-        }
-      );
+      const opOpts = {
+        lockView: true,
+        progressDelayMs: 0,
+        title: isAdopted
+          ? 'Disconnecting RAMDisk'
+          : uninstallDriver
+            ? 'Removing RAMDisk & Driver'
+            : 'Removing RAMDisk',
+        initialMessage: isAdopted
+          ? 'Detaching tracked project junctions…'
+          : 'Detaching tracked junctions & preparing unmount…',
+        errorTitle: isAdopted ? 'Failed to Disconnect RAMDisk' : 'Failed to Remove RAMDisk',
+        persistentError: false,
+        successToast: 'Returned to Dormant state.',
+        onSuccessBeforeApply: () => {
+          ui.settingsOpen = false;
+          ui.dirtyFields.clear();
+          ui.draftValues.clear();
+          clearDockError({ sync: false });
+          delete $('adopt-root-subfolder').dataset.userEdited;
+        },
+      };
+      if (uninstallDriver) {
+        await runTrustGatedOperation('uninstall', { uninstallDriver }, opOpts);
+      } else {
+        await runOperation('uninstall', { uninstallDriver }, opOpts);
+      }
     });
+  });
+
+  $('aim-trust-confirm-check')?.addEventListener('change', () => {
+    const btn = $('btn-confirm-aim-trust');
+    if (btn) btn.disabled = !$('aim-trust-confirm-check').checked || isOperationLocked();
+  });
+
+  $('btn-cancel-aim-trust')?.addEventListener('click', () => {
+    closeAimTrustModal();
+  });
+
+  $('btn-confirm-aim-trust')?.addEventListener('click', async () => {
+    if (!ui.aimTrustModal || isOperationLocked()) return;
+    if (!$('aim-trust-confirm-check')?.checked) return;
+    const { action, payload, opOpts, trust } = ui.aimTrustModal;
+    closeAimTrustModal();
+    await runOperation(
+      action,
+      {
+        ...payload,
+        refreshTrustedAimHashes: true,
+        expectedInstalledDigest: String(trust?.manifestSha256 || '').toUpperCase(),
+      },
+      opOpts
+    );
   });
 
   // ---------- Visibility & Lifecycle Management ----------
@@ -1893,6 +2191,9 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       disarmConfirm();
+      if (ui.aimTrustModal) {
+        closeAimTrustModal();
+      }
       if (ui.rebuildConfirmOpen) {
         setRebuildConfirmOpen(false);
       }

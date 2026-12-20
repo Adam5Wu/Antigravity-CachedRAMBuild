@@ -45,7 +45,7 @@ flowchart LR
 
 - **Dormant by Default**: Registering `cached-ram-build` makes zero disk, service, or `HKLM` registry changes. In `dormant` mode, `Invoke-CachedBuild.ps1` passes through cleanly to standard SSD builds.
 - **Zero-UAC Adoption**: Automatically detects pre-existing AIM virtual disks (`HKLM:\SOFTWARE\AIM-tk` + CIM `VEN_ARSENAL&PROD_VIRTUAL`) and lets you adopt them with 0 UAC prompts and 0 wipes, preserving unrelated directories via customizable `rootSubfolder`.
-- **Single-UAC Provisioning**: Downloads and verifies AIM Toolkit from SourceForge (or an offline `.zip`/`.cab`), enforces Authenticode signatures on signed Arsenal/Microsoft components plus a pinned SHA-256 manifest on unsigned AIM binaries, optionally installs `ccache` in user space, and executes `Elevated-AimProvisioner.ps1` over `elevated-exec`.
+- **Single-UAC Provisioning**: Downloads and verifies the pinned **`20260420`** AIM Toolkit archive by default (with explicit Dormant Advanced opt-in for `Latest SourceForge` or local `.zip`/`.cab`), unconditionally enforces Authenticode on signed Arsenal/Microsoft components (`aim_ll.exe`, `aim_cli.exe`, `aimapi.dll`, `phdskmnt.sys`), records all installed AIM binary digests into admin-only `HKLM:\SOFTWARE\CachedRamBuild\TrustedAimDigests` for zero-checkbox routine operations, optionally installs `ccache` in user space, and executes `Elevated-AimProvisioner.ps1` over `elevated-exec`.
 - **3-Tier Settings Smart Diff**: Classifies edits into **Instant** (0 UAC, 0 wipe; including **transactional `MoveRootSubfolder`** with same-volume directory renames, reverse `undoMoves` rollback on failure, and junction relinking — not an OS-level atomic multi-directory rename), **Elevated In-Place** (UAC, 0 wipe — Defender exclusion toggle on verified active AIM volumes), or **Destructive Volume Rebuild** (explicit confirmation modal + automatic junction relinking + `pendingPostRebootMount` recovery if `REBOOT_REQUIRED`).
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for schemas, state machine, concurrency/locking internals, versioned `pio-libdeps` pooling, and Side Pane UI details, and [`docs/SECURITY.md`](docs/SECURITY.md) for the trust boundary and threat model.
@@ -83,9 +83,9 @@ Run `Register-Plugin.ps1` from a repository checkout:
 
 Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` in Antigravity:
 
-- **Dormant / Adoption**: Prerequisites strip (`elevated-exec`, `AIM Toolkit`, `ccache`), detected AIM disk adoption card, paired volume & cache inputs, optional AIM update toggle (with explicit opt-in checkbox if installing/updating an unpinned AIM release), collapsible offline `.zip`/`.cab` override, and live phased progress log.
+- **Dormant / Adoption**: Prerequisites strip (`elevated-exec`, `AIM Toolkit`, `ccache`), detected AIM disk adoption card, paired volume & cache inputs, conditional AIM update action (`→ 20260420 (pinned)` or latest), collapsible Advanced **AIM Toolkit Source** selector (`Pinned v20260420` default with zero unpinned checkboxes, `Latest SourceForge`, or `Local .zip/.cab`), and live phased progress log.
 - **Active Dashboard**: Stacked usage bar (`lstat` without following junctions), live `ccache` hit-rate/size stats, Active Builds list with stack chips, `Building…` / `Shell Open` hard-lock badges, `Orphan` badges, conditional **Plugin Consumers** list (`In Use` PID locks), 2-click `1.5 s` Delete, and offline-safe 2-click **Clear Caches**.
-- **Settings, `UNMOUNTED` & `REBOOT_REQUIRED`**: 3-tier smart diff with floating action dock (`#floating-dock`), `Finish Mount After Reboot` recovery when `pendingPostRebootMount` is recorded, separate 2-click **Clear Deps (`pio-libdeps`)**, AIM update, and 2-step **Remove** / **Disconnect**.
+- **Settings, `UNMOUNTED` & `REBOOT_REQUIRED`**: 3-tier smart diff with floating action dock (`#floating-dock`), shared `#aim-trust-modal` and `#rebuild-trust-section` prompts surfaced only when pre-escalation checks detect unrecorded or drifted on-disk AIM binaries (zero trust UI when `verified`), `Finish Mount After Reboot` recovery when `pendingPostRebootMount` is recorded, separate 2-click **Clear Deps (`pio-libdeps`)**, conditional **Update AIM** (one-click for pinned `20260420`, explicit opt-in only for newer unpinned releases), and 2-step **Remove** / **Disconnect**.
 
 ---
 
@@ -205,6 +205,6 @@ Antigravity-CachedRAMBuild/
 ## Documentation
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Config/project schemas, state machine, locking/concurrency model, versioned `pio-libdeps` pool, and IPC/UI internals
-- [`docs/SECURITY.md`](docs/SECURITY.md) — Privilege boundaries, AIM binary verification/pinning, staging ACLs, TOCTOU/traversal defenses, and validation model
-- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v1.0.0` – `v1.2.0`)
+- [`docs/SECURITY.md`](docs/SECURITY.md) — Privilege boundaries, pinned `20260420` AIM verification, HKLM canonical manifest trust store, Model 5B threat-model boundary, staging ACLs, TOCTOU/traversal defenses, and validation model
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v1.0.0` – `v1.3.0`)
 - [`skills/cached-ram-build/SKILL.md`](skills/cached-ram-build/SKILL.md) — Agent usage instructions and diagnostic workflow

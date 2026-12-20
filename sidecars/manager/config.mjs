@@ -14,6 +14,8 @@ export const PROJECT_KEY_SEG_RE = /^[A-Za-z0-9._-]+$/;
 export const DRIVE_LETTER_RE = /^[A-Za-z]$/;
 export const LABEL_RE = /^[A-Za-z0-9 _-]{1,32}$/;
 export const USER_SID_RE = /^S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*$/;
+export const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+export const VALID_AIM_SOURCES = new Set(['pinned', 'latest', 'local']);
 export const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 export const RESERVED_RAMROOT_DIRS = /^(builds|cache|temp|plugins)$/i;
 export const VALID_STATES = new Set(['dormant', 'provisioning', 'active', 'unmounted', 'rebuilding', 'reboot_required']);
@@ -111,7 +113,6 @@ function normalizePendingPostRebootMount(raw, def) {
     label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : def.volume.label,
     defenderExclusion:
       raw.defenderExclusion !== undefined ? Boolean(raw.defenderExclusion) : def.volume.defenderExclusion,
-    allowUnpinnedAim: Boolean(raw.allowUnpinnedAim),
     createdAt: typeof raw.createdAt === 'string' && raw.createdAt.trim() ? raw.createdAt.trim() : new Date().toISOString(),
   };
 }
@@ -222,6 +223,50 @@ export function validateBooleanStrict(rawValue, fallback, name = 'value') {
     throw badRequest(`${name} must be a boolean.`);
   }
   return rawValue;
+}
+
+export function validateAimSource(raw, fallback = 'pinned') {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== 'string') {
+    throw badRequest("aimSource must be 'pinned', 'latest', or 'local'.");
+  }
+  const s = raw.trim();
+  if (!VALID_AIM_SOURCES.has(s)) {
+    throw badRequest(`Invalid aimSource '${raw}'. Must be 'pinned', 'latest', or 'local'.`);
+  }
+  return s;
+}
+
+export function validateTrustRefreshParams(rawPayload = {}) {
+  if (rawPayload !== undefined && (rawPayload === null || typeof rawPayload !== 'object' || Array.isArray(rawPayload))) {
+    throw badRequest('Invalid trust refresh payload.');
+  }
+  const refreshTrustedAimHashes = validateBooleanStrict(
+    rawPayload?.refreshTrustedAimHashes,
+    false,
+    'refreshTrustedAimHashes'
+  );
+  const rawDigest = rawPayload?.expectedInstalledDigest;
+  if (rawDigest !== undefined && rawDigest !== null && typeof rawDigest !== 'string') {
+    throw badRequest('expectedInstalledDigest must be a 64-character hex SHA-256 string.');
+  }
+  const trimmedDigest = typeof rawDigest === 'string' ? rawDigest.trim() : '';
+  if (refreshTrustedAimHashes) {
+    if (!SHA256_HEX_RE.test(trimmedDigest)) {
+      throw badRequest('refreshTrustedAimHashes: true requires a valid 64-character hex expectedInstalledDigest.');
+    }
+    return {
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: trimmedDigest.toUpperCase(),
+    };
+  }
+  if (trimmedDigest !== '') {
+    throw badRequest('expectedInstalledDigest cannot be provided when refreshTrustedAimHashes is false.');
+  }
+  return {
+    refreshTrustedAimHashes: false,
+    expectedInstalledDigest: '',
+  };
 }
 
 export function validateDriveLetter(letter) {
@@ -409,7 +454,6 @@ export function validateApplySettings(rawPayload, cfg, sys) {
 
   const confirmRebuild = validateBooleanStrict(rawPayload?.confirmRebuild, false, 'confirmRebuild');
   const forceDismount = validateBooleanStrict(rawPayload?.forceDismount, false, 'forceDismount');
-  const allowUnpinnedAim = validateBooleanStrict(rawPayload?.allowUnpinnedAim, false, 'allowUnpinnedAim');
 
   const nextBuild = {
     rootSubfolder:
@@ -460,7 +504,6 @@ export function validateApplySettings(rawPayload, cfg, sys) {
     nextBuild,
     confirmRebuild,
     forceDismount,
-    allowUnpinnedAim,
   };
 }
 

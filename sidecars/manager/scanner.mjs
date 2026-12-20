@@ -43,7 +43,7 @@ export function createEmptyCcacheInfo() {
 
 export function createDefaultSystemProbe() {
   return {
-    aimToolkit: { installed: false, version: null, rebootPending: false },
+    aimToolkit: { installed: false, version: null, rebootPending: false, trust: null },
     aimDisks: [],
     defenderAvailable: false,
     freeDriveLetters: ['R'],

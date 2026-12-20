@@ -1,4 +1,4 @@
-# Security Model (`cached-ram-build` v1.2.0)
+# Security Model (`cached-ram-build` v1.3.0)
 
 `cached-ram-build` enforces strict privilege separation between Medium-IL build/UI components and High-IL Windows volume/driver administration, pairing `Antigravity-ElevatedExecution` (`elevated-exec`) with cryptographic binary pinning, admin-only staging ACLs, TOCTOU-resistant verification, and injection-free subprocess invocation.
 
@@ -23,29 +23,53 @@ Elevated-AimProvisioner.ps1 (High IL, HKLM-only PATH, isolated TEMP)
 
 ---
 
-## 2. AIM Toolkit Verification, Binary Pinning & `-AllowUnpinnedAimVersion`
+## 2. AIM Toolkit Verification, Pinned Archive Default & HKLM Canonical Manifest (Model 5B)
 
-AIM Toolkit ships signed Arsenal/Microsoft components alongside unsigned GUI/service executables (`config.exe`, `RamDiskUI.exe`, `RamDyn.exe`, `AIMtk-svc.exe`, `AIMtk-Dlg.exe`, `MountImg.exe`). `Elevated-AimProvisioner.ps1` verifies both layers:
+AIM Toolkit (`v77` on SourceForge) bundles commercially signed Arsenal Image Mounter components (`phdskmnt.sys`, `aim_ll.exe`, `aim_cli.exe`, `aimapi.dll`) alongside unsigned Win32 utilities (`config.exe`, `RamDiskUI.exe`, `RamDyn.exe`, `AIMtk-svc.exe`, `AIMtk-Dlg.exe`, `MountImg.exe`). Keeping `RamDyn.exe` is required for dynamic thin-provisioned RAMDisks with `SCSIOP_UNMAP` (TRIM), which `aim_ll.exe` (`TypeVM`/`AWEAlloc`) does not support. `Elevated-AimProvisioner.ps1` enforces a layered trust model:
 
-1. **Authenticode Verification (`Test-AimAuthenticodeSubject`)**:
-   - `aim_ll.exe`, `aim_cli.exe`, `aimapi.dll`: requires `SignatureStatus.Valid` with signer CN `Arsenal Consulting, Inc.`
-   - `driver\Win10\x64\phdskmnt.sys`: requires `SignatureStatus.Valid` with signer CN `Microsoft Windows Hardware Compatibility Publisher`.
-2. **Pinned SHA-256 Manifest (`$script:PinnedAimBinaryHashes` / `Assert-PinnedAimBinary`)**:
-   - Verified on **both** extracted CAB payloads (`Expand-VerifiedAimPackage`) and installed binaries in `C:\Program Files\AIM Toolkit\` (`Assert-AimToolkitInstalled`, `Invoke-VerifiedAimInstaller`):
-     - `config.exe`: `75FA96818D6122FD2F6496D168ADD83637E4D62B8F8FE293A8C4D1B5950D802D`
-     - `RamDiskUI.exe`: `294C6FEB7A7B5C4BD0A24BB855F05605D03540C47F40D0CA4761B8C7489A94C7`
-     - `RamDyn.exe`: `D3AD871D5FA825CA93E52EA133F8F66101267859D30F58BC3F7CA87E5AAAED8B`
-     - `AIMtk-svc.exe`: `F2E0F0D029A6C1DD551136F2E68FEA3CB4DA82026844235DE8443FCFD8827219`
-     - `AIMtk-Dlg.exe`: `096293F2B09E3FAD98271506B534C9BF67AD4428083DBE776E46AB6DB329969D`
-     - `MountImg.exe`: `7169EA487B8F9787D615AE709C3D82B4EEE5D6850E113A07AF586D0C17AE44D9`
-   - Without `-AllowUnpinnedAimVersion`, any missing or mismatched hash fails closed with `AIM_UNPINNED_VERSION: <binary> sha256=<actual> is not in the pinned AIM Toolkit manifest.`
-3. **Explicit `-AllowUnpinnedAimVersion` Opt-In & Click-1 Warning**:
-   - Intended only when intentionally installing or updating to a newer unpinned AIM Toolkit release.
-   - Because these unsigned binaries run at High IL (and `RamDiskUI.exe` is registered as the `LocalSystem` `AIMtkRD` service), opting in trusts the installer's SourceForge `sha256sum` / offline archive digest rather than a pinned binary hash.
-   - Requires explicit UI checkbox opt-in (`allowUnpinnedAim: true`) and causes `elevatedClient.mjs` (`buildElevatedReason`) to prepend an unmistakable warning banner to the `elevated-exec` Click-1 `reason`:
+1. **Pinned Release Archive Default (`20260420`) & `-AllowUnpinnedInstaller`**:
+   - By default, both `sidecars/manager/installer.mjs` (`PINNED_AIM_RELEASE`) and `tools/Elevated-AimProvisioner.ps1` pin AIM Toolkit release **`20260420`** (`AIMtk.zip`, `2115314` bytes, SHA-256 `83b88e533dd10917ee38e6b2de3181c7dabb830c9afc76cea366ddc662bbc400`).
+   - `Expand-VerifiedAimPackage` verifies the staged archive against `-ExpectedSha256` and, unless `-AllowUnpinnedInstaller` is explicitly passed, enforces the pinned `20260420` archive digest; non-pinned archives fail closed with `AIM_UNPINNED_INSTALLER: archive sha256=<actual> does not match pinned AIM Toolkit release 20260420 (<pinned>).`
+   - Opting into an unpinned release (`aimSource: 'latest'` or `'local'` with `allowUnpinnedInstaller: true`) is restricted to explicit Dormant Advanced or conditional Settings Update UI flows and causes `elevatedClient.mjs` (`buildElevatedReason`) to prepend an unmistakable warning banner + short archive SHA-256 to the `elevated-exec` Click-1 `reason`:
      ```text
-     [WARNING: UNPINNED AIM VERSION — unsigned AIM binaries (config.exe / RamDiskUI.exe) are NOT in the pinned hash manifest]
+     [WARNING: UNPINNED AIM INSTALLER — installing non-pinned AIM Toolkit archive (unsigned config.exe / RamDiskUI.exe / RamDyn.exe)]
      ```
+2. **Unconditional Authenticode Verification (`Test-AimAuthenticodeSubject`, `Test-InstalledAimAuthenticode`, `Test-AimLlSigned`)**:
+   - **Never bypassable** by `-AllowUnpinnedInstaller`, `-RefreshTrustedAimHashes`, or any UI flag.
+   - `aim_ll.exe`, `aim_cli.exe`, and `aimapi.dll` must have `SignatureStatus.Valid` with signer `CN="Arsenal Consulting, Inc."`.
+   - `phdskmnt.sys` (extracted `driver\Win10\x64\phdskmnt.sys` and installed `%SystemRoot%\System32\drivers\phdskmnt.sys`) must have `SignatureStatus.Valid` with signer `CN="Microsoft Windows Hardware Compatibility Publisher"`.
+   - Reparse points on `C:\Program Files\AIM Toolkit`, `%SystemRoot%\System32\drivers`, and every inspected binary path fail closed (`signature_invalid`).
+3. **High-IL HKLM Canonical Manifest Trust Store (`HKLM:\SOFTWARE\CachedRamBuild\TrustedAimDigests`)**:
+   - Stored in the 64-bit registry view separately from `HKLM:\SOFTWARE\AIM-tk` so `config.exe` installs, upgrades, and uninstalls cannot clobber CRB trust state.
+   - Upon verified install (`Invoke-VerifiedAimInstaller`) or explicit trust refresh, High IL records `SchemaVersion`, `DisplayVersion`, `RecordedAtUtc`, `TrustSource` (`'pinned-install' | 'unpinned-install' | 'refreshed'`), `InstallerSha256`, `ManifestSha256`, and a `Files` subkey mapping every `*.exe` and `*.dll` directly under `C:\Program Files\AIM Toolkit\` (lowercased filename, catching unexpected/planted DLLs as well as modified or missing core binaries) plus `driver:phdskmnt.sys` to uppercase 64-hex SHA-256 digests.
+   - `ManifestSha256` is the SHA-256 of the UTF-8 (no-BOM) `\n`-joined `Ordinal`-sorted `<key>=<UPPERCASE_SHA256>` manifest.
+   - `Assert-InstalledAimTrusted` runs `Test-InstalledAimAuthenticode` first, computes the live `Get-InstalledAimBinarySnapshot`, and fails closed with `AIM_TRUST_UNRECORDED` or `AIM_TRUST_DRIFTED` on any missing record, manifest mismatch, added/removed/modified file, or core binary absence.
+   - Explicit trust refresh requires **both** `-RefreshTrustedAimHashes` and `-ExpectedInstalledDigest <64-hex>` matching the live High-IL `ManifestSha256` (otherwise throwing `AIM_TRUST_DIGEST_MISMATCH`), and causes `buildElevatedReason` to prepend:
+     ```text
+     [WARNING: REFRESH TRUSTED AIM HASHES — recording modified or unrecorded on-disk AIM binaries into HKLM]
+     ```
+4. **Action-Scoped Verification Matrix**:
+
+| Provisioner Action | Installer Case | Trust & Signature Enforcement |
+| :--- | :--- | :--- |
+| `Install` | With `-InstallerPath` (`Install` or `-UpdateOnly`) | `Expand-VerifiedAimPackage` (archive SHA-256 + pinned `20260420` check unless `-AllowUnpinnedInstaller` + extracted Authenticode) -> `Invoke-VerifiedAimInstaller` (installed Authenticode + writes `TrustedAimDigests`) -> (`Invoke-MountAimVolume` runs `Assert-InstalledAimTrusted` if mounting). |
+| `Install` | Without `-InstallerPath` (reusing existing AIM) | `Assert-InstalledAimTrusted` (honors `-RefreshTrustedAimHashes` + `-ExpectedInstalledDigest`) **before** registry/service writes. |
+| `Mount` | N/A | `Assert-InstalledAimTrusted` (honors `-RefreshTrustedAimHashes` + `-ExpectedInstalledDigest`) **before** `Ensure-AimTkRdService`, `Write-AimDriveRegistryKeys`, or `Start-Service AIMtkRD`. |
+| `Rebuild` | With `-InstallerPath` | `Expand-VerifiedAimPackage` (before dismount) -> `Invoke-DismountAimVolume` (`Test-AimLlSigned` when `aim_ll.exe` exists or volume/process active) -> `Invoke-VerifiedAimInstaller` (writes `TrustedAimDigests`) -> `Invoke-MountAimVolume`. |
+| `Rebuild` | Without `-InstallerPath` | `Assert-InstalledAimTrusted` (honors `-RefreshTrustedAimHashes` + `-ExpectedInstalledDigest`) **before** `Invoke-DismountAimVolume`. |
+| `UninstallAll` | `-UninstallDriver:$true` (default) | `Assert-InstalledAimTrusted` **before** `Get-OtherAimDisks` (`aim_ll.exe -l`), dismount, or `config.exe /silentuninstall`; deletes `HKLM:\SOFTWARE\CachedRamBuild\TrustedAimDigests` via `Remove-TrustedAimDigests` after uninstall. |
+| `UninstallAll` | `-UninstallDriver:$false` | `Invoke-DismountAimVolume` (`Test-AimLlSigned` on `aim_ll.exe` + `aimapi.dll` + `phdskmnt` service only); unsigned binary drift does **not** block teardown; preserves `TrustedAimDigests`. |
+| `Unmount` | N/A | `Invoke-DismountAimVolume` (`Test-AimLlSigned` only); unsigned drift does **not** block volume dismount. |
+| `SetDefenderExclusion` | N/A | `Invoke-AimActionSetDefenderExclusion` runs `Test-AimLlSigned` **before** `Set-DefenderPathExclusion`; unsigned drift does **not** block Defender toggles. |
+
+### Accepted Threat-Model Boundary (Medium-IL Pre-Escalation Consent — Model 5B)
+
+- **Known Minor Security Gap**: Under Model 5B, pre-escalation confirmation for unpinned archives (`-AllowUnpinnedInstaller`) and drifted/unrecorded on-disk binaries (`-RefreshTrustedAimHashes`) is gathered in the Medium-IL sidecar UI (`#aim-trust-modal`, `#rebuild-modal`, Dormant Advanced, Settings Update AIM) **before** submitting the request to `elevated-exec`. A compromised local Medium-IL process that already possesses the `elevated-exec` bearer token could programmatically pass `-RefreshTrustedAimHashes` (together with a matching `-ExpectedInstalledDigest`) or `-AllowUnpinnedInstaller` alongside a benign-looking `-Reason` string.
+- **Why Local Impact Is Bounded & Mitigations**:
+  1. **Admin-Only On-Disk Binary Directory**: Medium IL cannot write to `C:\Program Files\AIM Toolkit\` or `%SystemRoot%\System32\drivers\`. Forging `-RefreshTrustedAimHashes` can therefore only trust binaries an Administrator already placed on disk — it cannot inject attacker-controlled binaries into the AIM Toolkit directory.
+  2. **Transparent `elevated-exec` Click-1 Inspection**: `elevated-exec` Click-1 displays the exact script path (`Elevated-AimProvisioner.ps1`) and the full `-ArgumentList` (`-AllowUnpinnedInstaller`, `-RefreshTrustedAimHashes`, `-ExpectedInstalledDigest`, `-InstallerPath`) before Windows UAC (`Click-2`) is triggered, independently of the `-Reason` text.
+  3. **Equivalent Local-Token Privilege**: Any local attacker that already controls the Medium-IL session and holds the `elevated-exec` bearer token can already submit arbitrary `-ScriptBlock` payloads to `elevated-exec` directly, making Click-1 script/argument inspection the primary local defense boundary.
+  4. **Unbypassable Authenticode & Digest Binding**: Arsenal/WHQL Authenticode checks (`Test-InstalledAimAuthenticode` / `Test-AimAuthenticodeSubject`) are never bypassable (`signature_invalid` always fails closed with HTTP `409` / High-IL error), and `-ExpectedInstalledDigest` cryptographically binds the Medium-IL observed snapshot to High-IL execution to close Medium-to-High-IL TOCTOU races.
 
 ---
 
@@ -82,6 +106,7 @@ AIM Toolkit ships signed Arsenal/Microsoft components alongside unsigned GUI/ser
   - `hardenDataDirAcls()` restricts `DATA_DIR` (`runtime.json`, `config.json`, `projects.json`, `downloads/`, `bin/`) to `SYSTEM`, `Administrators`, and the current user SID.
 - **Strict Input Allowlists (`config.mjs`, `CrbProjectKey.ps1`, `CrbConfig.ps1`)**:
   - `validateApplySettings` performs field-by-field validation instead of raw object merging: `validateBooleanStrict` rejects non-booleans (e.g. `"false"`), `validateIntRange` enforces integer bounds, `validateDriveLetter` rejects `C`, `validateRootSubfolder` / `validateExtraDefaultBuildDirs` reject traversal, whitespace, `.git`, reserved Windows device names (`CON`, `NUL`, etc.), and reserved RAMDisk top-level folders (`builds`, `cache`, `temp`, `plugins`), `validateCcachePath` rejects shell metacharacters and non-`ccache(.exe)` targets, and `validatePluginName` / `validateProjectKey` reject `.`, `..`, and dot-only segments.
+  - `validateAimSource` restricts installer source selection to `'pinned' | 'latest' | 'local'`; `validateTrustRefreshParams` enforces strict boolean `refreshTrustedAimHashes` paired with a 64-hex `expectedInstalledDigest` matching the live `preflightInstalledAimTrust` probe (failing closed with HTTP `409` `AIM_TRUST_CONFIRM_REQUIRED` on drift/unrecorded installs or hard `409` on `signature_invalid`).
 - **Zero String-Interpolated PowerShell (`fsSafe.mjs`, `ps/*.ps1`)**:
   - Sidecar helpers never interpolate paths or user strings into PowerShell source (`esc()` eliminated). Arguments are serialized as UTF-8 JSON, Base64-encoded into `CRB_PS_ARGS_B64`, and decoded inside static `sidecars/manager/ps/*.ps1` scripts — preventing injection and surviving Unicode/typographic quotes (`U+2018`–`U+201B`) in repo paths.
 - **Registration & Shim Safety (`Register-Plugin.ps1`)**:

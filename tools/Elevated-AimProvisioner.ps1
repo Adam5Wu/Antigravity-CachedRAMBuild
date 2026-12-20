@@ -83,7 +83,15 @@ param(
     [switch]$UpdateOnly,
 
     [Parameter(Mandatory = $false)]
-    [switch]$AllowUnpinnedAimVersion
+    [switch]$AllowUnpinnedInstaller,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$RefreshTrustedAimHashes,
+
+    [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
+    [AllowNull()]
+    [string]$ExpectedInstalledDigest = ''
 )
 
 Set-StrictMode -Version Latest
@@ -95,22 +103,16 @@ $ErrorActionPreference = 'Stop'
 
 $script:AimRegSubKey = 'SOFTWARE\AIM-tk'
 $script:AimUninstallSubKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AIM-tk'
+$script:TrustedAimRegSubKey = 'SOFTWARE\CachedRamBuild\TrustedAimDigests'
 $script:SessionManagerSubKey = 'SYSTEM\CurrentControlSet\Control\Session Manager'
 $script:FileSystemSubKey = 'SYSTEM\CurrentControlSet\Control\FileSystem'
 $script:ShellHwServiceSubKey = 'SYSTEM\CurrentControlSet\Services\ShellHWDetection'
 $script:CrbOrigShellHwValueName = 'CrbOrigShellHWStart'
 $script:ProvisionerActiveMutexName = 'Antigravity-CRB-Provisioner-Active'
 $script:DefaultAimInstallDir = [System.IO.Path]::Combine([System.Environment]::GetFolderPath('ProgramFiles'), 'AIM Toolkit')
-$script:AimCoreBinaries = @('aim_ll.exe', 'RamDiskUI.exe', 'RamDyn.exe')
-
-$script:PinnedAimBinaryHashes = @{
-    'config.exe'    = '75FA96818D6122FD2F6496D168ADD83637E4D62B8F8FE293A8C4D1B5950D802D'
-    'RamDiskUI.exe' = '294C6FEB7A7B5C4BD0A24BB855F05605D03540C47F40D0CA4761B8C7489A94C7'
-    'RamDyn.exe'    = 'D3AD871D5FA825CA93E52EA133F8F66101267859D30F58BC3F7CA87E5AAAED8B'
-    'AIMtk-svc.exe' = 'F2E0F0D029A6C1DD551136F2E68FEA3CB4DA82026844235DE8443FCFD8827219'
-    'AIMtk-Dlg.exe' = '096293F2B09E3FAD98271506B534C9BF67AD4428083DBE776E46AB6DB329969D'
-    'MountImg.exe'  = '7169EA487B8F9787D615AE709C3D82B4EEE5D6850E113A07AF586D0C17AE44D9'
-}
+$script:PinnedAimVersion = '20260420'
+$script:PinnedAimInstallerSha256 = '83B88E533DD10917EE38E6B2DE3181C7DABB830C9AFC76CEA366DDC662BBC400'
+$script:AimCoreBinaries = @('aim_ll.exe', 'aimapi.dll', 'RamDiskUI.exe', 'RamDyn.exe', 'config.exe')
 
 $script:AimUnprefixedDiskValueNames = @(
     'DriveSize',
@@ -1392,49 +1394,517 @@ function Get-FileSha256Hex {
     }
 }
 
-function Assert-PinnedAimBinary {
+function Assert-PathNotReparsePoint {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$FilePath,
+        [string]$Path,
 
         [Parameter(Mandatory = $false)]
-        [string]$BinaryName = '',
+        [switch]$ExpectDirectory,
 
         [Parameter(Mandatory = $false)]
-        [switch]$AllowUnpinned
+        [string]$Context = 'AIM Toolkit path'
     )
 
-    if (-not [System.IO.File]::Exists($FilePath)) {
-        throw "Required AIM Toolkit binary missing: '${FilePath}'."
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "${Context} path must not be empty."
     }
 
-    $name = if ([string]::IsNullOrWhiteSpace($BinaryName)) {
-        [System.IO.Path]::GetFileName($FilePath)
+    if ($ExpectDirectory) {
+        if (-not [System.IO.Directory]::Exists($Path)) {
+            throw "${Context} directory missing: '${Path}'."
+        }
     }
     else {
-        $BinaryName
-    }
-
-    $actualHash = Get-FileSha256Hex -FilePath $FilePath
-
-    $matched = $false
-    if ($script:PinnedAimBinaryHashes.ContainsKey($name)) {
-        $expectedHash = ([string]$script:PinnedAimBinaryHashes[$name]).ToUpperInvariant()
-        if ($actualHash.Equals($expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $matched = $true
+        if (-not [System.IO.File]::Exists($Path)) {
+            throw "${Context} file missing: '${Path}'."
         }
     }
 
-    if (-not $matched) {
-        if ($AllowUnpinned) {
-            Write-Warning "ALLOW_UNPINNED_AIM: ${name} sha256=${actualHash} is not in the pinned AIM Toolkit manifest."
-            return $false
-        }
-        throw "AIM_UNPINNED_VERSION: ${name} sha256=${actualHash} is not in the pinned AIM Toolkit manifest."
+    $attrs = [System.IO.File]::GetAttributes($Path)
+    if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Unsafe ${Context} '${Path}': ReparsePoint detected."
+    }
+}
+
+function Resolve-AimDriverPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DriverPath = ''
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($DriverPath)) {
+        return $DriverPath
+    }
+    return (Get-System32ToolPath -ToolName 'drivers\phdskmnt.sys')
+}
+
+function Test-InstalledAimAuthenticode {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$AimInstallDir = $script:DefaultAimInstallDir,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DriverPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipServiceCheck
+    )
+
+    $resolvedDriver = Resolve-AimDriverPath -DriverPath $DriverPath
+    $driverParent = [System.IO.Path]::GetDirectoryName($resolvedDriver)
+
+    Assert-PathNotReparsePoint -Path $AimInstallDir -ExpectDirectory -Context 'AIM Toolkit install directory'
+    Assert-PathNotReparsePoint -Path $driverParent -ExpectDirectory -Context 'AIM driver parent directory'
+    Assert-PathNotReparsePoint -Path $resolvedDriver -Context 'AIM driver binary'
+
+    foreach ($arsenalBin in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll')) {
+        $binPath = [System.IO.Path]::Combine($AimInstallDir, $arsenalBin)
+        Assert-PathNotReparsePoint -Path $binPath -Context "AIM signed binary '${arsenalBin}'"
+        Test-AimAuthenticodeSubject -FilePath $binPath -ExpectedCommonName 'Arsenal Consulting, Inc.'
     }
 
-    return $true
+    Test-AimAuthenticodeSubject -FilePath $resolvedDriver -ExpectedCommonName 'Microsoft Windows Hardware Compatibility Publisher'
+
+    if (-not $SkipServiceCheck) {
+        $drv = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
+        if ($null -eq $drv) {
+            throw 'AIM Toolkit driver service "phdskmnt" is not registered.'
+        }
+    }
+}
+
+function Test-AimLlSigned {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$AimInstallDir = $script:DefaultAimInstallDir,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DriverPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipServiceCheck
+    )
+
+    $resolvedDriver = Resolve-AimDriverPath -DriverPath $DriverPath
+    $driverParent = [System.IO.Path]::GetDirectoryName($resolvedDriver)
+
+    Assert-PathNotReparsePoint -Path $AimInstallDir -ExpectDirectory -Context 'AIM Toolkit install directory'
+    Assert-PathNotReparsePoint -Path $driverParent -ExpectDirectory -Context 'AIM driver parent directory'
+    if ([System.IO.File]::Exists($resolvedDriver) -or [System.IO.Directory]::Exists($resolvedDriver)) {
+        Assert-PathNotReparsePoint -Path $resolvedDriver -Context 'AIM driver binary'
+    }
+
+    foreach ($arsenalBin in @('aim_ll.exe', 'aimapi.dll')) {
+        $binPath = [System.IO.Path]::Combine($AimInstallDir, $arsenalBin)
+        Assert-PathNotReparsePoint -Path $binPath -Context "AIM signed binary '${arsenalBin}'"
+        Test-AimAuthenticodeSubject -FilePath $binPath -ExpectedCommonName 'Arsenal Consulting, Inc.'
+    }
+
+    if (-not $SkipServiceCheck) {
+        $drv = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
+        if ($null -eq $drv) {
+            throw 'AIM Toolkit driver service "phdskmnt" is not registered.'
+        }
+    }
+}
+
+function Get-InstalledAimBinarySnapshot {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$AimInstallDir = $script:DefaultAimInstallDir,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DriverPath = ''
+    )
+
+    $resolvedDriver = Resolve-AimDriverPath -DriverPath $DriverPath
+    $driverParent = [System.IO.Path]::GetDirectoryName($resolvedDriver)
+
+    Assert-PathNotReparsePoint -Path $AimInstallDir -ExpectDirectory -Context 'AIM Toolkit install directory'
+    Assert-PathNotReparsePoint -Path $driverParent -ExpectDirectory -Context 'AIM driver parent directory'
+    Assert-PathNotReparsePoint -Path $resolvedDriver -Context 'AIM driver binary'
+
+    foreach ($coreBin in $script:AimCoreBinaries) {
+        $corePath = [System.IO.Path]::Combine($AimInstallDir, $coreBin)
+        Assert-PathNotReparsePoint -Path $corePath -Context "AIM core binary '${coreBin}'"
+    }
+
+    $files = @{}
+    $dirInfo = New-Object System.IO.DirectoryInfo($AimInstallDir)
+    foreach ($fi in @($dirInfo.GetFiles('*', [System.IO.SearchOption]::TopDirectoryOnly))) {
+        if ($null -eq $fi) { continue }
+        $ext = $fi.Extension.ToLowerInvariant()
+        if ($ext -ne '.exe' -and $ext -ne '.dll') {
+            continue
+        }
+        if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Unsafe installed AIM binary '$($fi.FullName)': ReparsePoint detected."
+        }
+        $key = $fi.Name.ToLowerInvariant()
+        $files[$key] = Get-FileSha256Hex -FilePath $fi.FullName
+    }
+
+    $files['driver:phdskmnt.sys'] = Get-FileSha256Hex -FilePath $resolvedDriver
+
+    $sortedKeys = [string[]]@($files.Keys)
+    [System.Array]::Sort($sortedKeys, [System.StringComparer]::Ordinal)
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $sortedKeys) {
+        $lines.Add("${k}=$($files[$k])")
+    }
+    $canonicalText = ($lines.ToArray() -join "`n")
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $payloadBytes = $utf8NoBom.GetBytes($canonicalText)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($payloadBytes)
+        $manifestSha256 = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+
+    return [pscustomobject]@{
+        Files          = $files
+        ManifestSha256 = $manifestSha256
+    }
+}
+
+function Get-AimChangedFiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [hashtable]$RecordedFiles = @{},
+
+        [Parameter(Mandatory = $false)]
+        [hashtable]$ActualFiles = @{}
+    )
+
+    $allKeysSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    if ($null -ne $RecordedFiles) {
+        foreach ($k in $RecordedFiles.Keys) { [void]$allKeysSet.Add([string]$k) }
+    }
+    if ($null -ne $ActualFiles) {
+        foreach ($k in $ActualFiles.Keys) { [void]$allKeysSet.Add([string]$k) }
+    }
+
+    $sortedKeys = [string[]]@($allKeysSet)
+    [System.Array]::Sort($sortedKeys, [System.StringComparer]::Ordinal)
+
+    $changes = New-Object System.Collections.Generic.List[pscustomobject]
+    foreach ($name in $sortedKeys) {
+        $hasRec = ($null -ne $RecordedFiles) -and $RecordedFiles.ContainsKey($name)
+        $hasAct = ($null -ne $ActualFiles) -and $ActualFiles.ContainsKey($name)
+        $recSha = if ($hasRec) { ([string]$RecordedFiles[$name]).ToUpperInvariant() } else { $null }
+        $actSha = if ($hasAct) { ([string]$ActualFiles[$name]).ToUpperInvariant() } else { $null }
+
+        if (-not $hasRec -and $hasAct) {
+            $changes.Add([pscustomobject]@{ name = $name; kind = 'added'; recordedSha256 = $null; actualSha256 = $actSha })
+        }
+        elseif ($hasRec -and (-not $hasAct)) {
+            $changes.Add([pscustomobject]@{ name = $name; kind = 'removed'; recordedSha256 = $recSha; actualSha256 = $null })
+        }
+        elseif ($recSha -ne $actSha) {
+            $changes.Add([pscustomobject]@{ name = $name; kind = 'modified'; recordedSha256 = $recSha; actualSha256 = $actSha })
+        }
+    }
+
+    return @($changes.ToArray())
+}
+
+function Read-TrustedAimDigests {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:TrustedAimRegSubKey
+    )
+
+    $baseKey = $null
+    $rootKey = $null
+    $filesKey = $null
+    try {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+        $rootKey = $baseKey.OpenSubKey($RegistrySubKey, $false)
+        if ($null -eq $rootKey) {
+            return $null
+        }
+
+        $rawSchema = $rootKey.GetValue('SchemaVersion', $null)
+        $schemaVer = 0
+        if ($null -eq $rawSchema -or (-not [int]::TryParse([string]$rawSchema, [ref]$schemaVer)) -or $schemaVer -ne 1) {
+            return $null
+        }
+
+        $manifestSha = [string]$rootKey.GetValue('ManifestSha256', '')
+        if ([string]::IsNullOrWhiteSpace($manifestSha) -or (-not [regex]::IsMatch($manifestSha, '\A[0-9a-fA-F]{64}\z'))) {
+            return $null
+        }
+
+        $trustSource = [string]$rootKey.GetValue('TrustSource', '')
+        if ($trustSource -notin @('pinned-install', 'unpinned-install', 'refreshed')) {
+            return $null
+        }
+
+        $filesKey = $rootKey.OpenSubKey('Files', $false)
+        if ($null -eq $filesKey) {
+            return $null
+        }
+
+        $files = @{}
+        foreach ($vn in @($filesKey.GetValueNames())) {
+            if ([string]::IsNullOrWhiteSpace($vn)) { continue }
+            $val = [string]$filesKey.GetValue($vn, '')
+            if (-not [regex]::IsMatch($val, '\A[0-9a-fA-F]{64}\z')) {
+                return $null
+            }
+            $files[$vn] = $val.ToUpperInvariant()
+        }
+        if ($files.Count -eq 0) {
+            return $null
+        }
+
+        return [pscustomobject]@{
+            SchemaVersion   = $schemaVer
+            DisplayVersion  = [string]$rootKey.GetValue('DisplayVersion', '')
+            RecordedAtUtc   = [string]$rootKey.GetValue('RecordedAtUtc', '')
+            TrustSource     = $trustSource
+            InstallerSha256 = ([string]$rootKey.GetValue('InstallerSha256', '')).ToUpperInvariant()
+            ManifestSha256  = $manifestSha.ToUpperInvariant()
+            Files           = $files
+        }
+    }
+    finally {
+        if ($null -ne $filesKey) { $filesKey.Close() }
+        if ($null -ne $rootKey) { $rootKey.Close() }
+        if ($null -ne $baseKey) { $baseKey.Close() }
+    }
+}
+
+function Write-TrustedAimDigests {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [pscustomobject]$Snapshot,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DisplayVersion = '',
+
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('pinned-install', 'unpinned-install', 'refreshed')]
+        [string]$TrustSource,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$InstallerSha256 = '',
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:TrustedAimRegSubKey
+    )
+
+    if ($null -eq $Snapshot -or $null -eq $Snapshot.Files -or [string]::IsNullOrWhiteSpace([string]$Snapshot.ManifestSha256)) {
+        throw 'Write-TrustedAimDigests requires a valid Snapshot with Files and ManifestSha256.'
+    }
+
+    $manifestUpper = ([string]$Snapshot.ManifestSha256).Trim().ToUpperInvariant()
+    if (-not [regex]::IsMatch($manifestUpper, '\A[0-9A-F]{64}\z')) {
+        throw "Invalid Snapshot ManifestSha256 '$($Snapshot.ManifestSha256)'."
+    }
+
+    $normInstallerSha = ''
+    if ($TrustSource -ne 'refreshed' -and (-not [string]::IsNullOrWhiteSpace($InstallerSha256))) {
+        $trimmedSha = $InstallerSha256.Trim()
+        if (-not [regex]::IsMatch($trimmedSha, '\A[0-9a-fA-F]{64}\z')) {
+            throw "Invalid InstallerSha256 '${InstallerSha256}': must be a 64-character hexadecimal SHA-256 digest."
+        }
+        $normInstallerSha = $trimmedSha.ToUpperInvariant()
+    }
+
+    $normDisplayVer = if ($null -eq $DisplayVersion) { '' } else { [string]$DisplayVersion }
+    $recordedAtUtc = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+
+    $baseKey = $null
+    $rootKey = $null
+    $filesKey = $null
+    try {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+        $rootKey = $baseKey.CreateSubKey($RegistrySubKey, $true)
+        if ($null -eq $rootKey) {
+            throw "Failed to open or create registry key '${RegistryHive}:\${RegistrySubKey}'."
+        }
+
+        # Clear SchemaVersion & ManifestSha256 until Files subkey is completely rebuilt
+        $rootKey.DeleteValue('SchemaVersion', $false)
+        $rootKey.DeleteValue('ManifestSha256', $false)
+
+        $rootKey.DeleteSubKeyTree('Files', $false)
+        $filesKey = $rootKey.CreateSubKey('Files', $true)
+        if ($null -eq $filesKey) {
+            throw "Failed to create registry subkey '${RegistryHive}:\${RegistrySubKey}\Files'."
+        }
+
+        foreach ($entryKey in $Snapshot.Files.Keys) {
+            $entryHash = ([string]$Snapshot.Files[$entryKey]).Trim().ToUpperInvariant()
+            $filesKey.SetValue([string]$entryKey, $entryHash, [Microsoft.Win32.RegistryValueKind]::String)
+        }
+        $filesKey.Close()
+        $filesKey = $null
+
+        $rootKey.SetValue('DisplayVersion', $normDisplayVer, [Microsoft.Win32.RegistryValueKind]::String)
+        $rootKey.SetValue('RecordedAtUtc', $recordedAtUtc, [Microsoft.Win32.RegistryValueKind]::String)
+        $rootKey.SetValue('TrustSource', $TrustSource, [Microsoft.Win32.RegistryValueKind]::String)
+        $rootKey.SetValue('InstallerSha256', $normInstallerSha, [Microsoft.Win32.RegistryValueKind]::String)
+
+        $rootKey.SetValue('ManifestSha256', $manifestUpper, [Microsoft.Win32.RegistryValueKind]::String)
+        $rootKey.SetValue('SchemaVersion', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+    }
+    finally {
+        if ($null -ne $filesKey) { $filesKey.Close() }
+        if ($null -ne $rootKey) { $rootKey.Close() }
+        if ($null -ne $baseKey) { $baseKey.Close() }
+    }
+}
+
+function Remove-TrustedAimDigests {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:TrustedAimRegSubKey
+    )
+
+    $baseKey = $null
+    try {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+        $baseKey.DeleteSubKeyTree($RegistrySubKey, $false)
+    }
+    finally {
+        if ($null -ne $baseKey) { $baseKey.Close() }
+    }
+}
+
+function Assert-InstalledAimTrusted {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [switch]$RefreshTrustedAimHashes,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ExpectedInstalledDigest = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$AimInstallDir = $script:DefaultAimInstallDir,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DriverPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:TrustedAimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [string]$UninstallSubKey = $script:AimUninstallSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipServiceCheck
+    )
+
+    # 1. Unconditional Authenticode verification on signed Arsenal/WHQL files (never bypassable)
+    Test-InstalledAimAuthenticode -AimInstallDir $AimInstallDir -DriverPath $DriverPath -SkipServiceCheck:$SkipServiceCheck
+
+    # 2. Compute current canonical snapshot & read recorded digests
+    $snapshot = Get-InstalledAimBinarySnapshot -AimInstallDir $AimInstallDir -DriverPath $DriverPath
+    $recorded = Read-TrustedAimDigests -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey
+
+    if ($null -ne $recorded) {
+        $changed = @(Get-AimChangedFiles -RecordedFiles $recorded.Files -ActualFiles $snapshot.Files)
+        if ($recorded.ManifestSha256 -eq $snapshot.ManifestSha256 -and $changed.Count -eq 0) {
+            return
+        }
+    }
+
+    # 3. Missing (unrecorded) or mismatched (drifted)
+    if (-not $RefreshTrustedAimHashes) {
+        if ($null -eq $recorded) {
+            throw "AIM_TRUST_UNRECORDED: AIM Toolkit installed binaries have no trusted digest record in ${RegistryHive}:\${RegistrySubKey} (ManifestSha256=$($snapshot.ManifestSha256))."
+        }
+        $changed = @(Get-AimChangedFiles -RecordedFiles $recorded.Files -ActualFiles $snapshot.Files)
+        $changedDesc = if ($changed.Count -gt 0) {
+            ($changed | ForEach-Object { "$($_.kind):$($_.name)" }) -join ', '
+        }
+        else {
+            'manifest_mismatch'
+        }
+        throw "AIM_TRUST_DRIFTED: AIM Toolkit installed binaries do not match trusted digest record (ManifestSha256=$($snapshot.ManifestSha256); changed: ${changedDesc})."
+    }
+
+    # 4. Explicit refresh path: bind to Medium-IL observed ExpectedInstalledDigest
+    if ([string]::IsNullOrWhiteSpace($ExpectedInstalledDigest) -or (-not [regex]::IsMatch($ExpectedInstalledDigest, '\A[0-9a-fA-F]{64}\z'))) {
+        throw '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest.'
+    }
+    $expectedUpper = $ExpectedInstalledDigest.Trim().ToUpperInvariant()
+    if ($snapshot.ManifestSha256 -ne $expectedUpper) {
+        throw "AIM_TRUST_DIGEST_MISMATCH: expected installed ManifestSha256 '${expectedUpper}', actual on-disk ManifestSha256 is '$($snapshot.ManifestSha256)'."
+    }
+
+    $dispVer = ''
+    $baseKey = $null
+    $uninstKey = $null
+    try {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+        $uninstKey = $baseKey.OpenSubKey($UninstallSubKey, $false)
+        if ($null -ne $uninstKey) {
+            $rawDisp = $uninstKey.GetValue('DisplayVersion', '')
+            if ($null -ne $rawDisp) {
+                $dispVer = [string]$rawDisp
+            }
+        }
+    }
+    finally {
+        if ($null -ne $uninstKey) { $uninstKey.Close() }
+        if ($null -ne $baseKey) { $baseKey.Close() }
+    }
+
+    Write-TrustedAimDigests `
+        -Snapshot $snapshot `
+        -DisplayVersion $dispVer `
+        -TrustSource 'refreshed' `
+        -InstallerSha256 '' `
+        -RegistryHive $RegistryHive `
+        -RegistrySubKey $RegistrySubKey
+
+    [Console]::Out.WriteLine("[cached-ram-build] TRUSTED_AIM_REFRESHED MANIFEST=$($snapshot.ManifestSha256)")
 }
 
 function Test-AdminOnlyDirectoryAcl {
@@ -1719,33 +2189,6 @@ function Resolve-TargetDriveLetter {
     return $targetUpper
 }
 
-function Assert-AimToolkitInstalled {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [switch]$AllowUnpinnedAimVersion
-    )
-
-    foreach ($bin in $script:AimCoreBinaries) {
-        $p = [System.IO.Path]::Combine($script:DefaultAimInstallDir, $bin)
-        if (-not [System.IO.File]::Exists($p)) {
-            throw "AIM Toolkit binary missing: '${p}'. Install AIM Toolkit first."
-        }
-    }
-
-    $drv = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
-    if ($null -eq $drv) {
-        throw 'AIM Toolkit driver service "phdskmnt" is not registered.'
-    }
-
-    foreach ($binName in $script:PinnedAimBinaryHashes.Keys) {
-        $binPath = [System.IO.Path]::Combine($script:DefaultAimInstallDir, $binName)
-        if ([System.IO.File]::Exists($binPath)) {
-            Assert-PinnedAimBinary -FilePath $binPath -BinaryName $binName -AllowUnpinned:$AllowUnpinnedAimVersion | Out-Null
-        }
-    }
-}
-
 function Expand-VerifiedAimPackage {
     [CmdletBinding()]
     param(
@@ -1756,11 +2199,12 @@ function Expand-VerifiedAimPackage {
         [string]$ExpectedSha256,
 
         [Parameter(Mandatory = $false)]
-        [switch]$AllowUnpinnedAimVersion
+        [switch]$AllowUnpinnedInstaller
     )
 
     $safeInstaller = Assert-SafeLocalPathChain -Path $InstallerPath -AllowedExtensions @('.zip', '.cab')
     $expectedHashLower = Assert-ValidSha256 -Sha256 $ExpectedSha256
+    $pinnedHashLower = $script:PinnedAimInstallerSha256.ToLowerInvariant()
 
     $stagingBase = Assert-AdminOnlyStagingBase
     $runId = [guid]::NewGuid().ToString('N')
@@ -1794,6 +2238,13 @@ function Expand-VerifiedAimPackage {
         $actualHash = (Get-FileSha256Hex -FilePath $stagedArchive).ToLowerInvariant()
         if ($actualHash -ne $expectedHashLower) {
             throw "SHA-256 mismatch for '${safeInstaller}': expected '${expectedHashLower}', got '${actualHash}'."
+        }
+
+        if ($actualHash -ne $pinnedHashLower) {
+            if (-not $AllowUnpinnedInstaller) {
+                throw "AIM_UNPINNED_INSTALLER: archive sha256=${actualHash} does not match pinned AIM Toolkit release $($script:PinnedAimVersion) (${pinnedHashLower})."
+            }
+            Write-Warning "ALLOW_UNPINNED_INSTALLER: archive sha256=${actualHash} is not pinned release $($script:PinnedAimVersion)."
         }
 
         $cabPath = ''
@@ -1854,7 +2305,7 @@ function Expand-VerifiedAimPackage {
             throw "Extracted AIM package missing driver at '${extractedSys}'."
         }
 
-        # Verify Authenticode on extracted signed binaries & driver
+        # Unconditionally verify Authenticode on extracted signed binaries & driver
         foreach ($arsenalBin in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll')) {
             $matches = @(Get-ChildItem -LiteralPath $extractDir -Filter $arsenalBin -File -Recurse)
             if ($matches.Count -eq 0) {
@@ -1866,23 +2317,12 @@ function Expand-VerifiedAimPackage {
         }
         Test-AimAuthenticodeSubject -FilePath $extractedSys -ExpectedCommonName 'Microsoft Windows Hardware Compatibility Publisher'
 
-        # Verify pinned SHA-256 manifest for unsigned AIM binaries
-        Assert-PinnedAimBinary -FilePath $extractedConfigExe -BinaryName 'config.exe' -AllowUnpinned:$AllowUnpinnedAimVersion | Out-Null
-        foreach ($pinnedName in $script:PinnedAimBinaryHashes.Keys) {
-            if ($pinnedName.Equals('config.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
-                continue
-            }
-            $foundBins = @(Get-ChildItem -LiteralPath $extractDir -Filter $pinnedName -File -Recurse)
-            foreach ($fb in $foundBins) {
-                Assert-PinnedAimBinary -FilePath $fb.FullName -BinaryName $pinnedName -AllowUnpinned:$AllowUnpinnedAimVersion | Out-Null
-            }
-        }
-
         $succeeded = $true
         return [pscustomobject]@{
-            StageDir   = $stageDir
-            ExtractDir = $extractDir
-            ConfigExe  = $extractedConfigExe
+            StageDir      = $stageDir
+            ExtractDir    = $extractDir
+            ConfigExe     = $extractedConfigExe
+            ArchiveSha256 = $actualHash.ToUpperInvariant()
         }
     }
     finally {
@@ -1899,16 +2339,26 @@ function Invoke-VerifiedAimInstaller {
         [pscustomobject]$StagedPackage,
 
         [Parameter(Mandatory = $false)]
-        [switch]$AllowUnpinnedAimVersion
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$TrustedRegistrySubKey = $script:TrustedAimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [string]$UninstallSubKey = $script:AimUninstallSubKey
     )
 
     $extractDir = [string]$StagedPackage.ExtractDir
     $stageDir = [string]$StagedPackage.StageDir
     $extractedConfigExe = [string]$StagedPackage.ConfigExe
+    $archiveSha256 = if ($null -ne $StagedPackage.PSObject.Properties['ArchiveSha256']) {
+        ([string]$StagedPackage.ArchiveSha256).Trim().ToUpperInvariant()
+    }
+    else {
+        ''
+    }
 
     try {
-        Assert-PinnedAimBinary -FilePath $extractedConfigExe -BinaryName 'config.exe' -AllowUnpinned:$AllowUnpinnedAimVersion | Out-Null
-
         # Invoke config.exe via [System.Diagnostics.Process] with /UAC <configExe> /fullsilent
         $cfgRes = Invoke-NativeProcess -FilePath $extractedConfigExe -Arguments @(
             '/UAC',
@@ -1921,20 +2371,18 @@ function Invoke-VerifiedAimInstaller {
             throw "AIM config.exe installer failed (exit $($cfgRes.ExitCode)): $($cfgRes.StdOut) $($cfgRes.StdErr)"
         }
 
-        # Independently verify installed binaries, Uninstall key, and phdskmnt driver
-        Assert-AimToolkitInstalled -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
-
+        $dispVer = ''
         $baseKey = $null
         $uninstKey = $null
         try {
-            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-            $uninstKey = $baseKey.OpenSubKey($script:AimUninstallSubKey, $false)
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+            $uninstKey = $baseKey.OpenSubKey($UninstallSubKey, $false)
             if ($null -eq $uninstKey) {
-                throw "AIM Toolkit Uninstall registry key 'HKLM:\$($script:AimUninstallSubKey)' missing after installation."
+                throw "AIM Toolkit Uninstall registry key '${RegistryHive}:\${UninstallSubKey}' missing after installation."
             }
             $dispVer = [string]$uninstKey.GetValue('DisplayVersion', '')
             if ([string]::IsNullOrWhiteSpace($dispVer)) {
-                throw "AIM Toolkit DisplayVersion missing in 'HKLM:\$($script:AimUninstallSubKey)' after installation."
+                throw "AIM Toolkit DisplayVersion missing in '${RegistryHive}:\${UninstallSubKey}' after installation."
             }
             [Console]::Out.WriteLine("[cached-ram-build] AIM_INSTALLED VERSION=${dispVer}")
         }
@@ -1942,6 +2390,25 @@ function Invoke-VerifiedAimInstaller {
             if ($null -ne $uninstKey) { $uninstKey.Close() }
             if ($null -ne $baseKey) { $baseKey.Close() }
         }
+
+        # Independently verify installed signed binaries + driver Authenticode and record canonical manifest
+        Test-InstalledAimAuthenticode
+        $snapshot = Get-InstalledAimBinarySnapshot
+
+        $trustSource = if ($archiveSha256 -eq $script:PinnedAimInstallerSha256) {
+            'pinned-install'
+        }
+        else {
+            'unpinned-install'
+        }
+
+        Write-TrustedAimDigests `
+            -Snapshot $snapshot `
+            -DisplayVersion $dispVer `
+            -TrustSource $trustSource `
+            -InstallerSha256 $archiveSha256 `
+            -RegistryHive $RegistryHive `
+            -RegistrySubKey $TrustedRegistrySubKey
 
         Ensure-AimTkRdService
     }
@@ -1960,12 +2427,12 @@ function Install-AimToolkitFromPackage {
         [string]$ExpectedSha256,
 
         [Parameter(Mandatory = $false)]
-        [switch]$AllowUnpinnedAimVersion
+        [switch]$AllowUnpinnedInstaller
     )
 
-    $staged = Expand-VerifiedAimPackage -InstallerPath $InstallerPath -ExpectedSha256 $ExpectedSha256 -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
+    $staged = Expand-VerifiedAimPackage -InstallerPath $InstallerPath -ExpectedSha256 $ExpectedSha256 -AllowUnpinnedInstaller:$AllowUnpinnedInstaller
     try {
-        Invoke-VerifiedAimInstaller -StagedPackage $staged -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
+        Invoke-VerifiedAimInstaller -StagedPackage $staged
     }
     finally {
         Remove-StagingDirsSafe -StagedPackage $staged
@@ -2342,13 +2809,19 @@ function Invoke-DismountAimVolume {
     $rootPath = "${upper}:\"
     $aimLl = [System.IO.Path]::Combine($script:DefaultAimInstallDir, 'aim_ll.exe')
 
-    $wasManagedAimDrive = (Test-ActiveAimVolume -DriveLetter $upper) -or (Test-ManagedAimDriveRegistry -DriveLetter $upper)
-
     $driveMounted = [System.IO.Directory]::Exists($rootPath)
     $ramDynPids = @(Get-TargetRamDynProcessIds -DriveLetter $upper)
-    $aimListed = $false
+    $aimLlExists = [System.IO.File]::Exists($aimLl)
 
-    if ([System.IO.File]::Exists($aimLl)) {
+    # Verify signed aim_ll.exe/aimapi.dll BEFORE Test-ActiveAimVolume / aim_ll.exe -l when present or volume/RamDyn active
+    if ($aimLlExists -or $driveMounted -or $ramDynPids.Count -gt 0) {
+        Test-AimLlSigned
+    }
+
+    $wasManagedAimDrive = (Test-ActiveAimVolume -DriveLetter $upper) -or (Test-ManagedAimDriveRegistry -DriveLetter $upper)
+
+    $aimListed = $false
+    if ($aimLlExists) {
         $listRes = Invoke-NativeProcess -FilePath $aimLl -Arguments @('-l') -TimeoutMs 15000
         $listText = ($listRes.StdOut + "`n" + $listRes.StdErr)
         if ($listText -match "(?im)Mounted at\s+${upper}:\\") {
@@ -2431,14 +2904,19 @@ function Invoke-MountAimVolume {
         [int]$DefenderExclusionFlag,
 
         [Parameter(Mandatory = $false)]
-        [switch]$AllowUnpinnedAimVersion
+        [switch]$RefreshTrustedAimHashes,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ExpectedInstalledDigest = ''
     )
 
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
     $validSid = Assert-ValidUserSid -Sid $UserSid
     Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
-    Assert-AimToolkitInstalled -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
+    Assert-InstalledAimTrusted -RefreshTrustedAimHashes:$RefreshTrustedAimHashes -ExpectedInstalledDigest $ExpectedInstalledDigest
     Ensure-AimTkRdService
     Assert-DriveUnoccupied -DriveLetter $upper -MessagePrefix 'Target drive'
 
@@ -2675,7 +3153,7 @@ function Invoke-AimActionInstall {
         Install-AimToolkitFromPackage `
             -InstallerPath $InstallerPath `
             -ExpectedSha256 $ExpectedSha256 `
-            -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
+            -AllowUnpinnedInstaller:$AllowUnpinnedInstaller
         if (Test-AimRebootRequired -MountSucceeded:$true) {
             [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
             return 0
@@ -2694,7 +3172,7 @@ function Invoke-AimActionInstall {
         Install-AimToolkitFromPackage `
             -InstallerPath $InstallerPath `
             -ExpectedSha256 $ExpectedSha256 `
-            -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
+            -AllowUnpinnedInstaller:$AllowUnpinnedInstaller
         if (Test-AimRebootRequired -MountSucceeded:$true) {
             [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
             return 0
@@ -2710,7 +3188,8 @@ function Invoke-AimActionInstall {
         -UserSid $validSid `
         -WaitTimeoutSec $WaitTimeoutSec `
         -DefenderExclusionFlag $SetDefenderExclusion `
-        -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion)
+        -RefreshTrustedAimHashes:$RefreshTrustedAimHashes `
+        -ExpectedInstalledDigest $ExpectedInstalledDigest)
 }
 
 function Invoke-AimActionMount {
@@ -2731,7 +3210,8 @@ function Invoke-AimActionMount {
         -UserSid $validSid `
         -WaitTimeoutSec $WaitTimeoutSec `
         -DefenderExclusionFlag $SetDefenderExclusion `
-        -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion)
+        -RefreshTrustedAimHashes:$RefreshTrustedAimHashes `
+        -ExpectedInstalledDigest $ExpectedInstalledDigest)
 }
 
 function Invoke-AimActionRebuild {
@@ -2759,10 +3239,10 @@ function Invoke-AimActionRebuild {
         $stagedPkg = Expand-VerifiedAimPackage `
             -InstallerPath $InstallerPath `
             -ExpectedSha256 $ExpectedSha256 `
-            -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
+            -AllowUnpinnedInstaller:$AllowUnpinnedInstaller
     }
     else {
-        Assert-AimToolkitInstalled -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
+        Assert-InstalledAimTrusted -RefreshTrustedAimHashes:$RefreshTrustedAimHashes -ExpectedInstalledDigest $ExpectedInstalledDigest
     }
 
     try {
@@ -2771,7 +3251,7 @@ function Invoke-AimActionRebuild {
 
         try {
             if ($null -ne $stagedPkg) {
-                Invoke-VerifiedAimInstaller -StagedPackage $stagedPkg -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion
+                Invoke-VerifiedAimInstaller -StagedPackage $stagedPkg
                 if (Test-AimRebootRequired -MountSucceeded:$true) {
                     [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
                     return 0
@@ -2786,8 +3266,7 @@ function Invoke-AimActionRebuild {
                 -Label $validLabel `
                 -UserSid $validSid `
                 -WaitTimeoutSec $WaitTimeoutSec `
-                -DefenderExclusionFlag $SetDefenderExclusion `
-                -AllowUnpinnedAimVersion:$AllowUnpinnedAimVersion)
+                -DefenderExclusionFlag $SetDefenderExclusion)
         }
         catch {
             [Console]::Out.WriteLine("[cached-ram-build] STATUS=UNMOUNTED OLD_DRIVE=${oldUpper}: NEW_DRIVE=${driveUpper}:")
@@ -2804,6 +3283,7 @@ function Invoke-AimActionSetDefenderExclusion {
     param()
 
     $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+    Test-AimLlSigned
     Set-DefenderPathExclusion -DriveLetter $driveUpper -Enable:($SetDefenderExclusion -eq 1) | Out-Null
     [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${driveUpper}:")
     return 0
@@ -2848,6 +3328,8 @@ function Invoke-AimActionUninstallAll {
     $targetUpper = Resolve-TargetDriveLetter -DriveLetter $DriveLetter -OldDriveLetter $OldDriveLetter -ActionName 'UninstallAll'
 
     if ($shouldUninstallDriver) {
+        Assert-InstalledAimTrusted -RefreshTrustedAimHashes:$RefreshTrustedAimHashes -ExpectedInstalledDigest $ExpectedInstalledDigest
+
         $otherDisksBefore = @(Get-OtherAimDisks -ExcludeDriveLetter $targetUpper)
         if ($otherDisksBefore.Count -gt 0) {
             $desc = ($otherDisksBefore | ForEach-Object { "$($_.Source):$($_.DriveLetter) ($($_.Detail))" }) -join '; '
@@ -2884,6 +3366,7 @@ function Invoke-AimActionUninstallAll {
         }
 
         Restore-ShellHWDetectionOriginalStart -ScExe $ScExe -SavedStartType $savedShwStart | Out-Null
+        Remove-TrustedAimDigests
 
         if (Test-AimRebootRequired -MountSucceeded:$true) {
             [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
@@ -2891,6 +3374,12 @@ function Invoke-AimActionUninstallAll {
         }
     }
     else {
+        if ([string]::IsNullOrEmpty($targetUpper)) {
+            $aimLl = [System.IO.Path]::Combine($script:DefaultAimInstallDir, 'aim_ll.exe')
+            if ([System.IO.File]::Exists($aimLl)) {
+                Test-AimLlSigned
+            }
+        }
         $remaining = @(Get-OtherAimDisks -ExcludeDriveLetter $targetUpper)
         if ($remaining.Count -eq 0) {
             Invoke-CleanupEmptyAimServices -ScExe $ScExe
@@ -2928,6 +3417,24 @@ function Invoke-ProvisionerMain {
     }
     if ($UpdateOnly -and [string]::IsNullOrWhiteSpace($InstallerPath)) {
         throw '-InstallerPath and -ExpectedSha256 are required when -UpdateOnly is specified.'
+    }
+    if ($AllowUnpinnedInstaller -and [string]::IsNullOrWhiteSpace($InstallerPath)) {
+        throw '-AllowUnpinnedInstaller can only be used when -InstallerPath is provided.'
+    }
+    if ($RefreshTrustedAimHashes -and (-not [string]::IsNullOrWhiteSpace($InstallerPath))) {
+        throw '-RefreshTrustedAimHashes cannot be used together with -InstallerPath.'
+    }
+    if ($RefreshTrustedAimHashes) {
+        $isUninstallDriverFalse = ($Action -eq 'UninstallAll') -and $BoundParams.ContainsKey('UninstallDriver') -and (-not [bool]$UninstallDriver)
+        if (($Action -in @('Unmount', 'SetDefenderExclusion')) -or $isUninstallDriverFalse) {
+            throw "-RefreshTrustedAimHashes cannot be used with action '${Action}' without driver uninstall."
+        }
+        if ([string]::IsNullOrWhiteSpace($ExpectedInstalledDigest) -or (-not [regex]::IsMatch($ExpectedInstalledDigest, '\A[0-9a-fA-F]{64}\z'))) {
+            throw '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest.'
+        }
+    }
+    elseif (-not [string]::IsNullOrEmpty($ExpectedInstalledDigest)) {
+        throw '-ExpectedInstalledDigest was provided without -RefreshTrustedAimHashes.'
     }
 
     $scExe = Get-System32ToolPath -ToolName 'sc.exe'

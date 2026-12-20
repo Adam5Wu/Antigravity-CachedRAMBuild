@@ -4,6 +4,7 @@ import {
   computeRamRoot,
   conflictError,
   ensureRamRootLayout,
+  validateAimSource,
   validateBooleanStrict,
   validateDriveLetter,
   validateIntRange,
@@ -12,6 +13,7 @@ import {
 } from '../config.mjs';
 import { isSubPath, isVolumeWritable } from '../fsSafe.mjs';
 import { buildElevatedReason, formatElevatedFailure } from '../elevatedClient.mjs';
+import { preflightInstalledAimTrust } from './trustPreflight.mjs';
 
 export function createInstallActions({
   downloadsDir,
@@ -27,7 +29,7 @@ export function createInstallActions({
   setLastErrorBanner,
   bumpSeq,
 }) {
-  async function runMountFlow({ actionName, mountSpec, allowUnpinnedAim, prevCfg, oldDriveLetterForRefresh = null }) {
+  async function runMountFlow({ actionName, mountSpec, trustPre = null, prevCfg, oldDriveLetterForRefresh = null }) {
     const driveLetter = validateDriveLetter(mountSpec.driveLetter);
     const sizeGB = validateIntRange(mountSpec.sizeGB, 4, { min: 1, max: 128, name: 'RAMDisk sizeGB' });
     const dynamic = Boolean(mountSpec.dynamic);
@@ -62,8 +64,8 @@ export function createInstallActions({
     if (sys?.defenderAvailable) {
       psArgs.push('-SetDefenderExclusion', defenderExclusion ? '1' : '0');
     }
-    if (allowUnpinnedAim) {
-      psArgs.push('-AllowUnpinnedAimVersion');
+    if (trustPre?.refreshTrustedAimHashes) {
+      psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
     }
 
     setJobProgress({
@@ -75,7 +77,11 @@ export function createInstallActions({
           : `Remounting ${driveLetter}:\\…`,
     });
 
-    const reason = buildElevatedReason(`Mount ${driveLetter}:\\ RAMDisk`, allowUnpinnedAim);
+    const reason = buildElevatedReason(`Mount ${driveLetter}:\\ RAMDisk`, {
+      refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
+      expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
+      changedSummary: trustPre?.changedSummary || [],
+    });
     const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
     if (!elevRes.ok) {
       const err = new Error(formatElevatedFailure(elevRes));
@@ -142,11 +148,6 @@ export function createInstallActions({
       throw conflictError('A RAMDisk is already active. Disconnect or uninstall it before installing a new volume.');
     }
 
-    const sys = scanner.getCachedSystemProbe() || (await scanner.detectSystemEnvironment());
-
-    const allowUnpinnedAim = validateBooleanStrict(rawPayload.allowUnpinnedAim, false, 'allowUnpinnedAim');
-    const installCcache = validateBooleanStrict(rawPayload.installCcache, false, 'installCcache');
-    const updateAim = isAimUpdateOnly || validateBooleanStrict(rawPayload.updateAim, false, 'updateAim');
     const localInstallerPath =
       rawPayload.localInstallerPath !== undefined && rawPayload.localInstallerPath !== null
         ? String(rawPayload.localInstallerPath).trim()
@@ -154,6 +155,25 @@ export function createInstallActions({
     if (localInstallerPath && /^[/\\]{2}/.test(localInstallerPath)) {
       throw badRequest('UNC network paths are rejected for offline AIM installers.');
     }
+
+    const allowUnpinnedInstaller = validateBooleanStrict(
+      rawPayload.allowUnpinnedInstaller,
+      false,
+      'allowUnpinnedInstaller'
+    );
+    const defaultSource = localInstallerPath ? 'local' : 'pinned';
+    const aimSource = validateAimSource(rawPayload.aimSource, defaultSource);
+    if ((aimSource === 'pinned' || aimSource === 'latest') && localInstallerPath) {
+      throw badRequest(`localInstallerPath cannot be used when aimSource is '${aimSource}'.`);
+    }
+    if (aimSource === 'local' && !localInstallerPath) {
+      throw badRequest("localInstallerPath is required when aimSource is 'local'.");
+    }
+
+    const installCcache = validateBooleanStrict(rawPayload.installCcache, false, 'installCcache');
+    const updateAim = isAimUpdateOnly || validateBooleanStrict(rawPayload.updateAim, false, 'updateAim');
+
+    const sys = scanner.getCachedSystemProbe() || (await scanner.detectSystemEnvironment());
 
     let driveLetter = null;
     let sizeGB = cfg.volume.sizeGB;
@@ -218,6 +238,10 @@ export function createInstallActions({
     const secondaryRamRoot =
       !isAimUpdateOnly && rootSubfolder && driveLetter ? `${driveLetter}:\\` : null;
 
+    const willAcquireInstaller =
+      !sys?.aimToolkit?.installed || updateAim || aimSource !== 'pinned' || Boolean(localInstallerPath);
+    const trustPre = !willAcquireInstaller ? await preflightInstalledAimTrust(scanner, rawPayload) : null;
+
     return withPendingJob(
       {
         action: isAimUpdateOnly ? 'UpdateAim' : 'Install',
@@ -243,8 +267,11 @@ export function createInstallActions({
 
         let installerInfo = null;
         try {
-          if (!sys?.aimToolkit?.installed || updateAim || localInstallerPath) {
-            installerInfo = await installer.acquireAimInstaller(localInstallerPath);
+          if (willAcquireInstaller) {
+            installerInfo = await installer.acquireAimInstaller({ aimSource, localInstallerPath });
+            if (installerInfo && !installerInfo.isPinned && allowUnpinnedInstaller !== true) {
+              throw badRequest('Unpinned AIM Toolkit installer requires allowUnpinnedInstaller: true.');
+            }
           }
 
           const ccacheNow = await scanner.detectCcacheInfo(prevCfg);
@@ -273,14 +300,22 @@ export function createInstallActions({
           }
           if (installerInfo) {
             psArgs.push('-InstallerPath', installerInfo.installerPath, '-ExpectedSha256', installerInfo.sha256);
-          }
-          if (allowUnpinnedAim) {
-            psArgs.push('-AllowUnpinnedAimVersion');
+            if (!installerInfo.isPinned) {
+              psArgs.push('-AllowUnpinnedInstaller');
+            }
+          } else if (trustPre?.refreshTrustedAimHashes) {
+            psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
           }
 
           const baseReason = isAimUpdateOnly ? 'Update AIM Toolkit' : `Install & Mount ${driveLetter}:\\ RAMDisk`;
           const elevRes = await elevatedClient.invokeElevatedProvisioner(
-            buildElevatedReason(baseReason, allowUnpinnedAim),
+            buildElevatedReason(baseReason, {
+              allowUnpinnedInstaller: Boolean(installerInfo && !installerInfo.isPinned),
+              installerSha256: installerInfo?.sha256 || '',
+              refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
+              expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
+              changedSummary: trustPre?.changedSummary || [],
+            }),
             psArgs
           );
 
@@ -368,12 +403,6 @@ export function createInstallActions({
             }));
           }
 
-          if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
-            try {
-              fs.rmSync(installerInfo.installerPath, { force: true });
-            } catch {}
-          }
-
           clearActiveUiJob();
           const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
           bumpSeq();
@@ -381,6 +410,12 @@ export function createInstallActions({
         } catch (err) {
           setLastErrorBanner(err.message);
           throw err;
+        } finally {
+          if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
+            try {
+              fs.rmSync(installerInfo.installerPath, { force: true });
+            } catch {}
+          }
         }
       }
     );
@@ -406,10 +441,7 @@ export function createInstallActions({
     }
 
     const mountSpec = postRebootSpec || cfg.volume;
-    const allowUnpinnedAim =
-      rawPayload.allowUnpinnedAim !== undefined
-        ? validateBooleanStrict(rawPayload.allowUnpinnedAim, false, 'allowUnpinnedAim')
-        : Boolean(postRebootSpec?.allowUnpinnedAim);
+    const trustPre = await preflightInstalledAimTrust(scanner, rawPayload);
 
     return withPendingJob(
       {
@@ -422,7 +454,7 @@ export function createInstallActions({
         runMountFlow({
           actionName: postRebootSpec ? 'FinishPostRebootMount' : 'Mount',
           mountSpec,
-          allowUnpinnedAim,
+          trustPre,
           prevCfg,
           oldDriveLetterForRefresh: postRebootSpec ? (postRebootSpec.previousDriveLetter || null) : null,
         })
@@ -439,10 +471,7 @@ export function createInstallActions({
     }
 
     const mountSpec = cfg.pendingPostRebootMount;
-    const allowUnpinnedAim =
-      rawPayload.allowUnpinnedAim !== undefined
-        ? validateBooleanStrict(rawPayload.allowUnpinnedAim, false, 'allowUnpinnedAim')
-        : Boolean(mountSpec.allowUnpinnedAim);
+    const trustPre = await preflightInstalledAimTrust(scanner, rawPayload);
 
     return withPendingJob(
       {
@@ -460,7 +489,7 @@ export function createInstallActions({
         runMountFlow({
           actionName: 'FinishPostRebootMount',
           mountSpec: prevCfg.pendingPostRebootMount,
-          allowUnpinnedAim,
+          trustPre,
           prevCfg,
           oldDriveLetterForRefresh: prevCfg.pendingPostRebootMount?.previousDriveLetter || null,
         })

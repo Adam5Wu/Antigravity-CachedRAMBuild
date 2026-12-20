@@ -136,6 +136,8 @@ export function registerUiApi(
           JSON.stringify({
             ok: false,
             error: err?.message || 'Action failed',
+            code: err?.code ?? null,
+            trust: err?.trust ?? null,
             exitCode: err?.exitCode ?? null,
             outcome: err?.outcome ?? null,
           }),

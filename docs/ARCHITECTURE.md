@@ -1,4 +1,4 @@
-# Architecture (`cached-ram-build` v1.2.0)
+# Architecture (`cached-ram-build` v1.3.0)
 
 `cached-ram-build` pairs a **Medium-IL Antigravity Sidecar Manager** (`sidecars/manager/`), **policy-agnostic PowerShell 5.1 CLI wrappers** (`tools/`), and a **self-contained High-IL AIM Toolkit provisioner** (`tools/Elevated-AimProvisioner.ps1`, invoked via `elevated-exec`) to manage a dynamic NTFS RAMDisk and redirect project build directories onto volatile RAM without disturbing source files on SSD.
 
@@ -33,15 +33,15 @@ To preserve 100% backward compatibility for external consumers (such as `AgentTo
 | Module | Responsibility |
 | :--- | :--- |
 | `main.mjs` | Thin entrypoint wiring stores, scanner, installer, elevated client, loopback IPC, `SidecarApp` routes, and action dispatcher; exports `startManager(options)`. |
-| `config.mjs` | Defaults, strict `normalizeConfig` / `normalizeProjectsStore`, field-by-field `validateApplySettings` allowlist, serialized `createSerialQueue()`, and `updateConfigAtomic` / `updateProjectsAtomic` / `removeProjectsKeysSafe`. |
+| `config.mjs` | Defaults, strict `normalizeConfig` / `normalizeProjectsStore`, field-by-field `validateApplySettings` / `validateAimSource` / `validateTrustRefreshParams` allowlists, serialized `createSerialQueue()`, and `updateConfigAtomic` / `updateProjectsAtomic` / `removeProjectsKeysSafe`. |
 | `fsSafe.mjs` | Reparse-safe `deleteDirectorySafe`, `writeAtomicUtf8` / `writeAtomicUtf8Async`, `moveDirSameVolume`, `getDirBytesNoFollow` (`lstat` walk), and `runPowerShellJson` (`CRB_PS_ARGS_B64`). |
 | `locks.mjs` | Lock file parser (`<pid>-<startFt>-<kind>-<nonce8>.json` + legacy `<pid>-<startFt>.json` + `plugins\*\.locks\`), `resolveProcessStartTimesBatch`, pure read-only `scanLocks`, and explicit `pruneDeadLocks`. |
-| `scanner.mjs` | `detectSystemEnvironment` (`ps/detect-env.ps1`), `detectCcacheInfo`, `getCcacheStats`, `discoverAndScanRamDisk` (with atomic state reconciliation), and `runAdoptionDiscovery`. |
-| `installer.mjs` | SourceForge release check/download, HTML interstitial & byte/SHA-256 verification, ZipSlip-checked ZIP parser, throttled download progress (`150 ms`), and non-elevated `ccache` installation. |
-| `elevatedClient.mjs` | Private `elevated-exec` broker discovery vs sanitized `toPublicElevatedExecPrereq()`, SSE client, Explorer volume cache refresh (`ps/refresh-explorer.ps1`), and `reconcilePendingJobOnStartup()`. |
+| `scanner.mjs` | `detectSystemEnvironment` (`ps/detect-env.ps1`, including AIM Authenticode + HKLM canonical manifest trust status), `detectCcacheInfo`, `getCcacheStats`, `discoverAndScanRamDisk` (with atomic state reconciliation), and `runAdoptionDiscovery`. |
+| `installer.mjs` | Pinned `20260420` AIM release (`PINNED_AIM_RELEASE`), 3-way installer acquisition (`'pinned' | 'latest' | 'local'`), background `best_release.json` check, HTML interstitial & byte/SHA-256 verification, ZipSlip-checked ZIP parser, throttled download progress (`150 ms`), and non-elevated `ccache` installation. |
+| `elevatedClient.mjs` | Private `elevated-exec` broker discovery vs sanitized `toPublicElevatedExecPrereq()`, `buildElevatedReason` warning banners (`UNPINNED_INSTALLER_WARNING_BANNER`, `TRUST_REFRESH_WARNING_BANNER`), SSE client, Explorer volume cache refresh (`ps/refresh-explorer.ps1`), and `reconcilePendingJobOnStartup()`. |
 | `ipc.mjs` | Loopback `127.0.0.1:0` `/ipc/notify` HTTP server (`timingSafeEqual` bearer check, `256 KiB` body cap, `150 ms` trailing debounce coalescing). |
-| `uiApi.mjs` | `SidecarApp` HTML/static asset serving (`#crb-initial-state`), `/api/state`, `POST /api/stream` cursor long-polling, and `/api/action`. |
-| `actions/*.mjs` | Unified `withPendingJob()` wrapper + `actionInFlight` guard (`index.mjs`), `adopt.mjs`, `install.mjs`, `settings.mjs`, `cleanup.mjs`, `uninstall.mjs`. |
+| `uiApi.mjs` | `SidecarApp` HTML/static asset serving (`#crb-initial-state`), `/api/state`, `POST /api/stream` cursor long-polling, and `/api/action` (returning structured `code` and `trust` on HTTP `409` trust-confirmation responses). |
+| `actions/*.mjs` | Unified `withPendingJob()` wrapper + `actionInFlight` guard (`index.mjs`), shared `preflightInstalledAimTrust()` (`trustPreflight.mjs`), `adopt.mjs`, `install.mjs`, `settings.mjs`, `cleanup.mjs`, `uninstall.mjs`. |
 | `ps/*.ps1` | Focused PowerShell helpers (`detect-env.ps1`, `query-locks.ps1`, `relink-junctions.ps1`, `detach-project.ps1`, `clean-libdeps.ps1`, `config-rmw.ps1`, `projects-rmw.ps1`, `probe-provisioner-mutex.ps1`, `refresh-explorer.ps1`) receiving UTF-8 Base64 JSON via `CRB_PS_ARGS_B64`. |
 
 ---
@@ -67,7 +67,7 @@ Default `DATA_DIR`: `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\ma
     "fileSystem": "NTFS",
     "label": "RAMBUILD",
     "defenderExclusion": true,
-    "aimVersion": "20260101"
+    "aimVersion": "20260420"
   },
   "build": {
     "rootSubfolder": "",
@@ -87,7 +87,53 @@ Default `DATA_DIR`: `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\ma
 - **`state`**: `"dormant" | "provisioning" | "active" | "unmounted" | "rebuilding" | "reboot_required"`.
 - **`ownershipMode`**: `"managed"` (provisioned or taken over by `cached-ram-build`) or `"adopted"` (existing external AIM disk; volume geometry fields are locked until **Take Over / Manage Volume**).
 - **`pendingJob`**: `null`, or `{ requestId, action, startedAt, targetDriveLetter, scope?, targetKey? }` where `scope` is `"volume" | "builds" | "orphans" | "project" | "plugin"`.
-- **`pendingPostRebootMount`**: `null`, or `{ driveLetter, sizeGB, dynamic, blockSizeExp, label, defenderExclusion, allowUnpinnedAim, createdAt }`. Persisted when **Rebuild** dismounts the previous volume and AIM Toolkit returns `STATUS=REBOOT_REQUIRED`, allowing one-click **Finish Mount After Reboot** (`finish-post-reboot-mount` or `mount`) after restart; cleared on mount completion, `return-to-dormant`, `uninstall`, or external remount detection.
+- **`pendingPostRebootMount`**: `null`, or `{ driveLetter, sizeGB, dynamic, blockSizeExp, label, defenderExclusion, createdAt }`. Persisted when **Rebuild** dismounts the previous volume and AIM Toolkit returns `STATUS=REBOOT_REQUIRED`, allowing one-click **Finish Mount After Reboot** (`finish-post-reboot-mount` or `mount`) after restart; cleared on mount completion, `return-to-dormant`, `uninstall`, or external remount detection.
+
+### `HKLM:\SOFTWARE\CachedRamBuild\TrustedAimDigests` (64-Bit Registry Trust Store)
+
+Managed exclusively at High IL by `Elevated-AimProvisioner.ps1` and read read-only by `sidecars/manager/ps/detect-env.ps1` via `[Microsoft.Win32.RegistryView]::Registry64`, kept separate from `HKLM:\SOFTWARE\AIM-tk` so `config.exe` installs/upgrades cannot overwrite CRB trust state (removed on `UninstallAll -UninstallDriver:$true`):
+
+- **Root values**:
+  - `SchemaVersion` (`REG_DWORD`): `1`
+  - `DisplayVersion` (`REG_SZ`): `DisplayVersion` from `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AIM-tk` (e.g. `"20260420"`, or `""` if absent on refresh)
+  - `RecordedAtUtc` (`REG_SZ`): ISO-8601 UTC timestamp
+  - `TrustSource` (`REG_SZ`): authoritative 3-value enum `'pinned-install' | 'unpinned-install' | 'refreshed'` (both unpinned SourceForge `'latest'` and non-pinned `'local'` archives record `'unpinned-install'`)
+  - `InstallerSha256` (`REG_SZ`): uppercase 64-hex archive digest on install (`""` on refresh or when empty)
+  - `ManifestSha256` (`REG_SZ`): uppercase 64-hex canonical manifest digest (SHA-256 of UTF-8 no-BOM `\n`-joined `Ordinal`-sorted `<key>=<UPPERCASE_SHA256>` lines)
+- **Subkey `Files\`**: `<entryKey> = <UPPERCASE_64HEX_SHA256>` for every `*.exe` and `*.dll` directly under `C:\Program Files\AIM Toolkit\` (lowercased filename) plus `driver:phdskmnt.sys` (`%SystemRoot%\System32\drivers\phdskmnt.sys`). Written completely before committing `ManifestSha256` and `SchemaVersion`.
+
+### State Snapshot (`prerequisites.aimToolkit`)
+
+`main.mjs` (`assembleStateSnapshot`) exposes AIM Toolkit version, update targeting, and Model 5B trust status under `prerequisites.aimToolkit`:
+
+```json
+{
+  "installed": true,
+  "installedVersion": "20260420",
+  "pinnedVersion": "20260420",
+  "latestVersion": "20260420",
+  "updateTargetVersion": null,
+  "updateTargetPinned": false,
+  "updateAvailable": false,
+  "phdskmntStatus": "Running",
+  "rebootPending": false,
+  "trust": {
+    "status": "verified",
+    "installedVersion": "20260420",
+    "recordedVersion": "20260420",
+    "recordedAtUtc": "2026-12-20T06:00:00Z",
+    "trustSource": "pinned-install",
+    "manifestSha256": "<UPPERCASE_64HEX>",
+    "recordedManifestSha256": "<UPPERCASE_64HEX>",
+    "signatureErrors": [],
+    "changedFiles": []
+  }
+}
+```
+
+- **`updateTargetVersion` / `updateTargetPinned`**: targets `PINNED_AIM_RELEASE.version` (`20260420`, `updateTargetPinned: true`) when `installedVersion < 20260420`, or `latestVersion` (`updateTargetPinned: false`) when `latestVersion > installedVersion >= 20260420`.
+- **`trust.status`**: `'not_installed' | 'verified' | 'unrecorded' | 'drifted' | 'signature_invalid'`.
+- **`trust.changedFiles`**: array of `{ name, kind: 'added' | 'removed' | 'modified', recordedSha256, actualSha256 }`.
 
 ### `projects.json` (`schemaVersion: 1`)
 
@@ -234,3 +280,10 @@ stateDiagram-v2
   - `POST /api/stream` waits up to `15 s` (`MAX_STREAM_WAIT_MS = 15000`) on `sinceSeq` and wakes immediately on `bumpSeq()`.
   - `app.js` drops out-of-order snapshots (`snap.seq < ui.seq`), tracks dirty settings fields against stream updates (`ui.dirtyFields` / `ui.draftValues`), and routes all view actions through a shared `#floating-dock` (`#dock-job-popover`, `#dock-error-popover` with 5 s hover-paused auto-close for transient errors and persistent mode for dirty Settings failures, and `#settings-sticky-footer`).
 - **Dashboard & Confirmations**: Usage bar segments are computed via `lstat` (`getDirBytesNoFollow`) without double-counting junctions; destructive buttons use zero-shift 2-click `1.5 s` receding confirmation with a `250 ms` anti-double-click guard.
+- **AIM Toolkit Trust Preflight & Model 5B UI Flow (`actions/trustPreflight.mjs`, `uiApi.mjs`, `#aim-trust-modal`, `#rebuild-trust-section`)**:
+  - **Dormant Source Selector & Conditional Settings Update**: Dormant Advanced exposes a 3-way `<select id="inst-aim-source">` (`pinned` default `v20260420` with zero warnings, `latest` SourceForge unpinned, and `local` `.zip`/`.cab` unpinned). Settings **Update AIM** offers one-click pinned updates when `updateTargetPinned === true` and requires `#set-update-confirm-unpinned` only when updating past `20260420` to an unpinned `latest` release.
+  - **Pre-Escalation Trust Preflight (`preflightInstalledAimTrust`)**: Before `withPendingJob()` on `mount`, `finish-post-reboot-mount`, `install` (reusing existing AIM), `apply-settings` Tier 3 `Rebuild`, and `uninstall` (`uninstallDriver: true`), `actions/trustPreflight.mjs` runs a fresh `detectSystemEnvironment()` probe:
+    - `verified` (or `not_installed`): proceeds directly to 2-click UAC with zero trust UI.
+    - `signature_invalid`: fails closed with HTTP `409` (`conflictError`) and surfaces `#dock-error-popover` (no override).
+    - `unrecorded` / `drifted`: unless `refreshTrustedAimHashes === true` and `expectedInstalledDigest` matches the live `trust.manifestSha256`, `preflightInstalledAimTrust` throws HTTP `409` with `code: 'AIM_TRUST_CONFIRM_REQUIRED'` and `trust` payload (forwarded by `uiApi.mjs` `POST /api/action`).
+  - **Proactive & Reactive UI Consent (`#aim-trust-modal`, `#rebuild-trust-section`)**: `app.js` detects drift either proactively from `ui.snapshot.prerequisites.aimToolkit.trust` or reactively from `AIM_TRUST_CONFIRM_REQUIRED` HTTP `409` responses (`apiPostJson` preserves `err.code`, `err.trust`, `err.httpStatus` for `runOperation`). For `Rebuild`, `#rebuild-trust-section` renders the diff and gates `#btn-confirm-rebuild` on `#rebuild-confirm-trust-refresh` (or disables it on `signature_invalid`). For `Mount`, `FinishPostRebootMount`, `Install` (reusing AIM), and `Uninstall` (with driver), `#aim-trust-modal` inside `#floating-dock` displays `#aim-trust-diff-list` and gates `#btn-confirm-aim-trust` on `#aim-trust-confirm-check`, resubmitting with `{ refreshTrustedAimHashes: true, expectedInstalledDigest: trust.manifestSha256 }`. Signed-only operations (`Unmount`, `SetDefenderExclusion`, `Uninstall` with `uninstallDriver: false`) bypass `preflightInstalledAimTrust` and rely solely on High-IL `Test-AimLlSigned`.

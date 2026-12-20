@@ -19,7 +19,7 @@ import {
 } from './fsSafe.mjs';
 import { computeSuggestedRootSubfolder, createConfigStore } from './config.mjs';
 import { createDefaultSystemProbe, createEmptyCcacheInfo, createScanner } from './scanner.mjs';
-import { createInstaller } from './installer.mjs';
+import { createInstaller, PINNED_AIM_RELEASE } from './installer.mjs';
 import { createElevatedClient } from './elevatedClient.mjs';
 import { createIpcServer } from './ipc.mjs';
 import { registerUiApi } from './uiApi.mjs';
@@ -224,9 +224,19 @@ export async function startManager(options = {}) {
   function assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest }) {
     const sys = scanner.getCachedSystemProbe() || createDefaultSystemProbe();
     const installedVer = sys.aimToolkit?.version || config.volume.aimVersion || null;
-    const aimUpdateAvailable = Boolean(
-      sys.aimToolkit?.installed && aimLatest?.version && installedVer && aimLatest.version > installedVer
-    );
+    const installed = Boolean(sys.aimToolkit?.installed);
+    let updateTargetVersion = null;
+    let updateTargetPinned = false;
+    let updateAvailable = false;
+    if (installed && installedVer && PINNED_AIM_RELEASE.version > installedVer) {
+      updateTargetVersion = PINNED_AIM_RELEASE.version;
+      updateTargetPinned = true;
+      updateAvailable = true;
+    } else if (installed && installedVer && aimLatest?.version && aimLatest.version > installedVer) {
+      updateTargetVersion = aimLatest.version;
+      updateTargetPinned = false;
+      updateAvailable = true;
+    }
 
     const detectedAimDisks = (sys.aimDisks || []).map((d) => ({
       ...d,
@@ -249,8 +259,12 @@ export async function startManager(options = {}) {
         aimToolkit: {
           ...sys.aimToolkit,
           installedVersion: installedVer,
+          pinnedVersion: PINNED_AIM_RELEASE.version,
           latestVersion: aimLatest?.version || null,
-          updateAvailable: aimUpdateAvailable,
+          updateTargetVersion,
+          updateTargetPinned,
+          updateAvailable,
+          trust: sys.aimToolkit?.trust || null,
         },
         ccache: ccacheInfo,
         defenderAvailable: Boolean(sys.defenderAvailable),

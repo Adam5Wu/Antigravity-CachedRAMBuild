@@ -90,10 +90,6 @@ function ConvertTo-NormalizedCrbConfig {
             defenderExclusion = [bool](Get-CrbJsonPropertyValue $rawPostReboot "defenderExclusion" $defaults.volume.defenderExclusion)
             createdAt         = Get-CrbJsonPropertyValue $rawPostReboot "createdAt" $null
         }
-        $allowUnpinned = Get-CrbJsonPropertyValue $rawPostReboot "allowUnpinnedAim" $null
-        if ($null -ne $allowUnpinned) {
-            $prm["allowUnpinnedAim"] = [bool]$allowUnpinned
-        }
         $merged["pendingPostRebootMount"] = $prm
     }
     else {

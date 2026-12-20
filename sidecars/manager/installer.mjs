@@ -8,6 +8,13 @@ import { buildChildEnv, ensureDirSync } from './fsSafe.mjs';
 
 export const SOURCEFORGE_BEST_RELEASE_URL = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
 export const CCACHE_LATEST_RELEASE_URL = 'https://api.github.com/repos/ccache/ccache/releases/latest';
+export const PINNED_AIM_RELEASE = Object.freeze({
+  version: '20260420',
+  filename: '/20260420/AIMtk.zip',
+  url: 'https://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip',
+  bytes: 2115314,
+  sha256: '83b88e533dd10917ee38e6b2de3181c7dabb830c9afc76cea366ddc662bbc400',
+});
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 150;
 
 export function parseZipEntries(zipBuffer) {
@@ -164,71 +171,10 @@ export function createInstaller({ dataDir, downloadsDir, binDir, fetchFn, setJob
     return aimCheckPromise;
   }
 
-  async function acquireAimInstaller(localInstallerPath) {
-    ensureDirSync(downloadsDir);
-    if (localInstallerPath && String(localInstallerPath).trim()) {
-      const p = String(localInstallerPath).trim();
-      if (/^[/\\]{2}/.test(p)) {
-        const err = new Error('UNC network paths are rejected for offline AIM installers.');
-        err.httpStatus = 400;
-        throw err;
-      }
-      if (!fs.existsSync(p)) {
-        throw new Error(`Local AIM installer not found: ${p}`);
-      }
-      const st = fs.lstatSync(p);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        throw new Error('Local AIM installer must be a regular local file (not a symlink/junction).');
-      }
-      const buf = fs.readFileSync(p);
-      const lower = p.toLowerCase();
-      if (lower.endsWith('.cab')) {
-        if (buf.length < 4 || buf.toString('ascii', 0, 4) !== 'MSCF') {
-          throw new Error('Local .cab file does not contain valid MSCF header.');
-        }
-      } else if (lower.endsWith('.zip')) {
-        const entries = parseZipEntries(buf);
-        const hasCab = entries.some((e) => path.posix.basename(e.name.replace(/\\/g, '/')).toLowerCase() === 'files.cab');
-        if (!hasCab) {
-          throw new Error('Local .zip installer does not contain files.cab.');
-        }
-      } else {
-        throw new Error('Local AIM installer must be a .zip (containing files.cab) or .cab file.');
-      }
-      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-      return { installerPath: path.resolve(p), sha256, version: null };
-    }
-
-    if (typeof fetchFn !== 'function') {
-      throw new Error('HTTP fetch implementation unavailable for SourceForge AIM Toolkit download.');
-    }
-
+  async function downloadAndVerifyAimZip({ downloadUrl, expectedBytes, expectedSha, label }) {
     setJobProgress({
       phase: 'downloading-aim',
-      message: '2. Resolving latest AIM Toolkit release from SourceForge…',
-      logLine: 'Fetching best_release.json…',
-    });
-    const metaResp = await fetchFn(SOURCEFORGE_BEST_RELEASE_URL, {
-      headers: { Accept: 'application/json', 'User-Agent': 'curl/8.0' },
-    });
-    if (!metaResp.ok) {
-      throw new Error(`Failed to fetch SourceForge release metadata (HTTP ${metaResp.status}).`);
-    }
-    const metaJson = await metaResp.json();
-    const rel = metaJson?.platform_releases?.windows || metaJson?.release;
-    if (!rel?.filename || !rel?.sha256sum) {
-      throw new Error('SourceForge best_release.json did not return filename and sha256sum.');
-    }
-
-    const expectedSha = String(rel.sha256sum).trim().toLowerCase();
-    const expectedBytes = Number.isFinite(Number(rel.bytes)) ? Number(rel.bytes) : null;
-    const downloadUrl = rel.url
-      ? String(rel.url).replace(/^http:\/\//i, 'https://')
-      : `https://downloads.sourceforge.net/project/aim-toolkit${String(rel.filename).startsWith('/') ? '' : '/'}${rel.filename}`;
-
-    setJobProgress({
-      phase: 'downloading-aim',
-      message: `2. Downloading AIM Toolkit (${path.posix.basename(rel.filename)})…`,
+      message: `2. Downloading AIM Toolkit (${label})…`,
       logLine: `Downloading ${downloadUrl}…`,
     });
 
@@ -292,9 +238,135 @@ export function createInstaller({ dataDir, downloadsDir, binDir, fetchFn, setJob
 
     const outPath = path.join(downloadsDir, 'AIMtk.zip');
     await fs.promises.writeFile(outPath, archiveBuf);
-    const verMatch = String(rel.filename).match(/(\d{8})/);
     setJobProgress({ logLine: `Verified AIMtk.zip (${archiveBuf.length} bytes, sha256=${actualSha.slice(0, 12)}…).` });
-    return { installerPath: outPath, sha256: actualSha, version: verMatch ? verMatch[1] : null };
+    return { outPath, actualSha };
+  }
+
+  async function acquireAimInstaller(options = {}) {
+    let aimSource;
+    let localInstallerPath = '';
+    if (typeof options === 'string') {
+      localInstallerPath = options.trim();
+      aimSource = localInstallerPath ? 'local' : 'pinned';
+    } else {
+      localInstallerPath =
+        options?.localInstallerPath !== undefined && options?.localInstallerPath !== null
+          ? String(options.localInstallerPath).trim()
+          : '';
+      if (options?.aimSource !== undefined && options?.aimSource !== null) {
+        aimSource = String(options.aimSource).trim();
+      } else {
+        aimSource = localInstallerPath ? 'local' : 'pinned';
+      }
+    }
+
+    if (aimSource !== 'pinned' && aimSource !== 'latest' && aimSource !== 'local') {
+      const err = new Error(`Invalid aimSource '${aimSource}'. Must be 'pinned', 'latest', or 'local'.`);
+      err.httpStatus = 400;
+      throw err;
+    }
+
+    ensureDirSync(downloadsDir);
+    if (aimSource === 'local') {
+      if (!localInstallerPath) {
+        const err = new Error("localInstallerPath is required when aimSource is 'local'.");
+        err.httpStatus = 400;
+        throw err;
+      }
+      if (/^[/\\]{2}/.test(localInstallerPath)) {
+        const err = new Error('UNC network paths are rejected for offline AIM installers.');
+        err.httpStatus = 400;
+        throw err;
+      }
+      if (!fs.existsSync(localInstallerPath)) {
+        throw new Error(`Local AIM installer not found: ${localInstallerPath}`);
+      }
+      const st = fs.lstatSync(localInstallerPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error('Local AIM installer must be a regular local file (not a symlink/junction).');
+      }
+      const buf = fs.readFileSync(localInstallerPath);
+      const lower = localInstallerPath.toLowerCase();
+      if (lower.endsWith('.cab')) {
+        if (buf.length < 4 || buf.toString('ascii', 0, 4) !== 'MSCF') {
+          throw new Error('Local .cab file does not contain valid MSCF header.');
+        }
+      } else if (lower.endsWith('.zip')) {
+        const entries = parseZipEntries(buf);
+        const hasCab = entries.some((e) => path.posix.basename(e.name.replace(/\\/g, '/')).toLowerCase() === 'files.cab');
+        if (!hasCab) {
+          throw new Error('Local .zip installer does not contain files.cab.');
+        }
+      } else {
+        throw new Error('Local AIM installer must be a .zip (containing files.cab) or .cab file.');
+      }
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      return {
+        installerPath: path.resolve(localInstallerPath),
+        sha256,
+        version: null,
+        isPinned: sha256 === PINNED_AIM_RELEASE.sha256,
+        source: 'local',
+      };
+    }
+
+    if (typeof fetchFn !== 'function') {
+      throw new Error('HTTP fetch implementation unavailable for SourceForge AIM Toolkit download.');
+    }
+
+    if (aimSource === 'pinned') {
+      const { outPath, actualSha } = await downloadAndVerifyAimZip({
+        downloadUrl: PINNED_AIM_RELEASE.url,
+        expectedBytes: PINNED_AIM_RELEASE.bytes,
+        expectedSha: PINNED_AIM_RELEASE.sha256,
+        label: `pinned v${PINNED_AIM_RELEASE.version}`,
+      });
+      return {
+        installerPath: outPath,
+        sha256: actualSha,
+        version: PINNED_AIM_RELEASE.version,
+        isPinned: true,
+        source: 'pinned',
+      };
+    }
+
+    setJobProgress({
+      phase: 'downloading-aim',
+      message: '2. Resolving latest AIM Toolkit release from SourceForge…',
+      logLine: 'Fetching best_release.json…',
+    });
+    const metaResp = await fetchFn(SOURCEFORGE_BEST_RELEASE_URL, {
+      headers: { Accept: 'application/json', 'User-Agent': 'curl/8.0' },
+    });
+    if (!metaResp.ok) {
+      throw new Error(`Failed to fetch SourceForge release metadata (HTTP ${metaResp.status}).`);
+    }
+    const metaJson = await metaResp.json();
+    const rel = metaJson?.platform_releases?.windows || metaJson?.release;
+    if (!rel?.filename || !rel?.sha256sum) {
+      throw new Error('SourceForge best_release.json did not return filename and sha256sum.');
+    }
+
+    const expectedSha = String(rel.sha256sum).trim().toLowerCase();
+    const expectedBytes = Number.isFinite(Number(rel.bytes)) ? Number(rel.bytes) : null;
+    const downloadUrl = rel.url
+      ? String(rel.url).replace(/^http:\/\//i, 'https://')
+      : `https://downloads.sourceforge.net/project/aim-toolkit${String(rel.filename).startsWith('/') ? '' : '/'}${rel.filename}`;
+
+    const { outPath, actualSha } = await downloadAndVerifyAimZip({
+      downloadUrl,
+      expectedBytes,
+      expectedSha,
+      label: path.posix.basename(rel.filename),
+    });
+    const verMatch = String(rel.filename).match(/(\d{8})/);
+    return {
+      installerPath: outPath,
+      sha256: actualSha,
+      version: verMatch ? verMatch[1] : null,
+      isPinned: actualSha === PINNED_AIM_RELEASE.sha256,
+      source: 'latest',
+    };
   }
 
   async function installCcacheNonElevated() {

@@ -140,15 +140,20 @@
           </div>
 
           <details class="advanced-details">
-            <summary>Advanced (Offline AIM Installer Override)</summary>
+            <summary>Advanced (AIM Toolkit Source)</summary>
             <div class="field-row">
-              <label for="inst-local-aim"><span>Local <code>.zip</code> or <code>.cab</code> Path</span></label>
-              <input type="text" id="inst-local-aim" placeholder="Optional: C:\path\to\AIMtk.zip or files.cab" />
+              <label for="inst-aim-source">AIM Toolkit Source</label>
+              <select id="inst-aim-source">
+                <option value="pinned" selected>Pinned release v20260420 (Recommended)</option>
+                <option value="latest">Latest SourceForge release (unpinned)</option>
+                <option value="local">Local .zip or .cab installer (unpinned)</option>
+              </select>
             </div>
-            <label class="check-row compact">
-              <input type="checkbox" id="inst-allow-unpinned" />
-              <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
-            </label>
+            <div id="inst-local-aim-wrap" class="field-row hidden">
+              <label for="inst-local-aim"><span>Local <code>.zip</code> or <code>.cab</code> Path</span></label>
+              <input type="text" id="inst-local-aim" placeholder="C:\path\to\AIMtk.zip or files.cab" />
+            </div>
+            <div id="inst-aim-source-warning" class="callout warn hidden"></div>
           </details>
 
           <div class="btn-row">
@@ -212,10 +217,6 @@
             <span class="summary-badge warn">Offline</span>
           </div>
           <p id="unmounted-diag" class="muted-note"></p>
-          <label id="unmounted-unpinned-wrap" class="check-row compact hidden">
-            <input type="checkbox" id="unmounted-allow-unpinned" />
-            <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
-          </label>
           <div id="unmounted-managed-actions" class="btn-row wrap-row hidden">
             <button id="btn-remount" type="button" class="btn primary">
               <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
@@ -242,10 +243,6 @@
             Windows must reboot before the AIM Toolkit <code>phdskmnt</code> driver can mount the configured RAMDisk volume.
             After rebooting, click <strong>Recheck Now</strong> to activate the dashboard.
           </p>
-          <label id="reboot-unpinned-wrap" class="check-row compact hidden">
-            <input type="checkbox" id="reboot-allow-unpinned" />
-            <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
-          </label>
           <div class="btn-row wrap-row">
             <button id="btn-finish-post-reboot-mount" type="button" class="btn primary hidden">
               <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
@@ -412,10 +409,13 @@
             <div>
               <div class="row-title">AIM Toolkit Update Available</div>
               <div id="settings-aim-update-note" class="muted-note"></div>
-              <label class="check-row compact">
-                <input type="checkbox" id="set-update-allow-unpinned" />
-                <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
-              </label>
+              <div id="set-update-unpinned-wrap" class="update-unpinned-wrap hidden">
+                <div id="set-update-unpinned-callout" class="callout warn"></div>
+                <label class="check-row compact">
+                  <input type="checkbox" id="set-update-confirm-unpinned" />
+                  <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
+                </label>
+              </div>
             </div>
             <button id="btn-settings-update-aim" type="button" class="btn secondary">
               <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
@@ -480,16 +480,40 @@
           <input type="checkbox" id="rebuild-force-dismount" />
           <span>Force dismount if open handles remain (<code>aim_ll.exe -D</code>)</span>
         </label>
-        <label class="check-row">
-          <input type="checkbox" id="rebuild-allow-unpinned" />
-          <span>Allow unpinned AIM Toolkit release (unsigned binaries)</span>
-        </label>
+        <div id="rebuild-trust-section" class="trust-section hidden">
+          <div id="rebuild-trust-callout" class="callout warn"></div>
+          <div id="rebuild-trust-diff" class="trust-diff-list muted-note"></div>
+          <label id="rebuild-trust-confirm-wrap" class="check-row compact hidden">
+            <input type="checkbox" id="rebuild-confirm-trust-refresh" />
+            <span>Trust on-disk AIM Toolkit binaries and refresh HKLM digests</span>
+          </label>
+        </div>
         <div class="btn-row">
           <button id="btn-confirm-rebuild" type="button" class="btn danger">
             <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
             <span>Rebuild</span>
           </button>
           <button id="btn-cancel-rebuild" type="button" class="btn secondary">Cancel</button>
+        </div>
+      </div>
+
+      <!-- Shared Pre-Escalation AIM Trust Confirmation Modal -->
+      <div id="aim-trust-modal" class="card danger-card dock-popover rebuild-popover hidden" role="dialog" aria-labelledby="aim-trust-modal-title">
+        <div class="card-header">
+          <span id="aim-trust-modal-title" class="card-title">Confirm AIM Toolkit Binary Trust</span>
+        </div>
+        <div id="aim-trust-summary" class="callout warn"></div>
+        <div id="aim-trust-diff-list" class="trust-diff-list muted-note"></div>
+        <label class="check-row">
+          <input type="checkbox" id="aim-trust-confirm-check" />
+          <span>Trust on-disk AIM Toolkit binaries and refresh HKLM digests</span>
+        </label>
+        <div class="btn-row">
+          <button id="btn-confirm-aim-trust" type="button" class="btn warn" disabled>
+            <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+            <span>Trust &amp; Continue</span>
+          </button>
+          <button id="btn-cancel-aim-trust" type="button" class="btn secondary">Cancel</button>
         </div>
       </div>
 

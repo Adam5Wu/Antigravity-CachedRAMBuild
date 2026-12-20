@@ -15,7 +15,7 @@ public static class CrbDriveProbe {
 '@ -ErrorAction SilentlyContinue | Out-Null
 }
 
-# 1. AIM Toolkit install detection
+# 1. AIM Toolkit install detection & Model 5B trust inspection
 $aimReg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AIM-tk' -ErrorAction SilentlyContinue
 $aimDir = 'C:\Program Files\AIM Toolkit'
 $aimBinsOk = (Test-Path (Join-Path $aimDir 'aim_ll.exe')) -and (Test-Path (Join-Path $aimDir 'RamDiskUI.exe')) -and (Test-Path (Join-Path $aimDir 'RamDyn.exe'))
@@ -26,6 +26,298 @@ $rebootPending = $false
 if ($pfro) {
     foreach ($line in @($pfro)) {
         if ([string]$line -match 'phdskmnt|AIM Toolkit') { $rebootPending = $true }
+    }
+}
+
+$aimTrust = [ordered]@{
+    status                 = 'not_installed'
+    installedVersion       = $aimVersion
+    recordedVersion        = $null
+    recordedAtUtc          = $null
+    trustSource            = $null
+    manifestSha256         = $null
+    recordedManifestSha256 = $null
+    signatureErrors        = @()
+    changedFiles           = @()
+}
+
+if ($aimBinsOk) {
+    $trustStatus = 'signature_invalid'
+    $recordedVersion = $null
+    $recordedAtUtc = $null
+    $trustSource = $null
+    $manifestSha256 = $null
+    $recordedManifestSha256 = $null
+    $signatureErrors = New-Object System.Collections.Generic.List[string]
+    $changedFiles = New-Object System.Collections.Generic.List[object]
+
+    try {
+        $driversDir = [System.IO.Path]::Combine([System.Environment]::SystemDirectory, 'drivers')
+        $driverPath = [System.IO.Path]::Combine($driversDir, 'phdskmnt.sys')
+
+        $aimDirSafe = $false
+        if (-not [System.IO.Directory]::Exists($aimDir)) {
+            $signatureErrors.Add("AIM Toolkit directory missing: '${aimDir}'.")
+        }
+        elseif (([System.IO.File]::GetAttributes($aimDir) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $signatureErrors.Add("ReparsePoint detected on AIM Toolkit directory '${aimDir}'.")
+        }
+        else {
+            $aimDirSafe = $true
+        }
+
+        $driversDirSafe = $false
+        if (-not [System.IO.Directory]::Exists($driversDir)) {
+            $signatureErrors.Add("System32 drivers directory missing: '${driversDir}'.")
+        }
+        elseif (([System.IO.File]::GetAttributes($driversDir) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $signatureErrors.Add("ReparsePoint detected on drivers directory '${driversDir}'.")
+        }
+        else {
+            $driversDirSafe = $true
+        }
+
+        $driverFileSafe = $false
+        if ($driversDirSafe) {
+            if (-not [System.IO.File]::Exists($driverPath)) {
+                $signatureErrors.Add("Required signed driver missing: '${driverPath}'.")
+            }
+            elseif (([System.IO.File]::GetAttributes($driverPath) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $signatureErrors.Add("ReparsePoint detected on driver '${driverPath}'.")
+            }
+            else {
+                $driverFileSafe = $true
+            }
+        }
+
+        if ($null -eq $phdskSvc) {
+            $signatureErrors.Add('AIM Toolkit driver service "phdskmnt" is not registered.')
+        }
+
+        $nonReparseAimFiles = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        $reparseAimFileNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+        if ($aimDirSafe) {
+            $configExePath = [System.IO.Path]::Combine($aimDir, 'config.exe')
+            if (-not [System.IO.File]::Exists($configExePath)) {
+                $signatureErrors.Add("Required AIM Toolkit binary missing: '${configExePath}'.")
+            }
+
+            $dirInfo = New-Object System.IO.DirectoryInfo($aimDir)
+            $topFiles = $dirInfo.GetFiles('*', [System.IO.SearchOption]::TopDirectoryOnly)
+            foreach ($fi in $topFiles) {
+                $ext = $fi.Extension.ToLowerInvariant()
+                if ($ext -ne '.exe' -and $ext -ne '.dll') { continue }
+                if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $signatureErrors.Add("ReparsePoint detected on AIM binary '$($fi.FullName)'.")
+                    [void]$reparseAimFileNames.Add($fi.Name)
+                    continue
+                }
+                $nonReparseAimFiles.Add($fi)
+            }
+        }
+
+        $verifySig = {
+            param([string]$FilePath, [string]$ExpectedCn)
+            $sig = Get-AuthenticodeSignature -LiteralPath $FilePath -ErrorAction Stop
+            if ($null -eq $sig -or $sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+                $stStr = if ($null -ne $sig) { [string]$sig.Status } else { 'Null' }
+                $signatureErrors.Add("Authenticode signature invalid for '${FilePath}' (Status=${stStr}).")
+                return
+            }
+            if ($null -eq $sig.SignerCertificate -or [string]::IsNullOrWhiteSpace($sig.SignerCertificate.Subject)) {
+                $signatureErrors.Add("Authenticode signature for '${FilePath}' is missing SignerCertificate Subject.")
+                return
+            }
+            $escapedCn = [regex]::Escape($ExpectedCn)
+            $subj = [string]$sig.SignerCertificate.Subject
+            if ($subj -notmatch "(?i)(?:^|,\s*)CN=`"?${escapedCn}`"?(?:,|$)") {
+                $signatureErrors.Add("Authenticode signer mismatch for '${FilePath}': expected CN='${ExpectedCn}', got '${subj}'.")
+            }
+        }
+
+        if ($aimDirSafe) {
+            foreach ($arsenalName in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll')) {
+                if ($reparseAimFileNames.Contains($arsenalName)) { continue }
+                $p = [System.IO.Path]::Combine($aimDir, $arsenalName)
+                if (-not [System.IO.File]::Exists($p)) {
+                    $signatureErrors.Add("Required signed binary missing: '${p}'.")
+                }
+                elseif (([System.IO.File]::GetAttributes($p) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $signatureErrors.Add("ReparsePoint detected on signed binary '${p}'.")
+                }
+                else {
+                    & $verifySig $p 'Arsenal Consulting, Inc.'
+                }
+            }
+        }
+
+        if ($driverFileSafe) {
+            & $verifySig $driverPath 'Microsoft Windows Hardware Compatibility Publisher'
+        }
+
+        $computeFileSha256 = {
+            param([string]$FilePath)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $fs = $null
+            try {
+                $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                $hashBytes = $sha.ComputeHash($fs)
+                return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
+            }
+            finally {
+                if ($null -ne $fs) { $fs.Dispose() }
+                $sha.Dispose()
+            }
+        }
+
+        $actualFiles = @{}
+        foreach ($fi in $nonReparseAimFiles) {
+            $key = $fi.Name.ToLowerInvariant()
+            $actualFiles[$key] = & $computeFileSha256 $fi.FullName
+        }
+        if ($driverFileSafe) {
+            $actualFiles['driver:phdskmnt.sys'] = & $computeFileSha256 $driverPath
+        }
+
+        if ($actualFiles.Count -gt 0) {
+            $sortedActualKeys = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($k in $actualFiles.Keys) { $sortedActualKeys.Add([string]$k) }
+            $sortedActualKeys.Sort([System.StringComparer]::Ordinal)
+
+            $manifestLines = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($k in $sortedActualKeys) {
+                $manifestLines.Add("${k}=$($actualFiles[$k])")
+            }
+            $canonicalText = ($manifestLines.ToArray() -join "`n")
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $canonicalBytes = $utf8NoBom.GetBytes($canonicalText)
+            $mSha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $mHashBytes = $mSha.ComputeHash($canonicalBytes)
+                $manifestSha256 = ([System.BitConverter]::ToString($mHashBytes) -replace '-', '').ToUpperInvariant()
+            }
+            finally {
+                $mSha.Dispose()
+            }
+        }
+
+        $recordValid = $false
+        $recordedFiles = @{}
+        $baseKey = $null
+        $trustKey = $null
+        $filesKey = $null
+        try {
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            $trustKey = $baseKey.OpenSubKey('SOFTWARE\CachedRamBuild\TrustedAimDigests', $false)
+            if ($null -ne $trustKey) {
+                $schemaRaw = $trustKey.GetValue('SchemaVersion', $null)
+                $recManRaw = $trustKey.GetValue('ManifestSha256', $null)
+                $schemaInt = 0
+                $schemaOk = ($null -ne $schemaRaw) -and [int]::TryParse([string]$schemaRaw, [ref]$schemaInt) -and ($schemaInt -eq 1)
+                $manOk = ($null -ne $recManRaw) -and (([string]$recManRaw).Trim() -match '\A[0-9a-fA-F]{64}\z')
+                $filesKey = $trustKey.OpenSubKey('Files', $false)
+                if ($schemaOk -and $manOk -and ($null -ne $filesKey)) {
+                    $fileValNames = @($filesKey.GetValueNames())
+                    if ($fileValNames.Count -gt 0) {
+                        foreach ($vn in $fileValNames) {
+                            if ([string]::IsNullOrEmpty($vn)) { continue }
+                            $fv = $filesKey.GetValue($vn, $null)
+                            $fvStr = if ($null -ne $fv) { ([string]$fv).Trim().ToUpperInvariant() } else { '' }
+                            $recordedFiles[$vn.ToLowerInvariant()] = $fvStr
+                        }
+                        if ($recordedFiles.Count -gt 0) {
+                            $recordValid = $true
+                            $recordedManifestSha256 = ([string]$recManRaw).Trim().ToUpperInvariant()
+                            $dvRaw = $trustKey.GetValue('DisplayVersion', $null)
+                            if ($null -ne $dvRaw -and -not [string]::IsNullOrWhiteSpace([string]$dvRaw)) {
+                                $recordedVersion = [string]$dvRaw
+                            }
+                            $atRaw = $trustKey.GetValue('RecordedAtUtc', $null)
+                            if ($null -ne $atRaw -and -not [string]::IsNullOrWhiteSpace([string]$atRaw)) {
+                                $recordedAtUtc = [string]$atRaw
+                            }
+                            $srcRaw = $trustKey.GetValue('TrustSource', $null)
+                            if ($null -ne $srcRaw -and -not [string]::IsNullOrWhiteSpace([string]$srcRaw)) {
+                                $trustSource = [string]$srcRaw
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        finally {
+            if ($null -ne $filesKey) { $filesKey.Close() }
+            if ($null -ne $trustKey) { $trustKey.Close() }
+            if ($null -ne $baseKey) { $baseKey.Close() }
+        }
+
+        if ($recordValid) {
+            $unionSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+            foreach ($k in $recordedFiles.Keys) { [void]$unionSet.Add([string]$k) }
+            foreach ($k in $actualFiles.Keys) { [void]$unionSet.Add([string]$k) }
+            $unionSorted = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($k in $unionSet) { $unionSorted.Add($k) }
+            $unionSorted.Sort([System.StringComparer]::Ordinal)
+
+            foreach ($k in $unionSorted) {
+                $inRec = $recordedFiles.ContainsKey($k)
+                $inAct = $actualFiles.ContainsKey($k)
+                if ($inAct -and (-not $inRec)) {
+                    $changedFiles.Add([ordered]@{
+                        name           = $k
+                        kind           = 'added'
+                        recordedSha256 = $null
+                        actualSha256   = $actualFiles[$k]
+                    })
+                }
+                elseif ($inRec -and (-not $inAct)) {
+                    $changedFiles.Add([ordered]@{
+                        name           = $k
+                        kind           = 'removed'
+                        recordedSha256 = $recordedFiles[$k]
+                        actualSha256   = $null
+                    })
+                }
+                elseif ($recordedFiles[$k] -ne $actualFiles[$k]) {
+                    $changedFiles.Add([ordered]@{
+                        name           = $k
+                        kind           = 'modified'
+                        recordedSha256 = $recordedFiles[$k]
+                        actualSha256   = $actualFiles[$k]
+                    })
+                }
+            }
+        }
+
+        if ($signatureErrors.Count -gt 0) {
+            $trustStatus = 'signature_invalid'
+        }
+        elseif (-not $recordValid) {
+            $trustStatus = 'unrecorded'
+        }
+        elseif ($changedFiles.Count -gt 0 -or $manifestSha256 -ne $recordedManifestSha256) {
+            $trustStatus = 'drifted'
+        }
+        else {
+            $trustStatus = 'verified'
+        }
+    }
+    catch {
+        $trustStatus = 'signature_invalid'
+        $signatureErrors.Add($_.Exception.Message)
+    }
+
+    $aimTrust = [ordered]@{
+        status                 = $trustStatus
+        installedVersion       = $aimVersion
+        recordedVersion        = $recordedVersion
+        recordedAtUtc          = $recordedAtUtc
+        trustSource            = $trustSource
+        manifestSha256         = $manifestSha256
+        recordedManifestSha256 = $recordedManifestSha256
+        signatureErrors        = @($signatureErrors.ToArray())
+        changedFiles           = @($changedFiles.ToArray())
     }
 }
 
@@ -173,6 +465,7 @@ $maxStaticGB = [math]::Max(1, [int][math]::Floor($freeVirtGB * 0.75))
         version        = $aimVersion
         phdskmntStatus = if ($phdskSvc) { [string]$phdskSvc.Status } else { 'Missing' }
         rebootPending  = $rebootPending
+        trust          = $aimTrust
     }
     aimDisks               = @($aimDisks)
     defenderAvailable      = $defenderAvailable
@@ -181,5 +474,5 @@ $maxStaticGB = [math]::Max(1, [int][math]::Floor($freeVirtGB * 0.75))
     recommendedSizeGB      = $recDynamicGB
     maxStaticSizeGB        = $maxStaticGB
     totalVisibleMemoryGB   = $totalVisGB
-} | ConvertTo-Json -Depth 6 -Compress
+} | ConvertTo-Json -Depth 8 -Compress
 exit 0

@@ -125,7 +125,7 @@ function Invoke-ProvisionerCli {
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $provPath @CliArgs 2>&1 | Out-String)
+        $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $provPath @CliArgs 2>&1 | Out-String -Width 4096)
         $ec = $LASTEXITCODE
     }
     finally {
@@ -480,6 +480,7 @@ function Invoke-CleanupEmptyAimServices { param([string]`$ScExe) `$script:cleane
 `$rc = Invoke-ProvisionerMain -BoundParams @{ UninstallDriver = `$false }
 if (`$rc -ne 0 -or (-not `$script:cleanedUp)) { throw 'UninstallAll -UninstallDriver:false did not call Invoke-CleanupEmptyAimServices' }
 
+function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest = '') }
 function Get-OtherAimDisks { param([string]`$ExcludeDriveLetter) return @([pscustomobject]@{ Source = 'RegistryPrefixed'; DriveLetter = 'S'; Detail = 'S_WantedDrive=83' }) }
 `$UninstallDriver = `$true
 `$refused = `$false
@@ -496,35 +497,72 @@ Write-Output 'UNINSTALL_GUARD_OK'
         Assert-True ($unRes.Output -match 'UNINSTALL_GUARD_OK') "Expected UNINSTALL_GUARD_OK"
     }
 
-    Assert-Test "7. Pinned AIM binary hashes (pass, tampered config.exe fail, unpinned reject, -AllowUnpinnedAimVersion)" {
-        foreach ($binName in @('config.exe', 'RamDiskUI.exe', 'RamDyn.exe', 'AIMtk-svc.exe', 'AIMtk-Dlg.exe', 'MountImg.exe')) {
-            Assert-True ($script:PinnedAimBinaryHashes.ContainsKey($binName)) "Missing pinned hash for $binName"
-            Assert-True ($script:PinnedAimBinaryHashes[$binName] -match '^[0-9A-F]{64}$') "Invalid SHA-256 format for $binName"
+    Assert-Test "7. Pinned 20260420 archive contract, v1.3.0 parameter validation matrix & removal of v1.2.0 symbols" {
+        Assert-Equal $script:PinnedAimVersion '20260420' "PinnedAimVersion must be 20260420"
+        Assert-Equal $script:PinnedAimInstallerSha256 '83B88E533DD10917EE38E6B2DE3181C7DABB830C9AFC76CEA366DDC662BBC400' "PinnedAimInstallerSha256 mismatch"
+        Assert-True (-not (Test-Path 'Variable:\PinnedAimBinaryHashes')) "v1.2.0 PinnedAimBinaryHashes must be removed"
+        Assert-True (-not (Test-Path 'Function:\Assert-PinnedAimBinary')) "v1.2.0 Assert-PinnedAimBinary must be removed"
+        Assert-True (-not (Test-Path 'Function:\Assert-AimToolkitInstalled')) "v1.2.0 Assert-AimToolkitInstalled must be removed"
+
+        $src = [System.IO.File]::ReadAllText($provPath)
+        Assert-True ($src -notmatch 'AllowUnpinnedAimVersion') "v1.2.0 -AllowUnpinnedAimVersion parameter must be removed"
+
+        $dummyPkg = Join-Path $testRoot "param_matrix_dummy.zip"
+        [System.IO.File]::WriteAllText($dummyPkg, "dummy-pkg")
+        $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
+        $otherDigest = ("a" * 64)
+
+        # -AllowUnpinnedInstaller requires -InstallerPath
+        $rUnpinNoPath = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-AllowUnpinnedInstaller")
+        Assert-Equal $rUnpinNoPath.ExitCode 1 "-AllowUnpinnedInstaller without -InstallerPath must fail"
+        Assert-True ($rUnpinNoPath.Output -match '-AllowUnpinnedInstaller can only be used when -InstallerPath is provided') "Unexpected error: $($rUnpinNoPath.Output)"
+
+        # -RefreshTrustedAimHashes cannot be used with -InstallerPath
+        $rRefWithPath = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
+        Assert-Equal $rRefWithPath.ExitCode 1 "-RefreshTrustedAimHashes with -InstallerPath must fail"
+        Assert-True ($rRefWithPath.Output -match '-RefreshTrustedAimHashes cannot be used together with -InstallerPath') "Unexpected error: $($rRefWithPath.Output)"
+
+        # -RefreshTrustedAimHashes requires 64-hex -ExpectedInstalledDigest
+        $rRefNoDig = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes")
+        Assert-Equal $rRefNoDig.ExitCode 1 "-RefreshTrustedAimHashes without -ExpectedInstalledDigest must fail"
+        Assert-True ($rRefNoDig.Output -match '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest') "Unexpected error: $($rRefNoDig.Output)"
+
+        $rRefBadDig = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", "not-64-hex")
+        Assert-Equal $rRefBadDig.ExitCode 1 "-RefreshTrustedAimHashes with malformed -ExpectedInstalledDigest must fail"
+        Assert-True ($rRefBadDig.Output -match '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest') "Unexpected error: $($rRefBadDig.Output)"
+
+        # -ExpectedInstalledDigest without -RefreshTrustedAimHashes must fail
+        $rDigOnly = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-ExpectedInstalledDigest", $otherDigest)
+        Assert-Equal $rDigOnly.ExitCode 1 "-ExpectedInstalledDigest without -RefreshTrustedAimHashes must fail"
+        Assert-True ($rDigOnly.Output -match '-ExpectedInstalledDigest was provided without -RefreshTrustedAimHashes') "Unexpected error: $($rDigOnly.Output)"
+
+        # -RefreshTrustedAimHashes rejected on signed-only actions (Unmount, SetDefenderExclusion, UninstallAll -UninstallDriver:$false)
+        foreach ($badActArgs in @(
+            @("-Action", "Unmount", "-DriveLetter", "W", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest),
+            @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
+        )) {
+            $rSignedOnly = Invoke-ProvisionerCli $badActArgs
+            Assert-Equal $rSignedOnly.ExitCode 1 "Signed-only action with -RefreshTrustedAimHashes must fail ($($badActArgs -join ' '))"
+            Assert-True ($rSignedOnly.Output -match '-RefreshTrustedAimHashes cannot be used with action') "Unexpected signed-only error: $($rSignedOnly.Output)"
         }
 
-        $tamperedCfg = Join-Path $testRoot "config.exe"
-        [System.IO.File]::WriteAllText($tamperedCfg, "tampered-config-exe")
-        Assert-Throws { Assert-PinnedAimBinary -FilePath $tamperedCfg -BinaryName 'config.exe' } "AIM_UNPINNED_VERSION" "Tampered config.exe must throw AIM_UNPINNED_VERSION"
-
-        $unpinnedWarn = $null
-        $unpinnedRes = Assert-PinnedAimBinary -FilePath $tamperedCfg -BinaryName 'config.exe' -AllowUnpinned -WarningVariable unpinnedWarn 3>$null
-        Assert-Equal $unpinnedRes $false "AllowUnpinned must return false for unpinned binary"
-        Assert-True (($unpinnedWarn | Out-String) -match 'ALLOW_UNPINNED_AIM') "AllowUnpinned must emit ALLOW_UNPINNED_AIM warning"
-
-        $pinnedChild = Invoke-ProvisionerDotSourcedChild @"
-`$sampleBin = Join-Path '$testRoot' 'pinned_sample.exe'
-[System.IO.File]::WriteAllText(`$sampleBin, 'exact-pinned-payload')
-`$sha = Get-FileSha256Hex -FilePath `$sampleBin
-`$script:PinnedAimBinaryHashes['config.exe'] = `$sha
-if (-not (Assert-PinnedAimBinary -FilePath `$sampleBin -BinaryName 'config.exe')) { throw 'Pinned match should return true' }
-[System.IO.File]::WriteAllText(`$sampleBin, 'tampered-payload')
-`$threw = `$false
-try { Assert-PinnedAimBinary -FilePath `$sampleBin -BinaryName 'config.exe' | Out-Null } catch { `$threw = `$_.Exception.Message -match 'AIM_UNPINNED_VERSION' }
-if (-not `$threw) { throw 'Tampered binary did not fail pinned check' }
-Write-Output 'PIN_PASS_AND_TAMPER_OK'
+        $rUninstFalseRef = Invoke-ProvisionerDotSourcedChild @"
+`$Action = 'UninstallAll'
+`$DriveLetter = 'W'
+`$UninstallDriver = `$false
+`$RefreshTrustedAimHashes = `$true
+`$ExpectedInstalledDigest = '$otherDigest'
+`$threwSignedOnly = `$false
+try {
+    Invoke-ProvisionerMain -BoundParams @{ UninstallDriver = `$false } | Out-Null
+} catch {
+    `$threwSignedOnly = `$_.Exception.Message -match '-RefreshTrustedAimHashes cannot be used with action'
+}
+if (-not `$threwSignedOnly) { throw 'Expected -RefreshTrustedAimHashes rejection on UninstallAll -UninstallDriver:false' }
+Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
 "@
-        Assert-Equal $pinnedChild.ExitCode 0 "Pinned hash child failed: $($pinnedChild.Output)"
-        Assert-True ($pinnedChild.Output -match 'PIN_PASS_AND_TAMPER_OK') "Expected PIN_PASS_AND_TAMPER_OK"
+        Assert-Equal $rUninstFalseRef.ExitCode 0 "UninstallAll -UninstallDriver:false refresh rejection child failed: $($rUninstFalseRef.Output)"
+        Assert-True ($rUninstFalseRef.Output -match 'UNINSTALL_FALSE_REFRESH_REJECTED_OK') "Expected UNINSTALL_FALSE_REFRESH_REJECTED_OK"
     }
 
     Assert-Test "8. Real Assert-AdminOnlyStagingBase, hash-after-stage TOCTOU, Assert-SafeExtractedTree & synthetic zip->cab extraction" {
@@ -636,14 +674,14 @@ function Get-FileSha256Hex {
     return (& `$origHashFn -FilePath `$FilePath)
 }
 
-# 1. Without -AllowUnpinnedAimVersion, synthetic config.exe fails pinned hash check & cleans up staging dirs
+# 1. Without -AllowUnpinnedInstaller, non-pinned archive fails with AIM_UNPINNED_INSTALLER & cleans up staging dirs
 `$failedUnpinned = `$false
 try {
     Expand-VerifiedAimPackage -InstallerPath '$synthZip' -ExpectedSha256 '$synthSha' | Out-Null
 } catch {
-    `$failedUnpinned = `$_.Exception.Message -match 'AIM_UNPINNED_VERSION'
+    `$failedUnpinned = `$_.Exception.Message -match 'AIM_UNPINNED_INSTALLER'
 }
-if (-not `$failedUnpinned) { throw 'Expected AIM_UNPINNED_VERSION for synthetic config.exe' }
+if (-not `$failedUnpinned) { throw 'Expected AIM_UNPINNED_INSTALLER for non-pinned archive' }
 
 # Verify archive was hashed ONLY after copying into stagingBase (never re-opened at source path)
 `$zipHashes = @(`$script:hashedPaths | Where-Object { `$_.EndsWith('installer.zip') })
@@ -651,9 +689,11 @@ if (`$zipHashes.Count -ne 1 -or (-not `$zipHashes[0].StartsWith('$testStageBase'
     throw "Expected single hash on staged installer.zip inside '$testStageBase', got: `$(`$script:hashedPaths -join '; ')"
 }
 
-# 2. With -AllowUnpinnedAimVersion, positive-path extraction succeeds
-`$staged = Expand-VerifiedAimPackage -InstallerPath '$synthZip' -ExpectedSha256 '$synthSha' -AllowUnpinnedAimVersion 3>`$null
+# 2. With -AllowUnpinnedInstaller, positive-path extraction succeeds and emits ALLOW_UNPINNED_INSTALLER warning
+`$unpWarnings = `$null
+`$staged = Expand-VerifiedAimPackage -InstallerPath '$synthZip' -ExpectedSha256 '$synthSha' -AllowUnpinnedInstaller -WarningVariable unpWarnings 3>`$null
 try {
+    if (-not ((`$unpWarnings | Out-String) -match 'ALLOW_UNPINNED_INSTALLER')) { throw 'Expected ALLOW_UNPINNED_INSTALLER warning' }
     if (-not [System.IO.File]::Exists(`$staged.ConfigExe)) { throw 'Missing extracted ConfigExe' }
     `$sysPath = Join-Path `$staged.ExtractDir 'driver\Win10\x64\phdskmnt.sys'
     if (-not [System.IO.File]::Exists(`$sysPath)) { throw 'Missing extracted phdskmnt.sys' }
@@ -662,6 +702,15 @@ try {
 }
 if ([System.IO.Directory]::Exists(`$staged.StageDir) -or [System.IO.Directory]::Exists(`$staged.ExtractDir)) {
     throw 'Remove-StagingDirsSafe did not clean up staging dirs'
+}
+
+# 3. When archive matches PinnedAimInstallerSha256, Expand-VerifiedAimPackage passes WITHOUT -AllowUnpinnedInstaller
+`$script:PinnedAimInstallerSha256 = '$synthSha'.ToUpperInvariant()
+`$stagedPin = Expand-VerifiedAimPackage -InstallerPath '$synthZip' -ExpectedSha256 '$synthSha'
+try {
+    if (`$stagedPin.ArchiveSha256 -ne '$synthSha'.ToUpperInvariant()) { throw 'ArchiveSha256 mismatch on pinned pass' }
+} finally {
+    Remove-StagingDirsSafe -StagedPackage `$stagedPin
 }
 Write-Output 'SYNTH_EXTRACT_OK'
 "@
@@ -788,6 +837,264 @@ Write-Output 'MUTEX_BUSY_OK'
         # After release, re-acquire succeeds
         $mHandle2 = Enter-ProvisionerActiveMutex -UserSid $curSid
         Exit-ProvisionerActiveMutex -Handle $mHandle2
+    }
+
+    Assert-Test "10. Canonical manifest digest & HKCU TrustedAimDigests CRUD (TrustSource enum, Files subkey, Remove)" {
+        $aimFakeDir = Join-Path $testRoot "fake_aim_manifest"
+        $drvDir = Join-Path $testRoot "fake_drivers_manifest"
+        [System.IO.Directory]::CreateDirectory($aimFakeDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($drvDir) | Out-Null
+        $drvFile = Join-Path $drvDir "phdskmnt.sys"
+
+        foreach ($fName in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll', 'RamDiskUI.exe', 'RamDyn.exe', 'config.exe')) {
+            [System.IO.File]::WriteAllText((Join-Path $aimFakeDir $fName), "payload-$fName")
+        }
+        [System.IO.File]::WriteAllText($drvFile, "payload-phdskmnt")
+
+        $snap = Get-InstalledAimBinarySnapshot -AimInstallDir $aimFakeDir -DriverPath $drvFile
+        Assert-Equal $snap.Files.Count 7 "Expected 6 AIM binaries + driver:phdskmnt.sys"
+        Assert-True ($snap.Files.ContainsKey('ramdiskui.exe')) "Entry key must be lowercased"
+        Assert-True ($snap.Files.ContainsKey('driver:phdskmnt.sys')) "Entry key must include driver:phdskmnt.sys"
+        Assert-True ($snap.ManifestSha256 -match '^[0-9A-F]{64}$') "ManifestSha256 must be uppercase 64-hex"
+
+        # Verify canonical digest matches independent LF-joined SHA-256 calculation
+        $keysSorted = [string[]]@($snap.Files.Keys)
+        [System.Array]::Sort($keysSorted, [System.StringComparer]::Ordinal)
+        $canonStr = (($keysSorted | ForEach-Object { "$_=$($snap.Files[$_])" }) -join "`n")
+        $canonBytes = ([System.Text.UTF8Encoding]::new($false)).GetBytes($canonStr)
+        $shaObj = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $expectedMan = ([System.BitConverter]::ToString($shaObj.ComputeHash($canonBytes)) -replace '-', '').ToUpperInvariant()
+        }
+        finally { $shaObj.Dispose() }
+        Assert-Equal $snap.ManifestSha256 $expectedMan "Canonical ManifestSha256 must match exact LF-joined Ordinal SHA-256"
+
+        $hkcuTrustBase = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
+        $hkcuTrustSub = "$hkcuTrustBase\TrustedAimDigests"
+        $lowerArchSha = "abcd" * 16
+        try {
+            # Invalid TrustSource must be rejected by ValidateSet
+            Assert-Throws {
+                Write-TrustedAimDigests -Snapshot $snap -DisplayVersion '20260420' -TrustSource 'local-install' -InstallerSha256 $lowerArchSha -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
+            } "" "Invalid TrustSource outside 3-value enum must throw"
+
+            # pinned-install -> uppercase InstallerSha256 & Files subkey populated
+            Write-TrustedAimDigests -Snapshot $snap -DisplayVersion '20260420' -TrustSource 'pinned-install' -InstallerSha256 $lowerArchSha -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
+            $rec1 = Read-TrustedAimDigests -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
+            Assert-True ($null -ne $rec1) "Read-TrustedAimDigests returned null"
+            Assert-Equal $rec1.SchemaVersion 1 "SchemaVersion must be 1"
+            Assert-Equal $rec1.DisplayVersion '20260420' "DisplayVersion mismatch"
+            Assert-Equal $rec1.TrustSource 'pinned-install' "TrustSource mismatch"
+            Assert-Equal $rec1.InstallerSha256 $lowerArchSha.ToUpperInvariant() "InstallerSha256 must be normalized uppercase"
+            Assert-Equal $rec1.ManifestSha256 $snap.ManifestSha256 "Recorded ManifestSha256 mismatch"
+            Assert-Equal $rec1.Files.Count 7 "Files subkey count mismatch"
+
+            # Add an extra file, write 'unpinned-install', then remove it and write 'refreshed' -> stale Files entry must be purged & InstallerSha256 cleared
+            $extraDll = Join-Path $aimFakeDir "extra_plugin.dll"
+            [System.IO.File]::WriteAllText($extraDll, "extra")
+            $snapExtra = Get-InstalledAimBinarySnapshot -AimInstallDir $aimFakeDir -DriverPath $drvFile
+            Write-TrustedAimDigests -Snapshot $snapExtra -DisplayVersion '20260501' -TrustSource 'unpinned-install' -InstallerSha256 $lowerArchSha -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
+            $rec2 = Read-TrustedAimDigests -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
+            Assert-Equal $rec2.TrustSource 'unpinned-install' "TrustSource unpinned-install"
+            Assert-True ($rec2.Files.ContainsKey('extra_plugin.dll')) "extra_plugin.dll must be recorded"
+
+            Remove-Item -LiteralPath $extraDll -Force
+            Write-TrustedAimDigests -Snapshot $snap -DisplayVersion '20260420' -TrustSource 'refreshed' -InstallerSha256 $lowerArchSha -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
+            $rec3 = Read-TrustedAimDigests -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
+            Assert-Equal $rec3.TrustSource 'refreshed' "TrustSource refreshed"
+            Assert-Equal $rec3.InstallerSha256 '' "InstallerSha256 must be empty on refreshed"
+            Assert-True (-not $rec3.Files.ContainsKey('extra_plugin.dll')) "Stale extra_plugin.dll must be purged on rewrite"
+
+            Remove-TrustedAimDigests -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
+            Assert-Equal (Read-TrustedAimDigests -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub) $null "Remove-TrustedAimDigests must delete subkey tree"
+        }
+        finally {
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuTrustBase, $false) } catch {}
+        }
+    }
+
+    Assert-Test "11. Assert-InstalledAimTrusted (verified, unrecorded, drifted add/mod/del, digest mismatch, refresh, unbypassable signature_invalid)" {
+        $aimInstDir = Join-Path $testRoot "fake_aim_trust"
+        $drvInstDir = Join-Path $testRoot "fake_drivers_trust"
+        [System.IO.Directory]::CreateDirectory($aimInstDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($drvInstDir) | Out-Null
+        $drvInstFile = Join-Path $drvInstDir "phdskmnt.sys"
+
+        foreach ($fName in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll', 'RamDiskUI.exe', 'RamDyn.exe', 'config.exe')) {
+            [System.IO.File]::WriteAllText((Join-Path $aimInstDir $fName), "signed-or-core-$fName")
+        }
+        [System.IO.File]::WriteAllText($drvInstFile, "signed-driver")
+
+        # Real Test-InstalledAimAuthenticode must fail closed on unsigned synthetic files (even before HKLM check)
+        Assert-Throws {
+            Assert-InstalledAimTrusted -AimInstallDir $aimInstDir -DriverPath $drvInstFile -SkipServiceCheck -RefreshTrustedAimHashes -ExpectedInstalledDigest ("0" * 64)
+        } "Authenticode" "Real Assert-InstalledAimTrusted must fail closed on unsigned signed-binaries even with -RefreshTrustedAimHashes"
+
+        $hkcuTrust2 = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
+        $hkcuTrustSub2 = "$hkcuTrust2\TrustedAimDigests"
+        $hkcuUninstSub2 = "$hkcuTrust2\UninstallAim"
+        try {
+            $uninstKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcuUninstSub2, $true)
+            $uninstKey.SetValue('DisplayVersion', '20260420', [Microsoft.Win32.RegistryValueKind]::String)
+            $uninstKey.Close()
+
+            $trustRes = Invoke-ProvisionerDotSourcedChild @"
+`$script:failSigFor = ''
+function Test-AimAuthenticodeSubject {
+    param([string]`$FilePath, [string]`$ExpectedCommonName)
+    if (`$script:failSigFor -and `$FilePath -like "*`$script:failSigFor*") {
+        throw "Authenticode signature verification failed for '`$FilePath' (Status=NotSigned)."
+    }
+}
+`$aimDir = '$aimInstDir'
+`$drvFile = '$drvInstFile'
+`$hive = [Microsoft.Win32.RegistryHive]::CurrentUser
+`$subKey = '$hkcuTrustSub2'
+`$uninstKey = '$hkcuUninstSub2'
+
+# 1. unrecorded -> AIM_TRUST_UNRECORDED
+`$threwUnrec = `$false
+try {
+    Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+} catch { `$threwUnrec = `$_.Exception.Message -match 'AIM_TRUST_UNRECORDED' }
+if (-not `$threwUnrec) { throw 'Expected AIM_TRUST_UNRECORDED' }
+
+# 2. Refresh with mismatched ExpectedInstalledDigest -> AIM_TRUST_DIGEST_MISMATCH
+`$snap0 = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
+`$threwMismatch = `$false
+try {
+    Assert-InstalledAimTrusted -RefreshTrustedAimHashes -ExpectedInstalledDigest ('F' * 64) -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+} catch { `$threwMismatch = `$_.Exception.Message -match 'AIM_TRUST_DIGEST_MISMATCH' }
+if (-not `$threwMismatch) { throw 'Expected AIM_TRUST_DIGEST_MISMATCH' }
+
+# 3. Refresh with matching ExpectedInstalledDigest -> writes TrustSource='refreshed' and passes
+Assert-InstalledAimTrusted -RefreshTrustedAimHashes -ExpectedInstalledDigest `$snap0.ManifestSha256 -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+`$rec = Read-TrustedAimDigests -RegistryHive `$hive -RegistrySubKey `$subKey
+if (`$null -eq `$rec -or `$rec.TrustSource -ne 'refreshed' -or `$rec.DisplayVersion -ne '20260420' -or `$rec.InstallerSha256 -ne '') {
+    throw 'Refresh did not write expected HKCU TrustedAimDigests record'
+}
+
+# 4. verified -> passes silently
+Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+
+# 5. drifted (modified RamDyn.exe) -> AIM_TRUST_DRIFTED
+[System.IO.File]::WriteAllText((Join-Path `$aimDir 'RamDyn.exe'), 'modified-ramdyn')
+`$threwMod = `$false
+try {
+    Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+} catch { `$threwMod = `$_.Exception.Message -match 'AIM_TRUST_DRIFTED.*modified:ramdyn\.exe' }
+if (-not `$threwMod) { throw 'Expected AIM_TRUST_DRIFTED for modified RamDyn.exe' }
+
+# 6. drifted (added evil.dll) -> AIM_TRUST_DRIFTED
+`$evilDll = Join-Path `$aimDir 'evil.dll'
+[System.IO.File]::WriteAllText(`$evilDll, 'planted-dll')
+`$threwAdd = `$false
+try {
+    Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+} catch { `$threwAdd = `$_.Exception.Message -match 'AIM_TRUST_DRIFTED.*added:evil\.dll' }
+if (-not `$threwAdd) { throw 'Expected AIM_TRUST_DRIFTED for added evil.dll' }
+Remove-Item -LiteralPath `$evilDll -Force
+
+# 7. drifted (removed extra recorded file) -> AIM_TRUST_DRIFTED removed:...
+`$extraExe = Join-Path `$aimDir 'AIMtk-Dlg.exe'
+[System.IO.File]::WriteAllText(`$extraExe, 'dlg')
+`$snapWithExtra = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
+Assert-InstalledAimTrusted -RefreshTrustedAimHashes -ExpectedInstalledDigest `$snapWithExtra.ManifestSha256 -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+Remove-Item -LiteralPath `$extraExe -Force
+`$threwRem = `$false
+try {
+    Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+} catch { `$threwRem = `$_.Exception.Message -match 'AIM_TRUST_DRIFTED.*removed:aimtk-dlg\.exe' }
+if (-not `$threwRem) { throw 'Expected AIM_TRUST_DRIFTED for removed aimtk-dlg.exe' }
+
+# 8. signature_invalid NEVER bypassable even with -RefreshTrustedAimHashes and matching digest
+`$snapNow = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
+`$script:failSigFor = 'aim_ll.exe'
+`$threwSig = `$false
+try {
+    Assert-InstalledAimTrusted -RefreshTrustedAimHashes -ExpectedInstalledDigest `$snapNow.ManifestSha256 -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
+} catch { `$threwSig = `$_.Exception.Message -match 'Authenticode signature verification failed' }
+if (-not `$threwSig) { throw 'signature_invalid must NEVER be bypassable with -RefreshTrustedAimHashes' }
+
+Write-Output 'ASSERT_TRUST_MATRIX_OK'
+"@
+            Assert-Equal $trustRes.ExitCode 0 "Assert-InstalledAimTrusted child failed: $($trustRes.Output)"
+            Assert-True ($trustRes.Output -match 'ASSERT_TRUST_MATRIX_OK') "Expected ASSERT_TRUST_MATRIX_OK"
+        }
+        finally {
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuTrust2, $false) } catch {}
+        }
+    }
+
+    Assert-Test "12. Test-AimLlSigned signed-only escape hatch (Unmount / SetDefenderExclusion / UninstallDriver:false under unsigned drift)" {
+        $aimEscDir = Join-Path $testRoot "fake_aim_escape"
+        $drvEscDir = Join-Path $testRoot "fake_drivers_escape"
+        [System.IO.Directory]::CreateDirectory($aimEscDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($drvEscDir) | Out-Null
+        $drvEscFile = Join-Path $drvEscDir "phdskmnt.sys"
+
+        foreach ($fName in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll', 'RamDiskUI.exe', 'RamDyn.exe', 'config.exe')) {
+            [System.IO.File]::WriteAllText((Join-Path $aimEscDir $fName), "orig-$fName")
+        }
+        [System.IO.File]::WriteAllText($drvEscFile, "orig-driver")
+
+        $escChild = Invoke-ProvisionerDotSourcedChild @"
+`$script:failSigFor = ''
+function Test-AimAuthenticodeSubject {
+    param([string]`$FilePath, [string]`$ExpectedCommonName)
+    if (`$script:failSigFor -and `$FilePath -like "*`$script:failSigFor*") {
+        throw "Authenticode signature verification failed for '`$FilePath' (Status=NotSigned)."
+    }
+}
+`$aimDir = '$aimEscDir'
+`$drvFile = '$drvEscFile'
+
+# Modify unsigned RamDyn.exe & omit HKLM TrustedAimDigests completely -> Test-AimLlSigned still passes
+[System.IO.File]::WriteAllText((Join-Path `$aimDir 'RamDyn.exe'), 'drifted-unsigned-ramdyn')
+Test-AimLlSigned -AimInstallDir `$aimDir -DriverPath `$drvFile -SkipServiceCheck
+
+# Action wiring: Unmount, SetDefenderExclusion, and UninstallAll -UninstallDriver:false invoke Test-AimLlSigned (NOT Assert-InstalledAimTrusted)
+`$origTestAimLlSigned = (Get-Item Function:\Test-AimLlSigned).ScriptBlock
+`$script:signedCalls = 0
+function Test-AimLlSigned { `$script:signedCalls++ }
+function Assert-InstalledAimTrusted { throw 'TRUST_SHOULD_NOT_BE_CALLED_FOR_SIGNED_ONLY' }
+function Test-ActiveAimVolume { param([string]`$DriveLetter) return `$true }
+function Set-DefenderPathExclusion { param([string]`$DriveLetter, [switch]`$Enable, [switch]`$NonFatal, [switch]`$AllowRegisteredAim) return `$true }
+function Get-OtherAimDisks { param([string]`$ExcludeDriveLetter) return @() }
+function Invoke-CleanupEmptyAimServices { param([string]`$ScExe) }
+function Get-TargetRamDynProcessIds { param([string]`$DriveLetter) return @() }
+function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter) return `$false }
+function Remove-AimDriveRegistryKeys { param([string]`$DriveLetter) return @() }
+
+`$Action = 'SetDefenderExclusion'
+`$DriveLetter = 'W'
+`$SetDefenderExclusion = 1
+if ((Invoke-ProvisionerMain -BoundParams @{}) -ne 0) { throw 'SetDefenderExclusion failed under unsigned drift' }
+
+`$Action = 'Unmount'
+`$OldDriveLetter = ''
+if ((Invoke-ProvisionerMain -BoundParams @{}) -ne 0) { throw 'Unmount failed under unsigned drift' }
+
+`$Action = 'UninstallAll'
+`$DriveLetter = ''
+`$OldDriveLetter = 'W'
+`$UninstallDriver = `$false
+if ((Invoke-ProvisionerMain -BoundParams @{ UninstallDriver = `$false }) -ne 0) { throw 'UninstallAll -UninstallDriver:false failed under unsigned drift' }
+if (`$script:signedCalls -lt 3) { throw "Expected Test-AimLlSigned to run on all 3 signed-only actions (got `$script:signedCalls)" }
+
+# Verify Test-AimLlSigned itself still fails closed when aim_ll.exe fails Authenticode
+Set-Item -Path Function:\Test-AimLlSigned -Value `$origTestAimLlSigned
+`$script:failSigFor = 'aim_ll.exe'
+`$threwAimLl = `$false
+try {
+    Test-AimLlSigned -AimInstallDir `$aimDir -DriverPath `$drvFile -SkipServiceCheck
+} catch { `$threwAimLl = `$_.Exception.Message -match 'Authenticode signature verification failed' }
+if (-not `$threwAimLl) { throw 'Test-AimLlSigned must fail closed when aim_ll.exe fails Authenticode' }
+
+Write-Output 'SIGNED_ONLY_ESCAPE_OK'
+"@
+        Assert-Equal $escChild.ExitCode 0 "Signed-only escape hatch child failed: $($escChild.Output)"
+        Assert-True ($escChild.Output -match 'SIGNED_ONLY_ESCAPE_OK') "Expected SIGNED_ONLY_ESCAPE_OK"
     }
 }
 finally {

@@ -13,6 +13,7 @@ import {
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
 import { deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { TRUST_REFRESH_WARNING_BANNER } from '../sidecars/manager/elevatedClient.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -181,7 +182,6 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
       action: 'apply-settings',
       volume: { sizeGB: 6, label: 'POSTREBOOT' },
       confirmRebuild: true,
-      allowUnpinnedAim: true,
     });
     assert.equal(rRebBoot.status, 200);
     assert.equal(rRebBoot.json.state.config.state, 'reboot_required');
@@ -189,7 +189,7 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
     assert.ok(savedPost.pendingPostRebootMount, 'Rebuild REBOOT_REQUIRED must persist pendingPostRebootMount');
     assert.equal(savedPost.pendingPostRebootMount.sizeGB, 6);
     assert.equal(savedPost.pendingPostRebootMount.label, 'POSTREBOOT');
-    assert.equal(savedPost.pendingPostRebootMount.allowUnpinnedAim, true);
+    assert.equal('allowUnpinnedAim' in savedPost.pendingPostRebootMount, false, 'pendingPostRebootMount must not include removed allowUnpinnedAim');
 
     // Restore active state and test rebuild to a new drive letter
     savedPost.state = 'active';
@@ -721,6 +721,222 @@ test('8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriv
     assert.equal(relinkedTarget.toLowerCase(), path.join(`${d2}:\\`, 'builds', projKey, '.pio').toLowerCase());
   } finally {
     if (d2Subst && d2) removeSubst(d2);
+    await fx.cleanup();
+  }
+});
+
+test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), refresh escalation, stale digest, signature_invalid & signed-only ops', async () => {
+  const fx = await createIsolatedFixture({ mountSubst: true });
+  try {
+    const digestA = 'A'.repeat(64);
+    const digestB = 'B'.repeat(64);
+    const driftedTrust = {
+      status: 'drifted',
+      installedVersion: '20260420',
+      recordedVersion: '20260420',
+      recordedAtUtc: '2026-12-16T00:00:00Z',
+      trustSource: 'pinned-install',
+      manifestSha256: digestA,
+      recordedManifestSha256: digestB,
+      signatureErrors: [],
+      changedFiles: [{ name: 'ramdyn.exe', kind: 'modified', recordedSha256: digestB, actualSha256: digestA }],
+    };
+    const unrecordedTrust = {
+      status: 'unrecorded',
+      installedVersion: '20260420',
+      recordedVersion: null,
+      recordedAtUtc: null,
+      trustSource: null,
+      manifestSha256: digestA,
+      recordedManifestSha256: null,
+      signatureErrors: [],
+      changedFiles: [],
+    };
+    const sigInvalidTrust = {
+      status: 'signature_invalid',
+      installedVersion: '20260420',
+      recordedVersion: '20260420',
+      recordedAtUtc: '2026-12-16T00:00:00Z',
+      trustSource: 'pinned-install',
+      manifestSha256: digestA,
+      recordedManifestSha256: digestA,
+      signatureErrors: ["Authenticode signature invalid for 'aim_ll.exe' (Status=NotSigned)."],
+      changedFiles: [],
+    };
+
+    // 9a. Install reusing already-installed AIM: unrecorded -> 409 AIM_TRUST_CONFIRM_REQUIRED; matching refresh -> 200
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: unrecordedTrust },
+      aimDisks: [],
+      defenderAvailable: true,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    const rInst409 = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    assert.equal(rInst409.status, 409);
+    assert.equal(rInst409.json.code, 'AIM_TRUST_CONFIRM_REQUIRED');
+    assert.equal(rInst409.json.trust.status, 'unrecorded');
+    assert.equal(fx.elevRequests.length, 0);
+
+    // Stale/mismatched digest rejected with 409 AIM_TRUST_CONFIRM_REQUIRED
+    const rInstStale = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      installCcache: false,
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: digestB,
+    });
+    assert.equal(rInstStale.status, 409);
+    assert.equal(rInstStale.json.code, 'AIM_TRUST_CONFIRM_REQUIRED');
+    assert.equal(fx.elevRequests.length, 0);
+
+    const rInstOk = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      installCcache: false,
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: digestA.toLowerCase(),
+    });
+    assert.equal(rInstOk.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-ExpectedInstalledDigest') + 1], digestA);
+    assert.ok(String(fx.elevRequests[0].reason || '').includes(TRUST_REFRESH_WARNING_BANNER));
+
+    // 9b. Mount & finish-post-reboot-mount under drifted trust
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: driftedTrust },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+      defenderAvailable: true,
+      freeDriveLetters: [],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    const cfgPath = path.join(fx.handle.dataDir, 'config.json');
+    const cfgMount = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfgMount.state = 'unmounted';
+    cfgMount.ownershipMode = 'managed';
+    fs.writeFileSync(cfgPath, JSON.stringify(cfgMount, null, 2));
+
+    fx.elevRequests.length = 0;
+    const rMount409 = await fx.apiPost('/api/action', { action: 'mount' });
+    assert.equal(rMount409.status, 409);
+    assert.equal(rMount409.json.code, 'AIM_TRUST_CONFIRM_REQUIRED');
+    assert.equal(rMount409.json.trust.changedFiles[0].name, 'ramdyn.exe');
+    assert.equal(fx.elevRequests.length, 0);
+
+    const rMountOk = await fx.apiPost('/api/action', {
+      action: 'mount',
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: digestA,
+    });
+    assert.equal(rMountOk.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.ok(String(fx.elevRequests[0].reason || '').includes(TRUST_REFRESH_WARNING_BANNER));
+    assert.match(String(fx.elevRequests[0].reason || ''), /ramdyn\.exe \(modified\)/);
+
+    const cfgPost = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfgPost.state = 'reboot_required';
+    cfgPost.pendingPostRebootMount = {
+      driveLetter: fx.ramDrive,
+      sizeGB: 4,
+      dynamic: true,
+      blockSizeExp: 17,
+      label: 'RAMBUILD',
+      defenderExclusion: false,
+      createdAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfgPost, null, 2));
+
+    fx.elevRequests.length = 0;
+    const rFprm409 = await fx.apiPost('/api/action', { action: 'finish-post-reboot-mount' });
+    assert.equal(rFprm409.status, 409);
+    assert.equal(rFprm409.json.code, 'AIM_TRUST_CONFIRM_REQUIRED');
+    const rFprmOk = await fx.apiPost('/api/action', {
+      action: 'finish-post-reboot-mount',
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: digestA,
+    });
+    assert.equal(rFprmOk.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+
+    // 9c. apply-settings Rebuild under drifted trust, vs Defender exclusion (signed-only) succeeding under drifted trust!
+    fx.elevRequests.length = 0;
+    const rDefOk = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { defenderExclusion: true } });
+    assert.equal(rDefOk.status, 200, 'Signed-only SetDefenderExclusion must succeed under unsigned drift');
+    assert.equal(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'), false);
+
+    fx.elevRequests.length = 0;
+    const rReb409 = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { label: 'DRIFTED' }, confirmRebuild: true });
+    assert.equal(rReb409.status, 409);
+    assert.equal(rReb409.json.code, 'AIM_TRUST_CONFIRM_REQUIRED');
+    assert.equal(fx.elevRequests.length, 0);
+
+    const rRebOk = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { label: 'DRIFTED' },
+      confirmRebuild: true,
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: digestA,
+    });
+    assert.equal(rRebOk.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.ok(String(fx.elevRequests[0].reason || '').includes(TRUST_REFRESH_WARNING_BANNER));
+
+    // 9d. uninstallDriver: true requires trust confirmation under drift; signature_invalid is hard 409 (no bypass); uninstallDriver: false succeeds under drift!
+    fx.elevRequests.length = 0;
+    const rUniDrv409 = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: true });
+    assert.equal(rUniDrv409.status, 409);
+    assert.equal(rUniDrv409.json.code, 'AIM_TRUST_CONFIRM_REQUIRED');
+    assert.equal(fx.elevRequests.length, 0);
+
+    const rUniDrvOk = await fx.apiPost('/api/action', {
+      action: 'uninstall',
+      uninstallDriver: true,
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: digestA,
+    });
+    assert.equal(rUniDrvOk.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.ok(String(fx.elevRequests[0].reason || '').includes(TRUST_REFRESH_WARNING_BANNER));
+
+    // Restore active state and test signature_invalid hard 409 vs uninstallDriver: false under unsigned drift
+    const cfgAct = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfgAct.state = 'active';
+    cfgAct.ownershipMode = 'managed';
+    cfgAct.volume.driveLetter = fx.ramDrive;
+    fs.writeFileSync(cfgPath, JSON.stringify(cfgAct, null, 2));
+
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: sigInvalidTrust },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+      defenderAvailable: true,
+      freeDriveLetters: [],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    fx.elevRequests.length = 0;
+    for (const reqBody of [
+      { action: 'mount', refreshTrustedAimHashes: true, expectedInstalledDigest: digestA },
+      { action: 'apply-settings', volume: { label: 'SIGBAD' }, confirmRebuild: true, refreshTrustedAimHashes: true, expectedInstalledDigest: digestA },
+      { action: 'uninstall', uninstallDriver: true, refreshTrustedAimHashes: true, expectedInstalledDigest: digestA },
+    ]) {
+      const rSig = await fx.apiPost('/api/action', reqBody);
+      assert.equal(rSig.status, 409, `signature_invalid must hard-fail 409 for ${reqBody.action}`);
+      assert.equal(rSig.json.code, null, 'signature_invalid must NOT offer AIM_TRUST_CONFIRM_REQUIRED bypass');
+      assert.match(rSig.json.error, /Authenticode/i);
+    }
+    assert.equal(fx.elevRequests.length, 0);
+
+    // uninstallDriver: false (Unmount) succeeds under unsigned drift
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: driftedTrust },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+      defenderAvailable: true,
+      freeDriveLetters: [],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    const rUnmountOk = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
+    assert.equal(rUnmountOk.status, 200);
+    assert.equal(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'), false);
+  } finally {
     await fx.cleanup();
   }
 });

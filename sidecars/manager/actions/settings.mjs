@@ -10,6 +10,7 @@ import {
 } from '../config.mjs';
 import { ensureDirSync, isSubPath, isVolumeWritable, moveDirSameVolume } from '../fsSafe.mjs';
 import { buildElevatedReason, formatElevatedFailure } from '../elevatedClient.mjs';
+import { preflightInstalledAimTrust } from './trustPreflight.mjs';
 
 const MANAGED_SUBDIRS = ['builds', 'cache', 'temp', 'plugins'];
 
@@ -68,7 +69,6 @@ export function createSettingsActions({
       nextBuild,
       confirmRebuild,
       forceDismount,
-      allowUnpinnedAim,
     } = validateApplySettings(rawPayload, cfg, sys);
 
     const volumeChanged =
@@ -97,6 +97,7 @@ export function createSettingsActions({
       if (!userSid) {
         throw new Error('Unable to resolve current Windows user SID (expected S-1-5-21-... or S-1-12-1-...).');
       }
+      const trustPre = await preflightInstalledAimTrust(scanner, rawPayload);
       const oldRamRoot = cfg.volume.driveLetter
         ? computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder)
         : null;
@@ -173,9 +174,15 @@ export function createSettingsActions({
           ];
           if (sys?.defenderAvailable) psArgs.push('-SetDefenderExclusion', nextDefender ? '1' : '0');
           if (forceDismount) psArgs.push('-ForceDismount');
-          if (allowUnpinnedAim) psArgs.push('-AllowUnpinnedAimVersion');
+          if (trustPre?.refreshTrustedAimHashes) {
+            psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
+          }
 
-          const reason = buildElevatedReason(`Rebuild RAMDisk ${nextDrive}:\\`, allowUnpinnedAim);
+          const reason = buildElevatedReason(`Rebuild RAMDisk ${nextDrive}:\\`, {
+            refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
+            expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
+            changedSummary: trustPre?.changedSummary || [],
+          });
           const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
           if (!elevRes.ok) {
             const err = new Error(formatElevatedFailure(elevRes));
@@ -201,7 +208,6 @@ export function createSettingsActions({
               blockSizeExp: nextBlockExp,
               label: nextLabel,
               defenderExclusion: nextDefender,
-              allowUnpinnedAim,
               createdAt: new Date().toISOString(),
             };
             await configStore.updateConfigAtomic((fresh) => ({

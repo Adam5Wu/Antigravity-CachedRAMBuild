@@ -466,20 +466,45 @@ test('5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fas
   assert.equal(dom.getById('settings-sticky-footer').classes.has('hidden'), true);
   assert.equal(dom.getById('global-error-banner'), null);
   assert.equal(dom.getById('job-progress-card'), null);
-  for (const childId of ['dock-error-popover', 'dock-job-popover', 'rebuild-modal', 'settings-sticky-footer']) {
+  for (const childId of ['dock-error-popover', 'dock-job-popover', 'rebuild-modal', 'aim-trust-modal', 'settings-sticky-footer']) {
     const c = dom.getById(childId);
     assert.ok(c && c.isDescendantOf(dockEl), `#${childId} must be nested inside #floating-dock`);
   }
-  for (const reqId of [
+  for (const removedId of [
     'inst-allow-unpinned',
     'unmounted-allow-unpinned',
     'reboot-allow-unpinned',
-    'btn-finish-post-reboot-mount',
     'set-update-allow-unpinned',
     'rebuild-allow-unpinned',
+    'unmounted-unpinned-wrap',
+    'reboot-unpinned-wrap',
+  ]) {
+    assert.equal(dom.getById(removedId), null, `Legacy v1.2.0 element #${removedId} must be removed`);
+  }
+  for (const reqId of [
+    'btn-finish-post-reboot-mount',
+    'inst-aim-source',
+    'inst-local-aim-wrap',
+    'inst-local-aim',
+    'inst-aim-source-warning',
+    'set-update-unpinned-wrap',
+    'set-update-confirm-unpinned',
+    'rebuild-trust-section',
+    'rebuild-trust-callout',
+    'rebuild-trust-diff',
+    'rebuild-confirm-trust-refresh',
+    'aim-trust-modal',
+    'aim-trust-modal-title',
+    'aim-trust-summary',
+    'aim-trust-diff-list',
+    'aim-trust-confirm-check',
+    'btn-confirm-aim-trust',
+    'btn-cancel-aim-trust',
   ]) {
     assert.ok(dom.getById(reqId), `index.html must define #${reqId}`);
   }
+  assert.equal(dom.getById('inst-local-aim').isDescendantOf(dom.getById('install-form-card')), true, '#inst-local-aim must stay inside Dormant #install-form-card');
+  assert.equal(dom.getById('inst-local-aim').isDescendantOf(dom.getById('view-settings')), false, '#inst-local-aim must not be inside Settings');
   const checkFields = dom.findAll((n) => n.classes.has('field-row') && n.classes.has('check-field'));
   assert.ok(checkFields.length >= 5);
   for (const cf of checkFields) {
@@ -771,4 +796,348 @@ test('6. /ipc/notify 150ms burst coalescing, concurrent refresh/settings & real 
     for (const p of childProcs) { try { p.kill(); } catch {} }
     await fx.cleanup();
   }
+});
+
+test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM, #rebuild-trust-section & #aim-trust-modal (proactive + reactive 409)', async () => {
+  const digestA = 'A'.repeat(64);
+  const digestB = 'B'.repeat(64);
+  const verifiedTrust = {
+    status: 'verified',
+    installedVersion: '20260420',
+    recordedVersion: '20260420',
+    manifestSha256: digestA,
+    recordedManifestSha256: digestA,
+    signatureErrors: [],
+    changedFiles: [],
+  };
+  const driftedTrust = {
+    status: 'drifted',
+    installedVersion: '20260420',
+    recordedVersion: '20250101',
+    manifestSha256: digestA,
+    recordedManifestSha256: digestB,
+    signatureErrors: [],
+    changedFiles: [{ name: 'ramdyn.exe', kind: 'modified', recordedSha256: digestB, actualSha256: digestA }],
+  };
+  const sigInvalidTrust = {
+    status: 'signature_invalid',
+    installedVersion: '20260420',
+    manifestSha256: digestA,
+    signatureErrors: ['Tampered aim_ll.exe'],
+    changedFiles: [],
+  };
+
+  // 7a. Dormant #inst-aim-source selector & reuse-install trust modal
+  const hDorm = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'dormant',
+        ownershipMode: 'managed',
+        volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: {
+          installed: true,
+          installedVersion: '20250101',
+          pinnedVersion: '20260420',
+          latestVersion: '20990101',
+          updateTargetVersion: '20260420',
+          updateTargetPinned: true,
+          updateAvailable: true,
+          trust: verifiedTrust,
+        },
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      detectedAimDisks: [],
+      freeDriveLetters: ['R'],
+      recommendedDriveLetter: 'R',
+      scan: { mounted: false, builds: [], plugins: [] },
+    },
+  });
+
+  // renderPrereqs surfaces pinned update target
+  assert.match(hDorm.getEl('dormant-update-aim-label').textContent, /20260420 \(pinned\)/);
+  assert.equal(hDorm.getEl('inst-local-aim-wrap').classList.contains('hidden'), true);
+  assert.equal(hDorm.getEl('inst-aim-source-warning').classList.contains('hidden'), true);
+
+  hDorm.getEl('inst-aim-source').value = 'latest';
+  await hDorm.getEl('inst-aim-source').dispatch('change');
+  assert.equal(hDorm.getEl('inst-local-aim-wrap').classList.contains('hidden'), true);
+  assert.equal(hDorm.getEl('inst-aim-source-warning').classList.contains('hidden'), false);
+  await hDorm.getEl('btn-install').dispatch('click');
+  assert.equal(hDorm.postedActions.at(-1).aimSource, 'latest');
+  assert.equal(hDorm.postedActions.at(-1).allowUnpinnedInstaller, true);
+  assert.equal('localInstallerPath' in hDorm.postedActions.at(-1), false);
+
+  hDorm.getEl('inst-aim-source').value = 'local';
+  await hDorm.getEl('inst-aim-source').dispatch('change');
+  assert.equal(hDorm.getEl('inst-local-aim-wrap').classList.contains('hidden'), false);
+  assert.equal(hDorm.getEl('inst-aim-source-warning').classList.contains('hidden'), false);
+
+  const countBeforeEmptyLocal = hDorm.postedActions.length;
+  hDorm.getEl('inst-local-aim').value = '';
+  await hDorm.getEl('btn-install').dispatch('click');
+  assert.equal(hDorm.postedActions.length, countBeforeEmptyLocal, 'Empty local path must not submit');
+  assert.equal(hDorm.getEl('dock-error-popover').classList.contains('hidden'), false);
+
+  hDorm.getEl('inst-local-aim').value = 'C:\\Temp\\AIMtk.zip';
+  await hDorm.getEl('btn-install').dispatch('click');
+  assert.equal(hDorm.postedActions.at(-1).aimSource, 'local');
+  assert.equal(hDorm.postedActions.at(-1).allowUnpinnedInstaller, true);
+  assert.equal(hDorm.postedActions.at(-1).localInstallerPath, 'C:\\Temp\\AIMtk.zip');
+
+  // Reusing drifted existing AIM with default 'pinned' opens #aim-trust-modal
+  hDorm.getEl('inst-aim-source').value = 'pinned';
+  await hDorm.getEl('inst-aim-source').dispatch('change');
+  await hDorm.pushStream({
+    ...hDorm.getSnap(),
+    seq: 2,
+    prerequisites: {
+      ...hDorm.getSnap().prerequisites,
+      aimToolkit: { ...hDorm.getSnap().prerequisites.aimToolkit, trust: driftedTrust },
+    },
+  });
+  const postsBeforeReuse = hDorm.postedActions.length;
+  await hDorm.getEl('btn-install').dispatch('click');
+  assert.equal(hDorm.postedActions.length, postsBeforeReuse, 'Drifted reuse-install must open #aim-trust-modal before posting');
+  assert.equal(hDorm.getEl('aim-trust-modal').classList.contains('hidden'), false);
+  assert.equal(hDorm.getEl('main-scroll').classList.contains('is-view-locked'), true);
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust').disabled, true);
+  hDorm.getEl('aim-trust-confirm-check').checked = true;
+  await hDorm.getEl('aim-trust-confirm-check').dispatch('change');
+  assert.equal(hDorm.getEl('btn-confirm-aim-trust').disabled, false);
+  await hDorm.getEl('btn-confirm-aim-trust').dispatch('click');
+  assert.equal(hDorm.postedActions.at(-1).action, 'install');
+  assert.equal(hDorm.postedActions.at(-1).refreshTrustedAimHashes, true);
+  assert.equal(hDorm.postedActions.at(-1).expectedInstalledDigest, digestA);
+
+  // 7b. Settings conditional Update AIM + #rebuild-trust-section + Uninstall(driver) trust modal
+  const hSet = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'active',
+        ownershipMode: 'managed',
+        volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: {
+          installed: true,
+          installedVersion: '20250101',
+          pinnedVersion: '20260420',
+          latestVersion: '20990101',
+          updateTargetVersion: '20260420',
+          updateTargetPinned: true,
+          updateAvailable: true,
+          trust: verifiedTrust,
+        },
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      otherAimDisksCount: 0,
+      freeDriveLetters: ['R'],
+      scan: { totalBytes: 1000, usedBytes: 100, freeBytes: 900, buildsBytes: 0, cachesBytes: 100, compilerCacheBytes: 100, pioLibdepsBytes: 0, tempBytes: 0, pluginsBytes: 0, otherBytes: 0, builds: [], plugins: [], orphanCount: 0 },
+    },
+  });
+  await hSet.getEl('btn-settings').dispatch('click');
+
+  // Pinned update target: one-click, no checkbox
+  assert.equal(hSet.getEl('set-update-unpinned-wrap').classList.contains('hidden'), true);
+  assert.equal(hSet.getEl('btn-settings-update-aim').disabled, false);
+  await hSet.getEl('btn-settings-update-aim').dispatch('click');
+  assert.equal(hSet.postedActions.at(-1).action, 'update-aim');
+  assert.equal(hSet.postedActions.at(-1).aimSource, 'pinned');
+  assert.equal(hSet.postedActions.at(-1).allowUnpinnedInstaller, false);
+
+  // Unpinned update target: requires #set-update-confirm-unpinned
+  await hSet.pushStream({
+    ...hSet.getSnap(),
+    seq: 2,
+    prerequisites: {
+      ...hSet.getSnap().prerequisites,
+      aimToolkit: {
+        ...hSet.getSnap().prerequisites.aimToolkit,
+        installedVersion: '20260420',
+        updateTargetVersion: '20990101',
+        updateTargetPinned: false,
+      },
+    },
+  });
+  assert.equal(hSet.getEl('set-update-unpinned-wrap').classList.contains('hidden'), false);
+  assert.equal(hSet.getEl('btn-settings-update-aim').disabled, true);
+  hSet.getEl('set-update-confirm-unpinned').checked = true;
+  await hSet.getEl('set-update-confirm-unpinned').dispatch('change');
+  assert.equal(hSet.getEl('btn-settings-update-aim').disabled, false);
+  await hSet.getEl('btn-settings-update-aim').dispatch('click');
+  assert.equal(hSet.postedActions.at(-1).aimSource, 'latest');
+  assert.equal(hSet.postedActions.at(-1).allowUnpinnedInstaller, true);
+
+  // Rebuild with verified trust hides #rebuild-trust-section
+  hSet.getEl('set-block').value = '16';
+  await hSet.getEl('set-block').dispatch('change');
+  await hSet.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(hSet.getEl('rebuild-trust-section').classList.contains('hidden'), true);
+  assert.equal(hSet.getEl('btn-confirm-rebuild').disabled, false);
+
+  // Rebuild with drifted trust shows #rebuild-trust-section, gates #btn-confirm-rebuild, and submits refreshTrustedAimHashes
+  await hSet.pushStream({
+    ...hSet.getSnap(),
+    seq: 3,
+    prerequisites: {
+      ...hSet.getSnap().prerequisites,
+      aimToolkit: { ...hSet.getSnap().prerequisites.aimToolkit, trust: driftedTrust },
+    },
+  });
+  assert.equal(hSet.getEl('rebuild-trust-section').classList.contains('hidden'), false);
+  assert.equal(hSet.getEl('btn-confirm-rebuild').disabled, true);
+  hSet.getEl('rebuild-confirm-trust-refresh').checked = true;
+  await hSet.getEl('rebuild-confirm-trust-refresh').dispatch('change');
+  assert.equal(hSet.getEl('btn-confirm-rebuild').disabled, false);
+  await hSet.getEl('btn-confirm-rebuild').dispatch('click');
+  assert.equal(hSet.postedActions.at(-1).action, 'apply-settings');
+  assert.equal(hSet.postedActions.at(-1).confirmRebuild, true);
+  assert.equal(hSet.postedActions.at(-1).refreshTrustedAimHashes, true);
+  assert.equal(hSet.postedActions.at(-1).expectedInstalledDigest, digestA);
+
+  // Rebuild with signature_invalid disables #btn-confirm-rebuild even if checkbox was checked
+  hSet.getEl('set-block').value = '16';
+  await hSet.getEl('set-block').dispatch('change');
+  await hSet.getEl('btn-settings-apply').dispatch('click');
+  await hSet.pushStream({
+    ...hSet.getSnap(),
+    seq: 4,
+    prerequisites: {
+      ...hSet.getSnap().prerequisites,
+      aimToolkit: { ...hSet.getSnap().prerequisites.aimToolkit, trust: sigInvalidTrust },
+    },
+  });
+  assert.equal(hSet.getEl('rebuild-trust-section').classList.contains('hidden'), false);
+  assert.equal(hSet.getEl('btn-confirm-rebuild').disabled, true);
+  await hSet.dispatchDocKey('Escape');
+  await hSet.getEl('btn-settings-reset').dispatch('click');
+
+  // Uninstall with chk-uninstall-driver checked under drifted trust opens #aim-trust-modal
+  await hSet.pushStream({
+    ...hSet.getSnap(),
+    seq: 5,
+    prerequisites: {
+      ...hSet.getSnap().prerequisites,
+      aimToolkit: { ...hSet.getSnap().prerequisites.aimToolkit, trust: driftedTrust },
+    },
+  });
+  hSet.getEl('chk-uninstall-driver').checked = true;
+  const postsBeforeUninst = hSet.postedActions.length;
+  await hSet.getEl('btn-uninstall').dispatch('click'); // arm 2-click confirm
+  await new Promise((r) => setTimeout(r, 270));
+  await hSet.getEl('btn-uninstall').dispatch('click'); // confirm 2-click
+  assert.equal(hSet.postedActions.length, postsBeforeUninst, 'Uninstall with driver under drifted trust must open #aim-trust-modal');
+  assert.equal(hSet.getEl('aim-trust-modal').classList.contains('hidden'), false);
+  hSet.getEl('aim-trust-confirm-check').checked = true;
+  await hSet.getEl('aim-trust-confirm-check').dispatch('change');
+  await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
+  assert.equal(hSet.postedActions.at(-1).action, 'uninstall');
+  assert.equal(hSet.postedActions.at(-1).uninstallDriver, true);
+  assert.equal(hSet.postedActions.at(-1).refreshTrustedAimHashes, true);
+  assert.equal(hSet.postedActions.at(-1).expectedInstalledDigest, digestA);
+
+  // 7c. Reactive 409 AIM_TRUST_CONFIRM_REQUIRED (Mount, FinishPostRebootMount, Rebuild) & signature_invalid dock error
+  let reactiveMode = 'mount409';
+  const hReact = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'unmounted',
+        ownershipMode: 'managed',
+        volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: { installed: true, installedVersion: '20260420' }, // trust intentionally absent (stale)
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      freeDriveLetters: ['R'],
+      scan: { builds: [], plugins: [] },
+    },
+    actionHandler: async (payload) => {
+      if (reactiveMode === 'mount409' && payload.action === 'mount' && !payload.refreshTrustedAimHashes) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: 'Trust confirmation required', code: 'AIM_TRUST_CONFIRM_REQUIRED', trust: driftedTrust }),
+        };
+      }
+      if (reactiveMode === 'rebuild409' && payload.action === 'apply-settings' && payload.confirmRebuild && !payload.refreshTrustedAimHashes) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: 'Trust confirmation required', code: 'AIM_TRUST_CONFIRM_REQUIRED', trust: driftedTrust }),
+        };
+      }
+      return null;
+    },
+  });
+
+  // Reactive 409 on mount opens #aim-trust-modal without showing #dock-error-popover
+  await hReact.getEl('btn-remount').dispatch('click');
+  assert.equal(hReact.getEl('aim-trust-modal').classList.contains('hidden'), false);
+  assert.equal(hReact.getEl('dock-error-popover').classList.contains('hidden'), true);
+  assert.match(hReact.getEl('aim-trust-summary').textContent, /differ from the HKLM trusted record/);
+
+  // Cancel closes modal cleanly
+  await hReact.getEl('btn-cancel-aim-trust').dispatch('click');
+  assert.equal(hReact.getEl('aim-trust-modal').classList.contains('hidden'), true);
+  assert.equal(hReact.getEl('main-scroll').classList.contains('is-view-locked'), false);
+
+  // Reopen via proactive drifted trust (updated inside ui.snapshot by 409 handler, zero extra POST before confirm!)
+  const postsBeforeProactive = hReact.postedActions.length;
+  await hReact.getEl('btn-remount').dispatch('click');
+  assert.equal(hReact.postedActions.length, postsBeforeProactive);
+  assert.equal(hReact.getEl('aim-trust-modal').classList.contains('hidden'), false);
+  hReact.getEl('aim-trust-confirm-check').checked = true;
+  await hReact.getEl('aim-trust-confirm-check').dispatch('change');
+  await hReact.getEl('btn-confirm-aim-trust').dispatch('click');
+  assert.equal(hReact.postedActions.at(-1).action, 'mount');
+  assert.equal(hReact.postedActions.at(-1).refreshTrustedAimHashes, true);
+  assert.equal(hReact.postedActions.at(-1).expectedInstalledDigest, digestA);
+
+  // Proactive signature_invalid on Remount shows #dock-error-popover without opening #aim-trust-modal
+  await hReact.pushStream({
+    ...hReact.getSnap(),
+    seq: 2,
+    prerequisites: {
+      ...hReact.getSnap().prerequisites,
+      aimToolkit: { ...hReact.getSnap().prerequisites.aimToolkit, trust: sigInvalidTrust },
+    },
+  });
+  await hReact.getEl('btn-remount').dispatch('click');
+  assert.equal(hReact.getEl('aim-trust-modal').classList.contains('hidden'), true);
+  assert.equal(hReact.getEl('dock-error-popover').classList.contains('hidden'), false);
+
+  // Reactive 409 on apply-settings Rebuild reopens #rebuild-modal with #rebuild-trust-section without #dock-error-popover
+  reactiveMode = 'rebuild409';
+  await hReact.pushStream({
+    ...hReact.getSnap(),
+    seq: 3,
+    config: { ...hReact.getSnap().config, state: 'active' },
+    prerequisites: {
+      ...hReact.getSnap().prerequisites,
+      aimToolkit: { ...hReact.getSnap().prerequisites.aimToolkit, trust: verifiedTrust },
+    },
+  });
+  await hReact.getEl('btn-settings').dispatch('click');
+  hReact.getEl('set-block').value = '16';
+  await hReact.getEl('set-block').dispatch('change');
+  await hReact.getEl('btn-settings-apply').dispatch('click');
+  await hReact.getEl('btn-confirm-rebuild').dispatch('click');
+  assert.equal(hReact.getEl('rebuild-modal').classList.contains('hidden'), false);
+  assert.equal(hReact.getEl('rebuild-trust-section').classList.contains('hidden'), false);
+  assert.equal(hReact.getEl('dock-error-popover').classList.contains('hidden'), true);
 });

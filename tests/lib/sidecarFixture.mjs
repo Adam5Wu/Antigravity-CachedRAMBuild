@@ -485,15 +485,16 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
   };
   const checkboxIds = new Set([
     'set-dynamic', 'set-defender', 'set-ccache-enabled', 'set-warmup-enabled', 'set-manual-readme',
-    'inst-dynamic', 'inst-defender', 'inst-ccache', 'inst-allow-unpinned', 'dormant-update-aim',
-    'chk-uninstall-driver', 'rebuild-force-dismount', 'set-update-allow-unpinned',
-    'rebuild-allow-unpinned', 'reboot-allow-unpinned', 'unmounted-allow-unpinned',
+    'inst-dynamic', 'inst-defender', 'inst-ccache', 'dormant-update-aim',
+    'chk-uninstall-driver', 'rebuild-force-dismount',
+    'set-update-confirm-unpinned', 'rebuild-confirm-trust-refresh', 'aim-trust-confirm-check',
   ]);
   const getEl = (id) => {
     if (!elements.has(id)) {
-      const tag = id.startsWith('set-drive') || id.startsWith('set-block') || id.startsWith('inst-drive') || id.startsWith('inst-block') || id.startsWith('adopt-disk-select') ? 'SELECT' : 'INPUT';
+      const tag = id.startsWith('set-drive') || id.startsWith('set-block') || id.startsWith('inst-drive') || id.startsWith('inst-block') || id.startsWith('adopt-disk-select') || id === 'inst-aim-source' ? 'SELECT' : 'INPUT';
       const el = makeEl(id, tag);
       if (checkboxIds.has(id)) el.type = 'checkbox';
+      if (id === 'inst-aim-source') el.value = 'pinned';
       elements.set(id, el);
     }
     return elements.get(id);

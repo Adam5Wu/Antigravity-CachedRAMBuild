@@ -5,7 +5,8 @@ import {
   createDefaultConfig,
   validateBooleanStrict,
 } from '../config.mjs';
-import { formatElevatedFailure } from '../elevatedClient.mjs';
+import { buildElevatedReason, formatElevatedFailure } from '../elevatedClient.mjs';
+import { preflightInstalledAimTrust } from './trustPreflight.mjs';
 
 export function createUninstallActions({
   configStore,
@@ -84,6 +85,7 @@ export function createUninstallActions({
       throw conflictError('Cannot uninstall AIM Toolkit driver while other non-managed AIM virtual disks exist.');
     }
 
+    const trustPre = uninstallDriver ? await preflightInstalledAimTrust(scanner, rawPayload) : null;
     const provAction = uninstallDriver ? 'UninstallAll' : 'Unmount';
     return withPendingJob(
       {
@@ -104,13 +106,22 @@ export function createUninstallActions({
         const psArgs = ['-Action', provAction, '-OldDriveLetter', prevCfg.volume.driveLetter, '-WaitTimeoutSec', '30'];
         if (forceDismount) psArgs.push('-ForceDismount');
         if (uninstallDriver) psArgs.push('-UninstallDriver');
+        if (uninstallDriver && trustPre?.refreshTrustedAimHashes) {
+          psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
+        }
 
-        const elevRes = await elevatedClient.invokeElevatedProvisioner(
-          uninstallDriver
-            ? `Unmount ${prevCfg.volume.driveLetter}:\\ & Uninstall AIM Toolkit`
-            : `Unmount RAMDisk ${prevCfg.volume.driveLetter}:\\`,
-          psArgs
-        );
+        const baseReason = uninstallDriver
+          ? `Unmount ${prevCfg.volume.driveLetter}:\\ & Uninstall AIM Toolkit`
+          : `Unmount RAMDisk ${prevCfg.volume.driveLetter}:\\`;
+        const reason = uninstallDriver
+          ? buildElevatedReason(baseReason, {
+              refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
+              expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
+              changedSummary: trustPre?.changedSummary || [],
+            })
+          : buildElevatedReason(baseReason);
+
+        const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
         if (!elevRes.ok) {
           const err = new Error(formatElevatedFailure(elevRes));
           err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;

@@ -8,8 +8,10 @@ import { DRIVE_LETTER_RE, USER_SID_RE } from './config.mjs';
 import { isPidAliveBasic } from './locks.mjs';
 
 export const DEFAULT_RUNNER_PATH = 'C:\\Program Files\\AgentElevation\\Invoke-ElevatedRunner.ps1';
-export const UNPINNED_AIM_WARNING_BANNER =
-  '[WARNING: UNPINNED AIM VERSION — unsigned AIM binaries (config.exe / RamDiskUI.exe) are NOT in the pinned hash manifest]';
+export const UNPINNED_INSTALLER_WARNING_BANNER =
+  '[WARNING: UNPINNED AIM INSTALLER — installing non-pinned AIM Toolkit archive (unsigned config.exe / RamDiskUI.exe / RamDyn.exe)]';
+export const TRUST_REFRESH_WARNING_BANNER =
+  '[WARNING: REFRESH TRUSTED AIM HASHES — recording modified or unrecorded on-disk AIM binaries into HKLM]';
 
 export function toPublicElevatedExecPrereq(internal) {
   return {
@@ -21,9 +23,26 @@ export function toPublicElevatedExecPrereq(internal) {
   };
 }
 
-export function buildElevatedReason(baseReason, allowUnpinnedAim = false) {
-  if (!allowUnpinnedAim) return baseReason;
-  return `${UNPINNED_AIM_WARNING_BANNER}\n${baseReason}`;
+export function buildElevatedReason(baseReason, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const lines = [];
+  if (o.allowUnpinnedInstaller) {
+    lines.push(UNPINNED_INSTALLER_WARNING_BANNER);
+    if (o.installerSha256) {
+      lines.push(`Archive SHA-256: ${String(o.installerSha256).slice(0, 16)}…`);
+    }
+  }
+  if (o.refreshTrustedAimHashes) {
+    lines.push(TRUST_REFRESH_WARNING_BANNER);
+    if (o.expectedInstalledDigest) {
+      lines.push(`Manifest SHA-256: ${String(o.expectedInstalledDigest).slice(0, 16)}…`);
+    }
+    if (Array.isArray(o.changedSummary) && o.changedSummary.length > 0) {
+      lines.push(`Changed binaries: ${o.changedSummary.join(', ')}`);
+    }
+  }
+  lines.push(baseReason);
+  return lines.join('\n');
 }
 
 export function formatElevatedFailure(res) {

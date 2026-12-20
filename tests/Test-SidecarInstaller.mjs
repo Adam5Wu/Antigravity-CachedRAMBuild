@@ -7,9 +7,17 @@ import {
   buildStoredZip,
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
-import { UNPINNED_AIM_WARNING_BANNER } from '../sidecars/manager/elevatedClient.mjs';
+import {
+  PINNED_AIM_RELEASE,
+  createInstaller,
+} from '../sidecars/manager/installer.mjs';
+import {
+  UNPINNED_INSTALLER_WARNING_BANNER,
+  TRUST_REFRESH_WARNING_BANNER,
+  buildElevatedReason,
+} from '../sidecars/manager/elevatedClient.mjs';
 
-test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256) & update-aim -UpdateOnly without driveLetter', async () => {
+test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256/pinned) & update-aim -UpdateOnly without driveLetter', async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
   const savedUserProfile = process.env.USERPROFILE;
   const savedPath = process.env.PATH;
@@ -42,11 +50,45 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
     });
     const sInit = await fx.apiPost('/api/state');
     assert.equal(sInit.json.state.prerequisites.ccache.installed, false);
+    assert.equal(sInit.json.state.prerequisites.aimToolkit.pinnedVersion, PINNED_AIM_RELEASE.version);
 
     const sfUrl = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
-    const aimZipDl = 'https://downloads.sourceforge.net/project/aim-toolkit/20260101/AIMtk.zip';
+    const aimZipDl = 'https://downloads.sourceforge.net/project/aim-toolkit/20990101/AIMtk.zip';
     const validAimZip = buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-valid-cab') }]);
     const validAimSha = crypto.createHash('sha256').update(validAimZip).digest('hex');
+
+    // Default aimSource: 'pinned' fetches PINNED_AIM_RELEASE.url directly (independent of best_release.json)
+    // and enforces HTML interstitial, exact bytes (2115314), and pinned SHA-256
+    let pinnedMode = 'html';
+    fx.setFetchImpl(async (url) => {
+      if (url === sfUrl) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ release: { filename: '/20990101/AIMtk.zip', sha256sum: validAimSha, bytes: validAimZip.length, url: aimZipDl } }),
+        };
+      }
+      if (url === PINNED_AIM_RELEASE.url) {
+        if (pinnedMode === 'html') return { ok: true, status: 200, arrayBuffer: async () => Buffer.from('<!DOCTYPE html><html>wait</html>') };
+        if (pinnedMode === 'badbytes') return { ok: true, status: 200, arrayBuffer: async () => Buffer.from('short') };
+        if (pinnedMode === 'badsha') return { ok: true, status: 200, arrayBuffer: async () => Buffer.alloc(PINNED_AIM_RELEASE.bytes, 0x41) };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const rPinHtml = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    assert.equal(rPinHtml.status, 500);
+    assert.match(rPinHtml.json.error, /HTML interstitial/i);
+
+    pinnedMode = 'badbytes';
+    const rPinBytes = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    assert.equal(rPinBytes.status, 500);
+    assert.match(rPinBytes.json.error, /size mismatch/i);
+
+    pinnedMode = 'badsha';
+    const rPinSha = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    assert.equal(rPinSha.status, 500);
+    assert.match(rPinSha.json.error, /SHA-256 mismatch/i);
 
     let aimMode = 'html';
     fx.setFetchImpl(async (url) => {
@@ -54,7 +96,7 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
         return {
           ok: true,
           status: 200,
-          json: async () => ({ release: { filename: '/20260101/AIMtk.zip', sha256sum: validAimSha, bytes: validAimZip.length, url: aimZipDl } }),
+          json: async () => ({ release: { filename: '/20990101/AIMtk.zip', sha256sum: validAimSha, bytes: validAimZip.length, url: aimZipDl } }),
         };
       }
       if (url === aimZipDl) {
@@ -81,33 +123,33 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
       return { ok: false, status: 404 };
     });
 
-    const rHtml = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    const rHtml = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false, aimSource: 'latest', allowUnpinnedInstaller: true });
     assert.equal(rHtml.status, 500);
     assert.match(rHtml.json.error, /HTML interstitial/i);
 
     aimMode = 'badbytes';
-    const rBytes = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    const rBytes = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false, aimSource: 'latest', allowUnpinnedInstaller: true });
     assert.equal(rBytes.status, 500);
     assert.match(rBytes.json.error, /size mismatch/i);
 
     aimMode = 'badsha';
-    const rSha = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    const rSha = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false, aimSource: 'latest', allowUnpinnedInstaller: true });
     assert.equal(rSha.status, 500);
     assert.match(rSha.json.error, /SHA-256 mismatch/i);
 
     const evilZip = buildStoredZip([{ name: '../evil.txt', data: Buffer.from('x') }, { name: 'files.cab', data: Buffer.from('MSCF') }]);
     const evilSha = crypto.createHash('sha256').update(evilZip).digest('hex');
     fx.setFetchImpl(async (url) => {
-      if (url === sfUrl) return { ok: true, status: 200, json: async () => ({ release: { filename: '/20260101/AIMtk.zip', sha256sum: evilSha, bytes: evilZip.length, url: aimZipDl } }) };
+      if (url === sfUrl) return { ok: true, status: 200, json: async () => ({ release: { filename: '/20990101/AIMtk.zip', sha256sum: evilSha, bytes: evilZip.length, url: aimZipDl } }) };
       if (url === aimZipDl) return { ok: true, status: 200, arrayBuffer: async () => evilZip };
       return { ok: false, status: 404 };
     });
-    const rZipSlip = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    const rZipSlip = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false, aimSource: 'latest', allowUnpinnedInstaller: true });
     assert.equal(rZipSlip.status, 500);
     assert.match(rZipSlip.json.error, /Unsafe ZIP entry/i);
 
     fx.setFetchImpl(async (url) => {
-      if (url === sfUrl) return { ok: true, status: 200, json: async () => ({ release: { filename: '/20260101/AIMtk.zip', sha256sum: validAimSha, bytes: validAimZip.length, url: aimZipDl } }) };
+      if (url === sfUrl) return { ok: true, status: 200, json: async () => ({ release: { filename: '/20990101/AIMtk.zip', sha256sum: validAimSha, bytes: validAimZip.length, url: aimZipDl } }) };
       if (url === aimZipDl) return { ok: true, status: 200, arrayBuffer: async () => validAimZip };
       if (url.includes('api.github.com/repos/ccache/ccache/releases/latest')) {
         const ccZip = buildStoredZip([{ name: 'ccache-4.10-windows-x86_64/ccache.exe', data: Buffer.from('MZ-dummy-ccache') }]);
@@ -127,7 +169,7 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
       return { ok: false, status: 404 };
     });
 
-    const rOk = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: true });
+    const rOk = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: true, aimSource: 'latest', allowUnpinnedInstaller: true });
     assert.equal(rOk.status, 200);
     assert.equal(rOk.json.state.config.state, 'active');
     assert.ok(fs.existsSync(path.join(fx.handle.dataDir, 'bin', 'ccache.exe')));
@@ -138,7 +180,7 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
     fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(curCfg, null, 2));
 
     fx.elevRequests.length = 0;
-    const rUpd = await fx.apiPost('/api/action', { action: 'update-aim', updateAim: true });
+    const rUpd = await fx.apiPost('/api/action', { action: 'update-aim', updateAim: true, aimSource: 'latest', allowUnpinnedInstaller: true });
     assert.equal(rUpd.status, 200);
     assert.ok(fx.elevRequests[0].args.includes('-UpdateOnly'));
     assert.equal(rUpd.json.state.config.ownershipMode, 'adopted');
@@ -149,7 +191,7 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
     dormantCfg.volume.driveLetter = null;
     fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(dormantCfg, null, 2));
     fx.elevRequests.length = 0;
-    const rUpdDormant = await fx.apiPost('/api/action', { action: 'update-aim', updateAim: true });
+    const rUpdDormant = await fx.apiPost('/api/action', { action: 'update-aim', updateAim: true, aimSource: 'latest', allowUnpinnedInstaller: true });
     assert.equal(rUpdDormant.status, 200);
     assert.equal(rUpdDormant.json.state.config.state, 'dormant');
     assert.equal(fx.elevRequests[0].args.includes('-DriveLetter'), false, 'update-aim without driveLetter must omit -DriveLetter');
@@ -162,22 +204,76 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
   }
 });
 
-test('2. allowUnpinnedAim forwarding, UNPINNED_AIM_WARNING_BANNER surfacing & finish-post-reboot-mount', async () => {
+test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTargetVersion/Pinned & finish-post-reboot-mount', async () => {
+  assert.equal(PINNED_AIM_RELEASE.version, '20260420');
+  assert.equal(PINNED_AIM_RELEASE.bytes, 2115314);
+  assert.equal(PINNED_AIM_RELEASE.sha256, '83b88e533dd10917ee38e6b2de3181c7dabb830c9afc76cea366ddc662bbc400');
+
+  // 2a. buildElevatedReason banners (UNPINNED_INSTALLER_WARNING_BANNER & TRUST_REFRESH_WARNING_BANNER)
+  const reasonPin = buildElevatedReason('Install & Mount R:\\ RAMDisk');
+  assert.equal(reasonPin, 'Install & Mount R:\\ RAMDisk');
+
+  const reasonUnp = buildElevatedReason('Install & Mount R:\\ RAMDisk', {
+    allowUnpinnedInstaller: true,
+    installerSha256: 'deadbeef'.repeat(8),
+  });
+  assert.ok(reasonUnp.startsWith(UNPINNED_INSTALLER_WARNING_BANNER));
+  assert.match(reasonUnp, /Archive SHA-256: deadbeefdeadbeef/);
+
+  const reasonRef = buildElevatedReason('Remount R:\\ RAMDisk', {
+    refreshTrustedAimHashes: true,
+    expectedInstalledDigest: 'CAFEBABE'.repeat(8),
+    changedSummary: ['ramdyn.exe (modified)'],
+  });
+  assert.ok(reasonRef.startsWith(TRUST_REFRESH_WARNING_BANNER));
+  assert.match(reasonRef, /Manifest SHA-256: CAFEBABECAFEBABE/);
+  assert.match(reasonRef, /Changed binaries: ramdyn\.exe \(modified\)/);
+
   const fx = await createIsolatedFixture({ mountSubst: true });
   try {
     const sfUrl = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
-    const aimZipDl = 'https://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip';
-    const validAimZip = buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-valid-cab') }]);
-    const validAimSha = crypto.createHash('sha256').update(validAimZip).digest('hex');
+    const latestZipDl = 'https://downloads.sourceforge.net/project/aim-toolkit/20990101/AIMtk.zip';
+    const validLatestZip = buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-latest-cab') }]);
+    const validLatestSha = crypto.createHash('sha256').update(validLatestZip).digest('hex');
+
+    let fetchedPinnedUrl = 0;
+    let fetchedLatestUrl = 0;
     fx.setFetchImpl(async (url) => {
       if (url === sfUrl) {
-        return { ok: true, status: 200, json: async () => ({ release: { filename: '/20260420/AIMtk.zip', sha256sum: validAimSha, bytes: validAimZip.length, url: aimZipDl } }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            release: { filename: '/20990101/AIMtk.zip', sha256sum: validLatestSha, bytes: validLatestZip.length, url: latestZipDl },
+          }),
+        };
       }
-      if (url === aimZipDl) return { ok: true, status: 200, arrayBuffer: async () => validAimZip };
+      if (url === PINNED_AIM_RELEASE.url) {
+        fetchedPinnedUrl++;
+        return { ok: false, status: 503 };
+      }
+      if (url === latestZipDl) {
+        fetchedLatestUrl++;
+        return { ok: true, status: 200, arrayBuffer: async () => validLatestZip };
+      }
       return { ok: false, status: 404 };
     });
 
-    // 2a. install with allowUnpinnedAim: true forwards -AllowUnpinnedAimVersion and surfaces banner
+    // 2b. updateTargetVersion & updateTargetPinned across installed < 20260420, == 20260420, == 20990101
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+      aimDisks: [],
+      defenderAvailable: false,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    const stOld = await fx.apiPost('/api/state');
+    assert.equal(stOld.json.state.prerequisites.aimToolkit.pinnedVersion, '20260420');
+    assert.equal(stOld.json.state.prerequisites.aimToolkit.latestVersion, '20990101');
+    assert.equal(stOld.json.state.prerequisites.aimToolkit.updateTargetVersion, '20260420');
+    assert.equal(stOld.json.state.prerequisites.aimToolkit.updateTargetPinned, true);
+    assert.equal(stOld.json.state.prerequisites.aimToolkit.updateAvailable, true);
+
     fx.setProbeState({
       aimToolkit: { installed: true, version: '20260420', rebootPending: false },
       aimDisks: [],
@@ -185,61 +281,156 @@ test('2. allowUnpinnedAim forwarding, UNPINNED_AIM_WARNING_BANNER surfacing & fi
       freeDriveLetters: [fx.ramDrive],
       recommendedDriveLetter: fx.ramDrive,
     });
-    fx.setElevHandler(async () => ({
-      httpStatus: 200,
-      events: [
-        { event: 'stdout', data: { text: `${UNPINNED_AIM_WARNING_BANNER}\n` } },
-        { event: 'stdout', data: { text: `[cached-ram-build] STATUS=OK DRIVE=${fx.ramDrive}:\n` } },
-        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
-      ],
-    }));
+    const stPin = await fx.apiPost('/api/state');
+    assert.equal(stPin.json.state.prerequisites.aimToolkit.updateTargetVersion, '20990101');
+    assert.equal(stPin.json.state.prerequisites.aimToolkit.updateTargetPinned, false);
+    assert.equal(stPin.json.state.prerequisites.aimToolkit.updateAvailable, true);
 
-    const rInstUnp = await fx.apiPost('/api/action', {
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20990101', rebootPending: false },
+      aimDisks: [],
+      defenderAvailable: false,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    const stCur = await fx.apiPost('/api/state');
+    assert.equal(stCur.json.state.prerequisites.aimToolkit.updateTargetVersion, null);
+    assert.equal(stCur.json.state.prerequisites.aimToolkit.updateTargetPinned, false);
+    assert.equal(stCur.json.state.prerequisites.aimToolkit.updateAvailable, false);
+
+    // 2c. Direct acquireAimInstaller unit tests: pinned fetches PINNED_AIM_RELEASE.url even when best_release.json points to 20990101
+    const dlDir = path.join(fx.root, 'unitDownloads');
+    const unitInst = createInstaller({
+      dataDir: fx.root,
+      downloadsDir: dlDir,
+      binDir: path.join(fx.root, 'unitBin'),
+      fetchFn: async (url) => {
+        if (url === sfUrl) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ release: { filename: '/20990101/AIMtk.zip', sha256sum: validLatestSha, bytes: validLatestZip.length, url: latestZipDl } }),
+          };
+        }
+        if (url === PINNED_AIM_RELEASE.url) {
+          fetchedPinnedUrl++;
+          return { ok: true, status: 200, arrayBuffer: async () => Buffer.alloc(PINNED_AIM_RELEASE.bytes, 0x22) };
+        }
+        if (url === latestZipDl) {
+          fetchedLatestUrl++;
+          return { ok: true, status: 200, arrayBuffer: async () => validLatestZip };
+        }
+        return { ok: false, status: 404 };
+      },
+      setJobProgress: () => {},
+      bumpSeq: () => {},
+      isClosed: () => false,
+    });
+    await assert.rejects(() => unitInst.acquireAimInstaller({ aimSource: 'pinned' }), /SHA-256 mismatch/);
+    assert.ok(fetchedPinnedUrl >= 1, "aimSource: 'pinned' must fetch PINNED_AIM_RELEASE.url directly");
+
+    const latestRes = await unitInst.acquireAimInstaller({ aimSource: 'latest' });
+    assert.equal(latestRes.source, 'latest');
+    assert.equal(latestRes.isPinned, false);
+    assert.equal(latestRes.version, '20990101');
+    assert.equal(latestRes.sha256, validLatestSha);
+    assert.ok(fetchedLatestUrl >= 1);
+
+    // 2d. aimSource: 'local' validates .zip and .cab and preserves local file
+    const localZipPath = path.join(fx.root, 'local_aim.zip');
+    const localCabPath = path.join(fx.root, 'local_aim.cab');
+    const localBadPath = path.join(fx.root, 'local_bad.txt');
+    fs.writeFileSync(localZipPath, validLatestZip);
+    fs.writeFileSync(localCabPath, Buffer.from('MSCF-local-cab'));
+    fs.writeFileSync(localBadPath, 'bad');
+
+    const localZipRes = await unitInst.acquireAimInstaller({ aimSource: 'local', localInstallerPath: localZipPath });
+    assert.equal(localZipRes.source, 'local');
+    assert.equal(localZipRes.isPinned, false);
+    assert.equal(localZipRes.installerPath, path.resolve(localZipPath));
+
+    const localCabRes = await unitInst.acquireAimInstaller(localCabPath);
+    assert.equal(localCabRes.source, 'local');
+    assert.equal(localCabRes.isPinned, false);
+    await assert.rejects(() => unitInst.acquireAimInstaller({ aimSource: 'local', localInstallerPath: localBadPath }), /\.zip.*\.cab/i);
+
+    // 2e. install with aimSource: 'latest' requires allowUnpinnedInstaller: true (400 if false), then forwards -AllowUnpinnedInstaller + banner and cleans downloadsDir zip
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+      aimDisks: [],
+      defenderAvailable: false,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    const rMissingAllow = await fx.apiPost('/api/action', {
       action: 'install',
       driveLetter: fx.ramDrive,
       installCcache: false,
-      allowUnpinnedAim: true,
+      aimSource: 'latest',
+      allowUnpinnedInstaller: false,
     });
-    assert.equal(rInstUnp.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedAimVersion'), 'install allowUnpinnedAim must forward -AllowUnpinnedAimVersion');
-    assert.ok(String(fx.elevRequests[0].reason || '').includes(UNPINNED_AIM_WARNING_BANNER), 'install allowUnpinnedAim must surface unpinned banner in elevation reason');
-
-    // 2b. update-aim & rebuild also forward -AllowUnpinnedAimVersion when allowUnpinnedAim: true
-    fx.elevRequests.length = 0;
-    const rUpdUnp = await fx.apiPost('/api/action', { action: 'update-aim', updateAim: true, allowUnpinnedAim: true });
-    assert.equal(rUpdUnp.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedAimVersion'), 'update-aim allowUnpinnedAim must forward -AllowUnpinnedAimVersion');
+    assert.equal(rMissingAllow.status, 400);
+    assert.match(rMissingAllow.json.error, /allowUnpinnedInstaller/i);
+    const downloadsDir = path.join(fx.handle.dataDir, 'downloads');
+    assert.equal(fs.existsSync(path.join(downloadsDir, 'AIMtk.zip')), false, 'Rejected unpinned download must still clean up downloadsDir temp zip');
 
     fx.elevRequests.length = 0;
-    const rRebUnp = await fx.apiPost('/api/action', {
-      action: 'apply-settings',
-      volume: { label: 'UNPINNED' },
-      confirmRebuild: true,
-      allowUnpinnedAim: true,
+    const rInstLatest = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      installCcache: false,
+      aimSource: 'latest',
+      allowUnpinnedInstaller: true,
     });
-    assert.equal(rRebUnp.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedAimVersion'), 'rebuild allowUnpinnedAim must forward -AllowUnpinnedAimVersion');
+    assert.equal(rInstLatest.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'), 'unpinned latest install must forward -AllowUnpinnedInstaller');
+    assert.equal(fx.elevRequests[0].args.includes('-AllowUnpinnedAimVersion'), false, 'must never forward legacy -AllowUnpinnedAimVersion');
+    assert.ok(String(fx.elevRequests[0].reason || '').includes(UNPINNED_INSTALLER_WARNING_BANNER), 'must prepend UNPINNED_INSTALLER_WARNING_BANNER');
+    assert.equal(fs.existsSync(path.join(downloadsDir, 'AIMtk.zip')), false, 'Completed install must clean up downloadsDir temp zip');
 
-    // 2c. Unpinned error banner surfaced on failure
-    fx.setElevHandler(async () => ({
-      httpStatus: 200,
-      events: [
-        { event: 'stdout', data: { text: '[cached-ram-build] STATUS=ERROR\n' } },
-        { event: 'stderr', data: { text: 'Refusing unpinned unsigned AIM binaries\n' } },
-        { event: 'done', data: { outcome: 'FAILED', exitCode: 1, message: 'Unpinned AIM rejected' } },
-      ],
-    }));
-    const rRej = await fx.apiPost('/api/action', {
-      action: 'apply-settings',
-      volume: { label: 'FAILPIN' },
-      confirmRebuild: true,
-      allowUnpinnedAim: false,
+    // Local installer file must NOT be deleted on success or error
+    const cfgForLocal = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
+    cfgForLocal.state = 'dormant';
+    cfgForLocal.volume.driveLetter = null;
+    fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(cfgForLocal, null, 2));
+
+    const rLocalMissingAllow = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      installCcache: false,
+      aimSource: 'local',
+      localInstallerPath: localZipPath,
+      allowUnpinnedInstaller: false,
     });
-    assert.equal(rRej.status, 500);
-    assert.match(rRej.json.error, /unpinned/i);
-    assert.equal((await fx.apiPost('/api/state')).json.state.config.state, 'active');
+    assert.equal(rLocalMissingAllow.status, 400);
+    assert.equal(fs.existsSync(localZipPath), true, 'User local installer file must NEVER be deleted on 400 rejection');
 
-    // 2d. finish-post-reboot-mount consumes pendingPostRebootMount & clears it on completion
+    fx.elevRequests.length = 0;
+    const rLocalOk = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      installCcache: false,
+      aimSource: 'local',
+      localInstallerPath: localZipPath,
+      allowUnpinnedInstaller: true,
+    });
+    assert.equal(rLocalOk.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
+    assert.equal(fs.existsSync(localZipPath), true, 'User local installer file must NEVER be deleted after install');
+
+    // 2f. update-aim with aimSource: 'latest' & allowUnpinnedInstaller: true forwards -AllowUnpinnedInstaller
+    fx.elevRequests.length = 0;
+    const rUpdLatest = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'latest',
+      allowUnpinnedInstaller: true,
+    });
+    assert.equal(rUpdLatest.status, 200);
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
+    assert.ok(String(fx.elevRequests[0].reason || '').includes(UNPINNED_INSTALLER_WARNING_BANNER));
+
+    // 2g. finish-post-reboot-mount consumes pendingPostRebootMount & clears it on completion (no legacy -AllowUnpinnedAimVersion)
     const cfgPath = path.join(fx.handle.dataDir, 'config.json');
     const cfgReboot = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     cfgReboot.state = 'reboot_required';
@@ -250,7 +441,6 @@ test('2. allowUnpinnedAim forwarding, UNPINNED_AIM_WARNING_BANNER surfacing & fi
       blockSizeExp: 17,
       label: 'POSTREBOOT',
       defenderExclusion: false,
-      allowUnpinnedAim: true,
       createdAt: new Date().toISOString(),
     };
     fs.writeFileSync(cfgPath, JSON.stringify(cfgReboot, null, 2));
@@ -259,7 +449,6 @@ test('2. allowUnpinnedAim forwarding, UNPINNED_AIM_WARNING_BANNER surfacing & fi
     fx.setElevHandler(async () => ({
       httpStatus: 200,
       events: [
-        { event: 'stdout', data: { text: `${UNPINNED_AIM_WARNING_BANNER}\n` } },
         { event: 'stdout', data: { text: `[cached-ram-build] STATUS=OK DRIVE=${fx.ramDrive}:\n` } },
         { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
       ],
@@ -270,7 +459,7 @@ test('2. allowUnpinnedAim forwarding, UNPINNED_AIM_WARNING_BANNER surfacing & fi
     assert.equal(rFinish.json.state.config.volume.sizeGB, 6);
     assert.equal(rFinish.json.state.config.volume.label, 'POSTREBOOT');
     assert.equal(rFinish.json.state.config.pendingPostRebootMount, null, 'pendingPostRebootMount must clear after finish-post-reboot-mount');
-    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedAimVersion'));
+    assert.equal(fx.elevRequests[0].args.includes('-AllowUnpinnedAimVersion'), false);
   } finally {
     await fx.cleanup();
   }

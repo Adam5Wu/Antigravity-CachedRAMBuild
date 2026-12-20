@@ -4,6 +4,23 @@ All notable changes to `Antigravity-CachedRAMBuild` (`cached-ram-build`) are doc
 
 ---
 
+## [1.3.0] - 2026-12-20
+
+### Breaking Changes
+- **Replaced `-AllowUnpinnedAimVersion` and `allowUnpinnedAim`:** Removed `[switch]$AllowUnpinnedAimVersion`, `$script:PinnedAimBinaryHashes`, and `Assert-PinnedAimBinary` from `tools/Elevated-AimProvisioner.ps1`, and removed `allowUnpinnedAim` from `sidecars/manager/config.mjs`, `tools/lib/CrbConfig.ps1`, `pendingPostRebootMount`, and `/api/action` payloads. Replaced with `-AllowUnpinnedInstaller`, `-RefreshTrustedAimHashes`, and `-ExpectedInstalledDigest <sha256>` on `Elevated-AimProvisioner.ps1`, and `aimSource` (`'pinned' | 'latest' | 'local'`), `allowUnpinnedInstaller`, `refreshTrustedAimHashes`, and `expectedInstalledDigest` in the sidecar API.
+
+### Security & Trust Model (Model 5B)
+- **Pinned `20260420` `AIMtk.zip` default (`Elevated-AimProvisioner.ps1`, `installer.mjs`):** Pinned AIM Toolkit release `20260420` (`2115314` bytes, SHA-256 `83b88e533dd10917ee38e6b2de3181c7dabb830c9afc76cea366ddc662bbc400`) via `PINNED_AIM_RELEASE` independent of `best_release.json`, failing closed with `AIM_UNPINNED_INSTALLER` unless `-AllowUnpinnedInstaller` is explicitly authorized.
+- **HKLM canonical manifest trust store (`HKLM:\SOFTWARE\CachedRamBuild\TrustedAimDigests`):** High-IL installs and explicit trust refreshes record SHA-256 digests for every `*.exe` / `*.dll` directly under `C:\Program Files\AIM Toolkit\` plus `driver:phdskmnt.sys` in the 64-bit registry view (`TrustSource`: `'pinned-install' | 'unpinned-install' | 'refreshed'`), verified by `Assert-InstalledAimTrusted` and `sidecars/manager/ps/detect-env.ps1` using identical `Ordinal`-sorted UTF-8 canonical manifests and reparse-point checks.
+- **Unconditional Authenticode & action-scoped verification:** `aim_ll.exe`, `aim_cli.exe`, `aimapi.dll` (`CN="Arsenal Consulting, Inc."`), and `phdskmnt.sys` (`CN="Microsoft Windows Hardware Compatibility Publisher"`) Authenticode checks are never bypassable. `Install` (reusing AIM), `Mount`, `Rebuild` (without installer), and `UninstallAll` (`-UninstallDriver:$true`) enforce full `Assert-InstalledAimTrusted` before touching services, registry keys, or `aim_ll.exe -l`; `Unmount`, `SetDefenderExclusion`, and `UninstallAll -UninstallDriver:$false` invoke lightweight signed-only `Test-AimLlSigned` so unsigned drift never blocks teardown or Defender toggles.
+- **Pre-escalation drift detection & Click-1 binding (`trustPreflight.mjs`, `uiApi.mjs`, `elevatedClient.mjs`):** Added `preflightInstalledAimTrust` returning HTTP `409` `AIM_TRUST_CONFIRM_REQUIRED` with `trust` diff payload on `unrecorded` / `drifted` installs and hard-blocking `signature_invalid`. Added `UNPINNED_INSTALLER_WARNING_BANNER` and `TRUST_REFRESH_WARNING_BANNER` in `buildElevatedReason`, plus `-ExpectedInstalledDigest` TOCTOU binding.
+
+### Side Panel UI & Documentation
+- **Streamlined trust UX (`index.html`, `app.js`, `styles.css`):** Removed the 5 scattered `Allow unpinned` checkboxes (`#inst-allow-unpinned`, `#unmounted-allow-unpinned`, `#reboot-allow-unpinned`, `#set-update-allow-unpinned`, `#rebuild-allow-unpinned`). Added the 3-way Dormant Advanced **AIM Toolkit Source** selector (`#inst-aim-source`), conditional one-click vs confirmed Settings **Update AIM** (`#set-update-confirm-unpinned`), `#rebuild-trust-section` inside `#rebuild-modal`, and the shared `#aim-trust-modal` popover inside `#floating-dock`.
+- **Docs, version bump & tests:** Bumped `plugin.json` and `sidecars/manager/package.json` to `1.3.0`; updated `docs/SECURITY.md` (including the **Accepted Threat-Model Boundary (Medium-IL Pre-Escalation Consent — Model 5B)** subsection), `docs/ARCHITECTURE.md`, `README.md`, `skills/cached-ram-build/SKILL.md`, and the programmatic test suites (`Test-ProvisionerContract.ps1`, `Test-Sidecar*.mjs`, `sidecarFixture.mjs`).
+
+---
+
 ## [1.2.0] - 2026-12-16
 
 ### Security
