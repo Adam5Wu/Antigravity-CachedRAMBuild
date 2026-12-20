@@ -290,6 +290,7 @@ export async function createIsolatedFixture(opts = {}) {
     },
     resolveProcessStartTimes: opts.resolveProcessStartTimes,
     probeProvisionerMutex: opts.probeProvisionerMutex,
+    inspectAimCab: opts.inspectAimCab,
   });
 
   const apiPost = (reqPath, body = {}) =>
@@ -455,6 +456,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
   const makeEl = (id = '', tagName = 'DIV') => {
     const listeners = new Map();
     const children = [];
+    let _innerHtml = '';
     const el = {
       id,
       tagName,
@@ -463,7 +465,8 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
       checked: false,
       disabled: false,
       textContent: '',
-      innerHTML: '',
+      get innerHTML() { return _innerHtml; },
+      set innerHTML(v) { _innerHtml = String(v ?? ''); if (_innerHtml === '') children.length = 0; },
       style: {},
       dataset: {},
       children,
@@ -487,7 +490,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler } = {}) {
     'set-dynamic', 'set-defender', 'set-ccache-enabled', 'set-warmup-enabled', 'set-manual-readme',
     'inst-dynamic', 'inst-defender', 'inst-ccache', 'dormant-update-aim',
     'chk-uninstall-driver', 'rebuild-force-dismount',
-    'set-update-confirm-unpinned', 'rebuild-confirm-trust-refresh', 'aim-trust-confirm-check',
+    'set-update-confirm-unpinned', 'aim-trust-confirm-check', 'aim-trust-force-dismount',
   ]);
   const getEl = (id) => {
     if (!elements.has(id)) {

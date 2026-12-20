@@ -9,11 +9,15 @@ import {
 } from './lib/sidecarFixture.mjs';
 import {
   PINNED_AIM_RELEASE,
+  PINNED_AIM_INSTALLED_FILES,
+  computeManifestSha256,
   createInstaller,
 } from '../sidecars/manager/installer.mjs';
 import {
   UNPINNED_INSTALLER_WARNING_BANNER,
   TRUST_REFRESH_WARNING_BANNER,
+  CLEAN_REINSTALL_WARNING_BANNER,
+  CLEAN_UNINSTALL_WARNING_BANNER,
   buildElevatedReason,
 } from '../sidecars/manager/elevatedClient.mjs';
 
@@ -82,12 +86,16 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
 
     pinnedMode = 'badbytes';
     const rPinBytes = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
-    assert.equal(rPinBytes.status, 500);
+    assert.equal(rPinBytes.status, 409);
+    assert.equal(rPinBytes.json.code, 'AIM_PINNED_UNAVAILABLE');
+    assert.equal(rPinBytes.json.resolutionPlan?.scenario, 'pinned_unavailable');
+    assert.equal(rPinBytes.json.resolutionPlan?.options?.[0]?.id, 'install_latest');
     assert.match(rPinBytes.json.error, /size mismatch/i);
 
     pinnedMode = 'badsha';
     const rPinSha = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
-    assert.equal(rPinSha.status, 500);
+    assert.equal(rPinSha.status, 409);
+    assert.equal(rPinSha.json.code, 'AIM_PINNED_UNAVAILABLE');
     assert.match(rPinSha.json.error, /SHA-256 mismatch/i);
 
     let aimMode = 'html';
@@ -228,6 +236,92 @@ test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTar
   assert.ok(reasonRef.startsWith(TRUST_REFRESH_WARNING_BANNER));
   assert.match(reasonRef, /Manifest SHA-256: CAFEBABECAFEBABE/);
   assert.match(reasonRef, /Changed binaries: ramdyn\.exe \(modified\)/);
+
+  const reasonClean = buildElevatedReason('Mount R:\\ RAMDisk', {
+    cleanReinstall: true,
+    affectedDiskLetters: ['R', 'S'],
+  });
+  assert.ok(reasonClean.startsWith(CLEAN_REINSTALL_WARNING_BANNER));
+  assert.match(reasonClean, /Affected RAMDisks \(files wiped\): R:, S:/);
+
+  const reasonCleanUninst = buildElevatedReason('Uninstall R:\\', {
+    cleanUninstall: true,
+    affectedDiskLetters: ['R'],
+  });
+  assert.ok(reasonCleanUninst.startsWith(CLEAN_UNINSTALL_WARNING_BANNER));
+  assert.match(reasonCleanUninst, /Affected RAMDisks \(files wiped\): R:/);
+
+  // Unit test verifyInstalledAgainstUpstream (pinned unchanged, pinned upstream changed, 404, non-pinned match/mismatch, caching)
+  const expectedPinnedMap = { ...PINNED_AIM_INSTALLED_FILES };
+  const modifiedPinnedMap = { ...PINNED_AIM_INSTALLED_FILES, 'ramdyn.exe': 'F'.repeat(64) };
+  const fakeCabZip = buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-spot') }]);
+  let spotCalls = 0;
+  let spotMode = 'pinned404';
+  const spotInstaller = createInstaller({
+    dataDir: path.join(process.env.TEMP || '.', 'crb-spot-dummy'),
+    downloadsDir: path.join(process.env.TEMP || '.', 'crb-spot-dummy'),
+    binDir: path.join(process.env.TEMP || '.', 'crb-spot-dummy'),
+    psDir: path.join(process.env.TEMP || '.', 'crb-spot-dummy'),
+    fetchFn: async (url) => {
+      spotCalls++;
+      if (spotMode === 'pinned404') return { ok: false, status: 404 };
+      if (spotMode === 'reupload') return { ok: true, status: 200, arrayBuffer: async () => fakeCabZip };
+      if (url.includes('/20251022/AIMtk.zip')) return { ok: true, status: 200, arrayBuffer: async () => fakeCabZip };
+      return { ok: false, status: 404 };
+    },
+    inspectCabOpt: async () => ({
+      ok: true,
+      signatureValid: true,
+      signatureErrors: [],
+      manifestSha256: computeManifestSha256(expectedPinnedMap),
+      files: expectedPinnedMap,
+    }),
+    setJobProgress: () => {},
+    bumpSeq: () => {},
+    isClosed: () => false,
+  });
+
+  const vPin404 = await spotInstaller.verifyInstalledAgainstUpstream({
+    version: '20260420',
+    installedFiles: modifiedPinnedMap,
+    manifestSha256: '1'.repeat(64),
+  });
+  assert.equal(vPin404.status, 'pinned_unavailable');
+  assert.equal(vPin404.pinnedUpstreamChanged, true);
+  assert.equal(spotCalls, 1);
+
+  // Cache hit avoids second network fetch
+  const vPin404Cached = await spotInstaller.verifyInstalledAgainstUpstream({
+    version: '20260420',
+    installedFiles: modifiedPinnedMap,
+    manifestSha256: '1'.repeat(64),
+  });
+  assert.equal(vPin404Cached.status, 'pinned_unavailable');
+  assert.equal(spotCalls, 1, 'verifyInstalledAgainstUpstream must cache results by version+manifestSha256');
+
+  spotMode = 'reupload';
+  const vPinChanged = await spotInstaller.verifyInstalledAgainstUpstream({
+    version: '20260420',
+    installedFiles: modifiedPinnedMap,
+    manifestSha256: '2'.repeat(64),
+  });
+  assert.equal(vPinChanged.status, 'pinned_upstream_changed');
+  assert.equal(vPinChanged.pinnedUpstreamChanged, true);
+
+  const vOtherMatch = await spotInstaller.verifyInstalledAgainstUpstream({
+    version: '20251022',
+    installedFiles: expectedPinnedMap,
+    manifestSha256: '3'.repeat(64),
+  });
+  assert.equal(vOtherMatch.status, 'matched');
+
+  const vOtherMismatch = await spotInstaller.verifyInstalledAgainstUpstream({
+    version: '20251022',
+    installedFiles: modifiedPinnedMap,
+    manifestSha256: '4'.repeat(64),
+  });
+  assert.equal(vOtherMismatch.status, 'mismatched');
+  assert.equal(vOtherMismatch.changedFiles[0].name, 'ramdyn.exe');
 
   const fx = await createIsolatedFixture({ mountSubst: true });
   try {

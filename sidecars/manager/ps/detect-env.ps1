@@ -29,6 +29,45 @@ if ($pfro) {
     }
 }
 
+$pinnedAimVersion = '20260420'
+$pinnedAimInstalledFiles = @{
+    'aim_cli.exe'         = '28986A8432CD4612A29F9EDDD01F41F364C9DDF658F38BDBB69FEA585058FA15'
+    'aim_ll.exe'          = '667F63680654184998232D599E508D46EE16EBC4EA81580D0C3DEBB9882CE607'
+    'aimapi.dll'          = '7DCA99ED272E1FFFCAD79D0A068A24E95057C28E2D3BA2EF5485617C5AF7B575'
+    'aimtk-dlg.exe'       = '096293F2B09E3FAD98271506B534C9BF67AD4428083DBE776E46AB6DB329969D'
+    'aimtk-svc.exe'       = 'F2E0F0D029A6C1DD551136F2E68FEA3CB4DA82026844235DE8443FCFD8827219'
+    'config.exe'          = '75FA96818D6122FD2F6496D168ADD83637E4D62B8F8FE293A8C4D1B5950D802D'
+    'driver:phdskmnt.sys' = '3C23DF3D22D2BD9ED34F4BBD12713EF9ADB131B6178F88C0CD3DBFCBDA9DF6F9'
+    'mountimg.exe'        = '7169EA487B8F9787D615AE709C3D82B4EEE5D6850E113A07AF586D0C17AE44D9'
+    'ramdiskui.exe'       = '294C6FEB7A7B5C4BD0A24BB855F05605D03540C47F40D0CA4761B8C7489A94C7'
+    'ramdyn.exe'          = 'D3AD871D5FA825CA93E52EA133F8F66101267859D30F58BC3F7CA87E5AAAED8B'
+}
+
+$computeManifestSha256 = {
+    param([hashtable]$FileMap)
+    $sortedKeys = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in $FileMap.Keys) { $sortedKeys.Add([string]$k) }
+    $sortedKeys.Sort([System.StringComparer]::Ordinal)
+
+    $manifestLines = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in $sortedKeys) {
+        $manifestLines.Add("${k}=$($FileMap[$k])")
+    }
+    $canonicalText = ($manifestLines.ToArray() -join "`n")
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $canonicalBytes = $utf8NoBom.GetBytes($canonicalText)
+    $mSha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $mHashBytes = $mSha.ComputeHash($canonicalBytes)
+        return ([System.BitConverter]::ToString($mHashBytes) -replace '-', '').ToUpperInvariant()
+    }
+    finally {
+        $mSha.Dispose()
+    }
+}
+
+$pinnedAimManifestSha256 = & $computeManifestSha256 $pinnedAimInstalledFiles
+
 $aimTrust = [ordered]@{
     status                 = 'not_installed'
     installedVersion       = $aimVersion
@@ -39,6 +78,10 @@ $aimTrust = [ordered]@{
     recordedManifestSha256 = $null
     signatureErrors        = @()
     changedFiles           = @()
+    installedFiles         = [ordered]@{}
+    pinnedMatch            = $false
+    pinnedVersionMismatch  = $false
+    needsHklmSeed          = $false
 }
 
 if ($aimBinsOk) {
@@ -48,6 +91,10 @@ if ($aimBinsOk) {
     $trustSource = $null
     $manifestSha256 = $null
     $recordedManifestSha256 = $null
+    $installedFilesOrdered = [ordered]@{}
+    $pinnedMatch = $false
+    $pinnedVersionMismatch = $false
+    $needsHklmSeed = $false
     $signatureErrors = New-Object System.Collections.Generic.List[string]
     $changedFiles = New-Object System.Collections.Generic.List[object]
 
@@ -184,22 +231,51 @@ if ($aimBinsOk) {
             $sortedActualKeys = New-Object 'System.Collections.Generic.List[string]'
             foreach ($k in $actualFiles.Keys) { $sortedActualKeys.Add([string]$k) }
             $sortedActualKeys.Sort([System.StringComparer]::Ordinal)
-
-            $manifestLines = New-Object 'System.Collections.Generic.List[string]'
             foreach ($k in $sortedActualKeys) {
-                $manifestLines.Add("${k}=$($actualFiles[$k])")
+                $installedFilesOrdered[$k] = $actualFiles[$k]
             }
-            $canonicalText = ($manifestLines.ToArray() -join "`n")
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            $canonicalBytes = $utf8NoBom.GetBytes($canonicalText)
-            $mSha = [System.Security.Cryptography.SHA256]::Create()
-            try {
-                $mHashBytes = $mSha.ComputeHash($canonicalBytes)
-                $manifestSha256 = ([System.BitConverter]::ToString($mHashBytes) -replace '-', '').ToUpperInvariant()
+            $manifestSha256 = & $computeManifestSha256 $actualFiles
+        }
+
+        $diffFileMaps = {
+            param([hashtable]$ExpectedMap, [hashtable]$ActualMap)
+            $diffList = New-Object System.Collections.Generic.List[object]
+            $unionSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+            foreach ($k in $ExpectedMap.Keys) { [void]$unionSet.Add([string]$k) }
+            foreach ($k in $ActualMap.Keys) { [void]$unionSet.Add([string]$k) }
+            $unionSorted = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($k in $unionSet) { $unionSorted.Add($k) }
+            $unionSorted.Sort([System.StringComparer]::Ordinal)
+
+            foreach ($k in $unionSorted) {
+                $inExp = $ExpectedMap.ContainsKey($k)
+                $inAct = $ActualMap.ContainsKey($k)
+                if ($inAct -and (-not $inExp)) {
+                    $diffList.Add([ordered]@{
+                        name           = $k
+                        kind           = 'added'
+                        recordedSha256 = $null
+                        actualSha256   = $ActualMap[$k]
+                    })
+                }
+                elseif ($inExp -and (-not $inAct)) {
+                    $diffList.Add([ordered]@{
+                        name           = $k
+                        kind           = 'removed'
+                        recordedSha256 = $ExpectedMap[$k]
+                        actualSha256   = $null
+                    })
+                }
+                elseif ($ExpectedMap[$k] -ne $ActualMap[$k]) {
+                    $diffList.Add([ordered]@{
+                        name           = $k
+                        kind           = 'modified'
+                        recordedSha256 = $ExpectedMap[$k]
+                        actualSha256   = $ActualMap[$k]
+                    })
+                }
             }
-            finally {
-                $mSha.Dispose()
-            }
+            return $diffList
         }
 
         $recordValid = $false
@@ -252,59 +328,60 @@ if ($aimBinsOk) {
             if ($null -ne $baseKey) { $baseKey.Close() }
         }
 
-        if ($recordValid) {
-            $unionSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-            foreach ($k in $recordedFiles.Keys) { [void]$unionSet.Add([string]$k) }
-            foreach ($k in $actualFiles.Keys) { [void]$unionSet.Add([string]$k) }
-            $unionSorted = New-Object 'System.Collections.Generic.List[string]'
-            foreach ($k in $unionSet) { $unionSorted.Add($k) }
-            $unionSorted.Sort([System.StringComparer]::Ordinal)
+        $pinnedDiff = if ($actualFiles.Count -gt 0) { & $diffFileMaps $pinnedAimInstalledFiles $actualFiles } else { New-Object System.Collections.Generic.List[object] }
+        $isExactPinnedMatch = ($actualFiles.Count -gt 0) -and ($manifestSha256 -eq $pinnedAimManifestSha256) -and ($pinnedDiff.Count -eq 0)
 
-            foreach ($k in $unionSorted) {
-                $inRec = $recordedFiles.ContainsKey($k)
-                $inAct = $actualFiles.ContainsKey($k)
-                if ($inAct -and (-not $inRec)) {
-                    $changedFiles.Add([ordered]@{
-                        name           = $k
-                        kind           = 'added'
-                        recordedSha256 = $null
-                        actualSha256   = $actualFiles[$k]
-                    })
-                }
-                elseif ($inRec -and (-not $inAct)) {
-                    $changedFiles.Add([ordered]@{
-                        name           = $k
-                        kind           = 'removed'
-                        recordedSha256 = $recordedFiles[$k]
-                        actualSha256   = $null
-                    })
-                }
-                elseif ($recordedFiles[$k] -ne $actualFiles[$k]) {
-                    $changedFiles.Add([ordered]@{
-                        name           = $k
-                        kind           = 'modified'
-                        recordedSha256 = $recordedFiles[$k]
-                        actualSha256   = $actualFiles[$k]
-                    })
-                }
-            }
+        if ($recordValid) {
+            $changedFiles = & $diffFileMaps $recordedFiles $actualFiles
         }
 
         if ($signatureErrors.Count -gt 0) {
             $trustStatus = 'signature_invalid'
+            $pinnedMatch = $false
+            $pinnedVersionMismatch = ($aimVersion -eq $pinnedAimVersion)
+            $needsHklmSeed = $false
         }
         elseif (-not $recordValid) {
-            $trustStatus = 'unrecorded'
+            if ($isExactPinnedMatch) {
+                $trustStatus = 'verified'
+                $trustSource = 'pinned-unrecorded'
+                $pinnedMatch = $true
+                $pinnedVersionMismatch = $false
+                $needsHklmSeed = $true
+                $changedFiles = New-Object System.Collections.Generic.List[object]
+            }
+            else {
+                $trustStatus = 'unrecorded'
+                $pinnedMatch = $false
+                $needsHklmSeed = $false
+                if ($aimVersion -eq $pinnedAimVersion) {
+                    $pinnedVersionMismatch = $true
+                    $changedFiles = $pinnedDiff
+                }
+                else {
+                    $pinnedVersionMismatch = $false
+                    $changedFiles = New-Object System.Collections.Generic.List[object]
+                }
+            }
         }
         elseif ($changedFiles.Count -gt 0 -or $manifestSha256 -ne $recordedManifestSha256) {
             $trustStatus = 'drifted'
+            $pinnedMatch = $isExactPinnedMatch
+            $pinnedVersionMismatch = ($aimVersion -eq $pinnedAimVersion) -and (-not $isExactPinnedMatch)
+            $needsHklmSeed = $false
         }
         else {
             $trustStatus = 'verified'
+            $pinnedMatch = $isExactPinnedMatch
+            $pinnedVersionMismatch = $false
+            $needsHklmSeed = $false
         }
     }
     catch {
         $trustStatus = 'signature_invalid'
+        $pinnedMatch = $false
+        $pinnedVersionMismatch = ($aimVersion -eq $pinnedAimVersion)
+        $needsHklmSeed = $false
         $signatureErrors.Add($_.Exception.Message)
     }
 
@@ -318,6 +395,10 @@ if ($aimBinsOk) {
         recordedManifestSha256 = $recordedManifestSha256
         signatureErrors        = @($signatureErrors.ToArray())
         changedFiles           = @($changedFiles.ToArray())
+        installedFiles         = $installedFilesOrdered
+        pinnedMatch            = $pinnedMatch
+        pinnedVersionMismatch  = $pinnedVersionMismatch
+        needsHklmSeed          = $needsHklmSeed
     }
 }
 

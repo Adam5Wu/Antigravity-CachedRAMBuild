@@ -13,7 +13,11 @@ import {
 } from '../config.mjs';
 import { isSubPath, isVolumeWritable } from '../fsSafe.mjs';
 import { buildElevatedReason, formatElevatedFailure } from '../elevatedClient.mjs';
-import { preflightInstalledAimTrust } from './trustPreflight.mjs';
+import {
+  buildAffectedDisksSummary,
+  buildPinnedUnavailablePlan,
+  preflightInstalledAimTrust,
+} from './trustPreflight.mjs';
 
 export function createInstallActions({
   downloadsDir,
@@ -64,77 +68,134 @@ export function createInstallActions({
     if (sys?.defenderAvailable) {
       psArgs.push('-SetDefenderExclusion', defenderExclusion ? '1' : '0');
     }
-    if (trustPre?.refreshTrustedAimHashes) {
-      psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
-    }
+    let installerInfo = null;
+    try {
+      if (trustPre?.cleanReinstall) {
+        try {
+          installerInfo = await installer.acquireAimInstaller({ aimSource: trustPre.aimSource });
+        } catch (dlErr) {
+          if (dlErr?.isPinnedUnavailable) {
+            const aimLatest = await installer.checkAimLatestRelease({ allowNetwork: true }).catch(() => null);
+            const planErr = conflictError(dlErr.message);
+            planErr.code = 'AIM_PINNED_UNAVAILABLE';
+            planErr.resolutionPlan = buildPinnedUnavailablePlan({
+              error: dlErr,
+              aimLatest,
+              affectedDisks: trustPre.affectedDisks || [],
+              alreadyInstalled: true,
+            });
+            throw planErr;
+          }
+          throw dlErr;
+        }
+        psArgs.push(
+          '-InstallerPath',
+          installerInfo.installerPath,
+          '-ExpectedSha256',
+          installerInfo.sha256,
+          '-CleanReinstall'
+        );
+        if (!installerInfo.isPinned) {
+          psArgs.push('-AllowUnpinnedInstaller');
+        }
+        if (trustPre.forceDismount) {
+          psArgs.push('-ForceDismount');
+        }
+      } else if (trustPre?.refreshTrustedAimHashes) {
+        psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
+      }
 
-    setJobProgress({
-      action: actionName,
-      phase: 'mounting',
-      message:
-        actionName === 'FinishPostRebootMount'
-          ? `Mounting ${driveLetter}:\\ after reboot…`
-          : `Remounting ${driveLetter}:\\…`,
-    });
+      setJobProgress({
+        action: actionName,
+        phase: 'mounting',
+        message: trustPre?.cleanReinstall
+          ? `Clean re-installing AIM Toolkit & mounting ${driveLetter}:\\…`
+          : actionName === 'FinishPostRebootMount'
+            ? `Mounting ${driveLetter}:\\ after reboot…`
+            : `Remounting ${driveLetter}:\\…`,
+      });
 
-    const reason = buildElevatedReason(`Mount ${driveLetter}:\\ RAMDisk`, {
-      refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
-      expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
-      changedSummary: trustPre?.changedSummary || [],
-    });
-    const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
-    if (!elevRes.ok) {
-      const err = new Error(formatElevatedFailure(elevRes));
-      err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;
-      err.exitCode = elevRes.exitCode;
-      err.outcome = elevRes.outcome;
-      setLastErrorBanner(err.message);
-      throw err;
-    }
+      const reason = buildElevatedReason(`Mount ${driveLetter}:\\ RAMDisk`, {
+        cleanReinstall: Boolean(trustPre?.cleanReinstall),
+        affectedDiskLetters: (trustPre?.affectedDisks || []).map((d) => d.driveLetter),
+        allowUnpinnedInstaller: Boolean(installerInfo && !installerInfo.isPinned),
+        installerSha256: installerInfo?.sha256 || '',
+        refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
+        expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
+        changedSummary: trustPre?.changedSummary || [],
+      });
+      const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+      if (!elevRes.ok) {
+        const err = new Error(formatElevatedFailure(elevRes));
+        err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;
+        err.exitCode = elevRes.exitCode;
+        err.outcome = elevRes.outcome;
+        setLastErrorBanner(err.message);
+        throw err;
+      }
 
-    const nextState = elevRes.rebootRequired ? 'reboot_required' : 'active';
-    scanner.setRebootRequiredWhileMounted(elevRes.rebootRequired && fs.existsSync(`${driveLetter}:\\`));
+      const nextState = elevRes.rebootRequired ? 'reboot_required' : 'active';
+      scanner.setRebootRequiredWhileMounted(elevRes.rebootRequired && fs.existsSync(`${driveLetter}:\\`));
 
-    const newRamRoot = computeRamRoot(driveLetter, prevCfg.build.rootSubfolder);
-    if (nextState === 'active' && fs.existsSync(`${driveLetter}:\\`)) {
-      ensureRamRootLayout(newRamRoot, prevCfg.build.ccacheMaxSizeMB);
-      await elevatedClient.refreshWindowsExplorerVolumeCache(driveLetter, oldDriveLetterForRefresh);
-      if (actionName === 'FinishPostRebootMount') {
-        const prevDrive = mountSpec.previousDriveLetter || null;
-        const oldRamRoot =
-          prevDrive && prevDrive.toUpperCase() !== driveLetter.toUpperCase()
-            ? computeRamRoot(prevDrive, prevCfg.build.rootSubfolder)
-            : '';
-        await runPsProjectJunctionHelper('relink-all', {
-          oldRamRoot,
-          newRamRoot,
-          generateManualReadme: prevCfg.build.generateManualReadme,
-        });
+      const newRamRoot = computeRamRoot(driveLetter, prevCfg.build.rootSubfolder);
+      if (nextState === 'active' && fs.existsSync(`${driveLetter}:\\`)) {
+        ensureRamRootLayout(newRamRoot, prevCfg.build.ccacheMaxSizeMB);
+        await elevatedClient.refreshWindowsExplorerVolumeCache(driveLetter, oldDriveLetterForRefresh);
+        if (actionName === 'FinishPostRebootMount') {
+          const prevDrive = mountSpec.previousDriveLetter || null;
+          const oldRamRoot =
+            prevDrive && prevDrive.toUpperCase() !== driveLetter.toUpperCase()
+              ? computeRamRoot(prevDrive, prevCfg.build.rootSubfolder)
+              : '';
+          await runPsProjectJunctionHelper('relink-all', {
+            oldRamRoot,
+            newRamRoot,
+            generateManualReadme: prevCfg.build.generateManualReadme,
+          });
+        }
+      }
+
+      await configStore.updateConfigAtomic((fresh) => ({
+        ...fresh,
+        state: nextState,
+        ownershipMode: 'managed',
+        pendingJob: null,
+        pendingPostRebootMount: elevRes.rebootRequired
+          ? fresh.pendingPostRebootMount || {
+              driveLetter,
+              previousDriveLetter: mountSpec.previousDriveLetter || null,
+              sizeGB,
+              dynamic,
+              blockSizeExp,
+              label,
+              defenderExclusion: sys?.defenderAvailable ? defenderExclusion : fresh.volume.defenderExclusion,
+              createdAt: new Date().toISOString(),
+            }
+          : null,
+        volume: {
+          ...fresh.volume,
+          driveLetter,
+          sizeGB,
+          dynamic,
+          blockSizeExp,
+          fileSystem: 'NTFS',
+          label,
+          defenderExclusion: sys?.defenderAvailable ? defenderExclusion : fresh.volume.defenderExclusion,
+          ...(installerInfo?.version ? { aimVersion: installerInfo.version } : {}),
+        },
+      }));
+
+      clearActiveUiJob();
+      const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+      bumpSeq();
+      return { ok: true, rebootRequired: elevRes.rebootRequired, state: snap };
+    } finally {
+      if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
+        try {
+          fs.rmSync(installerInfo.installerPath, { force: true });
+        } catch {}
       }
     }
-
-    await configStore.updateConfigAtomic((fresh) => ({
-      ...fresh,
-      state: nextState,
-      ownershipMode: 'managed',
-      pendingJob: null,
-      pendingPostRebootMount: elevRes.rebootRequired ? fresh.pendingPostRebootMount : null,
-      volume: {
-        ...fresh.volume,
-        driveLetter,
-        sizeGB,
-        dynamic,
-        blockSizeExp,
-        fileSystem: 'NTFS',
-        label,
-        defenderExclusion: sys?.defenderAvailable ? defenderExclusion : fresh.volume.defenderExclusion,
-      },
-    }));
-
-    clearActiveUiJob();
-    const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-    bumpSeq();
-    return { ok: true, rebootRequired: elevRes.rebootRequired, state: snap };
   }
 
   async function installOrUpdateAim(rawPayload = {}, isAimUpdateOnly = false) {
@@ -240,7 +301,18 @@ export function createInstallActions({
 
     const willAcquireInstaller =
       !sys?.aimToolkit?.installed || updateAim || aimSource !== 'pinned' || Boolean(localInstallerPath);
-    const trustPre = !willAcquireInstaller ? await preflightInstalledAimTrust(scanner, rawPayload) : null;
+    const trustPre = !willAcquireInstaller
+      ? await preflightInstalledAimTrust(scanner, rawPayload, {
+          installer,
+          configStore,
+          actionName: isAimUpdateOnly ? 'update-aim' : 'install',
+          setJobProgress,
+        })
+      : null;
+    const isCleanReinstall = Boolean(trustPre?.cleanReinstall);
+    const effectiveAimSource = isCleanReinstall ? trustPre.aimSource : aimSource;
+    const effectiveAllowUnpinned = isCleanReinstall ? Boolean(trustPre.allowUnpinnedInstaller) : allowUnpinnedInstaller;
+    const needsAcquire = willAcquireInstaller || isCleanReinstall;
 
     return withPendingJob(
       {
@@ -267,9 +339,26 @@ export function createInstallActions({
 
         let installerInfo = null;
         try {
-          if (willAcquireInstaller) {
-            installerInfo = await installer.acquireAimInstaller({ aimSource, localInstallerPath });
-            if (installerInfo && !installerInfo.isPinned && allowUnpinnedInstaller !== true) {
+          if (needsAcquire) {
+            try {
+              installerInfo = await installer.acquireAimInstaller({ aimSource: effectiveAimSource, localInstallerPath });
+            } catch (dlErr) {
+              if (dlErr?.isPinnedUnavailable) {
+                const aimLatest = await installer.checkAimLatestRelease({ allowNetwork: true }).catch(() => null);
+                const affected = trustPre?.affectedDisks || buildAffectedDisksSummary(sys, prevCfg, null, 'install');
+                const planErr = conflictError(dlErr.message);
+                planErr.code = 'AIM_PINNED_UNAVAILABLE';
+                planErr.resolutionPlan = buildPinnedUnavailablePlan({
+                  error: dlErr,
+                  aimLatest,
+                  affectedDisks: affected,
+                  alreadyInstalled: Boolean(sys?.aimToolkit?.installed),
+                });
+                throw planErr;
+              }
+              throw dlErr;
+            }
+            if (installerInfo && !installerInfo.isPinned && effectiveAllowUnpinned !== true) {
               throw badRequest('Unpinned AIM Toolkit installer requires allowUnpinnedInstaller: true.');
             }
           }
@@ -303,6 +392,10 @@ export function createInstallActions({
             if (!installerInfo.isPinned) {
               psArgs.push('-AllowUnpinnedInstaller');
             }
+            if (isCleanReinstall) {
+              psArgs.push('-CleanReinstall');
+              if (trustPre.forceDismount) psArgs.push('-ForceDismount');
+            }
           } else if (trustPre?.refreshTrustedAimHashes) {
             psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
           }
@@ -310,6 +403,8 @@ export function createInstallActions({
           const baseReason = isAimUpdateOnly ? 'Update AIM Toolkit' : `Install & Mount ${driveLetter}:\\ RAMDisk`;
           const elevRes = await elevatedClient.invokeElevatedProvisioner(
             buildElevatedReason(baseReason, {
+              cleanReinstall: isCleanReinstall,
+              affectedDiskLetters: (trustPre?.affectedDisks || []).map((d) => d.driveLetter),
               allowUnpinnedInstaller: Boolean(installerInfo && !installerInfo.isPinned),
               installerSha256: installerInfo?.sha256 || '',
               refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
@@ -333,12 +428,25 @@ export function createInstallActions({
 
           if (elevRes.rebootRequired) {
             scanner.setRebootRequiredWhileMounted(Boolean(driveLetter && fs.existsSync(`${driveLetter}:\\`)));
+            const pendingPost =
+              !isAimUpdateOnly && driveLetter
+                ? {
+                    driveLetter,
+                    previousDriveLetter: null,
+                    sizeGB,
+                    dynamic,
+                    blockSizeExp,
+                    label,
+                    defenderExclusion,
+                    createdAt: new Date().toISOString(),
+                  }
+                : null;
             await configStore.updateConfigAtomic((fresh) => ({
               ...fresh,
               state: 'reboot_required',
               ownershipMode: preservedOwnership,
               pendingJob: null,
-              pendingPostRebootMount: null,
+              pendingPostRebootMount: pendingPost,
               volume: {
                 ...fresh.volume,
                 ...(isAimUpdateOnly
@@ -441,7 +549,12 @@ export function createInstallActions({
     }
 
     const mountSpec = postRebootSpec || cfg.volume;
-    const trustPre = await preflightInstalledAimTrust(scanner, rawPayload);
+    const trustPre = await preflightInstalledAimTrust(scanner, rawPayload, {
+      installer,
+      configStore,
+      actionName: postRebootSpec ? 'finish-post-reboot-mount' : 'mount',
+      setJobProgress,
+    });
 
     return withPendingJob(
       {
@@ -471,7 +584,12 @@ export function createInstallActions({
     }
 
     const mountSpec = cfg.pendingPostRebootMount;
-    const trustPre = await preflightInstalledAimTrust(scanner, rawPayload);
+    const trustPre = await preflightInstalledAimTrust(scanner, rawPayload, {
+      installer,
+      configStore,
+      actionName: 'finish-post-reboot-mount',
+      setJobProgress,
+    });
 
     return withPendingJob(
       {

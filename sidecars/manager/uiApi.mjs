@@ -138,6 +138,7 @@ export function registerUiApi(
             error: err?.message || 'Action failed',
             code: err?.code ?? null,
             trust: err?.trust ?? null,
+            resolutionPlan: err?.resolutionPlan ?? null,
             exitCode: err?.exitCode ?? null,
             outcome: err?.outcome ?? null,
           }),

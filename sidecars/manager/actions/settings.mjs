@@ -10,13 +10,15 @@ import {
 } from '../config.mjs';
 import { ensureDirSync, isSubPath, isVolumeWritable, moveDirSameVolume } from '../fsSafe.mjs';
 import { buildElevatedReason, formatElevatedFailure } from '../elevatedClient.mjs';
-import { preflightInstalledAimTrust } from './trustPreflight.mjs';
+import { buildPinnedUnavailablePlan, preflightInstalledAimTrust } from './trustPreflight.mjs';
 
 const MANAGED_SUBDIRS = ['builds', 'cache', 'temp', 'plugins'];
 
 export function createSettingsActions({
+  downloadsDir,
   configStore,
   scanner,
+  installer,
   elevatedClient,
   withPendingJob,
   runPsProjectJunctionHelper,
@@ -97,7 +99,12 @@ export function createSettingsActions({
       if (!userSid) {
         throw new Error('Unable to resolve current Windows user SID (expected S-1-5-21-... or S-1-12-1-...).');
       }
-      const trustPre = await preflightInstalledAimTrust(scanner, rawPayload);
+      const trustPre = await preflightInstalledAimTrust(scanner, rawPayload, {
+        installer,
+        configStore,
+        actionName: 'rebuild',
+        setJobProgress,
+      });
       const oldRamRoot = cfg.volume.driveLetter
         ? computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder)
         : null;
@@ -173,96 +180,139 @@ export function createSettingsActions({
             userSid,
           ];
           if (sys?.defenderAvailable) psArgs.push('-SetDefenderExclusion', nextDefender ? '1' : '0');
-          if (forceDismount) psArgs.push('-ForceDismount');
-          if (trustPre?.refreshTrustedAimHashes) {
-            psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
-          }
-
-          const reason = buildElevatedReason(`Rebuild RAMDisk ${nextDrive}:\\`, {
-            refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
-            expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
-            changedSummary: trustPre?.changedSummary || [],
-          });
-          const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
-          if (!elevRes.ok) {
-            const err = new Error(formatElevatedFailure(elevRes));
-            err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;
-            err.exitCode = elevRes.exitCode;
-            err.outcome = elevRes.outcome;
-            setLastErrorBanner(err.message);
-            throw err;
-          }
-
-          const newRamRoot = computeRamRoot(nextDrive, nextBuild.rootSubfolder);
-          if (elevRes.rebootRequired) {
-            scanner.setRebootRequiredWhileMounted(Boolean(fs.existsSync(`${nextDrive}:\\`)));
-            const previousDriveLetter =
-              typeof prevCfg.volume.driveLetter === 'string' && prevCfg.volume.driveLetter.trim()
-                ? prevCfg.volume.driveLetter.trim().toUpperCase()
-                : null;
-            const pendingPostRebootMount = {
-              driveLetter: nextDrive,
-              previousDriveLetter,
-              sizeGB: nextSizeGB,
-              dynamic: nextDynamic,
-              blockSizeExp: nextBlockExp,
-              label: nextLabel,
-              defenderExclusion: nextDefender,
-              createdAt: new Date().toISOString(),
-            };
-            await configStore.updateConfigAtomic((fresh) => ({
-              ...fresh,
-              state: 'reboot_required',
-              pendingJob: null,
-              pendingPostRebootMount,
-              volume: {
-                ...fresh.volume,
-                driveLetter: nextDrive,
-                sizeGB: nextSizeGB,
-                dynamic: nextDynamic,
-                blockSizeExp: nextBlockExp,
-                label: nextLabel,
-                defenderExclusion: nextDefender,
-              },
-              build: nextBuild,
-            }));
-          } else {
-            scanner.setRebootRequiredWhileMounted(false);
-            const nextDriveRoot = `${nextDrive}:\\`;
-            if (fs.existsSync(nextDriveRoot)) {
-              elevMountedNewVolume = isVolumeWritable(nextDriveRoot);
-              ensureRamRootLayout(newRamRoot, nextBuild.ccacheMaxSizeMB);
-              await elevatedClient.refreshWindowsExplorerVolumeCache(nextDrive, prevCfg.volume.driveLetter);
-              if (oldRamRoot) {
-                await runPsProjectJunctionHelper('relink-all', {
-                  oldRamRoot,
-                  newRamRoot,
-                  generateManualReadme: nextBuild.generateManualReadme,
-                });
+          let installerInfo = null;
+          try {
+            if (trustPre?.cleanReinstall) {
+              try {
+                installerInfo = await installer.acquireAimInstaller({ aimSource: trustPre.aimSource });
+              } catch (dlErr) {
+                if (dlErr?.isPinnedUnavailable) {
+                  const aimLatest = await installer.checkAimLatestRelease({ allowNetwork: true }).catch(() => null);
+                  const planErr = conflictError(dlErr.message);
+                  planErr.code = 'AIM_PINNED_UNAVAILABLE';
+                  planErr.resolutionPlan = buildPinnedUnavailablePlan({
+                    error: dlErr,
+                    aimLatest,
+                    affectedDisks: trustPre.affectedDisks || [],
+                    alreadyInstalled: true,
+                  });
+                  throw planErr;
+                }
+                throw dlErr;
               }
+              psArgs.push(
+                '-InstallerPath',
+                installerInfo.installerPath,
+                '-ExpectedSha256',
+                installerInfo.sha256,
+                '-CleanReinstall'
+              );
+              if (!installerInfo.isPinned) {
+                psArgs.push('-AllowUnpinnedInstaller');
+              }
+            } else if (trustPre?.refreshTrustedAimHashes) {
+              psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
             }
-            await configStore.updateConfigAtomic((fresh) => ({
-              ...fresh,
-              state: elevMountedNewVolume ? 'active' : 'unmounted',
-              pendingJob: null,
-              pendingPostRebootMount: null,
-              volume: {
-                ...fresh.volume,
+            if (forceDismount || trustPre?.forceDismount) psArgs.push('-ForceDismount');
+
+            const reason = buildElevatedReason(`Rebuild RAMDisk ${nextDrive}:\\`, {
+              cleanReinstall: Boolean(trustPre?.cleanReinstall),
+              affectedDiskLetters: (trustPre?.affectedDisks || []).map((d) => d.driveLetter),
+              allowUnpinnedInstaller: Boolean(installerInfo && !installerInfo.isPinned),
+              installerSha256: installerInfo?.sha256 || '',
+              refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
+              expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
+              changedSummary: trustPre?.changedSummary || [],
+            });
+            const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+            if (!elevRes.ok) {
+              const err = new Error(formatElevatedFailure(elevRes));
+              err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;
+              err.exitCode = elevRes.exitCode;
+              err.outcome = elevRes.outcome;
+              setLastErrorBanner(err.message);
+              throw err;
+            }
+
+            const newRamRoot = computeRamRoot(nextDrive, nextBuild.rootSubfolder);
+            if (elevRes.rebootRequired) {
+              scanner.setRebootRequiredWhileMounted(Boolean(fs.existsSync(`${nextDrive}:\\`)));
+              const previousDriveLetter =
+                typeof prevCfg.volume.driveLetter === 'string' && prevCfg.volume.driveLetter.trim()
+                  ? prevCfg.volume.driveLetter.trim().toUpperCase()
+                  : null;
+              const pendingPostRebootMount = {
                 driveLetter: nextDrive,
+                previousDriveLetter,
                 sizeGB: nextSizeGB,
                 dynamic: nextDynamic,
                 blockSizeExp: nextBlockExp,
                 label: nextLabel,
                 defenderExclusion: nextDefender,
-              },
-              build: nextBuild,
-            }));
-          }
+                createdAt: new Date().toISOString(),
+              };
+              await configStore.updateConfigAtomic((fresh) => ({
+                ...fresh,
+                state: 'reboot_required',
+                pendingJob: null,
+                pendingPostRebootMount,
+                volume: {
+                  ...fresh.volume,
+                  driveLetter: nextDrive,
+                  sizeGB: nextSizeGB,
+                  dynamic: nextDynamic,
+                  blockSizeExp: nextBlockExp,
+                  label: nextLabel,
+                  defenderExclusion: nextDefender,
+                  ...(installerInfo?.version ? { aimVersion: installerInfo.version } : {}),
+                },
+                build: nextBuild,
+              }));
+            } else {
+              scanner.setRebootRequiredWhileMounted(false);
+              const nextDriveRoot = `${nextDrive}:\\`;
+              if (fs.existsSync(nextDriveRoot)) {
+                elevMountedNewVolume = isVolumeWritable(nextDriveRoot);
+                ensureRamRootLayout(newRamRoot, nextBuild.ccacheMaxSizeMB);
+                await elevatedClient.refreshWindowsExplorerVolumeCache(nextDrive, prevCfg.volume.driveLetter);
+                if (oldRamRoot) {
+                  await runPsProjectJunctionHelper('relink-all', {
+                    oldRamRoot,
+                    newRamRoot,
+                    generateManualReadme: nextBuild.generateManualReadme,
+                  });
+                }
+              }
+              await configStore.updateConfigAtomic((fresh) => ({
+                ...fresh,
+                state: elevMountedNewVolume ? 'active' : 'unmounted',
+                pendingJob: null,
+                pendingPostRebootMount: null,
+                volume: {
+                  ...fresh.volume,
+                  driveLetter: nextDrive,
+                  sizeGB: nextSizeGB,
+                  dynamic: nextDynamic,
+                  blockSizeExp: nextBlockExp,
+                  label: nextLabel,
+                  defenderExclusion: nextDefender,
+                  ...(installerInfo?.version ? { aimVersion: installerInfo.version } : {}),
+                },
+                build: nextBuild,
+              }));
+            }
 
-          clearActiveUiJob();
-          const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-          bumpSeq();
-          return { ok: true, tier: 'rebuild', rebootRequired: elevRes.rebootRequired, state: snap };
+            clearActiveUiJob();
+            const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+            bumpSeq();
+            return { ok: true, tier: 'rebuild', rebootRequired: elevRes.rebootRequired, state: snap };
+          } finally {
+            if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
+              try {
+                fs.rmSync(installerInfo.installerPath, { force: true });
+              } catch {}
+            }
+          }
         }
       );
     }

@@ -1096,6 +1096,139 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
         Assert-Equal $escChild.ExitCode 0 "Signed-only escape hatch child failed: $($escChild.Output)"
         Assert-True ($escChild.Output -match 'SIGNED_ONLY_ESCAPE_OK') "Expected SIGNED_ONLY_ESCAPE_OK"
     }
+
+    Assert-Test "13. Pinned 10-file manifest auto-seed, post-install pinned check, -CleanReinstall validation & staged teardown" {
+        Assert-Equal $script:PinnedAimInstalledFiles.Count 10 "PinnedAimInstalledFiles must have 10 entries"
+        Assert-True ($script:PinnedAimManifestSha256 -match '^[0-9A-F]{64}$') "PinnedAimManifestSha256 must be uppercase 64-hex"
+        Assert-Equal $script:PinnedAimManifestSha256 (Get-CanonicalAimManifestSha256 -Files $script:PinnedAimInstalledFiles) "PinnedAimManifestSha256 must match canonical digest"
+
+        $dummyPkg = Join-Path $testRoot "clean_reinstall_dummy.zip"
+        [System.IO.File]::WriteAllText($dummyPkg, "dummy-clean-pkg")
+        $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
+
+        # -CleanReinstall parameter validation matrix
+        $rCrNoPath = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-CleanReinstall")
+        Assert-Equal $rCrNoPath.ExitCode 1 "-CleanReinstall without -InstallerPath must fail"
+        Assert-True ($rCrNoPath.Output -match '-InstallerPath and -ExpectedSha256 are required when -CleanReinstall') "Unexpected msg: $($rCrNoPath.Output)"
+
+        $rCrUnmount = Invoke-ProvisionerCli @("-Action", "Unmount", "-DriveLetter", "W", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        Assert-Equal $rCrUnmount.ExitCode 1 "-CleanReinstall on Unmount must fail"
+        Assert-True ($rCrUnmount.Output -match '-CleanReinstall cannot be used with action') "Unexpected msg: $($rCrUnmount.Output)"
+
+        $rCrDef = Invoke-ProvisionerCli @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        Assert-Equal $rCrDef.ExitCode 1 "-CleanReinstall on SetDefenderExclusion must fail"
+
+        $rMountInstNoClean = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        Assert-Equal $rMountInstNoClean.ExitCode 1 "-InstallerPath on Mount without -CleanReinstall must fail"
+        Assert-True ($rMountInstNoClean.Output -match 'Mount/UninstallAll with -CleanReinstall') "Unexpected msg: $($rMountInstNoClean.Output)"
+
+        $rCrWithRef = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", ("a" * 64))
+        Assert-Equal $rCrWithRef.ExitCode 1 "-CleanReinstall combined with -RefreshTrustedAimHashes must fail"
+
+        # Clear-DirectoryContentsReparseSafe preserves junction target and refuses reparse-point root
+        $purgeRoot = Join-Path $testRoot "purge_root"
+        $purgeSub = Join-Path $purgeRoot "sub"
+        $outsideKeep = Join-Path $testRoot "outside_keep"
+        [System.IO.Directory]::CreateDirectory($purgeSub) | Out-Null
+        [System.IO.Directory]::CreateDirectory($outsideKeep) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $purgeRoot "top.dll"), "evil-dll")
+        $roF = Join-Path $purgeSub "ro.exe"
+        [System.IO.File]::WriteAllText($roF, "ro")
+        [System.IO.File]::SetAttributes($roF, [System.IO.FileAttributes]::ReadOnly)
+        [System.IO.File]::WriteAllText((Join-Path $outsideKeep "sentinel.txt"), "keep")
+        $childJunc = Join-Path $purgeRoot "junc_link"
+        $null = & cmd /c mklink /J "`"$childJunc`"" "`"$outsideKeep`""
+        Assert-Equal $LASTEXITCODE 0 "mklink /J failed"
+        Clear-DirectoryContentsReparseSafe -Path $purgeRoot
+        Assert-Equal ([System.IO.Directory]::GetFileSystemEntries($purgeRoot).Count) 0 "purge_root must be empty after Clear-DirectoryContentsReparseSafe"
+        Assert-True ([System.IO.File]::Exists((Join-Path $outsideKeep "sentinel.txt"))) "Junction target sentinel must be preserved"
+
+        $reparseRoot = Join-Path $testRoot "reparse_root"
+        $null = & cmd /c mklink /J "`"$reparseRoot`"" "`"$outsideKeep`""
+        try {
+            Assert-Throws { Clear-DirectoryContentsReparseSafe -Path $reparseRoot } "ReparsePoint" "Clear-DirectoryContentsReparseSafe must reject reparse-point root"
+        }
+        finally {
+            [System.IO.Directory]::Delete($reparseRoot, $false)
+        }
+
+        # Auto-seed HKCU TrustedAimDigests when unrecorded AND exact pinned match, vs drifted staying un-seeded
+        $aimSeedDir = Join-Path $testRoot "fake_aim_autoseed"
+        $drvSeedDir = Join-Path $testRoot "fake_drivers_autoseed"
+        [System.IO.Directory]::CreateDirectory($aimSeedDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($drvSeedDir) | Out-Null
+        $drvSeedFile = Join-Path $drvSeedDir "phdskmnt.sys"
+        foreach ($fName in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll', 'RamDiskUI.exe', 'RamDyn.exe', 'config.exe')) {
+            [System.IO.File]::WriteAllText((Join-Path $aimSeedDir $fName), "seed-$fName")
+        }
+        [System.IO.File]::WriteAllText($drvSeedFile, "seed-drv")
+
+        $hkcuSeed = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
+        try {
+            $uninstSeed = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$hkcuSeed\Uninstall", $true)
+            $uninstSeed.SetValue('DisplayVersion', '20260420', [Microsoft.Win32.RegistryValueKind]::String)
+            $uninstSeed.Close()
+
+            $seedChild = Invoke-ProvisionerDotSourcedChild @"
+function Test-AimAuthenticodeSubject { param([string]`$FilePath, [string]`$ExpectedCommonName) }
+`$aimDir = '$aimSeedDir'
+`$drvFile = '$drvSeedFile'
+`$hive = [Microsoft.Win32.RegistryHive]::CurrentUser
+`$trustSub = '$hkcuSeed\TrustedAimDigests'
+`$uninstSub = '$hkcuSeed\Uninstall'
+`$snap = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
+`$script:PinnedAimInstalledFiles = `$snap.Files
+`$script:PinnedAimManifestSha256 = `$snap.ManifestSha256
+
+# Unrecorded + exact pinned match -> auto-seeds silently with TrustSource='pinned-install'
+`$outLines = Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -SkipServiceCheck
+`$rec = Read-TrustedAimDigests -RegistryHive `$hive -RegistrySubKey `$trustSub
+if (`$null -eq `$rec -or `$rec.TrustSource -ne 'pinned-install' -or `$rec.ManifestSha256 -ne `$snap.ManifestSha256) {
+    throw 'Auto-seed did not populate pinned-install HKCU trust record'
+}
+
+# Remove record, tamper one binary -> must throw AIM_TRUST_UNRECORDED (never auto-seed mismatch)
+Remove-TrustedAimDigests -RegistryHive `$hive -RegistrySubKey `$trustSub
+[System.IO.File]::WriteAllText((Join-Path `$aimDir 'RamDyn.exe'), 'tampered')
+`$threwBad = `$false
+try {
+    Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -SkipServiceCheck
+} catch { `$threwBad = `$_.Exception.Message -match 'AIM_TRUST_UNRECORDED' }
+if (-not `$threwBad) { throw 'Mismatched unrecorded install must throw AIM_TRUST_UNRECORDED' }
+
+# Staged clean teardown preserves external AIM-tk keys under -PreserveExternalAimConfig, deletes all under false
+`$stageExt = Join-Path '$testRoot' 'staged_teardown_ext'
+[System.IO.Directory]::CreateDirectory(`$stageExt) | Out-Null
+[System.IO.File]::WriteAllText((Join-Path `$stageExt 'aim_ll.exe'), 'MZ-staged')
+`$aimTkSub = '$hkcuSeed\AIM-tk'
+Write-AimDriveRegistryKeys -DriveLetter 'R' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'CRB' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+Write-AimDriveRegistryKeys -DriveLetter 'S' -SizeGB 2 -Dynamic 1 -BlockSizeExp 17 -Label 'EXT' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+`$fakePkg = [pscustomobject]@{ StageDir = `$stageExt; ExtractDir = `$stageExt }
+function Invoke-NativeProcess { param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0) return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' } }
+function Get-CimAimDisks { param([string]`$ExcludeDriveLetter='') return @() }
+function Get-RamDynProcessDisks { param([string]`$ExcludeDriveLetter='') return @() }
+function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
+
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -CleanupDriveLetter 'R' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
+if (([System.IO.Directory]::GetFileSystemEntries(`$aimDir)).Count -ne 0) { throw 'AimInstallDir was not purged by staged teardown' }
+`$ak = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
+if (`$null -eq `$ak -or `$null -ne `$ak.GetValue('R_DriveSize', `$null) -or `$null -eq `$ak.GetValue('S_DriveSize', `$null)) {
+    throw 'PreserveExternalAimConfig did not preserve S_* while removing R_*'
+}
+`$ak.Close()
+
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
+`$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
+if (`$null -ne `$ak2) { `$ak2.Close(); throw 'Full clean teardown must remove AIM-tk key' }
+Write-Output 'CLEAN_REINSTALL_CONTRACT_OK'
+"@
+            Assert-Equal $seedChild.ExitCode 0 "Clean reinstall contract child failed: $($seedChild.Output)"
+            Assert-True ($seedChild.Output -match 'CLEAN_REINSTALL_CONTRACT_OK') "Expected CLEAN_REINSTALL_CONTRACT_OK"
+        }
+        finally {
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuSeed, $false) } catch {}
+        }
+    }
 }
 finally {
     if ($script:substMapped) {

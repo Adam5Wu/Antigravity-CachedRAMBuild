@@ -21,6 +21,7 @@ import {
   validateProjectKey,
   validateApplySettings,
   validateTrustRefreshParams,
+  validateTrustResolutionParams,
 } from '../sidecars/manager/config.mjs';
 import { toPublicElevatedExecPrereq } from '../sidecars/manager/elevatedClient.mjs';
 import { isSubPath, moveDirSameVolume, readJsonSafe, writeAtomicUtf8, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
@@ -495,6 +496,31 @@ test('6. Model 5B config/security validators: validateAimSource, validateTrustRe
     { httpStatus: 400 }
   );
 
+  // 6b-2. validateTrustResolutionParams
+  assert.equal(validateTrustResolutionParams({}).resolution, '');
+  assert.equal(validateTrustResolutionParams({ aimTrustResolution: 'clean_reinstall_pinned', confirmCleanReinstall: true }).resolution, 'clean_reinstall_pinned');
+  assert.equal(
+    validateTrustResolutionParams({
+      aimTrustResolution: 'clean_reinstall_latest',
+      confirmCleanReinstall: true,
+      allowUnpinnedInstaller: true,
+    }).resolution,
+    'clean_reinstall_latest'
+  );
+  assert.throws(() => validateTrustResolutionParams({ aimTrustResolution: 'bad_res' }), { httpStatus: 400 });
+  assert.throws(() => validateTrustResolutionParams({ aimTrustResolution: 'clean_reinstall_pinned', confirmCleanReinstall: false }), { httpStatus: 400 });
+  assert.throws(() => validateTrustResolutionParams({ aimTrustResolution: 'clean_reinstall_latest', confirmCleanReinstall: true, allowUnpinnedInstaller: false }), { httpStatus: 400 });
+  assert.throws(() => validateTrustResolutionParams({ aimTrustResolution: 'clean_uninstall', confirmCleanReinstall: 'true' }), { httpStatus: 400 });
+  assert.throws(
+    () => validateTrustResolutionParams({
+      aimTrustResolution: 'clean_reinstall_pinned',
+      confirmCleanReinstall: true,
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: lower64,
+    }),
+    { httpStatus: 400 }
+  );
+
   // 6c. normalizeConfig drops legacy pendingPostRebootMount.allowUnpinnedAim
   const norm = normalizeConfig({
     state: 'reboot_required',
@@ -572,7 +598,7 @@ test('6. Model 5B config/security validators: validateAimSource, validateTrustRe
     });
     assert.equal(rLocalEmpty.status, 400);
 
-    // install reusing existing AIM fails closed (409) when signature_invalid
+    // install reusing existing AIM fails closed (409) when signature_invalid and offers Clean Re-install only (never trust_current)
     const rSigBad = await fx.apiPost('/api/action', {
       action: 'install',
       driveLetter: fx.ramDrive,
@@ -580,6 +606,9 @@ test('6. Model 5B config/security validators: validateAimSource, validateTrustRe
     });
     assert.equal(rSigBad.status, 409);
     assert.match(rSigBad.json.error, /Authenticode/i);
+    assert.equal(rSigBad.json.resolutionPlan?.scenario, 'signature_invalid');
+    assert.equal(rSigBad.json.resolutionPlan.options.some((o) => o.id === 'trust_current'), false);
+    assert.equal(rSigBad.json.resolutionPlan.options.some((o) => o.id === 'clean_reinstall_pinned'), true);
     assert.equal(fx.elevRequests.length, 0);
   } finally {
     await fx.cleanup();

@@ -16,6 +16,13 @@ export const LABEL_RE = /^[A-Za-z0-9 _-]{1,32}$/;
 export const USER_SID_RE = /^S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*$/;
 export const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 export const VALID_AIM_SOURCES = new Set(['pinned', 'latest', 'local']);
+export const VALID_AIM_TRUST_RESOLUTIONS = new Set([
+  '',
+  'trust_current',
+  'clean_reinstall_pinned',
+  'clean_reinstall_latest',
+  'clean_uninstall',
+]);
 export const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 export const RESERVED_RAMROOT_DIRS = /^(builds|cache|temp|plugins)$/i;
 export const VALID_STATES = new Set(['dormant', 'provisioning', 'active', 'unmounted', 'rebuilding', 'reboot_required']);
@@ -266,6 +273,57 @@ export function validateTrustRefreshParams(rawPayload = {}) {
   return {
     refreshTrustedAimHashes: false,
     expectedInstalledDigest: '',
+  };
+}
+
+export function validateTrustResolutionParams(rawPayload = {}) {
+  const { refreshTrustedAimHashes, expectedInstalledDigest } = validateTrustRefreshParams(rawPayload);
+  const rawRes = rawPayload?.aimTrustResolution;
+  if (rawRes !== undefined && rawRes !== null && typeof rawRes !== 'string') {
+    throw badRequest('aimTrustResolution must be a string.');
+  }
+  const aimTrustResolution = typeof rawRes === 'string' ? rawRes.trim() : '';
+  if (!VALID_AIM_TRUST_RESOLUTIONS.has(aimTrustResolution)) {
+    throw badRequest(`Invalid aimTrustResolution '${aimTrustResolution}'.`);
+  }
+
+  const confirmCleanReinstall = validateBooleanStrict(
+    rawPayload?.confirmCleanReinstall,
+    false,
+    'confirmCleanReinstall'
+  );
+  const forceDismount = validateBooleanStrict(rawPayload?.forceDismount, false, 'forceDismount');
+  const allowUnpinnedInstaller = validateBooleanStrict(
+    rawPayload?.allowUnpinnedInstaller,
+    false,
+    'allowUnpinnedInstaller'
+  );
+
+  if (refreshTrustedAimHashes && aimTrustResolution && aimTrustResolution !== 'trust_current') {
+    throw badRequest(`refreshTrustedAimHashes cannot be combined with aimTrustResolution '${aimTrustResolution}'.`);
+  }
+
+  const resolution = aimTrustResolution || (refreshTrustedAimHashes ? 'trust_current' : '');
+  if (
+    resolution === 'clean_reinstall_pinned' ||
+    resolution === 'clean_reinstall_latest' ||
+    resolution === 'clean_uninstall'
+  ) {
+    if (!confirmCleanReinstall) {
+      throw badRequest(`aimTrustResolution '${resolution}' requires confirmCleanReinstall: true.`);
+    }
+    if (resolution === 'clean_reinstall_latest' && !allowUnpinnedInstaller) {
+      throw badRequest("aimTrustResolution 'clean_reinstall_latest' requires allowUnpinnedInstaller: true.");
+    }
+  }
+
+  return {
+    resolution,
+    refreshTrustedAimHashes,
+    expectedInstalledDigest,
+    confirmCleanReinstall,
+    forceDismount,
+    allowUnpinnedInstaller,
   };
 }
 

@@ -27,7 +27,7 @@
     actionBusy: false,
     armedConfirm: null, // { el, role, key, armedAt, timerId }
     rebuildConfirmOpen: false,
-    aimTrustModal: null, // { action, payload, opOpts, trust }
+    aimTrustModal: null, // { action, payload, opOpts, trust, resolutionPlan, code, selectedOptionId, optionCards }
     activeOp: null, // { action, title, message, lockView, progressVisible, progressTimerId, isSettingsApply }
     dockError: null, // { title, message, persistent, timerId, remainingMs, startedAt, paused }
     lastSeenServerError: null,
@@ -88,6 +88,7 @@
       err.httpStatus = res.status;
       err.code = data?.code ?? null;
       err.trust = data?.trust ?? null;
+      err.resolutionPlan = data?.resolutionPlan ?? null;
       throw err;
     }
     return data;
@@ -290,44 +291,77 @@
     return `On-disk AIM Toolkit binaries differ from the HKLM trusted record (${trust?.recordedVersion || '?'} \u2192 ${trust?.installedVersion || '?'}). Confirming will refresh the HKLM digests.`;
   }
 
-  function populateRebuildTrustSection(snap) {
-    const trust = snap?.prerequisites?.aimToolkit?.trust || null;
-    const sec = $('rebuild-trust-section');
-    const callout = $('rebuild-trust-callout');
-    const diffEl = $('rebuild-trust-diff');
-    const confirmWrap = $('rebuild-trust-confirm-wrap');
-    const confirmChk = $('rebuild-confirm-trust-refresh');
+  function getSelectedTrustOption() {
+    const modal = ui.aimTrustModal;
+    const opts = Array.isArray(modal?.resolutionPlan?.options) ? modal.resolutionPlan.options : [];
+    if (opts.length === 0) return null;
+    return opts.find((o) => o.id === modal.selectedOptionId) || opts[0];
+  }
 
-    if (!trust || trust.status === 'verified' || trust.status === 'not_installed') {
-      sec?.classList.add('hidden');
-      if (confirmChk) confirmChk.checked = false;
-      return { blocked: false, needsRefresh: false, trust: null };
+  function syncAimTrustModalSelection() {
+    const modal = ui.aimTrustModal;
+    if (!modal) return;
+    const selected = getSelectedTrustOption();
+    const cards = Array.isArray(modal.optionCards) ? modal.optionCards : [];
+    for (const item of cards) {
+      if (item?.radio) item.radio.checked = item.id === selected?.id;
+      if (item?.card) item.card.classList.toggle('is-selected', item.id === selected?.id);
     }
 
-    sec?.classList.remove('hidden');
-    if (trust.status === 'signature_invalid') {
-      const sigErrs =
-        Array.isArray(trust.signatureErrors) && trust.signatureErrors.length > 0
-          ? trust.signatureErrors.join('; ')
-          : 'Authenticode verification failed.';
-      if (callout) {
-        callout.className = 'callout error';
-        callout.textContent = `AIM Toolkit signed binary failed Authenticode verification: ${sigErrs}`;
+    const plan = modal.resolutionPlan || {};
+    const isDestructive = Boolean(selected?.destructive);
+    const disksWrap = $('aim-trust-disks-warning');
+    if (disksWrap) {
+      if (isDestructive) {
+        const disks = Array.isArray(plan.affectedDisks) ? plan.affectedDisks : [];
+        disksWrap.innerHTML = '';
+        disksWrap.textContent = '';
+        disksWrap.className = 'callout warn';
+        if (disks.length === 0) {
+          disksWrap.textContent = 'No active AIM RAMDisks detected; no RAMDisk files will be lost.';
+        } else {
+          const titleLine = document.createElement('div');
+          titleLine.textContent = `Pre-existing RAMDisks affected (${disks.length}):`;
+          disksWrap.appendChild(titleLine);
+          for (const d of disks) {
+            const line = document.createElement('div');
+            line.className = 'trust-disk-item';
+            line.textContent = `\u2022 ${d.impactSummary || `${d.driveLetter}:\\ (${d.sizeGB} GB): all files in RAM will be lost.`}`;
+            disksWrap.appendChild(line);
+          }
+        }
+        disksWrap.classList.remove('hidden');
+      } else {
+        disksWrap.classList.add('hidden');
       }
-      diffEl?.classList.add('hidden');
-      confirmWrap?.classList.add('hidden');
-      if (confirmChk) confirmChk.checked = false;
-      return { blocked: true, needsRefresh: false, trust };
     }
 
-    if (callout) {
-      callout.className = 'callout warn';
-      callout.textContent = formatTrustSummaryText(trust);
+    const forceWrap = $('aim-trust-force-dismount-wrap');
+    if (forceWrap) {
+      forceWrap.classList.toggle('hidden', !(isDestructive && Boolean(plan.hasMountedDisks)));
     }
-    diffEl?.classList.remove('hidden');
-    renderTrustDiffList(diffEl, trust);
-    confirmWrap?.classList.remove('hidden');
-    return { blocked: false, needsRefresh: true, trust };
+    if (!isDestructive && $('aim-trust-force-dismount')) {
+      $('aim-trust-force-dismount').checked = false;
+    }
+
+    const chk = $('aim-trust-confirm-check');
+    if (chk) chk.checked = false;
+    const chkLbl = $('aim-trust-confirm-label');
+    if (chkLbl) {
+      chkLbl.textContent =
+        selected?.confirmCheckboxLabel || 'Trust on-disk AIM Toolkit binaries and refresh HKLM digests';
+    }
+
+    const btn = $('btn-confirm-aim-trust');
+    const btnLbl = $('btn-confirm-aim-trust-label');
+    if (btnLbl) {
+      btnLbl.textContent = selected?.submitButtonLabel || 'Trust & Continue';
+    }
+    if (btn) {
+      const variant = selected?.buttonVariant || 'warn';
+      btn.className = `btn ${variant}`;
+      btn.disabled = true;
+    }
   }
 
   function syncRebuildConfirmButtonState() {
@@ -335,32 +369,122 @@
     if (!btn) return;
     const blockerEl = $('rebuild-lock-blocker');
     const hasLockBlocker = Boolean(blockerEl && !blockerEl.classList.contains('hidden'));
-    const trust = ui.snapshot?.prerequisites?.aimToolkit?.trust || null;
-    const sigBlocked = trust?.status === 'signature_invalid';
-    const needsTrustConfirm = trust?.status === 'unrecorded' || trust?.status === 'drifted';
-    const trustConfirmed = !needsTrustConfirm || Boolean($('rebuild-confirm-trust-refresh')?.checked);
-    btn.disabled = isOperationLocked() || hasLockBlocker || sigBlocked || !trustConfirmed;
+    btn.disabled = isOperationLocked() || hasLockBlocker;
   }
 
-  function openAimTrustModal({ action, payload = {}, opOpts = {}, trust }) {
+  function openAimTrustModal({ action, payload = {}, opOpts = {}, trust = null, resolutionPlan = null, code = null }) {
     clearDockError({ sync: false });
-    ui.aimTrustModal = { action, payload: { ...payload }, opOpts: { ...opOpts }, trust };
+    const plan = resolutionPlan || {
+      scenario: trust?.status || 'unrecorded',
+      severity: trust?.status === 'signature_invalid' ? 'error' : 'warn',
+      headline: formatTrustSummaryText(trust),
+      detail: '',
+      defaultOption: 'trust_current',
+      options: [
+        {
+          id: 'trust_current',
+          label: 'Trust current on-disk AIM Toolkit binaries',
+          description: 'Records the current binary digests into HKLM.',
+          confirmCheckboxLabel: 'Trust on-disk AIM Toolkit binaries and refresh HKLM digests',
+          submitButtonLabel: 'Trust & Continue',
+          buttonVariant: 'warn',
+          destructive: false,
+          discouraged: false,
+        },
+      ],
+      affectedDisks: [],
+      hasMountedDisks: false,
+      diffFiles: Array.isArray(trust?.changedFiles) ? trust.changedFiles : [],
+    };
+    const defaultOpt = plan.defaultOption || plan.options?.[0]?.id || 'trust_current';
+    const optionCards = [];
+    ui.aimTrustModal = {
+      action,
+      payload: { ...payload },
+      opOpts: { ...opOpts },
+      trust,
+      resolutionPlan: plan,
+      code,
+      selectedOptionId: defaultOpt,
+      optionCards,
+    };
+
     const titleEl = $('aim-trust-modal-title');
     if (titleEl) {
-      titleEl.textContent = opOpts?.title
-        ? `Confirm AIM Toolkit Binary Trust \u2014 ${opOpts.title}`
-        : 'Confirm AIM Toolkit Binary Trust';
+      const heading =
+        code === 'AIM_PINNED_UNAVAILABLE'
+          ? 'Pinned AIM Toolkit Unavailable'
+          : 'Confirm AIM Toolkit Binary Trust';
+      titleEl.textContent = opOpts?.title ? `${heading} \u2014 ${opOpts.title}` : heading;
     }
+
     const summaryEl = $('aim-trust-summary');
     if (summaryEl) {
-      summaryEl.className = 'callout warn';
-      summaryEl.textContent = formatTrustSummaryText(trust);
+      summaryEl.className = `callout ${plan.severity === 'error' ? 'error' : 'warn'}`;
+      summaryEl.textContent = plan.headline || formatTrustSummaryText(trust);
     }
-    renderTrustDiffList($('aim-trust-diff-list'), trust);
-    const chk = $('aim-trust-confirm-check');
-    if (chk) chk.checked = false;
-    const btn = $('btn-confirm-aim-trust');
-    if (btn) btn.disabled = true;
+
+    const detailEl = $('aim-trust-detail');
+    if (detailEl) {
+      if (plan.detail) {
+        detailEl.textContent = plan.detail;
+        detailEl.classList.remove('hidden');
+      } else {
+        detailEl.textContent = '';
+        detailEl.classList.add('hidden');
+      }
+    }
+
+    const diffList = $('aim-trust-diff-list');
+    const diffHeading = $('aim-trust-diff-heading');
+    const diffItems = Array.isArray(plan.diffFiles) ? plan.diffFiles : [];
+    const showDiff = diffItems.length > 0 || (trust && trust.status === 'unrecorded' && code !== 'AIM_PINNED_UNAVAILABLE');
+    if (diffHeading) diffHeading.classList.toggle('hidden', !showDiff);
+    if (diffList) {
+      diffList.classList.toggle('hidden', !showDiff);
+      if (showDiff) {
+        renderTrustDiffList(diffList, { ...(trust || {}), changedFiles: diffItems });
+      }
+    }
+
+    const optionsEl = $('aim-trust-options');
+    if (optionsEl) {
+      optionsEl.innerHTML = '';
+      optionsEl.textContent = '';
+      const opts = Array.isArray(plan.options) ? plan.options : [];
+      for (const opt of opts) {
+        const card = document.createElement('label');
+        card.className = `trust-option-card${opt.discouraged ? ' is-discouraged' : ''}${opt.id === defaultOpt ? ' is-selected' : ''}`;
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'aim-trust-option';
+        radio.value = opt.id;
+        radio.checked = opt.id === defaultOpt;
+        radio.addEventListener('change', () => {
+          if (!ui.aimTrustModal) return;
+          ui.aimTrustModal.selectedOptionId = opt.id;
+          syncAimTrustModalSelection();
+        });
+        const body = document.createElement('div');
+        body.className = 'trust-option-body';
+        const header = document.createElement('div');
+        header.className = 'trust-option-header';
+        header.textContent = opt.label || opt.id;
+        body.appendChild(header);
+        if (opt.description) {
+          const desc = document.createElement('div');
+          desc.className = 'trust-option-desc';
+          desc.textContent = opt.description;
+          body.appendChild(desc);
+        }
+        card.append(radio, body);
+        optionsEl.appendChild(card);
+        optionCards.push({ id: opt.id, card, radio });
+      }
+    }
+
+    if ($('aim-trust-force-dismount')) $('aim-trust-force-dismount').checked = false;
+    syncAimTrustModalSelection();
     syncViewLockUi();
   }
 
@@ -368,27 +492,12 @@
     if (!ui.aimTrustModal) return;
     ui.aimTrustModal = null;
     if ($('aim-trust-confirm-check')) $('aim-trust-confirm-check').checked = false;
+    if ($('aim-trust-force-dismount')) $('aim-trust-force-dismount').checked = false;
     if ($('btn-confirm-aim-trust')) $('btn-confirm-aim-trust').disabled = true;
     syncViewLockUi();
   }
 
   function runTrustGatedOperation(action, payload = {}, opts = {}) {
-    const trust = ui.snapshot?.prerequisites?.aimToolkit?.trust || null;
-    if (trust?.status === 'signature_invalid') {
-      const sigErrs =
-        Array.isArray(trust.signatureErrors) && trust.signatureErrors.length > 0
-          ? trust.signatureErrors.join('; ')
-          : 'Authenticode verification failed.';
-      showDockError(`AIM Toolkit signed binary failed Authenticode verification: ${sigErrs}`, {
-        title: opts?.errorTitle || 'Operation Failed',
-        persistent: Boolean(opts?.persistentError),
-      });
-      return Promise.resolve({ ok: false, error: sigErrs });
-    }
-    if (trust?.status === 'unrecorded' || trust?.status === 'drifted') {
-      openAimTrustModal({ action, payload, opOpts: opts, trust });
-      return Promise.resolve({ ok: false, pendingTrustConfirm: true });
-    }
     return runOperation(action, payload, opts);
   }
 
@@ -559,6 +668,7 @@
         error: err.message,
         code: err.code ?? null,
         trust: err.trust ?? null,
+        resolutionPlan: err.resolutionPlan ?? null,
         httpStatus: err.httpStatus ?? null,
       };
     } finally {
@@ -582,8 +692,11 @@
       return res;
     }
 
-    if (res?.code === 'AIM_TRUST_CONFIRM_REQUIRED' && res?.trust) {
-      if (ui.snapshot) {
+    if (
+      (res?.code === 'AIM_TRUST_CONFIRM_REQUIRED' && (res?.trust || res?.resolutionPlan)) ||
+      (res?.code === 'AIM_PINNED_UNAVAILABLE' && res?.resolutionPlan)
+    ) {
+      if (res?.trust && ui.snapshot) {
         const prereqs = ui.snapshot.prerequisites || {};
         const aimToolkit = prereqs.aimToolkit || {};
         ui.snapshot = {
@@ -597,17 +710,19 @@
           },
         };
       }
-      syncJobProgressView(ui.snapshot);
-      if (action === 'apply-settings' && payload?.confirmRebuild) {
-        if ($('rebuild-confirm-trust-refresh')) $('rebuild-confirm-trust-refresh').checked = false;
-        populateRebuildTrustSection(
-          ui.snapshot || { prerequisites: { aimToolkit: { trust: res.trust } } }
-        );
-        syncRebuildConfirmButtonState();
-        setRebuildConfirmOpen(true);
-        return res;
+      if (ui.rebuildConfirmOpen) {
+        ui.rebuildConfirmOpen = false;
+        $('rebuild-modal')?.classList.add('hidden');
       }
-      openAimTrustModal({ action, payload, opOpts: opts, trust: res.trust });
+      syncJobProgressView(ui.snapshot);
+      openAimTrustModal({
+        action,
+        payload,
+        opOpts: opts,
+        trust: res.trust || null,
+        resolutionPlan: res.resolutionPlan || null,
+        code: res.code,
+      });
       return res;
     }
 
@@ -1515,7 +1630,6 @@
     if (ui.settingsOpen) {
       populateSettingsFromSnapshot(snap, false);
       if (ui.rebuildConfirmOpen) {
-        populateRebuildTrustSection(snap);
         syncRebuildConfirmButtonState();
       }
     } else if (cfg.state === 'dormant') {
@@ -1972,8 +2086,6 @@
       } else {
         blockerEl.classList.add('hidden');
       }
-      if ($('rebuild-confirm-trust-refresh')) $('rebuild-confirm-trust-refresh').checked = false;
-      populateRebuildTrustSection(ui.snapshot);
       syncRebuildConfirmButtonState();
       setRebuildConfirmOpen(true);
       return;
@@ -2002,10 +2114,6 @@
     });
   });
 
-  $('rebuild-confirm-trust-refresh')?.addEventListener('change', () => {
-    syncRebuildConfirmButtonState();
-  });
-
   $('btn-cancel-rebuild').addEventListener('click', () => {
     setRebuildConfirmOpen(false);
   });
@@ -2017,15 +2125,6 @@
       confirmRebuild: true,
       forceDismount: $('rebuild-force-dismount').checked,
     };
-    const trust = ui.snapshot?.prerequisites?.aimToolkit?.trust || null;
-    if (trust && (trust.status === 'unrecorded' || trust.status === 'drifted')) {
-      if (!$('rebuild-confirm-trust-refresh')?.checked) {
-        syncRebuildConfirmButtonState();
-        return;
-      }
-      payload.refreshTrustedAimHashes = true;
-      payload.expectedInstalledDigest = String(trust.manifestSha256 || '').toUpperCase();
-    }
     ui.rebuildConfirmOpen = false;
     $('rebuild-modal')?.classList.add('hidden');
 
@@ -2157,16 +2256,34 @@
     if (!ui.aimTrustModal || isOperationLocked()) return;
     if (!$('aim-trust-confirm-check')?.checked) return;
     const { action, payload, opOpts, trust } = ui.aimTrustModal;
+    const selected = getSelectedTrustOption();
+    const forceDismountChecked = Boolean($('aim-trust-force-dismount')?.checked);
     closeAimTrustModal();
-    await runOperation(
-      action,
-      {
-        ...payload,
-        refreshTrustedAimHashes: true,
-        expectedInstalledDigest: String(trust?.manifestSha256 || '').toUpperCase(),
-      },
-      opOpts
-    );
+
+    const nextPayload = { ...payload };
+    if (selected?.id === 'clean_reinstall_pinned') {
+      nextPayload.aimTrustResolution = 'clean_reinstall_pinned';
+      nextPayload.confirmCleanReinstall = true;
+      nextPayload.forceDismount = forceDismountChecked;
+    } else if (selected?.id === 'clean_reinstall_latest') {
+      nextPayload.aimTrustResolution = 'clean_reinstall_latest';
+      nextPayload.confirmCleanReinstall = true;
+      nextPayload.allowUnpinnedInstaller = true;
+      nextPayload.forceDismount = forceDismountChecked;
+    } else if (selected?.id === 'clean_uninstall') {
+      nextPayload.aimTrustResolution = 'clean_uninstall';
+      nextPayload.confirmCleanReinstall = true;
+      nextPayload.forceDismount = forceDismountChecked;
+    } else if (selected?.id === 'install_latest') {
+      nextPayload.aimSource = 'latest';
+      nextPayload.allowUnpinnedInstaller = true;
+    } else {
+      nextPayload.aimTrustResolution = 'trust_current';
+      nextPayload.refreshTrustedAimHashes = true;
+      nextPayload.expectedInstalledDigest = String(trust?.manifestSha256 || '').toUpperCase();
+    }
+
+    await runOperation(action, nextPayload, opOpts);
   });
 
   // ---------- Visibility & Lifecycle Management ----------

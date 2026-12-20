@@ -12,6 +12,10 @@ export const UNPINNED_INSTALLER_WARNING_BANNER =
   '[WARNING: UNPINNED AIM INSTALLER — installing non-pinned AIM Toolkit archive (unsigned config.exe / RamDiskUI.exe / RamDyn.exe)]';
 export const TRUST_REFRESH_WARNING_BANNER =
   '[WARNING: REFRESH TRUSTED AIM HASHES — recording modified or unrecorded on-disk AIM binaries into HKLM]';
+export const CLEAN_REINSTALL_WARNING_BANNER =
+  '[WARNING: CLEAN RE-INSTALL AIM TOOLKIT — dismounting all AIM RAMDisks, purging C:\\Program Files\\AIM Toolkit, and reinstalling]';
+export const CLEAN_UNINSTALL_WARNING_BANNER =
+  '[WARNING: VERIFIED CLEAN UNINSTALL AIM TOOLKIT — dismounting AIM RAMDisks and purging C:\\Program Files\\AIM Toolkit via staged verified binaries]';
 
 export function toPublicElevatedExecPrereq(internal) {
   return {
@@ -26,6 +30,17 @@ export function toPublicElevatedExecPrereq(internal) {
 export function buildElevatedReason(baseReason, opts = {}) {
   const o = opts && typeof opts === 'object' ? opts : {};
   const lines = [];
+  if (o.cleanReinstall) {
+    lines.push(CLEAN_REINSTALL_WARNING_BANNER);
+    if (Array.isArray(o.affectedDiskLetters) && o.affectedDiskLetters.length > 0) {
+      lines.push(`Affected RAMDisks (files wiped): ${o.affectedDiskLetters.map((d) => `${d}:`).join(', ')}`);
+    }
+  } else if (o.cleanUninstall) {
+    lines.push(CLEAN_UNINSTALL_WARNING_BANNER);
+    if (Array.isArray(o.affectedDiskLetters) && o.affectedDiskLetters.length > 0) {
+      lines.push(`Affected RAMDisks (files wiped): ${o.affectedDiskLetters.map((d) => `${d}:`).join(', ')}`);
+    }
+  }
   if (o.allowUnpinnedInstaller) {
     lines.push(UNPINNED_INSTALLER_WARNING_BANNER);
     if (o.installerSha256) {

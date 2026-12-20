@@ -4,7 +4,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
-import { buildChildEnv, ensureDirSync } from './fsSafe.mjs';
+import { buildChildEnv, ensureDirSync, runPowerShellJson } from './fsSafe.mjs';
 
 export const SOURCEFORGE_BEST_RELEASE_URL = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
 export const CCACHE_LATEST_RELEASE_URL = 'https://api.github.com/repos/ccache/ccache/releases/latest';
@@ -15,7 +15,58 @@ export const PINNED_AIM_RELEASE = Object.freeze({
   bytes: 2115314,
   sha256: '83b88e533dd10917ee38e6b2de3181c7dabb830c9afc76cea366ddc662bbc400',
 });
+export const PINNED_AIM_INSTALLED_FILES = Object.freeze({
+  'aim_cli.exe': '28986A8432CD4612A29F9EDDD01F41F364C9DDF658F38BDBB69FEA585058FA15',
+  'aim_ll.exe': '667F63680654184998232D599E508D46EE16EBC4EA81580D0C3DEBB9882CE607',
+  'aimapi.dll': '7DCA99ED272E1FFFCAD79D0A068A24E95057C28E2D3BA2EF5485617C5AF7B575',
+  'aimtk-dlg.exe': '096293F2B09E3FAD98271506B534C9BF67AD4428083DBE776E46AB6DB329969D',
+  'aimtk-svc.exe': 'F2E0F0D029A6C1DD551136F2E68FEA3CB4DA82026844235DE8443FCFD8827219',
+  'config.exe': '75FA96818D6122FD2F6496D168ADD83637E4D62B8F8FE293A8C4D1B5950D802D',
+  'driver:phdskmnt.sys': '3C23DF3D22D2BD9ED34F4BBD12713EF9ADB131B6178F88C0CD3DBFCBDA9DF6F9',
+  'mountimg.exe': '7169EA487B8F9787D615AE709C3D82B4EEE5D6850E113A07AF586D0C17AE44D9',
+  'ramdiskui.exe': '294C6FEB7A7B5C4BD0A24BB855F05605D03540C47F40D0CA4761B8C7489A94C7',
+  'ramdyn.exe': 'D3AD871D5FA825CA93E52EA133F8F66101267859D30F58BC3F7CA87E5AAAED8B',
+});
+
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 150;
+const UPSTREAM_VERIFY_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export function computeManifestSha256(filesMap) {
+  const norm = {};
+  for (const [k, v] of Object.entries(filesMap || {})) {
+    norm[String(k).toLowerCase()] = String(v).trim().toUpperCase();
+  }
+  const keys = Object.keys(norm).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonical = keys.map((k) => `${k}=${norm[k]}`).join('\n');
+  return crypto.createHash('sha256').update(Buffer.from(canonical, 'utf8')).digest('hex').toUpperCase();
+}
+
+export function diffManifestFiles(expectedFiles, actualFiles) {
+  const exp = {};
+  for (const [k, v] of Object.entries(expectedFiles || {})) {
+    exp[String(k).toLowerCase()] = String(v).trim().toUpperCase();
+  }
+  const act = {};
+  for (const [k, v] of Object.entries(actualFiles || {})) {
+    act[String(k).toLowerCase()] = String(v).trim().toUpperCase();
+  }
+  const allKeys = [...new Set([...Object.keys(exp), ...Object.keys(act)])].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0
+  );
+  const diff = [];
+  for (const name of allKeys) {
+    const inExp = Object.prototype.hasOwnProperty.call(exp, name);
+    const inAct = Object.prototype.hasOwnProperty.call(act, name);
+    if (inAct && !inExp) {
+      diff.push({ name, kind: 'added', recordedSha256: null, actualSha256: act[name] });
+    } else if (inExp && !inAct) {
+      diff.push({ name, kind: 'removed', recordedSha256: exp[name], actualSha256: null });
+    } else if (exp[name] !== act[name]) {
+      diff.push({ name, kind: 'modified', recordedSha256: exp[name], actualSha256: act[name] });
+    }
+  }
+  return diff;
+}
 
 export function parseZipEntries(zipBuffer) {
   if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 22) {
@@ -105,10 +156,21 @@ export function extractZipEntryBuffer(zipBuffer, entry) {
   throw new Error(`Unsupported ZIP compression method ${entry.method} for '${entry.name}'.`);
 }
 
-export function createInstaller({ dataDir, downloadsDir, binDir, fetchFn, setJobProgress, bumpSeq, isClosed }) {
+export function createInstaller({
+  dataDir,
+  downloadsDir,
+  binDir,
+  psDir,
+  fetchFn,
+  inspectCabOpt = null,
+  setJobProgress,
+  bumpSeq,
+  isClosed,
+}) {
   let cachedAimLatest = null;
   let aimCheckPromise = null;
   let lastAimFailureAt = 0;
+  const upstreamVerifyCache = new Map();
 
   async function checkAimLatestRelease({ allowNetwork = true } = {}) {
     if (cachedAimLatest && Date.now() - cachedAimLatest.checkedAt < 10 * 60 * 1000) {
@@ -183,7 +245,10 @@ export function createInstaller({ dataDir, downloadsDir, binDir, fetchFn, setJob
       redirect: 'follow',
     });
     if (!dlResp.ok) {
-      throw new Error(`AIM Toolkit download failed (HTTP ${dlResp.status}).`);
+      const err = new Error(`AIM Toolkit download failed (HTTP ${dlResp.status}).`);
+      err.downloadFailureReason = 'http_error';
+      err.httpStatusCode = dlResp.status;
+      throw err;
     }
 
     const chunks = [];
@@ -220,20 +285,34 @@ export function createInstaller({ dataDir, downloadsDir, binDir, fetchFn, setJob
     const archiveBuf = Buffer.concat(chunks);
     const headStr = archiveBuf.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
     if (headStr.startsWith('<!doctype') || headStr.startsWith('<html')) {
-      throw new Error('SourceForge download returned an HTML interstitial page instead of the ZIP archive.');
+      const err = new Error('SourceForge download returned an HTML interstitial page instead of the ZIP archive.');
+      err.downloadFailureReason = 'html_interstitial';
+      throw err;
     }
     if (expectedBytes !== null && archiveBuf.length !== expectedBytes) {
-      throw new Error(`AIM Toolkit size mismatch: expected ${expectedBytes} bytes, got ${archiveBuf.length} bytes.`);
+      const err = new Error(`AIM Toolkit size mismatch: expected ${expectedBytes} bytes, got ${archiveBuf.length} bytes.`);
+      err.downloadFailureReason = 'size_mismatch';
+      throw err;
     }
     const actualSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
     if (actualSha !== expectedSha) {
-      throw new Error(`AIM Toolkit SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}.`);
+      const err = new Error(`AIM Toolkit SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}.`);
+      err.downloadFailureReason = 'sha256_mismatch';
+      throw err;
     }
 
-    const entries = parseZipEntries(archiveBuf);
+    let entries;
+    try {
+      entries = parseZipEntries(archiveBuf);
+    } catch (zipErr) {
+      zipErr.downloadFailureReason = 'zip_invalid';
+      throw zipErr;
+    }
     const hasCab = entries.some((e) => path.posix.basename(e.name.replace(/\\/g, '/')).toLowerCase() === 'files.cab');
     if (!hasCab) {
-      throw new Error('Downloaded AIM Toolkit archive does not contain files.cab.');
+      const err = new Error('Downloaded AIM Toolkit archive does not contain files.cab.');
+      err.downloadFailureReason = 'zip_invalid';
+      throw err;
     }
 
     const outPath = path.join(downloadsDir, 'AIMtk.zip');
@@ -315,19 +394,32 @@ export function createInstaller({ dataDir, downloadsDir, binDir, fetchFn, setJob
     }
 
     if (aimSource === 'pinned') {
-      const { outPath, actualSha } = await downloadAndVerifyAimZip({
-        downloadUrl: PINNED_AIM_RELEASE.url,
-        expectedBytes: PINNED_AIM_RELEASE.bytes,
-        expectedSha: PINNED_AIM_RELEASE.sha256,
-        label: `pinned v${PINNED_AIM_RELEASE.version}`,
-      });
-      return {
-        installerPath: outPath,
-        sha256: actualSha,
-        version: PINNED_AIM_RELEASE.version,
-        isPinned: true,
-        source: 'pinned',
-      };
+      try {
+        const { outPath, actualSha } = await downloadAndVerifyAimZip({
+          downloadUrl: PINNED_AIM_RELEASE.url,
+          expectedBytes: PINNED_AIM_RELEASE.bytes,
+          expectedSha: PINNED_AIM_RELEASE.sha256,
+          label: `pinned v${PINNED_AIM_RELEASE.version}`,
+        });
+        return {
+          installerPath: outPath,
+          sha256: actualSha,
+          version: PINNED_AIM_RELEASE.version,
+          isPinned: true,
+          source: 'pinned',
+        };
+      } catch (err) {
+        const isChanged =
+          err?.downloadFailureReason === 'size_mismatch' ||
+          err?.downloadFailureReason === 'sha256_mismatch' ||
+          (err?.downloadFailureReason === 'http_error' &&
+            (err?.httpStatusCode === 404 || err?.httpStatusCode === 410));
+        if (isChanged) {
+          err.isPinnedUnavailable = true;
+          err.pinnedUnavailableReason = err.downloadFailureReason;
+        }
+        throw err;
+      }
     }
 
     setJobProgress({
@@ -437,9 +529,159 @@ export function createInstaller({ dataDir, downloadsDir, binDir, fetchFn, setJob
     setJobProgress({ logLine: `Extracted portable ccache.exe into ${destExe}.` });
   }
 
+  async function inspectAimCab(cabPath) {
+    if (typeof inspectCabOpt === 'function') {
+      return inspectCabOpt(cabPath);
+    }
+    return runPowerShellJson('inspect-aim-cab.ps1', { cabPath }, { psDir, dataDir, timeoutMs: 60000 });
+  }
+
+  async function verifyInstalledAgainstUpstream({ version, installedFiles = {}, manifestSha256 = '' } = {}) {
+    const ver = typeof version === 'string' ? version.trim() : '';
+    if (!/^\d{8}$/.test(ver)) {
+      return { status: 'unavailable', version: ver || null, reason: 'invalid_version' };
+    }
+    const cacheKey = `${ver}:${String(manifestSha256 || '').toUpperCase()}`;
+    const cached = upstreamVerifyCache.get(cacheKey);
+    if (cached && Date.now() - cached.checkedAt < UPSTREAM_VERIFY_CACHE_TTL_MS) {
+      return cached.result;
+    }
+
+    const storeAndReturn = (result) => {
+      upstreamVerifyCache.set(cacheKey, { checkedAt: Date.now(), result });
+      return result;
+    };
+
+    if (typeof fetchFn !== 'function') {
+      return { status: 'unavailable', version: ver, reason: 'fetch_unavailable' };
+    }
+
+    const downloadUrl =
+      cachedAimLatest?.version === ver && cachedAimLatest?.url
+        ? cachedAimLatest.url
+        : `https://downloads.sourceforge.net/project/aim-toolkit/${ver}/AIMtk.zip`;
+
+    let archiveBuf;
+    try {
+      const init = {
+        headers: { 'User-Agent': 'curl/8.0' },
+        redirect: 'follow',
+      };
+      if (typeof AbortSignal?.timeout === 'function') {
+        init.signal = AbortSignal.timeout(10000);
+      }
+      const resp = await fetchFn(downloadUrl, init);
+      if (!resp.ok) {
+        if (ver === PINNED_AIM_RELEASE.version && (resp.status === 404 || resp.status === 410)) {
+          return storeAndReturn({
+            status: 'pinned_unavailable',
+            version: ver,
+            pinnedUpstreamChanged: true,
+            reason: `http_${resp.status}`,
+            matched: false,
+          });
+        }
+        return storeAndReturn({ status: 'unavailable', version: ver, reason: `http_${resp.status}` });
+      }
+      const ab = await resp.arrayBuffer();
+      archiveBuf = Buffer.from(ab);
+    } catch {
+      return storeAndReturn({ status: 'unavailable', version: ver, reason: 'network_error' });
+    }
+
+    const headStr = archiveBuf.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
+    if (headStr.startsWith('<!doctype') || headStr.startsWith('<html')) {
+      return storeAndReturn({ status: 'unavailable', version: ver, reason: 'html_interstitial' });
+    }
+
+    const actualSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+
+    if (
+      ver === PINNED_AIM_RELEASE.version &&
+      archiveBuf.length === PINNED_AIM_RELEASE.bytes &&
+      actualSha === PINNED_AIM_RELEASE.sha256
+    ) {
+      const diff = diffManifestFiles(PINNED_AIM_INSTALLED_FILES, installedFiles);
+      return storeAndReturn({
+        status: 'pinned_unchanged',
+        version: ver,
+        archiveSha256: actualSha,
+        pinnedUpstreamChanged: false,
+        matched: diff.length === 0,
+        changedFiles: diff,
+      });
+    }
+
+    let entries;
+    try {
+      entries = parseZipEntries(archiveBuf);
+    } catch {
+      return storeAndReturn({ status: 'unavailable', version: ver, reason: 'zip_invalid' });
+    }
+    const cabEntry = entries.find(
+      (e) => !e.isDir && path.posix.basename(e.name.replace(/\\/g, '/')).toLowerCase() === 'files.cab'
+    );
+    if (!cabEntry) {
+      return storeAndReturn({ status: 'unavailable', version: ver, reason: 'missing_cab' });
+    }
+
+    const tmpCabDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-verify-cab-'));
+    const tmpCabPath = path.join(tmpCabDir, 'files.cab');
+    let cabRes;
+    try {
+      const cabBuf = extractZipEntryBuffer(archiveBuf, cabEntry);
+      fs.writeFileSync(tmpCabPath, cabBuf);
+      cabRes = await inspectAimCab(tmpCabPath);
+    } catch {
+      return storeAndReturn({ status: 'unavailable', version: ver, reason: 'cab_inspect_failed' });
+    } finally {
+      try {
+        fs.rmSync(tmpCabDir, { recursive: true, force: true });
+      } catch {}
+    }
+
+    if (!cabRes || !cabRes.ok || !cabRes.files || typeof cabRes.files !== 'object') {
+      return storeAndReturn({ status: 'unavailable', version: ver, reason: 'cab_inspect_failed' });
+    }
+
+    const diff = diffManifestFiles(cabRes.files, installedFiles);
+    const sigValid = Boolean(cabRes.signatureValid);
+
+    if (ver === PINNED_AIM_RELEASE.version) {
+      return storeAndReturn({
+        status: 'pinned_upstream_changed',
+        version: ver,
+        archiveSha256: actualSha,
+        pinnedUpstreamChanged: true,
+        matchedUpstream: sigValid && diff.length === 0,
+        upstreamSignatureValid: sigValid,
+        changedFilesVsUpstream: diff,
+      });
+    }
+
+    if (sigValid && diff.length === 0) {
+      return storeAndReturn({
+        status: 'matched',
+        version: ver,
+        archiveSha256: actualSha,
+        matched: true,
+        changedFiles: [],
+      });
+    }
+    return storeAndReturn({
+      status: 'mismatched',
+      version: ver,
+      archiveSha256: actualSha,
+      matched: false,
+      upstreamSignatureValid: sigValid,
+      changedFiles: diff,
+    });
+  }
+
   return {
     checkAimLatestRelease,
     acquireAimInstaller,
+    verifyInstalledAgainstUpstream,
     installCcacheNonElevated,
     getCachedAimLatest: () => cachedAimLatest,
     waitAimCheck: () => (aimCheckPromise ? aimCheckPromise.catch(() => {}) : Promise.resolve()),
