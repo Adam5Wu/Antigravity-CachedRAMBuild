@@ -9,6 +9,7 @@ import {
   getFreeDriveLetters,
   withSubstAllocationLock,
   getProcessStartFileTimeUtc,
+  buildStoredZip,
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
 import { startManager, ensureDirSync, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
@@ -378,7 +379,7 @@ test('4. Elevated token stripping, Entra/empty SID & fsSafe helpers', async () =
       assert.equal(rMount.status, 500);
       assert.match(rMount.json.error, /SID/i);
 
-      const rRebuild = await postEmpty({ action: 'apply-settings', volume: { label: 'NEWLBL' }, confirmRebuild: true });
+      const rRebuild = await postEmpty({ action: 'apply-settings', volume: { sizeGB: 8, label: 'NEWLBL' }, confirmRebuild: true });
       assert.equal(rRebuild.status, 500);
       assert.match(rRebuild.json.error, /SID/i);
       assert.equal(fxEntra.elevRequests.length, 0, 'Empty SID must fail fast before any elevated-exec UAC call');
@@ -610,6 +611,204 @@ test('6. Model 5B config/security validators: validateAimSource, validateTrustRe
     assert.equal(rSigBad.json.resolutionPlan.options.some((o) => o.id === 'trust_current'), false);
     assert.equal(rSigBad.json.resolutionPlan.options.some((o) => o.id === 'clean_reinstall_pinned'), true);
     assert.equal(fx.elevRequests.length, 0);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('7. R4 & R6 security guards: server-side stagingDir authority, migrationMode validation, browse-aim-installer 400/UNC & Unicode CRB_PS_ARGS_B64', async () => {
+  const verifiedTrust = {
+    status: 'verified',
+    installedVersion: '20260420',
+    recordedVersion: '20260420',
+    manifestSha256: 'A'.repeat(64),
+    recordedManifestSha256: 'A'.repeat(64),
+    signatureErrors: [],
+    changedFiles: [],
+  };
+
+  let lastBrowseArgs = null;
+  const serverStagingDir = 'C:\\ServerAuthoritative\\staging';
+  const fx = await createIsolatedFixture({
+    mountSubst: true,
+    inspectAimCab: async () => ({ version: '20260420' }),
+    probeMigration: async () => ({
+      userDataBytes: 4096,
+      hasUserData: true,
+      neededMB: 513,
+      directMoveNeededMB: 513,
+      estimatedWriteMB: 1,
+      freeCommitMB: 8192,
+      totalPhysMB: 8192,
+      vmDynamicMemoryEnabled: false,
+      maxMemoryMB: 0,
+      potentialHeadroomMB: 8192,
+      tempRamDriveLetter: 'Z',
+      fitsInNewSize: true,
+      inRamEligible: false,
+      inRamReason: 'Simulated low commit for in-ram',
+      needsVmWarmup: false,
+      directMoveEligible: true,
+      onDisk: {
+        eligible: true,
+        stagingBase: serverStagingDir,
+        stagingDrive: 'C:\\',
+        freeBytes: 50 * 1024 * 1024 * 1024,
+        estimatedWriteMB: 1,
+        reason: '',
+      },
+    }),
+    browseAimInstaller: async (pickerArgs) => {
+      lastBrowseArgs = pickerArgs;
+      return { ok: true, cancelled: false, path: 'C:\\Temp\\Adam\u2019s \u6d4b\u8bd5\\AIMtk.zip' };
+    },
+  });
+
+  try {
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: verifiedTrust },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' }],
+      defenderAvailable: false,
+      freeDriveLetters: [],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+      })
+    );
+
+    // 7a. Server-side stagingDir authority: client-supplied stagingDir is ignored in apply-settings
+    const evilStagingDir = '\\\\evil-server\\share\\drop';
+    const rReb = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { sizeGB: 8 },
+      confirmRebuild: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+      stagingDir: evilStagingDir,
+    });
+    assert.equal(rReb.status, 200);
+    const rebuildArgs = fx.elevRequests.at(-1).args;
+    const stageIdx = rebuildArgs.indexOf('-StagingDir');
+    assert.ok(stageIdx >= 0, 'Expected -StagingDir in Rebuild args');
+    assert.equal(rebuildArgs[stageIdx + 1], serverStagingDir, 'Server must ignore client-supplied stagingDir');
+    assert.equal(rebuildArgs.includes(evilStagingDir), false);
+
+    // Server-side stagingDir authority on update-aim + rejection of migrationMode: 'in-ram'
+    const rUpdInRam = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      migrationMode: 'in-ram',
+    });
+    assert.equal(rUpdInRam.status, 400);
+
+    const localPkg = path.join(fx.root, 'local_aim.zip');
+    fs.writeFileSync(localPkg, buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-sec') }]));
+    const rUpdOnDisk = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'local',
+      localInstallerPath: localPkg,
+      allowUnpinnedInstaller: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+      stagingDir: evilStagingDir,
+    });
+    assert.equal(rUpdOnDisk.status, 200);
+    const updArgs = fx.elevRequests.at(-1).args;
+    const updStageIdx = updArgs.indexOf('-StagingDir');
+    assert.ok(updStageIdx >= 0);
+    assert.equal(updArgs[updStageIdx + 1], serverStagingDir);
+    assert.equal(updArgs.includes(evilStagingDir), false);
+
+    // Invalid migrationMode / boolean guards
+    assert.equal(
+      (await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 6 }, confirmRebuild: true, migrationMode: 'bogus' })).status,
+      400
+    );
+    assert.equal(
+      (await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 6 }, confirmRebuild: true, preserveData: 'true' })).status,
+      400
+    );
+    assert.equal(
+      (await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 6 }, confirmRebuild: true, dismountOtherAimDisks: 'false' })).status,
+      400
+    );
+
+    // 7b. POST /api/browse-aim-installer validation: non-string, control chars -> 400; UNC stripped -> initialDir ''
+    for (const badBody of [{ currentPath: 123 }, { currentPath: true }, { currentPath: 'C:\\Temp\\bad\x00.zip' }, { currentPath: 'C:\\Temp\\bad\n.zip' }, { currentPath: 'C:\\Temp\\bad\r.zip' }]) {
+      const rBad = await fx.apiPost('/api/browse-aim-installer', badBody);
+      assert.equal(rBad.status, 400, `Expected 400 for browse payload ${JSON.stringify(badBody)}`);
+    }
+
+    lastBrowseArgs = null;
+    const rUncBrowse = await fx.apiPost('/api/browse-aim-installer', { currentPath: '\\\\fileserver\\share\\AIMtk.zip' });
+    assert.equal(rUncBrowse.status, 200);
+    assert.equal(lastBrowseArgs?.initialDir, '', 'UNC currentPath must be stripped to empty initialDir');
+    assert.equal(rUncBrowse.json.path, 'C:\\Temp\\Adam\u2019s \u6d4b\u8bd5\\AIMtk.zip');
+
+    const localSubDir = path.join(fx.root, 'local\u2019s \u6d4b\u8bd5');
+    fs.mkdirSync(localSubDir, { recursive: true });
+    const localFileInSub = path.join(localSubDir, 'pkg.zip');
+    fs.writeFileSync(localFileInSub, 'zip');
+    lastBrowseArgs = null;
+    const rLocalBrowse = await fx.apiPost('/api/browse-aim-installer', { currentPath: localFileInSub });
+    assert.equal(rLocalBrowse.status, 200);
+    assert.equal(lastBrowseArgs?.initialDir, localSubDir, 'Valid local file currentPath must resolve to parent directory');
+
+    // 7c. ps/browse-file.ps1 UNC initialDir guard & UTF-8 CRB_PS_ARGS_B64 Unicode round-trip
+    const browsePsPath = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps', 'browse-file.ps1');
+    const browsePsText = fs.readFileSync(browsePsPath, 'utf8').replace(/^\uFEFF/, '');
+    assert.match(browsePsText, /\[Console\]::OutputEncoding\s*=\s*\[System\.Text\.UTF8Encoding\]::new\(\$false\)/);
+    assert.match(browsePsText, /TopMost\s*=\s*\$true/);
+    assert.match(browsePsText, /CheckFileExists\s*=\s*\$true/);
+    assert.match(browsePsText, /DereferenceLinks\s*=\s*\$true/);
+    assert.match(browsePsText, /Multiselect\s*=\s*\$false/);
+
+    // Execute the exact arg-parsing & UNC-filtering preamble from browse-file.ps1 (before WinForms UI) with CRB_PS_ARGS_B64
+    const preambleEnd = browsePsText.indexOf('Add-Type -AssemblyName System.Windows.Forms');
+    assert.ok(preambleEnd > 0, 'Expected WinForms Add-Type marker in browse-file.ps1');
+    const preambleCode = browsePsText.slice(0, preambleEnd) + '\n[ordered]@{ title=$title; filter=$filter; resolvedInitialDir=$resolvedInitialDir } | ConvertTo-Json -Compress\n';
+    const b64Payload = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
+
+    const uncCheckOut = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', preambleCode],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CRB_PS_ARGS_B64: b64Payload({ title: 'Pick \u2019 \u6d4b\u8bd5', initialDir: '\\\\unc-host\\share\\dir' }),
+        },
+        windowsHide: true,
+      }
+    ).trim();
+    const uncParsed = JSON.parse(uncCheckOut);
+    assert.equal(uncParsed.title, 'Pick \u2019 \u6d4b\u8bd5');
+    assert.equal(uncParsed.resolvedInitialDir.startsWith('\\\\'), false, 'browse-file.ps1 must never resolve initialDir to a UNC path');
+
+    const unicodeOut = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', preambleCode],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CRB_PS_ARGS_B64: b64Payload({ title: 'Select', initialDir: localSubDir }),
+        },
+        windowsHide: true,
+      }
+    ).trim();
+    const unicodeParsed = JSON.parse(unicodeOut);
+    assert.equal(unicodeParsed.resolvedInitialDir, localSubDir, 'browse-file.ps1 must preserve UTF-8/Unicode local initialDir via CRB_PS_ARGS_B64');
   } finally {
     await fx.cleanup();
   }

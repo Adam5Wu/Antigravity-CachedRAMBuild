@@ -10,6 +10,7 @@ import {
   withSubstAllocationLock,
   createSubst,
   removeSubst,
+  buildStoredZip,
   createIsolatedFixture,
   getProcessStartFileTimeUtc,
 } from './lib/sidecarFixture.mjs';
@@ -171,11 +172,11 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
     assert.equal((await getPioTarget()).toLowerCase(), path.join(`${fx.ramDrive}:\\`, 'builds', projKeyHash, '.pio').toLowerCase());
 
     // Rebuild requires confirmRebuild & adopted blocks rebuild
-    assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', volume: { label: 'NEWLBL' } })).status, 400);
+    assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 8 } })).status, 400);
     const cfgObj = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
     cfgObj.ownershipMode = 'adopted';
     fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(cfgObj));
-    assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', volume: { label: 'NEWLBL' }, confirmRebuild: true })).status, 409);
+    assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 8, label: 'NEWLBL' }, confirmRebuild: true })).status, 409);
 
     cfgObj.ownershipMode = 'managed';
     fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(cfgObj));
@@ -223,7 +224,7 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
     });
     try {
       fx.explorerRefreshes.length = 0;
-      const rRebuild = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { driveLetter: newDrive, label: 'NEWLBL' }, confirmRebuild: true });
+      const rRebuild = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { driveLetter: newDrive, sizeGB: 8, label: 'NEWLBL' }, confirmRebuild: true });
       assert.equal(rRebuild.status, 200);
       assert.equal(rRebuild.json.tier, 'rebuild');
       assert.deepEqual(fx.explorerRefreshes, [{ driveLetter: newDrive, oldDriveLetter: fx.ramDrive }]);
@@ -280,7 +281,7 @@ test('3. Lifecycle recovery, elevated-exec codes, uninstall guard & managed unmo
         ],
       };
     });
-    assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', volume: { label: 'FAIL' }, confirmRebuild: true })).status, 500);
+    assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 8, label: 'FAIL' }, confirmRebuild: true })).status, 500);
     assert.equal((await fx.apiPost('/api/state')).json.state.config.state, 'unmounted');
     assert.equal((await fx.apiPost('/api/action', { action: 'return-to-dormant' })).json.state.config.state, 'dormant');
 
@@ -316,7 +317,7 @@ test('3. Lifecycle recovery, elevated-exec codes, uninstall guard & managed unmo
         state: 'active',
         ownershipMode: 'managed',
         pendingJob: null,
-        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
         build: { rootSubfolder: '' },
       })
     );
@@ -407,7 +408,7 @@ test('5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-p
         state: 'active',
         ownershipMode: 'managed',
         pendingJob: null,
-        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
         build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
       })
     );
@@ -517,7 +518,7 @@ test('6. MoveRootSubfolder self-nesting 400, non-empty dest 409, dangling juncti
         state: 'active',
         ownershipMode: 'managed',
         pendingJob: null,
-        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
         build: { rootSubfolder: 'sub1', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
       })
     );
@@ -696,7 +697,7 @@ test('8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriv
 
     const rReb = await fx.apiPost('/api/action', {
       action: 'apply-settings',
-      volume: { driveLetter: d2, label: 'POSTMOVED' },
+      volume: { driveLetter: d2, sizeGB: 8, label: 'POSTMOVED' },
       confirmRebuild: true,
     });
     assert.equal(rReb.status, 200);
@@ -881,14 +882,14 @@ test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), 
     assert.equal(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'), false);
 
     fx.elevRequests.length = 0;
-    const rReb409 = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { label: 'DRIFTED' }, confirmRebuild: true });
+    const rReb409 = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 8, label: 'DRIFTED' }, confirmRebuild: true });
     assert.equal(rReb409.status, 409);
     assert.equal(rReb409.json.code, 'AIM_TRUST_CONFIRM_REQUIRED');
     assert.equal(fx.elevRequests.length, 0);
 
     const rRebOk = await fx.apiPost('/api/action', {
       action: 'apply-settings',
-      volume: { label: 'DRIFTED' },
+      volume: { sizeGB: 8, label: 'DRIFTED' },
       confirmRebuild: true,
       refreshTrustedAimHashes: true,
       expectedInstalledDigest: digestA,
@@ -931,7 +932,7 @@ test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), 
     fx.elevRequests.length = 0;
     for (const reqBody of [
       { action: 'mount', refreshTrustedAimHashes: true, expectedInstalledDigest: digestA },
-      { action: 'apply-settings', volume: { label: 'SIGBAD' }, confirmRebuild: true, refreshTrustedAimHashes: true, expectedInstalledDigest: digestA },
+      { action: 'apply-settings', volume: { sizeGB: 8, label: 'SIGBAD' }, confirmRebuild: true, refreshTrustedAimHashes: true, expectedInstalledDigest: digestA },
       { action: 'uninstall', uninstallDriver: true, refreshTrustedAimHashes: true, expectedInstalledDigest: digestA },
     ]) {
       const rSig = await fx.apiPost('/api/action', reqBody);
@@ -1153,7 +1154,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     }));
     const rRebClean = await fx.apiPost('/api/action', {
       action: 'apply-settings',
-      volume: { label: 'CLEANREB' },
+      volume: { sizeGB: 8, label: 'CLEANREB' },
       confirmRebuild: true,
       aimTrustResolution: 'clean_reinstall_latest',
       confirmCleanReinstall: true,
@@ -1331,7 +1332,7 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
     currentProbe = { ...currentProbe, aimToolkit: { ...currentProbe.aimToolkit, trust: driftedTrust } };
     const rTrust409 = await fx.apiPost('/api/action', {
       action: 'apply-settings',
-      volume: { label: 'DRIFT409' },
+      volume: { sizeGB: 8, label: 'DRIFT409' },
       confirmRebuild: true,
     });
     assert.equal(rTrust409.status, 409);
@@ -1351,7 +1352,7 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
     const seqBeforeLock409 = rTrust409.json.state.seq;
     const rLock409 = await fx.apiPost('/api/action', {
       action: 'apply-settings',
-      volume: { label: 'LOCK409' },
+      volume: { sizeGB: 8, label: 'LOCK409' },
       confirmRebuild: true,
     });
     fs.rmSync(lockFile, { force: true });
@@ -1632,6 +1633,817 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
       false,
       `Progress messages must never carry numeric 1..6 prefixes: ${JSON.stringify(msgs)}`
     );
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('12. R2 & R4 PowerShell helpers: detect-env.ps1 *.old PFRO filter, probe-migration.ps1 & warmup-vm-memory.ps1', async () => {
+  const fx = await createIsolatedFixture({ mountSubst: true });
+  try {
+    const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
+    const toolsDir = path.join(REPO_ROOT, 'tools');
+
+    // 12a. detect-env.ps1 PFRO *.old filter logic (extracted block tested with synthetic PFRO arrays)
+    const detectText = fs.readFileSync(path.join(psDir, 'detect-env.ps1'), 'utf8');
+    const pfroStart = detectText.indexOf('$rebootPending = $false');
+    const pfroEnd = detectText.indexOf('$pinnedAimVersion =');
+    assert.ok(pfroStart > 0 && pfroEnd > pfroStart, 'Expected PFRO filter block in detect-env.ps1');
+    const pfroBlock = detectText.slice(pfroStart, pfroEnd);
+    const testPfroCases = (pfroEntries) => {
+      const psCmd = `
+        $pfro = @(${pfroEntries.map((s) => `'${s.replace(/'/g, "''")}'`).join(',')})
+        ${pfroBlock}
+        if ($rebootPending) { 'TRUE' } else { 'FALSE' }
+      `;
+      return execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], {
+        encoding: 'utf8',
+        windowsHide: true,
+      }).trim();
+    };
+    assert.equal(testPfroCases(['*1\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.old', '']), 'FALSE');
+    assert.equal(testPfroCases(['\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.old', '\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.exe']), 'TRUE');
+    assert.equal(testPfroCases(['\\??\\C:\\Program Files\\AIM Toolkit\\aim_ll.exe', '']), 'TRUE');
+    assert.equal(testPfroCases(['\\??\\C:\\Windows\\System32\\drivers\\phdskmnt.sys', '']), 'TRUE');
+
+    // 12b. probe-migration.ps1 real cold-PS run on subst drive
+    const ramRoot = `${fx.ramDrive}:\\`;
+    fs.mkdirSync(path.join(ramRoot, 'rambuild', 'builds'), { recursive: true });
+    fs.mkdirSync(path.join(ramRoot, 'rambuild', 'cache'), { recursive: true });
+    fs.mkdirSync(path.join(ramRoot, 'rambuild', 'plugins'), { recursive: true });
+    fs.mkdirSync(path.join(ramRoot, 'rambuild', 'temp'), { recursive: true });
+    fs.writeFileSync(path.join(ramRoot, 'rambuild', 'temp', 'scratch.tmp'), Buffer.alloc(2048));
+
+    const planEmpty = await runPowerShellJson(
+      'probe-migration.ps1',
+      {
+        currentDriveLetter: fx.ramDrive,
+        targetDriveLetter: fx.ramDrive,
+        sizeGB: 4,
+        dynamic: true,
+        blockSizeExp: 17,
+        rootSubfolder: 'rambuild',
+        tempRelPath: 'rambuild\\temp',
+        isDriverUpgrade: false,
+        maxStaticSizeGB: 8,
+      },
+      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
+    );
+    assert.equal(planEmpty.hasUserData, false, 'Empty skeleton dirs + temp files must yield hasUserData: false');
+    assert.equal(planEmpty.userDataBytes, 0);
+    assert.equal(planEmpty.neededMB, 0);
+    assert.equal(planEmpty.inRamEligible, true);
+    assert.ok(/^[A-Z]$/.test(planEmpty.tempRamDriveLetter || ''), 'Expected spare tempRamDriveLetter');
+    assert.equal(planEmpty.onDisk.eligible, true, `Expected persistent on-disk staging eligible: ${JSON.stringify(planEmpty.onDisk)}`);
+    assert.notEqual(
+      String(planEmpty.onDisk.stagingDrive || '').toUpperCase(),
+      `${fx.ramDrive}:`,
+      'Staging drive must never select the RAMDisk drive'
+    );
+
+    // Add real user file outside rambuild\temp -> hasUserData: true
+    fs.writeFileSync(path.join(ramRoot, 'rambuild', 'builds', 'artifact.bin'), Buffer.alloc(4096));
+    const planWithData = await runPowerShellJson(
+      'probe-migration.ps1',
+      {
+        currentDriveLetter: fx.ramDrive,
+        targetDriveLetter: fx.ramDrive,
+        sizeGB: 4,
+        dynamic: true,
+        blockSizeExp: 17,
+        rootSubfolder: 'rambuild',
+        tempRelPath: 'rambuild\\temp',
+        isDriverUpgrade: false,
+        maxStaticSizeGB: 8,
+      },
+      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
+    );
+    assert.equal(planWithData.hasUserData, true);
+    assert.equal(planWithData.userDataBytes, 4096);
+    assert.equal(planWithData.neededMB, 513);
+
+    const planUpgrade = await runPowerShellJson(
+      'probe-migration.ps1',
+      {
+        currentDriveLetter: fx.ramDrive,
+        targetDriveLetter: fx.ramDrive,
+        sizeGB: 4,
+        dynamic: true,
+        blockSizeExp: 17,
+        rootSubfolder: 'rambuild',
+        tempRelPath: 'rambuild\\temp',
+        isDriverUpgrade: true,
+        maxStaticSizeGB: 8,
+      },
+      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
+    );
+    assert.equal(planUpgrade.inRamEligible, false, 'Driver upgrade must disallow TempRamDisk');
+
+    // 12c. warmup-vm-memory.ps1 real cold-PS run (verifies CrbCore.ps1 dot-sourced before CrbVmWarmup.ps1)
+    const warmupRes = await runPowerShellJson(
+      'warmup-vm-memory.ps1',
+      { toolsDir, neededMB: 0 },
+      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
+    );
+    assert.equal(warmupRes.ok, true);
+    assert.equal(typeof warmupRes.finalFreeCommitMB, 'number');
+    assert.equal(warmupRes.hotAddedMB, 0);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall, MIGRATION_CONFIRM_REQUIRED, REBOOT_REQUIRED & subfolder)', async () => {
+  const verifiedTrust = {
+    status: 'verified',
+    installedVersion: '20260420',
+    recordedVersion: '20260420',
+    manifestSha256: 'A'.repeat(64),
+    recordedManifestSha256: 'A'.repeat(64),
+    signatureErrors: [],
+    changedFiles: [],
+  };
+
+  let mockPlan = {
+    userDataBytes: 1024,
+    hasUserData: true,
+    neededMB: 513,
+    directMoveNeededMB: 513,
+    estimatedWriteMB: 1,
+    freeCommitMB: 8192,
+    totalPhysMB: 8192,
+    vmDynamicMemoryEnabled: false,
+    maxMemoryMB: 0,
+    potentialHeadroomMB: 8192,
+    tempRamDriveLetter: 'Z',
+    fitsInNewSize: true,
+    inRamEligible: true,
+    inRamReason: '',
+    needsVmWarmup: false,
+    directMoveEligible: true,
+    onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 1, reason: '' },
+  };
+  let mockWarmup = { ok: true, finalFreeCommitMB: 8192, hotAddedMB: 0, reason: '' };
+  let warmupCalls = 0;
+
+  const fx = await createIsolatedFixture({
+    mountSubst: true,
+    probeMigration: async () => mockPlan,
+    warmupVmMemory: async () => {
+      warmupCalls++;
+      return mockWarmup;
+    },
+  });
+
+  let newDrive = null;
+  let newSubst = false;
+  try {
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: verifiedTrust },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' }],
+      defenderAvailable: true,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+
+    const projDir = path.join(fx.workRoot, 'R3MoveProj');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(path.join(projDir, 'platformio.ini'), '[env:esp01]\n');
+    const projKey = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile', '-Command',
+        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${fx.ramDrive}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${fx.ramDrive}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${fx.ramDrive}:\\' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null; Write-Output $c.ProjectKey`,
+      ],
+      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
+    ).trim();
+
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, generateManualReadme: true },
+      })
+    );
+
+    // 13a. SetVolumeLabel without confirmRebuild, plus Defender toggle
+    fx.elevRequests.length = 0;
+    fx.explorerRefreshes.length = 0;
+    const rLbl = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { label: 'TIER2_LBL', defenderExclusion: true },
+    });
+    assert.equal(rLbl.status, 200);
+    assert.equal(rLbl.json.tier, 'in-place');
+    assert.equal(rLbl.json.state.config.volume.label, 'TIER2_LBL');
+    assert.equal(rLbl.json.state.config.volume.defenderExclusion, true);
+    assert.equal(fx.elevRequests.length, 2, 'Expected SetVolumeLabel + SetDefenderExclusion');
+    assert.equal(fx.elevRequests[0].args[1], 'SetVolumeLabel');
+    assert.equal(fx.elevRequests[1].args[1], 'SetDefenderExclusion');
+    assert.deepEqual(fx.explorerRefreshes, [{ driveLetter: fx.ramDrive, oldDriveLetter: null }]);
+
+    // 13b. MoveDriveLetter: MIGRATION_CONFIRM_REQUIRED (409) when headroom insufficient BEFORE UAC
+    newDrive = await withSubstAllocationLock(async () => getFreeDriveLetters([fx.ramDrive])[0]);
+    fx.elevRequests.length = 0;
+    mockPlan = { ...mockPlan, potentialHeadroomMB: 256, directMoveNeededMB: 513, neededMB: 513 };
+    const rLowHeadroom = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { driveLetter: newDrive },
+    });
+    assert.equal(rLowHeadroom.status, 409);
+    assert.equal(rLowHeadroom.json.code, 'MIGRATION_CONFIRM_REQUIRED');
+    assert.ok(rLowHeadroom.json.migrationPlan);
+    assert.equal(fx.elevRequests.length, 0, 'Insufficient headroom must abort before UAC');
+
+    // 13c. MoveDriveLetter: VM_WARMUP_STALLED (409) when Hyper-V warmup stalls BEFORE UAC
+    mockPlan = {
+      ...mockPlan,
+      vmDynamicMemoryEnabled: true,
+      freeCommitMB: 200,
+      potentialHeadroomMB: 4096,
+      neededMB: 1024,
+      directMoveNeededMB: 1024,
+    };
+    mockWarmup = { ok: false, finalFreeCommitMB: 400, hotAddedMB: 200, reason: 'Host ballooning stalled' };
+    warmupCalls = 0;
+    const rStall = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { driveLetter: newDrive },
+    });
+    assert.equal(rStall.status, 409);
+    assert.equal(rStall.json.code, 'VM_WARMUP_STALLED');
+    assert.equal(rStall.json.migrationPlan.freeCommitMB, 400);
+    assert.equal(warmupCalls, 1);
+    assert.equal(fx.elevRequests.length, 0, 'VM warmup stall must abort before UAC');
+    assert.equal(rStall.json.state.config.state, 'active');
+
+    // 13d. MoveDriveLetter: REBOOT_REQUIRED persists previousDriveLetter
+    mockPlan = { ...mockPlan, vmDynamicMemoryEnabled: false, freeCommitMB: 8192, potentialHeadroomMB: 8192 };
+    fx.setElevHandler(async () => ({
+      httpStatus: 200,
+      events: [
+        { event: 'stdout', data: { text: '[cached-ram-build] STATUS=REBOOT_REQUIRED\n' } },
+        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'REBOOT' } },
+      ],
+    }));
+    const rMoveReb = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { driveLetter: newDrive },
+    });
+    assert.equal(rMoveReb.status, 200);
+    assert.equal(rMoveReb.json.rebootRequired, true);
+    assert.equal(rMoveReb.json.state.config.state, 'reboot_required');
+    assert.equal(rMoveReb.json.state.config.pendingPostRebootMount.previousDriveLetter, fx.ramDrive);
+
+    // 13e. MoveDriveLetter direct 1-copy success + subfolderChanged + junction relink
+    const cfgActive = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
+    cfgActive.state = 'active';
+    cfgActive.pendingPostRebootMount = null;
+    cfgActive.volume.driveLetter = fx.ramDrive;
+    fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(cfgActive));
+
+    const newBacking = path.join(fx.root, 'r3NewBacking');
+    fs.mkdirSync(newBacking, { recursive: true });
+    fx.elevRequests.length = 0;
+    fx.explorerRefreshes.length = 0;
+    fx.setElevHandler(async () => {
+      // Simulate MoveDriveLetter copying builds\ from old drive to new drive
+      fs.cpSync(path.join(`${fx.ramDrive}:\\`, 'builds'), path.join(newBacking, 'builds'), { recursive: true });
+      await withSubstAllocationLock(async () => {
+        createSubst(newDrive, newBacking);
+        newSubst = true;
+      });
+      return {
+        httpStatus: 200,
+        events: [
+          { event: 'stdout', data: { text: `[cached-ram-build] STATUS=OK DRIVE=${newDrive}: OLD_DRIVE=${fx.ramDrive}:\n` } },
+          { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+        ],
+      };
+    });
+    const rMoveOk = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { driveLetter: newDrive },
+      build: { rootSubfolder: 'subnew' },
+    });
+    assert.equal(rMoveOk.status, 200);
+    assert.equal(rMoveOk.json.tier, 'in-place');
+    assert.equal(fx.elevRequests[0].args[1], 'MoveDriveLetter');
+    assert.equal(rMoveOk.json.state.config.volume.driveLetter, newDrive);
+    assert.equal(rMoveOk.json.state.config.build.rootSubfolder, 'subnew');
+    assert.deepEqual(fx.explorerRefreshes, [{ driveLetter: newDrive, oldDriveLetter: fx.ramDrive }]);
+
+    const relinked = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile', '-Command',
+        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; Write-Output (Get-JunctionTarget -Path '${path.join(projDir, '.pio')}')`,
+      ],
+      { encoding: 'utf8', windowsHide: true }
+    ).trim();
+    assert.equal(relinked.toLowerCase(), path.join(`${newDrive}:\\`, 'subnew', 'builds', projKey, '.pio').toLowerCase());
+
+    // 13f. Drive-letter move with confirmRebuild=true, migrationMode='in-ram', preserveData=true, forceDismount=true
+    fx.setElevHandler(async () => ({
+      httpStatus: 200,
+      events: [
+        { event: 'stdout', data: { text: '[cached-ram-build] STATUS=OK\n' } },
+        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+      ],
+    }));
+
+    mockPlan = { ...mockPlan, directMoveEligible: true, inRamEligible: true, vmDynamicMemoryEnabled: false, freeCommitMB: 8192, potentialHeadroomMB: 8192 };
+    fx.elevRequests.length = 0;
+    const rMoveInRamDirect = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { driveLetter: fx.ramDrive },
+      confirmRebuild: true,
+      migrationMode: 'in-ram',
+      preserveData: true,
+      forceDismount: true,
+    });
+    assert.equal(rMoveInRamDirect.status, 200);
+    assert.equal(fx.elevRequests[0].args[1], 'MoveDriveLetter');
+    assert.ok(fx.elevRequests[0].args.includes('-ForceDismount'));
+
+    mockPlan = { ...mockPlan, directMoveEligible: false, inRamEligible: true };
+    fx.elevRequests.length = 0;
+    const rMoveInRamFallback = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { driveLetter: newDrive },
+      confirmRebuild: true,
+      migrationMode: 'in-ram',
+      preserveData: true,
+      forceDismount: true,
+    });
+    assert.equal(rMoveInRamFallback.status, 200);
+    const fbArgs = fx.elevRequests[0].args;
+    assert.equal(fbArgs[fbArgs.indexOf('-Action') + 1], 'Rebuild');
+    assert.equal(fbArgs[fbArgs.indexOf('-MigrationMode') + 1], 'TempRamDisk');
+    assert.ok(fbArgs.includes('-ForceDismount'));
+  } finally {
+    if (newSubst && newDrive) removeSubst(newDrive);
+    await fx.cleanup();
+  }
+});
+
+test('14. R4 POST /api/migration-plan non-blocking & Rebuild migrationMode + VM warmup', async () => {
+  const verifiedTrust = {
+    status: 'verified',
+    installedVersion: '20260420',
+    recordedVersion: '20260420',
+    manifestSha256: 'A'.repeat(64),
+    recordedManifestSha256: 'A'.repeat(64),
+    signatureErrors: [],
+    changedFiles: [],
+  };
+
+  let mockPlan = {
+    userDataBytes: 2048,
+    hasUserData: true,
+    neededMB: 1024,
+    directMoveNeededMB: 1024,
+    estimatedWriteMB: 1,
+    freeCommitMB: 500,
+    totalPhysMB: 4096,
+    vmDynamicMemoryEnabled: true,
+    maxMemoryMB: 8192,
+    potentialHeadroomMB: 4000,
+    tempRamDriveLetter: 'Z',
+    fitsInNewSize: true,
+    inRamEligible: true,
+    inRamReason: '',
+    needsVmWarmup: true,
+    directMoveEligible: true,
+    onDisk: { eligible: true, stagingBase: 'C:\\AuthStage', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 1, reason: '' },
+  };
+  let mockWarmup = { ok: true, finalFreeCommitMB: 1500, hotAddedMB: 1000, reason: '' };
+  let releaseSlowAction;
+  let enteredSlowAction;
+  const slowActionGate = new Promise((r) => { releaseSlowAction = r; });
+  const enteredSlowActionP = new Promise((r) => { enteredSlowAction = r; });
+
+  const fx = await createIsolatedFixture({
+    mountSubst: true,
+    probeMigration: async () => mockPlan,
+    warmupVmMemory: async () => mockWarmup,
+  });
+
+  try {
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: verifiedTrust },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' }],
+      defenderAvailable: true,
+      freeDriveLetters: [],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+
+    // /api/migration-plan succeeds without mutating config.json and does not block on actionInFlight
+    const rPlan1 = await fx.apiPost('/api/migration-plan', { sizeGB: 8, dynamic: true });
+    assert.equal(rPlan1.status, 200);
+    assert.equal(rPlan1.json.plan.tempRamDriveLetter, 'Z');
+    assert.equal(fs.existsSync(path.join(fx.handle.dataDir, 'config.json')), false, '/api/migration-plan must not create config.json');
+    assert.equal((await fx.apiPost('/api/migration-plan', { sizeGB: 0 })).status, 400);
+    assert.equal((await fx.apiPost('/api/migration-plan', { targetDriveLetter: 'C' })).status, 400);
+
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+      })
+    );
+
+    fx.setElevHandler(async () => {
+      enteredSlowAction();
+      await slowActionGate;
+      return {
+        httpStatus: 200,
+        events: [
+          { event: 'stdout', data: { text: '[cached-ram-build] STATUS=OK\n' } },
+          { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+        ],
+      };
+    });
+    const slowDefP = fx.apiPost('/api/action', { action: 'apply-settings', volume: { defenderExclusion: true } });
+    await enteredSlowActionP;
+    const rPlanDuringAction = await fx.apiPost('/api/migration-plan', { sizeGB: 8 });
+    assert.equal(rPlanDuringAction.status, 200, '/api/migration-plan must not block on actionInFlight');
+    releaseSlowAction();
+    await slowDefP;
+
+    fx.setElevHandler(async () => ({
+      httpStatus: 200,
+      events: [
+        { event: 'stdout', data: { text: `[cached-ram-build] STATUS=OK DRIVE=${fx.ramDrive}:\n` } },
+        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+      ],
+    }));
+
+    // Warmup stall on Rebuild aborts with 409 VM_WARMUP_STALLED before UAC
+    fx.elevRequests.length = 0;
+    mockWarmup = { ok: false, finalFreeCommitMB: 700, hotAddedMB: 200, reason: 'Balloon stalled' };
+    const rStallReb = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { sizeGB: 8 },
+      confirmRebuild: true,
+      migrationMode: 'in-ram',
+      preserveData: true,
+    });
+    assert.equal(rStallReb.status, 409);
+    assert.equal(rStallReb.json.code, 'VM_WARMUP_STALLED');
+    assert.equal(fx.elevRequests.length, 0);
+
+    // Warmup succeeds -> TempRamDisk passed to Rebuild
+    mockWarmup = { ok: true, finalFreeCommitMB: 1500, hotAddedMB: 1000, reason: '' };
+    const rInRamOk = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { sizeGB: 8 },
+      confirmRebuild: true,
+      migrationMode: 'in-ram',
+      preserveData: true,
+    });
+    assert.equal(rInRamOk.status, 200);
+    const args1 = fx.elevRequests.at(-1).args;
+    assert.equal(args1[args1.indexOf('-MigrationMode') + 1], 'TempRamDisk');
+
+    // On-disk staging passes -MigrationMode OnDisk -StagingDir
+    const rOnDiskOk = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { sizeGB: 10 },
+      confirmRebuild: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+    });
+    assert.equal(rOnDiskOk.status, 200);
+    const args2 = fx.elevRequests.at(-1).args;
+    assert.equal(args2[args2.indexOf('-MigrationMode') + 1], 'OnDisk');
+    assert.equal(args2[args2.indexOf('-StagingDir') + 1], 'C:\\AuthStage');
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot vs REBOOT_REQUIRED) & adopted', async () => {
+  const fx = await createIsolatedFixture({
+    mountSubst: true,
+    inspectAimCab: async () => ({ version: '20260420' }),
+    probeMigration: async () => ({
+      userDataBytes: 4096,
+      hasUserData: true,
+      neededMB: 513,
+      directMoveNeededMB: 513,
+      estimatedWriteMB: 1,
+      freeCommitMB: 8192,
+      totalPhysMB: 8192,
+      vmDynamicMemoryEnabled: false,
+      maxMemoryMB: 0,
+      potentialHeadroomMB: 8192,
+      tempRamDriveLetter: null,
+      fitsInNewSize: true,
+      inRamEligible: false,
+      inRamReason: 'Driver upgrade',
+      needsVmWarmup: false,
+      directMoveEligible: false,
+      onDisk: { eligible: true, stagingBase: 'C:\\R5Stage', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 1, reason: '' },
+    }),
+  });
+
+  try {
+    const localPkg = path.join(fx.root, 'aim_r5.zip');
+    fs.writeFileSync(localPkg, buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-r5') }]));
+
+    const projDir = path.join(fx.workRoot, 'R5Proj');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(path.join(projDir, 'platformio.ini'), '[env:esp01]\n');
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile', '-Command',
+        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${fx.ramDrive}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${fx.ramDrive}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${fx.ramDrive}:\\' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null`,
+      ],
+      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
+    );
+
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', aimVersion: '20250101' },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, generateManualReadme: true },
+      })
+    );
+
+    // 15a. 0 other AIM disks + on-disk staging -> Rebuild, zero reboot -> active
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+      defenderAvailable: false,
+      freeDriveLetters: [],
+    });
+    fx.elevRequests.length = 0;
+    const rZeroOther = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'local',
+      localInstallerPath: localPkg,
+      allowUnpinnedInstaller: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+    });
+    assert.equal(rZeroOther.status, 200);
+    assert.equal(rZeroOther.json.rebootRequired, false);
+    assert.equal(rZeroOther.json.state.config.state, 'active');
+    const zArgs = fx.elevRequests[0].args;
+    assert.equal(zArgs[zArgs.indexOf('-Action') + 1], 'Rebuild');
+    assert.equal(zArgs[zArgs.indexOf('-MigrationMode') + 1], 'OnDisk');
+    assert.equal(zArgs[zArgs.indexOf('-StagingDir') + 1], 'C:\\R5Stage');
+    assert.equal(zArgs.includes('-DismountOtherAimDisks'), false);
+
+    // 15b. 0 other AIM disks + REBOOT_REQUIRED -> state: 'reboot_required' + pendingPostRebootMount
+    fx.setElevHandler(async () => ({
+      httpStatus: 200,
+      events: [
+        { event: 'stdout', data: { text: '[cached-ram-build] STATUS=REBOOT_REQUIRED\n' } },
+        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'REBOOT' } },
+      ],
+    }));
+    const rRebUpd = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'local',
+      localInstallerPath: localPkg,
+      allowUnpinnedInstaller: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+    });
+    assert.equal(rRebUpd.status, 200);
+    assert.equal(rRebUpd.json.rebootRequired, true);
+    assert.equal(rRebUpd.json.state.config.state, 'reboot_required');
+    assert.equal(rRebUpd.json.state.config.pendingPostRebootMount.driveLetter, fx.ramDrive);
+
+    // Restore active & test > 0 other AIM disks
+    const cfgRest = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
+    cfgRest.state = 'active';
+    cfgRest.pendingPostRebootMount = null;
+    fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(cfgRest));
+
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }, { driveLetter: 'T', mounted: true }],
+      defenderAvailable: false,
+      freeDriveLetters: [],
+    });
+
+    // 15c. > 0 other AIM disks with dismountOtherAimDisks: false -> Install -UpdateOnly (in-place)
+    fx.elevRequests.length = 0;
+    const rMultiKeep = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'local',
+      localInstallerPath: localPkg,
+      allowUnpinnedInstaller: true,
+      dismountOtherAimDisks: false,
+    });
+    assert.equal(rMultiKeep.status, 200);
+    assert.equal(fx.elevRequests[0].args[1], 'Install');
+    assert.ok(fx.elevRequests[0].args.includes('-UpdateOnly'));
+    assert.equal(rMultiKeep.json.state.config.state, 'reboot_required');
+    assert.equal(rMultiKeep.json.state.config.pendingPostRebootMount, null);
+
+    // 15d. > 0 other AIM disks with dismountOtherAimDisks: true -> Rebuild -DismountOtherAimDisks
+    cfgRest.state = 'active';
+    fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(cfgRest));
+    fx.setElevHandler(async () => ({
+      httpStatus: 200,
+      events: [
+        { event: 'stdout', data: { text: `[cached-ram-build] STATUS=OK DRIVE=${fx.ramDrive}:\n` } },
+        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+      ],
+    }));
+    fx.elevRequests.length = 0;
+    const rMultiDismount = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'local',
+      localInstallerPath: localPkg,
+      allowUnpinnedInstaller: true,
+      dismountOtherAimDisks: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+    });
+    assert.equal(rMultiDismount.status, 200);
+    const mdArgs = fx.elevRequests[0].args;
+    assert.equal(mdArgs[mdArgs.indexOf('-Action') + 1], 'Rebuild');
+    assert.ok(mdArgs.includes('-DismountOtherAimDisks'));
+    assert.equal(mdArgs[mdArgs.indexOf('-MigrationMode') + 1], 'OnDisk');
+    assert.equal(rMultiDismount.json.state.config.state, 'active');
+
+    // 15e. Adopted disk -> always Install -UpdateOnly (never dismounts)
+    cfgRest.ownershipMode = 'adopted';
+    cfgRest.state = 'active';
+    fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(cfgRest));
+    fx.elevRequests.length = 0;
+    const rAdopted = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'local',
+      localInstallerPath: localPkg,
+      allowUnpinnedInstaller: true,
+      dismountOtherAimDisks: true,
+    });
+    assert.equal(rAdopted.status, 200);
+    assert.equal(fx.elevRequests[0].args[1], 'Install');
+    assert.ok(fx.elevRequests[0].args.includes('-UpdateOnly'));
+
+    // 15f. Active-managed update-aim with pinned 404 -> 409 AIM_PINNED_UNAVAILABLE (install_latest) -> retry latest & clean_reinstall_latest (no infinite loop)
+    cfgRest.ownershipMode = 'managed';
+    cfgRest.state = 'active';
+    cfgRest.pendingPostRebootMount = null;
+    fs.writeFileSync(path.join(fx.handle.dataDir, 'config.json'), JSON.stringify(cfgRest));
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+      defenderAvailable: false,
+      freeDriveLetters: [],
+    });
+
+    const sfUrl = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
+    const latestUrl = 'https://downloads.sourceforge.net/project/aim-toolkit/20260501/AIMtk.zip';
+    const cryptoMod = await import('node:crypto');
+    const latestZip = buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-latest-r5') }]);
+    const latestSha = cryptoMod.createHash('sha256').update(latestZip).digest('hex');
+
+    fx.setFetchImpl(async (url) => {
+      if (url === sfUrl) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            release: { filename: '/20260501/AIMtk.zip', sha256sum: latestSha, bytes: latestZip.length, url: latestUrl },
+          }),
+        };
+      }
+      if (url === latestUrl) {
+        return { ok: true, status: 200, arrayBuffer: async () => latestZip };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    fx.elevRequests.length = 0;
+    const rPin404 = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'pinned',
+      migrationMode: 'on-disk',
+      preserveData: true,
+    });
+    assert.equal(rPin404.status, 409);
+    assert.equal(rPin404.json.code, 'AIM_PINNED_UNAVAILABLE');
+    assert.equal(rPin404.json.resolutionPlan?.defaultOption, 'install_latest');
+    assert.equal(fx.elevRequests.length, 0);
+
+    const rRetryLatest = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'latest',
+      allowUnpinnedInstaller: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+    });
+    assert.equal(rRetryLatest.status, 200);
+    assert.equal(fx.elevRequests.length, 1);
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
+    assert.equal(fx.elevRequests[0].args.includes('-CleanReinstall'), false);
+
+    const rRetryCleanLatest = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimTrustResolution: 'clean_reinstall_latest',
+      confirmCleanReinstall: true,
+      allowUnpinnedInstaller: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+    });
+    assert.equal(rRetryCleanLatest.status, 200);
+    assert.equal(fx.elevRequests.length, 2);
+    assert.ok(fx.elevRequests[1].args.includes('-CleanReinstall'));
+    assert.ok(fx.elevRequests[1].args.includes('-AllowUnpinnedInstaller'));
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('16. R6 POST /api/browse-aim-installer serialization (409 busy), cancel/select & independence from actionInFlight', async () => {
+  let browseHandlerImpl = async () => ({ ok: true, cancelled: true, path: null });
+  const fx = await createIsolatedFixture({
+    mountSubst: false,
+    browseAimInstaller: async (args) => browseHandlerImpl(args),
+  });
+
+  try {
+    // 16a. Cancel & Select responses
+    const rCancel = await fx.apiPost('/api/browse-aim-installer', {});
+    assert.equal(rCancel.status, 200);
+    assert.deepEqual(rCancel.json, { ok: true, cancelled: true, path: null });
+
+    browseHandlerImpl = async () => ({ ok: true, cancelled: false, path: 'C:\\Downloads\\AIMtk20260420.zip' });
+    const rSelect = await fx.apiPost('/api/browse-aim-installer', { currentPath: '' });
+    assert.equal(rSelect.status, 200);
+    assert.deepEqual(rSelect.json, { ok: true, cancelled: false, path: 'C:\\Downloads\\AIMtk20260420.zip' });
+
+    // 16b. Concurrent browse returns 409 while first dialog is open
+    let releaseBrowse;
+    let enteredBrowse;
+    const browseGate = new Promise((r) => { releaseBrowse = r; });
+    const enteredBrowseP = new Promise((r) => { enteredBrowse = r; });
+    browseHandlerImpl = async () => {
+      enteredBrowse();
+      await browseGate;
+      return { ok: true, cancelled: false, path: 'C:\\Temp\\picked.cab' };
+    };
+    const b1 = fx.apiPost('/api/browse-aim-installer', {});
+    await enteredBrowseP;
+    const b2 = await fx.apiPost('/api/browse-aim-installer', {});
+    assert.equal(b2.status, 409);
+    releaseBrowse();
+    assert.equal((await b1).status, 200);
+
+    // 16c. Browse succeeds even while an elevated /api/action is in flight!
+    browseHandlerImpl = async () => ({ ok: true, cancelled: false, path: 'C:\\Temp\\during_action.zip' });
+    let releaseAct;
+    let enteredAct;
+    const actGate = new Promise((r) => { releaseAct = r; });
+    const enteredActP = new Promise((r) => { enteredAct = r; });
+    fx.setElevHandler(async () => {
+      enteredAct();
+      await actGate;
+      return {
+        httpStatus: 200,
+        events: [
+          { event: 'stdout', data: { text: '[cached-ram-build] STATUS=OK\n' } },
+          { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+        ],
+      };
+    });
+    const instP = fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    await enteredActP;
+    const rDuringAct = await fx.apiPost('/api/browse-aim-installer', {});
+    assert.equal(rDuringAct.status, 200, 'Browse must be independent of actionInFlight');
+    assert.equal(rDuringAct.json.path, 'C:\\Temp\\during_action.zip');
+    releaseAct();
+    await instP;
   } finally {
     await fx.cleanup();
   }

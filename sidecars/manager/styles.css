@@ -411,6 +411,22 @@ code, pre, .mono {
   color: var(--crb-fg);
 }
 
+.input-with-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field-row .input-with-btn input[type="text"] {
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.input-with-btn .btn {
+  flex-shrink: 0;
+}
+
 .field-row select option {
   background: var(--crb-surface);
   color: var(--crb-fg);
@@ -1165,6 +1181,38 @@ code, pre, .mono {
   color: var(--crb-warning);
   background: color-mix(in srgb, var(--crb-warning) 18%, transparent);
   border: 1px solid color-mix(in srgb, var(--crb-warning) 42%, transparent);
+}
+
+.rebuild-option-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--crb-border);
+  border-radius: var(--r-md);
+  background: var(--crb-field);
+}
+
+.rebuild-option-block .muted-note {
+  padding-left: 20px;
+}
+
+.rebuild-popover.is-safe-migration {
+  background: color-mix(in srgb, var(--crb-info) 6%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-info) 55%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-info) 18%, transparent);
+}
+
+:root[data-theme="dark"] .rebuild-popover.is-safe-migration {
+  background: color-mix(in srgb, var(--crb-info) 10%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-info) 24%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .trust-section {

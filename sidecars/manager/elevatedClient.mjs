@@ -227,6 +227,8 @@ export function createElevatedClient({
               UninstallAll: 'Removing RAMDisk & AIM Toolkit driver (High IL)…',
               UpdateAim: 'Updating AIM Toolkit (High IL)…',
               SetDefenderExclusion: 'Updating Windows Defender exclusion (High IL)…',
+              SetVolumeLabel: 'Updating volume label (High IL)…',
+              MoveDriveLetter: 'Moving RAMDisk drive letter (High IL)…',
               Rebuild: 'Rebuilding RAMDisk (High IL)…',
               Mount: 'Remounting RAMDisk (High IL)…',
               FinishPostRebootMount: 'Mounting RAMDisk after reboot (High IL)…',

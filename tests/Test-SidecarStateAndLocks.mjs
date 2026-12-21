@@ -1173,10 +1173,12 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   });
   await hSet.getEl('btn-settings').dispatch('click');
 
-  // Pinned update target: one-click, no checkbox
+  // Pinned update target on active managed disk: opens #rebuild-modal in 'update-aim' mode, then confirm posts update-aim
   assert.equal(hSet.getEl('set-update-unpinned-wrap').classList.contains('hidden'), true);
   assert.equal(hSet.getEl('btn-settings-update-aim').disabled, false);
   await hSet.getEl('btn-settings-update-aim').dispatch('click');
+  assert.equal(hSet.getEl('rebuild-modal').classList.contains('hidden'), false);
+  await hSet.getEl('btn-confirm-rebuild').dispatch('click');
   assert.equal(hSet.postedActions.at(-1).action, 'update-aim');
   assert.equal(hSet.postedActions.at(-1).aimSource, 'pinned');
 
@@ -1217,6 +1219,8 @@ test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified
   // Reactive 409 AIM_PINNED_UNAVAILABLE opens modal offering install_latest
   setMode = 'pinUnavail';
   await hSet.getEl('btn-settings-update-aim').dispatch('click');
+  assert.equal(hSet.getEl('rebuild-modal').classList.contains('hidden'), false);
+  await hSet.getEl('btn-confirm-rebuild').dispatch('click');
   assert.equal(hSet.getEl('aim-trust-modal').classList.contains('hidden'), false);
   assert.match(hSet.getEl('aim-trust-modal-title').textContent, /Verified AIM Toolkit Unavailable/);
   await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
@@ -1796,14 +1800,21 @@ test('9. Item 1 & Item 4 UI harness: 409 awaiting/cancel/retry continuity, failJ
   assert.equal(hAct.getEl('dock-job-popover').classList.contains('is-cancelled'), true);
   assert.equal(hAct.getEl('dock-job-popover').classList.contains('hidden'), false);
 
-  // Open rebuild-modal while completed jobProgress is still visible -> Escape closes rebuild-modal first, leaving dock-job-popover visible; next Escape clears dock-job-popover
+  // Escape 2: clears completed/cancelled dock-job-popover
+  await hAct.dispatchDocKey('Escape');
+  assert.equal(hAct.getEl('dock-job-popover').classList.contains('hidden'), true);
+
+  // Open rebuild-modal (fetchMigrationPlan clears prior dock state), then surface dock-job-popover while rebuild-modal is open -> Escape closes rebuild-modal first, next Escape clears dock-job-popover
   await hAct.getEl('btn-settings-apply').dispatch('click');
   assert.equal(hAct.getEl('rebuild-modal').classList.contains('hidden'), false);
+  await hAct.pushStream({ ...hAct.getSnap(), seq: hAct.getSnap().seq + 5, activeJob: null, lastError: 'Background notice while rebuild open' });
+  assert.equal(hAct.getEl('dock-job-popover').classList.contains('hidden'), false);
   await hAct.dispatchDocKey('Escape');
   assert.equal(hAct.getEl('rebuild-modal').classList.contains('hidden'), true);
   assert.equal(hAct.getEl('dock-job-popover').classList.contains('hidden'), false);
   await hAct.dispatchDocKey('Escape');
   assert.equal(hAct.getEl('dock-job-popover').classList.contains('hidden'), true);
+  await hAct.pushStream({ ...hAct.getSnap(), seq: hAct.getSnap().seq + 1, activeJob: null, lastError: null });
 
   await hAct.getEl('btn-settings-reset').dispatch('click');
   await hAct.getEl('btn-settings-back').dispatch('click');
@@ -1870,4 +1881,405 @@ test('9. Item 1 & Item 4 UI harness: 409 awaiting/cancel/retry continuity, failJ
     await hAct.advanceTimers(5000);
     assert.equal(actCard.classList.contains('hidden'), true);
   }
+});
+
+test('10. R1 UI harness: single-click delete for orphaned builds vs two-click confirmation for non-orphan builds', async () => {
+  const h = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'active',
+        ownershipMode: 'managed',
+        volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
+      freeDriveLetters: ['R'],
+      scan: {
+        mounted: true,
+        totalBytes: 4e9,
+        usedBytes: 2e6,
+        freeBytes: 3.998e9,
+        buildsBytes: 2e6,
+        cachesBytes: 0,
+        compilerCacheBytes: 0,
+        pioLibdepsBytes: 0,
+        tempBytes: 0,
+        pluginsBytes: 0,
+        otherBytes: 0,
+        orphanCount: 1,
+        builds: [
+          { projectKey: 'OrphanRepo/wt-dead', name: 'OrphanRepo', worktreeId: 'wt-dead', stack: 'PlatformIO', bytes: 1e6, locked: false, isOrphan: true, locks: [] },
+          { projectKey: 'LiveRepo/wt-live', name: 'LiveRepo', worktreeId: 'wt-live', stack: 'PlatformIO', bytes: 1e6, locked: false, isOrphan: false, locks: [] },
+        ],
+        plugins: [],
+      },
+    },
+  });
+
+  const rows = h.getEl('builds-list').children;
+  assert.equal(rows.length, 2);
+  const orphanDelBtn = rows[0].children[1].children[0];
+
+  // Single click on orphan build triggers delete-build immediately without .armed
+  await orphanDelBtn.dispatch('click');
+  assert.equal(orphanDelBtn.classList.contains('armed'), false, 'Orphan delete button must never enter .armed state');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.postedActions.length, 1);
+  assert.deepEqual(h.postedActions[0], { action: 'delete-build', projectKey: 'OrphanRepo/wt-dead' });
+
+  // Single click on non-orphan build arms two-click confirmation without posting
+  const liveDelBtn = h.getEl('builds-list').children[1].children[1].children[0];
+  await liveDelBtn.dispatch('click');
+  assert.equal(liveDelBtn.classList.contains('armed'), true, 'Non-orphan delete button must arm first');
+  assert.equal(h.postedActions.length, 1);
+
+  await new Promise((r) => setTimeout(r, 270));
+  await liveDelBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.postedActions.length, 2);
+  assert.deepEqual(h.postedActions[1], { action: 'delete-build', projectKey: 'LiveRepo/wt-live' });
+});
+
+test('11. R3 & R4 UI harness: Tier 2 label/drive apply, 409 fallback & #rebuild-modal in-ram/on-disk/none modes', async () => {
+  let currentPlan = {
+    userDataBytes: 2048,
+    hasUserData: true,
+    neededMB: 513,
+    directMoveNeededMB: 513,
+    estimatedWriteMB: 1,
+    freeCommitMB: 8192,
+    totalPhysMB: 8192,
+    vmDynamicMemoryEnabled: false,
+    maxMemoryMB: 0,
+    potentialHeadroomMB: 8192,
+    tempRamDriveLetter: 'Z',
+    fitsInNewSize: true,
+    inRamEligible: true,
+    inRamReason: '',
+    needsVmWarmup: false,
+    directMoveEligible: true,
+    onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 1, reason: '' },
+  };
+  let nextActionOverride = null;
+
+  const h = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'active',
+        ownershipMode: 'managed',
+        volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: true },
+      freeDriveLetters: ['R', 'S', 'T'],
+      scan: { totalBytes: 4e9, usedBytes: 2048, freeBytes: 3.99e9, buildsBytes: 1024, cachesBytes: 1024, compilerCacheBytes: 1024, pioLibdepsBytes: 0, tempBytes: 0, pluginsBytes: 0, otherBytes: 0, builds: [], plugins: [], orphanCount: 0 },
+    },
+    migrationPlanHandler: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, plan: currentPlan }),
+    }),
+    actionHandler: async (payload) => {
+      if (nextActionOverride) {
+        const fn = nextActionOverride;
+        nextActionOverride = null;
+        return fn(payload);
+      }
+      return null;
+    },
+  });
+
+  await h.getEl('btn-settings').dispatch('click');
+
+  // 11a. Label-only change -> Apply with UAC shield, submits directly without #rebuild-modal
+  h.getEl('set-label').value = 'NEWLBL';
+  await h.getEl('set-label').dispatch('input');
+  assert.equal(h.getEl('btn-apply-label').textContent, 'Apply');
+  assert.equal(h.getEl('btn-apply-shield').classList.contains('hidden'), false);
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), true);
+  assert.equal(h.postedActions.at(-1).action, 'apply-settings');
+  assert.equal(h.postedActions.at(-1).volume.label, 'NEWLBL');
+
+  await h.pushStream({
+    ...h.getSnap(),
+    seq: 2,
+    config: { ...h.getSnap().config, volume: { ...h.getSnap().config.volume, label: 'NEWLBL' } },
+  });
+  await h.getEl('btn-settings-reset').dispatch('click');
+
+  // 11b. Drive-letter change: direct apply when unlocked & directMoveEligible=true
+  h.getEl('set-drive').value = 'S';
+  await h.getEl('set-drive').dispatch('change');
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), true);
+  assert.equal(h.postedActions.at(-1).volume.driveLetter, 'S');
+
+  // Drive-letter 409 VM_WARMUP_STALLED falls back to #rebuild-modal
+  h.getEl('set-drive').value = 'S';
+  await h.getEl('set-drive').dispatch('change');
+  nextActionOverride = async () => ({
+    ok: false,
+    status: 409,
+    json: async () => ({
+      ok: false,
+      error: 'VM warmup stalled',
+      code: 'VM_WARMUP_STALLED',
+      migrationPlan: { ...currentPlan, inRamEligible: false },
+    }),
+  });
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
+  assert.equal(h.getEl('rebuild-preserve-data').checked, false);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  await h.getEl('btn-cancel-rebuild').dispatch('click');
+  await h.getEl('btn-settings-reset').dispatch('click');
+
+  // 11c. Geometry change opens #rebuild-modal: 'in-ram' (checked by default), 'on-disk' (unchecked by default), 'none' (disabled)
+  h.getEl('set-size').value = '8';
+  await h.getEl('set-size').dispatch('input');
+  currentPlan = { ...currentPlan, hasUserData: true, inRamEligible: true, tempRamDriveLetter: 'Z' };
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
+  assert.equal(h.getEl('rebuild-preserve-data').checked, true);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  assert.match(h.getEl('rebuild-preserve-data-label').textContent, /Z:\\/);
+  await h.getEl('btn-confirm-rebuild').dispatch('click');
+  assert.equal(h.postedActions.at(-1).migrationMode, 'in-ram');
+  assert.equal(h.postedActions.at(-1).preserveData, true);
+
+  // On-disk fallback when inRamEligible=false
+  h.getEl('set-size').value = '8';
+  await h.getEl('set-size').dispatch('input');
+  currentPlan = { ...currentPlan, hasUserData: true, inRamEligible: false, inRamReason: 'Too large' };
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.getEl('rebuild-preserve-data').checked, false);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  assert.match(h.getEl('rebuild-preserve-data-label').textContent, /Smart On-Disk Staging/);
+  h.getEl('rebuild-preserve-data').checked = true;
+  await h.getEl('rebuild-preserve-data').dispatch('change');
+  await h.getEl('btn-confirm-rebuild').dispatch('click');
+  assert.equal(h.postedActions.at(-1).migrationMode, 'on-disk');
+  assert.equal(h.postedActions.at(-1).preserveData, true);
+
+  // Empty volume (hasUserData=false) -> 'none'
+  h.getEl('set-size').value = '8';
+  await h.getEl('set-size').dispatch('input');
+  currentPlan = { ...currentPlan, hasUserData: false, userDataBytes: 0 };
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.getEl('rebuild-preserve-data').checked, false);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, true);
+  await h.getEl('btn-confirm-rebuild').dispatch('click');
+  assert.equal(h.postedActions.at(-1).migrationMode, 'none');
+  assert.equal(h.postedActions.at(-1).preserveData, false);
+
+  // 11d. Locked drive-letter move with inRamEligible=true defaults to in-ram migration & shows #rebuild-lock-blocker without fallback notice
+  await h.getEl('btn-settings-reset').dispatch('click');
+  await h.pushStream({
+    ...h.getSnap(),
+    seq: 10,
+    scan: {
+      ...h.getSnap().scan,
+      plugins: [{ pluginName: 'serial-monitor', bytes: 1024, path: 'R:\\plugins\\serial-monitor', locked: true, locks: [{ pid: process.pid }] }],
+    },
+  });
+  currentPlan = { ...currentPlan, hasUserData: true, userDataBytes: 2048, inRamEligible: true, tempRamDriveLetter: 'Z' };
+  h.getEl('set-drive').value = 'S';
+  await h.getEl('set-drive').dispatch('change');
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
+  assert.equal(h.getEl('rebuild-lock-blocker').classList.contains('hidden'), false);
+  assert.match(h.getEl('rebuild-lock-blocker').textContent, /Blocked:\s*plugin 'serial-monitor'/);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  assert.equal(h.getEl('rebuild-preserve-data').checked, true);
+  assert.match(h.getEl('rebuild-preserve-data-label').textContent, /Temp Dynamic RAMDisk Z:\\/);
+  assert.equal(h.getEl('rebuild-impact-text').textContent.includes('Active locks prevent direct drive-letter move.'), false);
+  h.getEl('rebuild-force-dismount').checked = true;
+  await h.getEl('rebuild-force-dismount').dispatch('change');
+  await h.getEl('btn-confirm-rebuild').dispatch('click');
+  assert.equal(h.postedActions.at(-1).migrationMode, 'in-ram');
+  assert.equal(h.postedActions.at(-1).preserveData, true);
+  assert.equal(h.postedActions.at(-1).forceDismount, true);
+  assert.equal(h.postedActions.at(-1).confirmRebuild, true);
+});
+
+test('12. R5 UI harness: Update AIM modal for 0 vs >0 other AIM disks & adopted direct submit', async () => {
+  const planOnDisk = {
+    userDataBytes: 4096,
+    hasUserData: true,
+    neededMB: 513,
+    directMoveNeededMB: 513,
+    estimatedWriteMB: 1,
+    freeCommitMB: 8192,
+    totalPhysMB: 8192,
+    vmDynamicMemoryEnabled: false,
+    maxMemoryMB: 0,
+    potentialHeadroomMB: 8192,
+    tempRamDriveLetter: null,
+    fitsInNewSize: true,
+    inRamEligible: false,
+    inRamReason: 'Driver upgrade',
+    needsVmWarmup: false,
+    directMoveEligible: false,
+    onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 1, reason: '' },
+  };
+
+  const h = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'active',
+        ownershipMode: 'managed',
+        volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: {
+          installed: true,
+          installedVersion: '20250101',
+          pinnedVersion: '20260420',
+          updateTargetVersion: '20260420',
+          updateTargetPinned: true,
+          updateAvailable: true,
+        },
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      detectedAimDisks: [{ driveLetter: 'R', mounted: true }],
+      otherAimDisksCount: 0,
+      freeDriveLetters: ['R'],
+      scan: { totalBytes: 4e9, usedBytes: 4096, freeBytes: 3.99e9, buildsBytes: 4096, cachesBytes: 0, compilerCacheBytes: 0, pioLibdepsBytes: 0, tempBytes: 0, pluginsBytes: 0, otherBytes: 0, builds: [], plugins: [], orphanCount: 0 },
+    },
+    migrationPlanHandler: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, plan: planOnDisk }),
+    }),
+  });
+
+  await h.getEl('btn-settings').dispatch('click');
+
+  // 0 other AIM disks: #rebuild-other-disks-wrap hidden, #rebuild-preserve-data unchecked by default, confirm label 'Update AIM'
+  await h.getEl('btn-settings-update-aim').dispatch('click');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
+  assert.equal(h.getEl('rebuild-other-disks-wrap').classList.contains('hidden'), true);
+  assert.equal(h.getEl('rebuild-preserve-data').checked, false);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update AIM');
+  h.getEl('rebuild-preserve-data').checked = true;
+  await h.getEl('rebuild-preserve-data').dispatch('change');
+  await h.getEl('btn-confirm-rebuild').dispatch('click');
+  assert.equal(h.postedActions.at(-1).action, 'update-aim');
+  assert.equal(h.postedActions.at(-1).migrationMode, 'on-disk');
+  assert.equal(h.postedActions.at(-1).preserveData, true);
+  assert.equal(h.postedActions.at(-1).dismountOtherAimDisks, false);
+
+  // >0 other AIM disks: lists T:\, unchecked -> 'Update In-Place (Reboot Required)', toggle dismount -> 'Update AIM' + enables staging
+  await h.pushStream({
+    ...h.getSnap(),
+    seq: 2,
+    detectedAimDisks: [{ driveLetter: 'R', mounted: true }, { driveLetter: 'T', mounted: true }],
+    otherAimDisksCount: 1,
+  });
+  await h.getEl('btn-settings-update-aim').dispatch('click');
+  assert.equal(h.getEl('rebuild-other-disks-wrap').classList.contains('hidden'), false);
+  assert.match(h.getEl('rebuild-dismount-other-disks-label').textContent, /T:\\/);
+  assert.equal(h.getEl('rebuild-dismount-other-disks').checked, false);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, true);
+  assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update In-Place (Reboot Required)');
+
+  h.getEl('rebuild-dismount-other-disks').checked = true;
+  await h.getEl('rebuild-dismount-other-disks').dispatch('change');
+  assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update AIM');
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  assert.equal(h.getEl('rebuild-preserve-data').checked, false);
+  h.getEl('rebuild-preserve-data').checked = true;
+  await h.getEl('rebuild-preserve-data').dispatch('change');
+  await h.getEl('btn-confirm-rebuild').dispatch('click');
+  assert.equal(h.postedActions.at(-1).dismountOtherAimDisks, true);
+  assert.equal(h.postedActions.at(-1).migrationMode, 'on-disk');
+
+  // Adopted disk: submits update-aim directly without opening #rebuild-modal
+  await h.pushStream({
+    ...h.getSnap(),
+    seq: 3,
+    config: { ...h.getSnap().config, ownershipMode: 'adopted' },
+  });
+  await h.getEl('btn-settings-update-aim').dispatch('click');
+  assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), true);
+  assert.equal(h.postedActions.at(-1).action, 'update-aim');
+});
+
+test('13. R6 DOM & UI harness: #btn-browse-local-aim scoped to #inst-local-aim, browseOpen/viewLocked disable, cancel & select', async () => {
+  // 13a. HTML structural check
+  const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
+  const dom = parseHtmlDom(indexHtml);
+  const browseBtn = dom.getById('btn-browse-local-aim');
+  const localInput = dom.getById('inst-local-aim');
+  const installCard = dom.getById('install-form-card');
+  const settingsView = dom.getById('view-settings');
+  assert.ok(browseBtn && localInput && installCard && settingsView);
+  assert.equal(browseBtn.isDescendantOf(installCard), true, '#btn-browse-local-aim must live inside #install-form-card');
+  assert.equal(browseBtn.isDescendantOf(settingsView), false, '#btn-browse-local-aim must be outside #view-settings');
+  assert.equal(browseBtn.parent, localInput.parent, '#btn-browse-local-aim must share .input-with-btn wrapper with #inst-local-aim');
+  assert.equal(browseBtn.parent.classes.has('input-with-btn'), true);
+  assert.equal(dom.getById('set-ccache-path').parent.classes.has('input-with-btn'), false, 'R6 Browse must be scoped to #inst-local-aim only');
+
+  // 13b. App.js harness: disable while browseOpen or viewLocked, cancel preserves, select populates
+  let resolveBrowse;
+  let browseMode = 'cancel';
+  const h = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'dormant',
+        ownershipMode: 'managed',
+        volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
+      detectedAimDisks: [],
+      freeDriveLetters: ['R'],
+      recommendedDriveLetter: 'R',
+      scan: { mounted: false, builds: [], plugins: [] },
+    },
+    browseHandler: async () => {
+      if (browseMode === 'hold') {
+        await new Promise((r) => { resolveBrowse = r; });
+        return { ok: true, status: 200, json: async () => ({ ok: true, cancelled: false, path: 'C:\\Packages\\AIMtk20260420.zip' }) };
+      }
+      if (browseMode === 'select') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, cancelled: false, path: 'C:\\Packages\\AIMtk.cab' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, cancelled: true, path: null }) };
+    },
+  });
+
+  h.getEl('inst-local-aim').value = 'C:\\Existing\\old.zip';
+
+  // Cancel preserves existing value
+  browseMode = 'cancel';
+  await h.getEl('btn-browse-local-aim').dispatch('click');
+  assert.equal(h.getEl('inst-local-aim').value, 'C:\\Existing\\old.zip');
+
+  // While browseOpen -> button disabled; upon selection -> populates #inst-local-aim & re-enables
+  browseMode = 'hold';
+  const holdP = h.getEl('btn-browse-local-aim').dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h.getEl('btn-browse-local-aim').disabled, true, '#btn-browse-local-aim must be disabled while ui.browseOpen');
+  resolveBrowse();
+  await holdP;
+  assert.equal(h.getEl('btn-browse-local-aim').disabled, false);
+  assert.equal(h.getEl('inst-local-aim').value, 'C:\\Packages\\AIMtk20260420.zip');
+
+  // viewLocked disables #btn-browse-local-aim
+  await h.pushStream({
+    ...h.getSnap(),
+    seq: 2,
+    activeJob: { action: 'Install', phase: 'installing', message: 'Installing…', logs: ['Installing…'] },
+  });
+  assert.equal(h.getEl('btn-browse-local-aim').disabled, true, '#btn-browse-local-aim must be disabled when viewLocked');
 });

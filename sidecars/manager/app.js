@@ -25,8 +25,11 @@
     dirtyFields: new Set(),
     draftValues: new Map(),
     actionBusy: false,
+    browseOpen: false,
+    migrationProbeBusy: false,
     armedConfirm: null, // { el, role, key, armedAt, timerId }
     rebuildConfirmOpen: false,
+    rebuildModal: null, // { mode: 'rebuild'|'update-aim', migrationPlan, ... }
     aimTrustModal: null, // { action, payload, opOpts, trust, resolutionPlan, code, selectedOptionId, optionCards }
     activeOp: null, // { action, title, message, lockView, progressVisible, progressTimerId, isSettingsApply }
     jobProgress: null, // { status, title, elevatedState, priorLines, initialLine, serverLines, extraLines, outcome, compact, persistent, autoCloseMs, timerId }
@@ -92,6 +95,7 @@
       err.code = data?.code ?? null;
       err.trust = data?.trust ?? null;
       err.resolutionPlan = data?.resolutionPlan ?? null;
+      err.migrationPlan = data?.migrationPlan ?? null;
       err.state = data?.state ?? null;
       throw err;
     }
@@ -160,7 +164,7 @@
   }
 
   function isViewLocked() {
-    return Boolean(ui.rebuildConfirmOpen || ui.aimTrustModal || isOperationLocked());
+    return Boolean(ui.rebuildConfirmOpen || ui.aimTrustModal || ui.migrationProbeBusy || isOperationLocked());
   }
 
   function renderTrustDiffList(containerEl, trust) {
@@ -453,6 +457,8 @@
       mount: 'Remounting RAMDisk',
       finishpostrebootmount: 'Mounting RAMDisk',
       applysettings: 'Applying Settings',
+      setvolumelabel: 'Updating Volume Label',
+      movedriveletter: 'Moving RAMDisk Drive Letter',
       moverootsubfolder: 'Moving Root Subfolder',
       deletebuild: 'Deleting Build',
       deleteplugindata: 'Deleting Plugin Data',
@@ -521,6 +527,7 @@
       const el = $(id);
       if (el) el.disabled = viewLocked;
     }
+    if ($('btn-browse-local-aim')) $('btn-browse-local-aim').disabled = ui.browseOpen || viewLocked;
     if ($('inst-ccache')) $('inst-ccache').disabled = viewLocked || ccInstalled;
     if ($('btn-install')) $('btn-install').disabled = viewLocked || !elevReady;
 
@@ -621,6 +628,7 @@
         code: err.code ?? null,
         trust: err.trust ?? null,
         resolutionPlan: err.resolutionPlan ?? null,
+        migrationPlan: err.migrationPlan ?? null,
         state: err.state ?? null,
         httpStatus: err.httpStatus ?? null,
       };
@@ -718,6 +726,35 @@
       return res;
     }
 
+    if (
+      (res?.code === 'MIGRATION_CONFIRM_REQUIRED' || res?.code === 'VM_WARMUP_STALLED') &&
+      isSettingsApply
+    ) {
+      pauseJobProgressForConfirmation({
+        title,
+        line: res?.error || 'Migration confirmation required — waiting for your choice.',
+      });
+      if (res?.state) {
+        ui.lastSeenServerError = res.state.lastError || null;
+        applySnapshot(res.state);
+      } else {
+        syncJobProgressView(ui.snapshot);
+      }
+      const fallbackPlan =
+        res.code === 'VM_WARMUP_STALLED' && res.migrationPlan
+          ? {
+              ...res.migrationPlan,
+              inRamEligible: false,
+              inRamReason: res.migrationPlan.inRamReason || res?.error || 'VM dynamic memory warmup stalled.',
+            }
+          : res.migrationPlan || null;
+      openRebuildModalForSettings({
+        migrationPlan: fallbackPlan,
+        fallbackNotice: res?.error || null,
+      });
+      return res;
+    }
+
     const errMsg = res?.error || `${errorTitle}.`;
     failJobProgress({
       title: errorTitle,
@@ -781,8 +818,37 @@
     else el.value = val == null ? '' : String(val);
   }
 
+  function resumeJobProgressFromConfirmation(resumeLine = null) {
+    if (ui.jobProgress?.status !== 'awaiting') return;
+    const jp = ui.jobProgress;
+    const snapshotLines = computeJobLogLines(jp);
+    const resumeText = String(resumeLine ?? '').trim();
+    if (resumeText && (snapshotLines.length === 0 || snapshotLines[snapshotLines.length - 1] !== resumeText)) {
+      snapshotLines.push(resumeText);
+    }
+    jp.priorLines = snapshotLines;
+    jp.initialLine = '';
+    jp.serverLines = [];
+    jp.extraLines = [];
+    jp.status = 'running';
+    jp.outcome = null;
+    jp.elevatedState = null;
+    renderJobProgressState();
+  }
+
   function setRebuildConfirmOpen(open) {
-    ui.rebuildConfirmOpen = Boolean(open);
+    const nextOpen = Boolean(open);
+    ui.rebuildConfirmOpen = nextOpen;
+    if (!nextOpen) {
+      ui.rebuildModal = null;
+      $('rebuild-modal')?.classList.add('hidden');
+      if (ui.jobProgress?.status === 'awaiting' && !ui.aimTrustModal) {
+        completeJobProgress({
+          outcome: 'cancelled',
+          completionLine: 'Operation cancelled.',
+        });
+      }
+    }
     syncViewLockUi();
   }
 
@@ -809,7 +875,9 @@
     const defenderAvail = Boolean(snap.prerequisites?.defenderAvailable);
     ui.dirtyFields.clear();
 
-    let volumeDirty = false;
+    let labelDirty = false;
+    let driveDirty = false;
+    let geometryDirty = false;
     let securityDirty = false;
     let buildDirty = false;
 
@@ -824,21 +892,25 @@
         ui.dirtyFields.add(spec.path);
         ui.draftValues.set(spec.path, curVal);
         if (spec.path === 'volume.defenderExclusion') securityDirty = true;
-        else if (spec.path.startsWith('volume.')) volumeDirty = true;
+        else if (spec.path === 'volume.label') labelDirty = true;
+        else if (spec.path === 'volume.driveLetter') driveDirty = true;
+        else if (spec.path.startsWith('volume.')) geometryDirty = true;
         else buildDirty = true;
       } else {
         ui.draftValues.delete(spec.path);
       }
     }
 
+    const volumeDirty = labelDirty || driveDirty || geometryDirty;
     const count = ui.dirtyFields.size;
     const hasDirty = count > 0;
     const countBadge = $('settings-dirty-count');
     countBadge.textContent = `${count} changed`;
     countBadge.classList.toggle('hidden', !hasDirty);
 
-    if (!volumeDirty && ui.rebuildConfirmOpen) {
+    if (ui.rebuildConfirmOpen && ui.rebuildModal?.mode === 'rebuild' && !driveDirty && !geometryDirty) {
       ui.rebuildConfirmOpen = false;
+      ui.rebuildModal = null;
       $('rebuild-modal')?.classList.add('hidden');
     }
     if (!hasDirty) {
@@ -867,7 +939,7 @@
     const footerEl = $('settings-sticky-footer');
     if (footerEl) {
       footerEl.classList.toggle('is-dirty', hasDirty);
-      footerEl.classList.toggle('is-rebuild', volumeDirty);
+      footerEl.classList.toggle('is-rebuild', geometryDirty);
       footerEl.classList.toggle('is-locked', isSettingsLocked);
     }
 
@@ -898,6 +970,7 @@
     if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = maintenanceDisabled || !updateConfirmed;
     if ($('btn-uninstall')) $('btn-uninstall').disabled = maintenanceDisabled;
     if (ui.rebuildConfirmOpen) {
+      refreshRebuildModalLocks(snap);
       syncRebuildConfirmButtonState();
     }
     const otherDisks = Number(snap.otherAimDisksCount || 0);
@@ -909,14 +982,15 @@
     const applyBtn = $('btn-settings-apply');
     const applyLbl = $('btn-apply-label') || applyBtn;
     const applyShield = $('btn-apply-shield');
+    const isProbingMigration = Boolean(ui.migrationProbeBusy);
     applyBtn.disabled = !hasDirty || isSettingsLocked;
     applyBtn.classList.remove('warn', 'primary');
-    if (volumeDirty) {
-      applyLbl.textContent = isApplyingSettings ? 'Rebuilding…' : 'Apply & Rebuild…';
+    if (geometryDirty) {
+      applyLbl.textContent = isProbingMigration ? 'Checking…' : isApplyingSettings ? 'Rebuilding…' : 'Apply & Rebuild…';
       applyBtn.classList.add('warn');
       if (applyShield) applyShield.classList.remove('hidden');
-    } else if (securityDirty) {
-      applyLbl.textContent = isApplyingSettings ? 'Applying…' : 'Apply';
+    } else if (driveDirty || labelDirty || securityDirty) {
+      applyLbl.textContent = isProbingMigration ? 'Checking…' : isApplyingSettings ? 'Applying…' : 'Apply';
       applyBtn.classList.add('primary');
       if (applyShield) applyShield.classList.remove('hidden');
     } else if (count > 0) {
@@ -1490,7 +1564,7 @@
       delBtn.disabled = b.locked || isViewLocked();
       delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
-        handleTwoClickConfirm(delBtn, 'delete-build', b.projectKey, () => {
+        const execDelete = () => {
           const buildLabel = b.worktreeId ? `${b.name} / ${b.worktreeId}` : b.name;
           runOperation(
             'delete-build',
@@ -1505,7 +1579,13 @@
               successToast: `Deleted build for ${buildLabel}.`,
             }
           );
-        });
+        };
+        if (b.isOrphan === true) {
+          if (delBtn.disabled || ui.actionBusy) return;
+          execDelete();
+          return;
+        }
+        handleTwoClickConfirm(delBtn, 'delete-build', b.projectKey, execDelete);
       });
       actions.appendChild(delBtn);
 
@@ -1923,7 +2003,7 @@
   }
 
   function syncJobProgressView(snap) {
-    if (ui.jobProgress?.status === 'awaiting') {
+    if (ui.jobProgress?.status === 'awaiting' || ui.jobProgress?._isMigrationProbe) {
       renderJobProgressState();
       return;
     }
@@ -2070,6 +2150,7 @@
     if (cfg.state === 'dormant') {
       ui.settingsOpen = false;
       ui.rebuildConfirmOpen = false;
+      ui.rebuildModal = null;
       clearPersistentDockError({ sync: false });
     }
 
@@ -2095,6 +2176,7 @@
     if (ui.settingsOpen) {
       populateSettingsFromSnapshot(snap, false);
       if (ui.rebuildConfirmOpen) {
+        refreshRebuildModalLocks(snap);
         syncRebuildConfirmButtonState();
       }
     } else if (cfg.state === 'dormant') {
@@ -2215,6 +2297,7 @@
     ui.settingsOpen = !ui.settingsOpen;
     if (!ui.settingsOpen) {
       ui.rebuildConfirmOpen = false;
+      ui.rebuildModal = null;
       $('rebuild-modal')?.classList.add('hidden');
       clearPersistentDockError({ sync: false });
     }
@@ -2226,6 +2309,7 @@
     if (isViewLocked()) return;
     ui.settingsOpen = false;
     ui.rebuildConfirmOpen = false;
+    ui.rebuildModal = null;
     $('rebuild-modal')?.classList.add('hidden');
     clearPersistentDockError({ sync: false });
     if (ui.snapshot) applySnapshot(ui.snapshot);
@@ -2276,6 +2360,31 @@
 
   $('inst-aim-source')?.addEventListener('change', () => {
     syncDormantAimSourceUi();
+  });
+
+  $('btn-browse-local-aim')?.addEventListener('click', async () => {
+    if (ui.browseOpen || isViewLocked()) return;
+    ui.browseOpen = true;
+    syncViewLockUi();
+    try {
+      const currentPath = $('inst-local-aim')?.value.trim() || '';
+      const res = await apiPostJson('/api/browse-aim-installer', { currentPath });
+      if (res && !res.cancelled && res.path && $('inst-local-aim')) {
+        $('inst-local-aim').value = res.path;
+        if (typeof Event === 'function' && typeof $('inst-local-aim').dispatchEvent === 'function') {
+          $('inst-local-aim').dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+    } catch (err) {
+      failJobProgress({
+        title: 'Browse Failed',
+        message: err?.message || 'Failed to open file picker.',
+        persistent: false,
+      });
+    } finally {
+      ui.browseOpen = false;
+      syncViewLockUi();
+    }
   });
 
   $('btn-install').addEventListener('click', () => {
@@ -2477,6 +2586,7 @@
     el.addEventListener(ev, () => {
       if (ui.rebuildConfirmOpen) {
         ui.rebuildConfirmOpen = false;
+        ui.rebuildModal = null;
         $('rebuild-modal')?.classList.add('hidden');
         syncViewLockUi();
         return;
@@ -2490,6 +2600,7 @@
     ui.dirtyFields.clear();
     ui.draftValues.clear();
     ui.rebuildConfirmOpen = false;
+    ui.rebuildModal = null;
     $('rebuild-modal')?.classList.add('hidden');
     clearPersistentDockError({ sync: false });
     if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
@@ -2518,6 +2629,31 @@
         generateManualReadme: $('set-manual-readme').checked,
       },
     };
+  }
+
+  function hasActiveVolumeLock(scan) {
+    return Boolean(
+      (scan?.builds || []).some((b) => b.locked) ||
+      (scan?.plugins || []).some((p) => p.locked)
+    );
+  }
+
+  function refreshRebuildModalLocks(snap = ui.snapshot) {
+    const blockerEl = $('rebuild-lock-blocker');
+    if (!blockerEl) return;
+    const scan = snap?.scan || {};
+    const lockedBuild = (scan.builds || []).find((b) => b.locked);
+    const lockedPlugin = (scan.plugins || []).find((p) => p.locked);
+    if (lockedBuild || lockedPlugin) {
+      const msg = lockedPlugin
+        ? `Blocked: plugin '${lockedPlugin.pluginName}' holds an active lock (PID ${lockedPlugin.locks?.[0]?.pid || ''}).`
+        : `Blocked: build '${lockedBuild.projectKey}' holds an active lock (PID ${lockedBuild.locks?.[0]?.pid || ''}).`;
+      blockerEl.textContent = msg;
+      blockerEl.classList.remove('hidden');
+    } else {
+      blockerEl.textContent = '';
+      blockerEl.classList.add('hidden');
+    }
   }
 
   function renderRebuildDiff(oldVol, nextVol) {
@@ -2579,42 +2715,474 @@
     });
   }
 
+  function renderUpdateAimDiff(installedVersion, targetVersion, isPinnedTarget) {
+    const diffEl = $('rebuild-diff-list');
+    if (!diffEl) return;
+    diffEl.innerHTML = '';
+    diffEl.textContent = '';
+    const span = document.createElement('span');
+    span.className = 'rebuild-diff-changed';
+    span.textContent = `AIM Toolkit v${installedVersion || '?'} \u2192 v${targetVersion || '?'}${isPinnedTarget ? ' (verified)' : ' (unverified)'}`;
+    diffEl.appendChild(span);
+  }
+
+  function setRebuildConfirmButtonAppearance(variant, labelText) {
+    const btn = $('btn-confirm-rebuild');
+    const lbl = $('btn-confirm-rebuild-label');
+    if (btn) {
+      btn.className = `btn ${variant}`;
+    }
+    if (lbl) {
+      lbl.textContent = labelText;
+    } else if (btn) {
+      const span = btn.querySelector?.('span');
+      if (span) span.textContent = labelText;
+    }
+  }
+
+  function formatStagingDriveLabel(onDisk, fallback = 'local disk') {
+    const raw = String(onDisk?.stagingDrive || onDisk?.stagingBase || fallback).trim();
+    if (!raw) return fallback;
+    return raw.replace(/^([A-Za-z]:)[\\/]+$/, '$1');
+  }
+
+  function configurePreserveCheckboxForPlan(plan, { allowInRam = false, defaultCheckedIfInRam = false, resetChecked = true } = {}) {
+    const wrap = $('rebuild-preserve-data-wrap');
+    const chk = $('rebuild-preserve-data');
+    const lbl = $('rebuild-preserve-data-label');
+    const note = $('rebuild-preserve-data-note');
+    if (!wrap || !chk) return;
+
+    if (!plan) {
+      wrap.classList.add('hidden');
+      chk.checked = false;
+      chk.disabled = true;
+      if (note) {
+        note.textContent = '';
+        note.classList.add('hidden');
+      }
+      return;
+    }
+
+    wrap.classList.remove('hidden');
+    const hasUserData = Boolean(plan.hasUserData);
+    if (!hasUserData) {
+      if (resetChecked) chk.checked = false;
+      chk.disabled = true;
+      if (lbl) lbl.textContent = 'Preserve RAMDisk data during migration';
+      if (note) {
+        note.textContent = 'No user data on volume (0 user files outside temp) — staging is unnecessary.';
+        note.classList.remove('hidden');
+      }
+      return;
+    }
+
+    if (allowInRam && plan.inRamEligible) {
+      if (resetChecked) chk.checked = Boolean(defaultCheckedIfInRam);
+      chk.disabled = false;
+      if (lbl) lbl.textContent = `Preserve RAMDisk data in memory (Temp Dynamic RAMDisk ${plan.tempRamDriveLetter || '?'}:\\)`;
+      if (note) {
+        note.textContent = `Stages ${formatBytesMB(plan.userDataBytes)} in RAM via ${plan.tempRamDriveLetter || '?'}:\\ (zero SSD wear)${plan.needsVmWarmup ? ' · warms up Hyper-V dynamic memory first' : ''}.`;
+        note.classList.remove('hidden');
+      }
+      return;
+    }
+
+    const onDisk = plan.onDisk || {};
+    if (onDisk.eligible) {
+      if (resetChecked) chk.checked = false;
+      chk.disabled = false;
+      const driveText = formatStagingDriveLabel(onDisk);
+      const estMb = onDisk.estimatedWriteMB ?? plan.estimatedWriteMB ?? 0;
+      if (lbl) lbl.textContent = `Preserve RAMDisk data via Smart On-Disk Staging (${driveText})`;
+      if (note) {
+        const reasonSuffix = allowInRam && plan.inRamReason ? ` (In-RAM unavailable: ${plan.inRamReason})` : '';
+        note.textContent = `Temporarily writes ~${estMb} MB to ${driveText}${reasonSuffix}.`;
+        note.classList.remove('hidden');
+      }
+      return;
+    }
+
+    if (resetChecked) chk.checked = false;
+    chk.disabled = true;
+    if (lbl) lbl.textContent = 'Preserve RAMDisk data (staging unavailable)';
+    if (note) {
+      const reasons = [];
+      if (allowInRam && plan.inRamReason) reasons.push(`In-RAM: ${plan.inRamReason}`);
+      if (onDisk.reason) reasons.push(`On-Disk: ${onDisk.reason}`);
+      note.textContent = reasons.join(' · ') || 'No staging location has sufficient free space.';
+      note.classList.remove('hidden');
+    }
+  }
+
+  function syncRebuildModalUi({ initDefaults = false, resetPreserveForDismountToggle = false } = {}) {
+    const modal = ui.rebuildModal;
+    const snap = ui.snapshot;
+    if (!modal || !snap) return;
+
+    const modalEl = $('rebuild-modal');
+    const titleEl = $('rebuild-modal-title');
+    const impactEl = $('rebuild-impact-text');
+    const otherWrap = $('rebuild-other-disks-wrap');
+    const otherNote = $('rebuild-other-disks-note');
+    const otherChk = $('rebuild-dismount-other-disks');
+    const otherLbl = $('rebuild-dismount-other-disks-label');
+    const preserveWrap = $('rebuild-preserve-data-wrap');
+    const preserveChk = $('rebuild-preserve-data');
+    const preserveLbl = $('rebuild-preserve-data-label');
+    const preserveNote = $('rebuild-preserve-data-note');
+    const forceWrap = $('rebuild-force-dismount-wrap');
+    const forceChk = $('rebuild-force-dismount');
+
+    const scan = snap.scan || {};
+    const buildCount = (scan.builds || []).length;
+    const plan = modal.migrationPlan || null;
+
+    if (initDefaults && forceChk) {
+      forceChk.checked = false;
+    }
+
+    refreshRebuildModalLocks(snap);
+
+    if (modal.mode === 'update-aim') {
+      renderUpdateAimDiff(modal.installedVersion, modal.targetVersion, modal.isPinnedTarget);
+      const hasOther = modal.otherCount > 0;
+      const otherLetters = (modal.otherAimDisks || []).map((d) => `${String(d.driveLetter).toUpperCase()}:\\`).join(', ') || `${modal.otherCount} disk(s)`;
+      const driveLabel = modal.activeDriveLetter ? `${modal.activeDriveLetter}:\\` : 'the active RAMDisk';
+
+      if (hasOther) {
+        otherWrap?.classList.remove('hidden');
+        if (initDefaults && otherChk) otherChk.checked = false;
+        if (otherLbl) {
+          otherLbl.textContent = `Also dismount other AIM virtual disks (${otherLetters}) before upgrade (data on those disks will be lost)`;
+        }
+        const dismountOther = Boolean(otherChk?.checked);
+        if (otherNote) {
+          otherNote.className = 'callout warn';
+          otherNote.classList.remove('hidden');
+          otherNote.textContent = dismountOther
+            ? `All other AIM virtual disks (${otherLetters}) will be dismounted and their data lost so the upgrade can complete with zero reboot.`
+            : `Other AIM virtual disks (${otherLetters}) detected. Leaving this unchecked keeps them mounted and guarantees a reboot is required.`;
+        }
+      } else {
+        otherWrap?.classList.add('hidden');
+        if (otherChk) otherChk.checked = false;
+        if (otherNote) otherNote.classList.add('hidden');
+      }
+
+      const dismountOther = Boolean(hasOther && otherChk?.checked);
+      const willDismountManaged = !hasOther || dismountOther;
+
+      if (!willDismountManaged) {
+        if (forceWrap) forceWrap.classList.add('hidden');
+        if (forceChk) forceChk.checked = false;
+        if (preserveWrap) preserveWrap.classList.remove('hidden');
+        if (preserveChk) {
+          preserveChk.checked = false;
+          preserveChk.disabled = true;
+        }
+        if (preserveLbl) preserveLbl.textContent = 'Preserve RAMDisk data via Smart On-Disk Staging';
+        if (preserveNote) {
+          preserveNote.textContent = `Skipped while other AIM virtual disks remain mounted (${driveLabel} stays live until reboot).`;
+          preserveNote.classList.remove('hidden');
+        }
+        modalEl?.classList.remove('danger-card');
+        modalEl?.classList.add('is-safe-migration');
+        if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
+        if (impactEl) {
+          impactEl.className = 'callout info';
+          impactEl.textContent = `Runs AIM Toolkit upgrade in-place while keeping ${driveLabel} and ${otherLetters} mounted. A Windows reboot will be required to activate the updated driver.`;
+        }
+        setRebuildConfirmButtonAppearance('warn', 'Update In-Place (Reboot Required)');
+      } else {
+        if (forceWrap) forceWrap.classList.remove('hidden');
+        configurePreserveCheckboxForPlan(plan, {
+          allowInRam: false,
+          defaultCheckedIfInRam: false,
+          resetChecked: initDefaults || resetPreserveForDismountToggle,
+        });
+        const preserveChecked = Boolean(plan?.hasUserData && preserveChk && !preserveChk.disabled && preserveChk.checked);
+        const hasDataLoss = Boolean((plan ? plan.hasUserData : true) && !preserveChecked);
+        modalEl?.classList.toggle('danger-card', hasDataLoss);
+        modalEl?.classList.toggle('is-safe-migration', !hasDataLoss);
+        if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
+        if (impactEl) {
+          if (preserveChecked) {
+            const onDisk = plan?.onDisk || {};
+            const driveText = formatStagingDriveLabel(onDisk);
+            impactEl.className = 'callout info';
+            impactEl.textContent = `Stages RAMDisk data to ${driveText}, dismounts ${driveLabel}, upgrades AIM Toolkit, remounts, restores data, and relinks tracked junctions (zero reboot).`;
+          } else if (plan && !plan.hasUserData) {
+            impactEl.className = 'callout info';
+            impactEl.textContent = `Dismounts ${driveLabel}, upgrades AIM Toolkit, and remounts cleanly with zero reboot.`;
+          } else {
+            impactEl.className = 'callout warn';
+            impactEl.textContent = `Dismounts ${driveLabel} (wiping ${buildCount} build(s) (${formatBytesMB(scan.buildsBytes)}), caches (${formatBytesMB(scan.cachesBytes)}), and plugin data (${formatBytesMB(scan.pluginsBytes)})), upgrades AIM Toolkit, remounts, and relinks tracked junctions (zero reboot).`;
+          }
+        }
+        setRebuildConfirmButtonAppearance(hasDataLoss ? 'danger' : 'primary', 'Update AIM');
+      }
+
+      syncRebuildConfirmButtonState();
+      return;
+    }
+
+    // Mode: 'rebuild' (geometry rebuild or drive-letter fallback)
+    otherWrap?.classList.add('hidden');
+    if (otherChk) otherChk.checked = false;
+    if (forceWrap) forceWrap.classList.remove('hidden');
+
+    const isMoveOnly = Boolean(modal.driveChanged && !modal.geometryChanged);
+    renderRebuildDiff(snap.config.volume, modal.nextSettings.volume);
+    configurePreserveCheckboxForPlan(plan, {
+      allowInRam: true,
+      defaultCheckedIfInRam: true,
+      resetChecked: initDefaults,
+    });
+
+    const preserveChecked = Boolean(plan?.hasUserData && preserveChk && !preserveChk.disabled && preserveChk.checked);
+    const hasDataLoss = Boolean((plan ? plan.hasUserData : true) && !preserveChecked);
+    modalEl?.classList.toggle('danger-card', hasDataLoss);
+    modalEl?.classList.toggle('is-safe-migration', !hasDataLoss);
+    if (titleEl) {
+      if (preserveChecked) {
+        titleEl.textContent = isMoveOnly ? 'Confirm RAMDisk Drive Move' : 'Confirm RAMDisk Migration & Rebuild';
+      } else if (plan && !plan.hasUserData) {
+        titleEl.textContent = isMoveOnly ? 'Confirm RAMDisk Drive Move' : 'Confirm RAMDisk Rebuild';
+      } else {
+        titleEl.textContent = 'Confirm Destructive RAMDisk Rebuild';
+      }
+    }
+
+    if (impactEl) {
+      const noticePrefix = modal.fallbackNotice ? `${modal.fallbackNotice} ` : '';
+      if (preserveChecked) {
+        const stageLoc = plan.inRamEligible
+          ? `Temp Dynamic RAMDisk ${plan.tempRamDriveLetter || '?'}:\\`
+          : `${formatStagingDriveLabel(plan.onDisk, 'disk')} (~${plan.onDisk?.estimatedWriteMB ?? plan.estimatedWriteMB ?? 0} MB)`;
+        impactEl.className = 'callout info';
+        impactEl.textContent = `${noticePrefix}Stages ${buildCount} build(s) (${formatBytesMB(scan.buildsBytes)}), caches (${formatBytesMB(scan.cachesBytes)}), plugin data (${formatBytesMB(scan.pluginsBytes)}), and external files via ${stageLoc}, then restores and relinks tracked junctions automatically.`;
+      } else if (plan && !plan.hasUserData) {
+        impactEl.className = 'callout info';
+        impactEl.textContent = `${noticePrefix}Volume has no user data to lose. Tracked junctions will be relinked automatically.`;
+      } else {
+        impactEl.className = 'callout warn';
+        impactEl.textContent = `${noticePrefix}Wipes ${buildCount} build(s) (${formatBytesMB(scan.buildsBytes)}), caches (${formatBytesMB(scan.cachesBytes)}), and plugin data (${formatBytesMB(scan.pluginsBytes)}). Tracked junctions will be relinked automatically.`;
+      }
+    }
+
+    const confirmLbl = preserveChecked
+      ? (isMoveOnly ? 'Migrate & Move' : 'Migrate & Rebuild')
+      : 'Rebuild';
+    setRebuildConfirmButtonAppearance(hasDataLoss ? 'danger' : 'primary', confirmLbl);
+    syncRebuildConfirmButtonState();
+  }
+
+  async function fetchMigrationPlan(
+    body,
+    { title = 'Checking Migration Options', message = 'Checking RAM headroom & staging storage…' } = {}
+  ) {
+    ui.migrationProbeBusy = true;
+    clearJobProgressTimer();
+    ui.jobProgress = {
+      status: 'running',
+      title,
+      elevatedState: null,
+      priorLines: [],
+      initialLine: message,
+      serverLines: [],
+      extraLines: [],
+      outcome: null,
+      compact: true,
+      persistent: false,
+      autoCloseMs: DOCK_JOB_AUTOCLOSE_MS,
+      timerId: null,
+      _isMigrationProbe: true,
+    };
+    renderJobProgressState();
+    syncViewLockUi();
+    try {
+      const res = await apiPostJson('/api/migration-plan', body);
+      return res?.plan || null;
+    } finally {
+      ui.migrationProbeBusy = false;
+      if (ui.jobProgress?._isMigrationProbe) {
+        clearJobProgress({ sync: true });
+      }
+      syncViewLockUi();
+    }
+  }
+
+  function openRebuildModalForSettings({ migrationPlan = null, fallbackNotice = null } = {}) {
+    if (!ui.snapshot) return;
+    const cfg = ui.snapshot.config;
+    const nextSettings = collectSettingsPayload();
+    const driveChanged = nextSettings.volume.driveLetter !== cfg.volume.driveLetter;
+    const geometryChanged =
+      nextSettings.volume.sizeGB !== cfg.volume.sizeGB ||
+      nextSettings.volume.blockSizeExp !== cfg.volume.blockSizeExp ||
+      Boolean(nextSettings.volume.dynamic) !== Boolean(cfg.volume.dynamic);
+    const labelChanged = nextSettings.volume.label !== cfg.volume.label;
+
+    ui.rebuildModal = {
+      mode: 'rebuild',
+      migrationPlan,
+      nextSettings,
+      driveChanged,
+      geometryChanged,
+      labelChanged,
+      fallbackNotice,
+    };
+    syncRebuildModalUi({ initDefaults: true });
+    setRebuildConfirmOpen(true);
+  }
+
+  function openRebuildModalForUpdateAim({ migrationPlan = null, isPinnedTarget = true } = {}) {
+    if (!ui.snapshot) return;
+    const cfg = ui.snapshot.config;
+    const aimPrereq = ui.snapshot.prerequisites?.aimToolkit || {};
+    const activeDriveUpper = (cfg.volume?.driveLetter || '').trim().toUpperCase();
+    const otherAimDisks = (ui.snapshot.detectedAimDisks || []).filter(
+      (d) => !activeDriveUpper || String(d.driveLetter || '').toUpperCase() !== activeDriveUpper
+    );
+    const otherCount = Math.max(otherAimDisks.length, Number(ui.snapshot.otherAimDisksCount || 0));
+
+    ui.rebuildModal = {
+      mode: 'update-aim',
+      migrationPlan,
+      isPinnedTarget: Boolean(isPinnedTarget),
+      activeDriveLetter: activeDriveUpper,
+      otherAimDisks,
+      otherCount,
+      installedVersion: aimPrereq.installedVersion || cfg.volume?.aimVersion || '?',
+      targetVersion: aimPrereq.updateTargetVersion || (isPinnedTarget ? aimPrereq.pinnedVersion : aimPrereq.latestVersion) || '?',
+    };
+    syncRebuildModalUi({ initDefaults: true });
+    setRebuildConfirmOpen(true);
+  }
+
+  $('rebuild-preserve-data')?.addEventListener('change', () => {
+    if (ui.rebuildModal) {
+      syncRebuildModalUi({ initDefaults: false });
+    }
+  });
+
+  $('rebuild-dismount-other-disks')?.addEventListener('change', () => {
+    if (ui.rebuildModal?.mode === 'update-aim') {
+      syncRebuildModalUi({ initDefaults: false, resetPreserveForDismountToggle: true });
+    }
+  });
+
   $('btn-settings-apply').addEventListener('click', async () => {
     if (!ui.snapshot || isViewLocked()) return;
     clearPersistentDockError({ sync: false });
-    const volDirty = [...ui.dirtyFields].some(
-      (f) => f.startsWith('volume.') && f !== 'volume.defenderExclusion'
-    );
-    if (volDirty) {
-      const cfg = ui.snapshot.config;
-      const scan = ui.snapshot.scan || {};
-      const next = collectSettingsPayload();
-      renderRebuildDiff(cfg.volume, next.volume);
+    const cfg = ui.snapshot.config;
+    const labelChanged = ui.dirtyFields.has('volume.label');
+    const driveChanged = ui.dirtyFields.has('volume.driveLetter');
+    const geometryChanged =
+      ui.dirtyFields.has('volume.sizeGB') ||
+      ui.dirtyFields.has('volume.blockSizeExp') ||
+      ui.dirtyFields.has('volume.dynamic');
 
-      const buildCount = (scan.builds || []).length;
-      $('rebuild-impact-text').textContent =
-        `Wipes ${buildCount} build(s) (${formatBytesMB(scan.buildsBytes)}), caches (${formatBytesMB(scan.cachesBytes)}), and plugin data (${formatBytesMB(scan.pluginsBytes)}). Tracked junctions will be relinked automatically.`;
+    const next = collectSettingsPayload();
 
-      const lockedBuild = (scan.builds || []).find((b) => b.locked);
-      const lockedPlugin = (scan.plugins || []).find((p) => p.locked);
-      const blockerEl = $('rebuild-lock-blocker');
-      if (lockedBuild || lockedPlugin) {
-        const msg = lockedPlugin
-          ? `Blocked: plugin '${lockedPlugin.pluginName}' holds an active lock (PID ${lockedPlugin.locks[0].pid}).`
-          : `Blocked: build '${lockedBuild.projectKey}' holds an active lock (PID ${lockedBuild.locks[0].pid}).`;
-        blockerEl.textContent = msg;
-        blockerEl.classList.remove('hidden');
-      } else {
-        blockerEl.classList.add('hidden');
+    if (geometryChanged) {
+      let plan = null;
+      try {
+        plan = await fetchMigrationPlan({
+          targetDriveLetter: next.volume.driveLetter,
+          sizeGB: next.volume.sizeGB,
+          dynamic: next.volume.dynamic,
+          blockSizeExp: next.volume.blockSizeExp,
+          isDriverUpgrade: false,
+        });
+      } catch (err) {
+        failJobProgress({
+          title: 'Failed to Probe Migration Plan',
+          message: err?.message || 'Unable to evaluate migration options.',
+          persistent: false,
+        });
+        return;
       }
-      syncRebuildConfirmButtonState();
-      setRebuildConfirmOpen(true);
+      openRebuildModalForSettings({ migrationPlan: plan });
+      return;
+    }
+
+    if (driveChanged && !geometryChanged) {
+      const hasLocks = hasActiveVolumeLock(ui.snapshot.scan);
+      if (hasLocks) {
+        let plan = null;
+        try {
+          plan = await fetchMigrationPlan({
+            targetDriveLetter: next.volume.driveLetter,
+            sizeGB: next.volume.sizeGB,
+            dynamic: next.volume.dynamic,
+            blockSizeExp: next.volume.blockSizeExp,
+            isDriverUpgrade: false,
+          });
+        } catch (err) {
+          failJobProgress({
+            title: 'Failed to Probe Migration Plan',
+            message: err?.message || 'Unable to evaluate drive move options.',
+            persistent: false,
+          });
+          return;
+        }
+        openRebuildModalForSettings({
+          migrationPlan: plan,
+          fallbackNotice: null,
+        });
+        return;
+      }
+
+      await runOperation('apply-settings', next, {
+        lockView: true,
+        progressDelayMs: 0,
+        title: 'Moving RAMDisk Drive Letter',
+        initialMessage: `Moving RAMDisk from ${cfg.volume.driveLetter}:\\ to ${next.volume.driveLetter}:\\…`,
+        completionMessage: (okRes) =>
+          okRes?.rebootRequired
+            ? 'Reboot required to finish moving drive letter.'
+            : `RAMDisk moved to ${next.volume.driveLetter}:\\.`,
+        errorTitle: 'Failed to Move Drive Letter',
+        persistentError: true,
+        isSettingsApply: true,
+        successToast: `RAMDisk moved to ${next.volume.driveLetter}:\\.`,
+        onSuccessBeforeApply: (okRes) => {
+          ui.dirtyFields.clear();
+          ui.draftValues.clear();
+          clearPersistentDockError({ sync: false });
+          if (okRes?.rebootRequired) {
+            ui.settingsOpen = false;
+          }
+        },
+      });
+      return;
+    }
+
+    if (labelChanged && !driveChanged && !geometryChanged) {
+      await runOperation('apply-settings', next, {
+        lockView: true,
+        progressDelayMs: 0,
+        title: 'Updating Volume Label',
+        initialMessage: 'Updating volume label…',
+        completionMessage: 'Volume label updated.',
+        errorTitle: 'Failed to Apply Settings',
+        persistentError: true,
+        isSettingsApply: true,
+        successToast: 'Volume label updated.',
+        onSuccessBeforeApply: () => {
+          ui.dirtyFields.clear();
+          ui.draftValues.clear();
+          clearPersistentDockError({ sync: false });
+        },
+      });
       return;
     }
 
     const secDirty = ui.dirtyFields.has('volume.defenderExclusion');
     const subfolderDirty = ui.dirtyFields.has('build.rootSubfolder');
-    await runOperation('apply-settings', collectSettingsPayload(), {
+    await runOperation('apply-settings', next, {
       lockView: true,
       progressDelayMs: secDirty ? 0 : DELAYED_PROGRESS_MS,
       title: secDirty ? 'Updating Defender Exclusion' : 'Applying Settings',
@@ -2642,19 +3210,87 @@
 
   $('btn-confirm-rebuild').addEventListener('click', async () => {
     if (isOperationLocked()) return;
+    const modal = ui.rebuildModal || { mode: 'rebuild' };
+
+    if (modal.mode === 'update-aim') {
+      const dismountOther = Boolean(modal.otherCount > 0 && $('rebuild-dismount-other-disks')?.checked);
+      const willDismountManaged = modal.otherCount === 0 || dismountOther;
+      const preserveChk = $('rebuild-preserve-data');
+      const preserveChecked = Boolean(
+        willDismountManaged &&
+        modal.migrationPlan?.hasUserData &&
+        preserveChk &&
+        !preserveChk.disabled &&
+        preserveChk.checked
+      );
+      const migrationMode =
+        willDismountManaged && preserveChecked && modal.migrationPlan?.onDisk?.eligible
+          ? 'on-disk'
+          : 'none';
+      const payload = {
+        updateAim: true,
+        aimSource: modal.isPinnedTarget ? 'pinned' : 'latest',
+        allowUnpinnedInstaller: !modal.isPinnedTarget,
+        migrationMode,
+        preserveData: preserveChecked,
+        dismountOtherAimDisks: dismountOther,
+        forceDismount: Boolean(willDismountManaged && $('rebuild-force-dismount')?.checked),
+      };
+      ui.rebuildConfirmOpen = false;
+      ui.rebuildModal = null;
+      $('rebuild-modal')?.classList.add('hidden');
+      await runOperation('update-aim', payload, {
+        lockView: true,
+        progressDelayMs: 0,
+        title: 'Updating AIM Toolkit',
+        initialMessage: 'Checking prerequisites…',
+        completionMessage: (okRes) =>
+          okRes?.rebootRequired ? 'AIM Toolkit updated — reboot required.' : 'AIM Toolkit updated.',
+        errorTitle: 'Failed to Update AIM Toolkit',
+        persistentError: false,
+        successToast: 'AIM Toolkit updated.',
+        onSuccessBeforeApply: (okRes) => {
+          if (okRes?.rebootRequired) {
+            ui.settingsOpen = false;
+          }
+        },
+      });
+      return;
+    }
+
+    const plan = modal.migrationPlan || null;
+    const preserveChk = $('rebuild-preserve-data');
+    const preserveChecked = Boolean(
+      plan?.hasUserData &&
+      preserveChk &&
+      !preserveChk.disabled &&
+      preserveChk.checked
+    );
+    let migrationMode = 'none';
+    if (preserveChecked) {
+      if (plan.inRamEligible) migrationMode = 'in-ram';
+      else if (plan.onDisk?.eligible) migrationMode = 'on-disk';
+    }
     const payload = {
       ...collectSettingsPayload(),
       confirmRebuild: true,
-      forceDismount: $('rebuild-force-dismount').checked,
+      forceDismount: Boolean($('rebuild-force-dismount')?.checked),
+      migrationMode,
+      preserveData: preserveChecked,
     };
+    const resumeLine = preserveChecked
+      ? `Selected migration mode: ${migrationMode}.`
+      : 'Selected: wipe & rebuild without staging.';
     ui.rebuildConfirmOpen = false;
+    ui.rebuildModal = null;
     $('rebuild-modal')?.classList.add('hidden');
+    resumeJobProgressFromConfirmation(resumeLine);
 
     await runOperation('apply-settings', payload, {
       lockView: true,
       progressDelayMs: 0,
       title: 'Rebuild',
-      initialMessage: 'Starting RAMDisk rebuild…',
+      initialMessage: preserveChecked ? 'Starting RAMDisk migration & rebuild…' : 'Starting RAMDisk rebuild…',
       completionMessage: (okRes) =>
         okRes?.rebootRequired ? 'Reboot required to finish rebuild.' : 'RAMDisk rebuilt successfully.',
       errorTitle: 'Failed to Apply Settings',
@@ -2701,6 +3337,25 @@
     const isPinnedTarget = Boolean(aimPrereq.updateTargetPinned);
     if (!isPinnedTarget && !$('set-update-confirm-unpinned')?.checked) {
       recomputeSettingsDirtyUi();
+      return;
+    }
+    const cfg = ui.snapshot?.config;
+    if (cfg?.state === 'active' && cfg?.ownershipMode === 'managed') {
+      let plan = null;
+      try {
+        plan = await fetchMigrationPlan(
+          { isDriverUpgrade: true },
+          { title: 'Checking Upgrade Options', message: 'Checking staging storage & virtual disks…' }
+        );
+      } catch (err) {
+        failJobProgress({
+          title: 'Failed to Probe Migration Plan',
+          message: err?.message || 'Unable to evaluate AIM Toolkit upgrade options.',
+          persistent: false,
+        });
+        return;
+      }
+      openRebuildModalForUpdateAim({ migrationPlan: plan, isPinnedTarget });
       return;
     }
     await runOperation(

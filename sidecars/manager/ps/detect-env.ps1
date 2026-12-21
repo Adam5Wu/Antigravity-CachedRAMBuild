@@ -23,9 +23,22 @@ $aimVersion = if ($aimReg -and $aimReg.DisplayVersion) { [string]$aimReg.Display
 $phdskSvc = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
 $pfro = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
 $rebootPending = $false
-if ($pfro) {
-    foreach ($line in @($pfro)) {
-        if ([string]$line -match 'phdskmnt|AIM Toolkit') { $rebootPending = $true }
+if ($null -ne $pfro) {
+    $pfroArr = @($pfro)
+    $pfroCount = $pfroArr.Count
+    for ($i = 0; $i -lt $pfroCount; $i += 2) {
+        $src = if ($null -ne $pfroArr[$i]) { [string]$pfroArr[$i] } else { '' }
+        $hasDst = ($i + 1) -lt $pfroCount
+        $dst = if ($hasDst -and $null -ne $pfroArr[$i + 1]) { [string]$pfroArr[$i + 1] } elseif ($hasDst) { '' } else { $null }
+
+        if ($hasDst -and ($src -match '(?i)^\*?\d*\\\?\?\\.*\\AIM Toolkit\\[^\\]+\.old$') -and [string]::IsNullOrWhiteSpace($dst)) {
+            continue
+        }
+
+        if (($src -match '(?i)(?:phdskmnt\.sys|phdskmnt|\\AIM Toolkit\\)') -or ($null -ne $dst -and ($dst -match '(?i)(?:phdskmnt\.sys|phdskmnt|\\AIM Toolkit\\)'))) {
+            $rebootPending = $true
+            break
+        }
     }
 }
 

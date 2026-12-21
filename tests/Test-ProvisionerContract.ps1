@@ -1440,6 +1440,552 @@ Write-Output 'RETRY_AND_FLAGS_OK'
             try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuSeed, $false) } catch {}
         }
     }
+
+    Assert-Test "14. R2 Clean Uninstall pnputil fallback (localized), sc delete phdskmnt, empty dir cleanup & *.old PFRO filter" {
+        # 14a. Get-PhdskmntOemInfNames parses Chinese/localized pnputil /enum-drivers output
+        $zhPnputilOut = @"
+Microsoft PnP 工具
+
+发布名称:     oem12.inf
+原始名称:     otherdrv.inf
+驱动程序包提供程序:   Contoso
+
+发布名称:     oem42.inf
+原始名称:     phdskmnt.inf
+驱动程序包提供程序:   Arsenal Consulting, Inc.
+类:           SCSIAdapter
+
+发布名称:     OEM42.INF
+原始名称:     PHDSKMNT.INF
+
+发布名称:     oem99.inf
+原始名称:     unrelated.inf
+"@
+        $parsedOems = @(Get-PhdskmntOemInfNames -PnputilOutput $zhPnputilOut)
+        Assert-Equal $parsedOems.Count 1 "Expected exactly 1 deduplicated oem#.inf, got $($parsedOems -join ', ')"
+        Assert-Equal $parsedOems[0] 'oem42.inf' "Expected oem42.inf"
+        Assert-Equal (@(Get-PhdskmntOemInfNames -PnputilOutput '')).Count 0 "Empty pnputil output yields empty array"
+
+        # 14b. Test-PfroHasAimRebootTrigger & Test-AimRebootRequired *.old PFRO filtering
+        Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('*1\??\C:\Program Files\AIM Toolkit\RamDyn.old', '')) $false "RamDyn.old + empty dst must be ignored"
+        Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Program Files\AIM Toolkit\RamDiskUI.old', '')) $false "Any *.old + empty dst in AIM Toolkit must be ignored"
+        Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Program Files\AIM Toolkit\RamDyn.old', '', '\??\C:\Temp\x.tmp', '')) $false "Multiple benign pairs must be ignored"
+        Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Program Files\AIM Toolkit\RamDyn.old', '\??\C:\Program Files\AIM Toolkit\RamDyn.exe')) $true "*.old with non-empty dst must trigger"
+        Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Temp\foo.old', '\??\C:\Program Files\AIM Toolkit\RamDyn.old')) $true "Non-empty dst targeting AIM Toolkit must trigger"
+        Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Program Files\AIM Toolkit\aim_ll.exe', '')) $true "aim_ll.exe PFRO must trigger"
+        Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Windows\System32\drivers\phdskmnt.sys', '')) $true "phdskmnt.sys PFRO must trigger"
+        Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Program Files\AIM Toolkit\RamDyn.old')) $true "Odd trailing element must trigger conservatively"
+        Assert-Equal (Test-AimRebootRequired -MountSucceeded:$true -PendingFileRenameOperations @('*1\??\C:\Program Files\AIM Toolkit\RamDyn.old', '')) $false "Test-AimRebootRequired ignores RamDyn.old delete pair"
+
+        # 14c. Invoke-StagedCleanAimTeardown: pnputil fallback on --uninstall exit 3, sc delete phdskmnt, empty dir removal vs preserve
+        $r2Hkcu = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
+        try {
+            $r2Child = Invoke-ProvisionerDotSourcedChild @"
+`$hive = [Microsoft.Win32.RegistryHive]::CurrentUser
+`$trustSub = '$r2Hkcu\TrustedAimDigests'
+`$aimTkSub = '$r2Hkcu\AIM-tk'
+`$uninstSub = '$r2Hkcu\Uninstall'
+`$stageExt = Join-Path '$testRoot' 'r2_stage'
+`$aimDirDelete = Join-Path '$testRoot' 'r2_aim_delete'
+`$aimDirPreserve = Join-Path '$testRoot' 'r2_aim_preserve'
+[System.IO.Directory]::CreateDirectory(`$stageExt) | Out-Null
+[System.IO.Directory]::CreateDirectory(`$aimDirDelete) | Out-Null
+[System.IO.Directory]::CreateDirectory(`$aimDirPreserve) | Out-Null
+[System.IO.File]::WriteAllText((Join-Path `$stageExt 'aim_ll.exe'), 'MZ-staged')
+[System.IO.File]::WriteAllText((Join-Path `$aimDirDelete 'phdskmnt.sys'), 'locked')
+[System.IO.File]::WriteAllText((Join-Path `$aimDirPreserve 'phdskmnt.sys'), 'locked')
+`$fakePkg = [pscustomobject]@{ StageDir = `$stageExt; ExtractDir = `$stageExt }
+
+`$script:pnpDeletes = New-Object System.Collections.Generic.List[string]
+`$script:scDeletes = New-Object System.Collections.Generic.List[string]
+function Get-CimAimDisks { param([string]`$ExcludeDriveUpper='') return @() }
+function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @() }
+function Get-Service {
+    param([string]`$Name, [string]`$ErrorAction='')
+    if (`$Name -eq 'phdskmnt') {
+        return [pscustomobject]@{ Name = 'phdskmnt'; Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped }
+    }
+    return `$null
+}
+function Invoke-NativeProcess {
+    param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0)
+    `$argStr = (`$Arguments -join ' ')
+    if (`$FilePath -like '*aim_ll.exe' -and `$argStr -eq '--uninstall') {
+        return [pscustomobject]@{ ExitCode = 3; StdOut = '1 device(s) removed.'; StdErr = 'Access Denied' }
+    }
+    if (`$FilePath -like '*pnputil.exe' -and `$argStr -eq '/enum-drivers') {
+        return [pscustomobject]@{ ExitCode = 0; StdOut = "发布名称: oem77.inf`r`n原始名称: phdskmnt.inf`r`n"; StdErr = '' }
+    }
+    if (`$FilePath -like '*pnputil.exe' -and `$Arguments[0] -eq '/delete-driver') {
+        `$script:pnpDeletes.Add(`$argStr)
+        return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+    }
+    if (`$FilePath -like '*sc.exe' -and `$Arguments[0] -eq 'delete') {
+        `$script:scDeletes.Add(`$Arguments[1])
+        return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+    }
+    return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+}
+
+`$w = @()
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$false -AimInstallDir `$aimDirDelete -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0 -WarningVariable w 3>`$null
+if (`$script:pnpDeletes -notcontains '/delete-driver oem77.inf /uninstall /force') { throw "Missing pnputil /delete-driver fallback: `$(`$script:pnpDeletes -join '; ')" }
+if (`$script:scDeletes -notcontains 'phdskmnt') { throw "Missing sc.exe delete phdskmnt: `$(`$script:scDeletes -join '; ')" }
+if ([System.IO.Directory]::Exists(`$aimDirDelete)) { throw 'Empty AimInstallDir must be deleted when -PreserveExternalAimConfig:false' }
+
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$true -AimInstallDir `$aimDirPreserve -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0 -WarningVariable w 3>`$null
+if (-not [System.IO.Directory]::Exists(`$aimDirPreserve)) { throw 'AimInstallDir directory must remain when -PreserveExternalAimConfig:true' }
+if (([System.IO.Directory]::GetFileSystemEntries(`$aimDirPreserve)).Count -ne 0) { throw 'AimInstallDir contents must be cleared' }
+
+# Also verify pnputil runs unconditionally even when phdskmnt service is already absent
+`$script:pnpDeletes.Clear()
+function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$false -AimInstallDir `$aimDirPreserve -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0
+if (`$script:pnpDeletes -notcontains '/delete-driver oem77.inf /uninstall /force') { throw 'pnputil cleanup must run unconditionally even when phdskmnt service is missing' }
+Write-Output 'R2_CLEAN_UNINSTALL_OK'
+"@
+            Assert-Equal $r2Child.ExitCode 0 "R2 clean uninstall child failed: $($r2Child.Output)"
+            Assert-True ($r2Child.Output -match 'R2_CLEAN_UNINSTALL_OK') "Expected R2_CLEAN_UNINSTALL_OK"
+        }
+        finally {
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($r2Hkcu, $false) } catch {}
+        }
+    }
+
+    Assert-Test "15. R3 Provisioner SetVolumeLabel & MoveDriveLetter (REBOOT_REQUIRED guard, robocopy, dismount rollback)" {
+        $dummyPkg = Join-Path $testRoot "r3_dummy.zip"
+        [System.IO.File]::WriteAllText($dummyPkg, "zip")
+        $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
+        $dig64 = ("a" * 64)
+
+        # 15a. CLI parameter rejections for SetVolumeLabel & MoveDriveLetter
+        $rLblRef = Invoke-ProvisionerCli @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $dig64)
+        Assert-Equal $rLblRef.ExitCode 1 "SetVolumeLabel must reject -RefreshTrustedAimHashes"
+        $rLblInst = Invoke-ProvisionerCli @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        Assert-Equal $rLblInst.ExitCode 1 "SetVolumeLabel must reject -InstallerPath"
+        $rMoveSame = Invoke-ProvisionerCli @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
+        Assert-Equal $rMoveSame.ExitCode 1 "MoveDriveLetter with same Old/New drive letter must fail"
+        $rMoveBadTmp = Invoke-ProvisionerCli @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "Y", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "..\escape")
+        Assert-Equal $rMoveBadTmp.ExitCode 1 "MoveDriveLetter must reject unsafe -TempRelPath"
+
+        # 15b. SetVolumeLabel signed-only, unmanaged rejection, mounted Set-Volume & HKCU label sync + MoveDriveLetter guards
+        $r3SecondBacking = Join-Path $testRoot "r3_second_subst"
+        [System.IO.Directory]::CreateDirectory($r3SecondBacking) | Out-Null
+        $r3SecondDrive = ''
+        $r3SecondMapped = $false
+        for ($attempt = 0; $attempt -lt 8; $attempt++) {
+            $cand = Get-FreeTestDriveLetter
+            if ($cand -eq $script:substDrive) { continue }
+            $null = & subst "${cand}:" $r3SecondBacking 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $r3SecondDrive = $cand
+                $r3SecondMapped = $true
+                break
+            }
+        }
+        if (-not $r3SecondMapped) { throw "Failed to map second subst drive for R3 MoveDriveLetter test." }
+
+        $r3Hkcu = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
+        try {
+            $r3Child = Invoke-ProvisionerDotSourcedChild @"
+`$hive = [Microsoft.Win32.RegistryHive]::CurrentUser
+`$aimTkSub = '$r3Hkcu\AIM-tk'
+Write-AimDriveRegistryKeys -DriveLetter 'R' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'OLDLBL' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+`$ak = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$true)
+`$ak.SetValue('WantedDrive', 82, [Microsoft.Win32.RegistryValueKind]::DWord)
+`$ak.SetValue('Label', 'OLDLBL', [Microsoft.Win32.RegistryValueKind]::String)
+`$ak.Close()
+
+function Test-AimLlSigned { }
+function Assert-InstalledAimTrusted { throw 'TRUST_MUST_NOT_RUN_FOR_SETVOLUMELABEL' }
+function Test-ActiveAimVolume { param([string]`$DriveLetter) return `$false }
+function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='') return `$false }
+
+`$DriveLetter = 'R'
+`$Label = 'UNMANAGED'
+`$refusedUnm = `$false
+try {
+    Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+} catch { `$refusedUnm = `$_.Exception.Message -match 'not an active or managed' }
+if (-not `$refusedUnm) { throw 'SetVolumeLabel must refuse unmanaged/inactive drive' }
+
+function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='') return (`$DriveLetter -eq 'R') }
+`$script:setVolCalled = `$false
+function Set-Volume { param([string]`$DriveLetter, [string]`$NewFileSystemLabel, [string]`$ErrorAction='') `$script:setVolCalled = `$true }
+`$DriveLetter = 'R'
+`$Label = 'NEWLBL'
+# Unmounted managed drive skips Set-Volume if drive root absent, updates registry
+`$rcLbl = Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub
+if (`$rcLbl -ne 0) { throw "SetVolumeLabel returned `$rcLbl" }
+`$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
+if (`$ak2.GetValue('R_Label') -ne 'NEWLBL' -or `$ak2.GetValue('Label') -ne 'NEWLBL') {
+    `$ak2.Close(); throw 'SetVolumeLabel did not update R_Label and matching unprefixed Label'
+}
+`$ak2.Close()
+
+# Mounted subst drive invokes Set-Volume
+`$DriveLetter = '$($script:substDrive)'
+`$Label = 'MOUNTED_LBL'
+function Test-ActiveAimVolume { param([string]`$DriveLetter) return (`$DriveLetter -eq '$($script:substDrive)') }
+`$rcLbl2 = Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub
+if (-not `$script:setVolCalled) { throw 'SetVolumeLabel did not call Set-Volume for mounted drive' }
+
+# 15c. MoveDriveLetter REBOOT_REQUIRED guard: never robocopy, never dismount OldDriveLetter
+`$script:robocopyCalls = New-Object System.Collections.Generic.List[string]
+`$script:dismountCalls = New-Object System.Collections.Generic.List[string]
+function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
+function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
+function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') }
+function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='') return 0 }
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
+function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$true }
+function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) `$script:robocopyCalls.Add("`$SourceDir->`$DestDir") }
+function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) `$script:dismountCalls.Add(`$DriveLetter) }
+
+`$Action = 'MoveDriveLetter'
+`$OldDriveLetter = '$($script:substDrive)'
+`$DriveLetter = '$r3SecondDrive'
+`$Label = 'MOVED'
+`$SizeGB = 4
+`$Dynamic = 1
+`$BlockSizeExp = 17
+`$UserSid = 'S-1-5-21-1-2-3'
+`$TempRelPath = 'sub\temp'
+`$SetDefenderExclusion = 0
+`$rcMoveReb = Invoke-AimActionMoveDriveLetter
+if (`$rcMoveReb -ne 0 -or `$script:robocopyCalls.Count -ne 0 -or `$script:dismountCalls.Count -ne 0) {
+    throw 'MoveDriveLetter REBOOT_REQUIRED guard failed: must NOT robocopy or dismount OldDriveLetter'
+}
+
+# MoveDriveLetter robocopy failure rolls back NewDriveLetter and preserves OldDriveLetter
+`$oldSubstDrive = '$($script:substDrive)'
+`$newTargetDrive = '$r3SecondDrive'
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
+function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) throw 'ROBOCOPY_FAIL' }
+`$DriveLetter = `$newTargetDrive
+`$OldDriveLetter = `$oldSubstDrive
+`$script:dismountCalls.Clear()
+`$threwRc = `$false
+try { Invoke-AimActionMoveDriveLetter | Out-Null } catch { `$threwRc = `$_.Exception.Message -match 'ROBOCOPY_FAIL' }
+if (-not `$threwRc -or (`$script:dismountCalls -notcontains `$newTargetDrive) -or (`$script:dismountCalls -contains `$oldSubstDrive)) {
+    throw "MoveDriveLetter robocopy failure must rollback `$newTargetDrive and preserve `$oldSubstDrive (dismounts: `$(`$script:dismountCalls -join ','))"
+}
+
+# MoveDriveLetter dismount OldUpper failure rolls back NewUpper
+function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$false }
+function Invoke-DismountAimVolume {
+    param([string]`$DriveLetter, [switch]`$Force)
+    `$script:dismountCalls.Add(`$DriveLetter)
+    if (`$DriveLetter -eq `$oldSubstDrive) { throw 'OLD_DISMOUNT_LOCKED' }
+}
+`$script:dismountCalls.Clear()
+`$threwOld = `$false
+try { Invoke-AimActionMoveDriveLetter | Out-Null } catch { `$threwOld = `$_.Exception.Message -match 'OLD_DISMOUNT_LOCKED' }
+if (-not `$threwOld -or (`$script:dismountCalls -notcontains `$oldSubstDrive) -or (`$script:dismountCalls -notcontains `$newTargetDrive)) {
+    throw "MoveDriveLetter dismount failure must rollback `$newTargetDrive (dismounts: `$(`$script:dismountCalls -join ','))"
+}
+
+Write-Output 'R3_PROVISIONER_OK'
+"@
+            Assert-Equal $r3Child.ExitCode 0 "R3 child failed: $($r3Child.Output)"
+            Assert-True ($r3Child.Output -match 'R3_PROVISIONER_OK') "Expected R3_PROVISIONER_OK"
+        }
+        finally {
+            if ($r3SecondMapped) { & subst "${r3SecondDrive}:" /d 2>$null | Out-Null }
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($r3Hkcu, $false) } catch {}
+        }
+    }
+
+    Assert-Test "16. R4 Unified Migration (Assert-SafeOptionalTempRelPath, Test-VolumeHasUserData, Assert-SafeOnDiskStagingDir, TempRamDisk/OnDisk & STAGED_DATA_PRESERVED)" {
+        # 16a. Assert-SafeOptionalTempRelPath
+        Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath '') '' "Empty TempRelPath"
+        Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath 'temp') 'temp' "Simple temp"
+        Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath 'rambuild/temp') 'rambuild\temp' "Normalized slash"
+        foreach ($badRel in @('\temp', 'temp\', 'C:\temp', '..\temp', 'a/../b', '.', '-temp', 'sub/-temp', 'a|b', "a`0b")) {
+            Assert-Throws { Assert-SafeOptionalTempRelPath -TempRelPath $badRel } "" "TempRelPath '$badRel' must throw"
+        }
+
+        # 16b. Test-VolumeHasUserData on subst drive
+        $substRoot = "$($script:substDrive):\"
+        $subTmp = Join-Path $substRoot "rambuild\temp"
+        $subBuilds = Join-Path $substRoot "rambuild\builds"
+        [System.IO.Directory]::CreateDirectory($subTmp) | Out-Null
+        [System.IO.Directory]::CreateDirectory($subBuilds) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $subTmp "junk.tmp"), "ignored-temp")
+        Assert-Equal (Test-VolumeHasUserData -DriveLetter $script:substDrive -TempRelPath 'rambuild\temp') $false "Files strictly inside TempRelPath + empty skeleton dirs must yield false"
+
+        $userFile = Join-Path $subBuilds "user.txt"
+        [System.IO.File]::WriteAllText($userFile, "")
+        Assert-Equal (Test-VolumeHasUserData -DriveLetter $script:substDrive -TempRelPath 'rambuild\temp') $true "Even 0-byte user file outside TempRelPath must yield true"
+        Remove-Item -LiteralPath $userFile -Force
+
+        # 16c. Assert-SafeOnDiskStagingDir
+        $validLeaf = Join-Path $testRoot "nonexistent_leaf\staging"
+        $stVal = Assert-SafeOnDiskStagingDir -StagingDir $validLeaf -OldDriveLetter 'R' -NewDriveLetter 'S'
+        Assert-Equal $stVal.DeepestExisting $testRoot "DeepestExisting mismatch"
+        Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir '' } "" "Empty StagingDir must throw"
+        Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir '\\server\share\stg' } "" "UNC StagingDir must throw"
+        Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir 'C:\a\..\b' } "" "Traversal StagingDir must throw"
+        Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir "$($script:substDrive):\stg" -OldDriveLetter $script:substDrive } "" "StagingDir resolving to OldDriveLetter must throw"
+        Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir "$($script:substDrive):\stg" -NewDriveLetter $script:substDrive } "" "StagingDir resolving to NewDriveLetter must throw"
+
+        # 16d. CLI rejection of TempRamDisk with -InstallerPath / non-Rebuild actions
+        $dummyPkg = Join-Path $testRoot "r4_dummy.zip"
+        [System.IO.File]::WriteAllText($dummyPkg, "zip")
+        $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
+        $rTmpWithInst = Invoke-ProvisionerCli @("-Action", "Rebuild", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "TempRamDisk", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        Assert-Equal $rTmpWithInst.ExitCode 1 "TempRamDisk with -InstallerPath must fail"
+        Assert-True ($rTmpWithInst.Output -match 'TempRamDisk cannot be used when -InstallerPath') "Unexpected TempRamDisk error: $($rTmpWithInst.Output)"
+
+        $rNonRebMode = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "OnDisk")
+        Assert-Equal $rNonRebMode.ExitCode 1 "-MigrationMode on Mount must fail"
+        $rNonRebTmp = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "temp")
+        Assert-Equal $rNonRebTmp.ExitCode 1 "-TempRelPath on Mount must fail"
+
+        # 16e. Invoke-AimActionRebuild TempRamDisk flow + Step 4 REBOOT_REQUIRED guard (skips Step 5 robocopy, emits STAGED_DATA_PRESERVED) + Step 1 TempRamDisk guards
+        $r4SpareDrive = Get-FreeTestDriveLetter
+        $r4Child = Invoke-ProvisionerDotSourcedChild @"
+`$oldDrv = '$($script:substDrive)'
+[System.IO.File]::WriteAllText("`${oldDrv}:\keep.txt", 'keep-me')
+`$script:steps = New-Object System.Collections.Generic.List[string]
+`$script:dismountedDrives = New-Object System.Collections.Generic.List[string]
+`$script:removedRegDrives = New-Object System.Collections.Generic.List[string]
+`$script:robocopyExcludes = @()
+`$script:preservedOut = New-Object System.Collections.Generic.List[string]
+function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
+function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
+function Get-SpareTempDriveLetter { param([string[]]`$ExcludeLetters=@()) return `$oldDrv }
+function Invoke-MountAimVolume {
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag)
+    `$script:steps.Add("Mount:`${DriveLetter}:`${Label}")
+    return 0
+}
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
+function Invoke-RobocopyMirror {
+    param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@())
+    `$script:steps.Add("Robocopy:`$SourceDir->`$DestDir")
+    if (`$script:robocopyExcludes.Count -eq 0) {
+        `$script:robocopyExcludes = @(`$ExcludeDirs)
+    }
+}
+function Invoke-DismountAimVolume {
+    param([string]`$DriveLetter, [switch]`$Force)
+    `$script:steps.Add("Dismount:`$DriveLetter")
+    `$script:dismountedDrives.Add(`$DriveLetter)
+}
+function Remove-AimDriveRegistryKeys {
+    param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='')
+    `$script:removedRegDrives.Add(`$DriveLetter)
+    return @("`${DriveLetter}_WantedDrive")
+}
+
+`$Action = 'Rebuild'
+`$DriveLetter = `$oldDrv
+`$OldDriveLetter = `$oldDrv
+`$Label = 'REB'
+`$SizeGB = 6
+`$Dynamic = 1
+`$BlockSizeExp = 17
+`$UserSid = 'S-1-5-21-1-2-3'
+`$MigrationMode = 'TempRamDisk'
+`$TempRelPath = 'rambuild\temp'
+`$SetDefenderExclusion = 0
+`$rc1 = Invoke-AimActionRebuild -ScExe 'sc.exe'
+if (`$rc1 -ne 0) { throw "TempRamDisk rebuild returned `$rc1" }
+if (`$script:robocopyExcludes -notcontains "`${oldDrv}:\rambuild\temp") { throw "Expected exact TempRelPath exclusion, got: `$(`$script:robocopyExcludes -join ',')" }
+`$expectedOrder = "Mount:`${oldDrv}:CRB_STAGE|Robocopy:`${oldDrv}:\->`${oldDrv}:\|Dismount:`${oldDrv}|Mount:`${oldDrv}:REB|Robocopy:`${oldDrv}:\->`${oldDrv}:\|Dismount:`${oldDrv}"
+if ((`$script:steps -join '|') -ne `$expectedOrder) {
+    throw "Unexpected TempRamDisk 4-step sequence: `$(`$script:steps -join '|')"
+}
+
+# Step 4 REBOOT_REQUIRED guard: never run Step 5 robocopy, preserve OnDisk staging for non-installer rebuild
+`$stgBase = Join-Path '$testRoot' 'r4_ondisk_stg'
+[System.IO.Directory]::CreateDirectory(`$stgBase) | Out-Null
+`$script:steps.Clear()
+`$script:mountCount = 0
+function Invoke-MountAimVolume {
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag)
+    `$script:mountCount++
+    `$script:steps.Add("Mount:`$DriveLetter")
+    return 0
+}
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
+function New-OnDiskStagingRunDir { param([string]`$StagingBase, [string]`$UserSid) `$d = Join-Path `$StagingBase 'run1'; [System.IO.Directory]::CreateDirectory(`$d) | Out-Null; return `$d }
+`$MigrationMode = 'OnDisk'
+`$StagingDir = `$stgBase
+`$rc2 = Invoke-AimActionRebuild -ScExe 'sc.exe'
+if (`$rc2 -ne 0) { throw "OnDisk REBOOT_REQUIRED returned `$rc2" }
+if (@(`$script:steps | Where-Object { `$_ -like 'Robocopy:*' }).Count -ne 1) {
+    throw "Step 5 Robocopy MUST be skipped when Step 4 returns REBOOT_REQUIRED (steps: `$(`$script:steps -join '|'))"
+}
+if (-not [System.IO.Directory]::Exists((Join-Path `$stgBase 'run1'))) {
+    throw 'Non-installer OnDisk staging dir must be preserved on Step 4 REBOOT_REQUIRED'
+}
+
+# 16f. Step 1 TempRamDisk REBOOT_REQUIRED and mount throw both clean up tempLetter registry keys without dismounting OldDriveLetter
+`$tempSpare = '$r4SpareDrive'
+function Get-SpareTempDriveLetter { param([string[]]`$ExcludeLetters=@()) return `$tempSpare }
+`$MigrationMode = 'TempRamDisk'
+`$StagingDir = ''
+`$script:steps.Clear()
+`$script:dismountedDrives.Clear()
+`$script:removedRegDrives.Clear()
+`$rcStep1Reb = Invoke-AimActionRebuild -ScExe 'sc.exe'
+if (`$rcStep1Reb -ne 0) { throw "Step 1 TempRamDisk REBOOT_REQUIRED returned `$rcStep1Reb" }
+if (`$script:removedRegDrives -notcontains `$tempSpare) {
+    throw "Step 1 TempRamDisk REBOOT_REQUIRED must invoke Remove-AimDriveRegistryKeys for `$tempSpare (got: `$(`$script:removedRegDrives -join ','))"
+}
+if (`$script:dismountedDrives -contains `$oldDrv) {
+    throw "Step 1 TempRamDisk REBOOT_REQUIRED must NOT dismount OldDriveLetter `$oldDrv (dismounts: `$(`$script:dismountedDrives -join ','))"
+}
+
+function Invoke-MountAimVolume {
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag)
+    throw 'STEP1_TEMP_MOUNT_FAIL'
+}
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
+`$script:dismountedDrives.Clear()
+`$script:removedRegDrives.Clear()
+`$threwStep1Mount = `$false
+try {
+    Invoke-AimActionRebuild -ScExe 'sc.exe' | Out-Null
+}
+catch {
+    `$threwStep1Mount = `$_.Exception.Message -match 'STEP1_TEMP_MOUNT_FAIL'
+}
+if (-not `$threwStep1Mount) { throw 'Step 1 TempRamDisk mount throw did not propagate STEP1_TEMP_MOUNT_FAIL' }
+if (`$script:removedRegDrives -notcontains `$tempSpare) {
+    throw "Step 1 TempRamDisk mount throw must invoke Remove-AimDriveRegistryKeys for `$tempSpare (got: `$(`$script:removedRegDrives -join ','))"
+}
+if (`$script:dismountedDrives -contains `$oldDrv) {
+    throw "Step 1 TempRamDisk mount throw must NOT dismount OldDriveLetter `$oldDrv (dismounts: `$(`$script:dismountedDrives -join ','))"
+}
+Write-Output 'R4_MIGRATION_OK'
+"@
+        Assert-Equal $r4Child.ExitCode 0 "R4 migration child failed: $($r4Child.Output)"
+        Assert-True ($r4Child.Output -match 'R4_MIGRATION_OK') "Expected R4_MIGRATION_OK"
+        Assert-True ($r4Child.Output -match 'STAGED_DATA_PRESERVED=') "Expected STAGED_DATA_PRESERVED output marker"
+    }
+
+    Assert-Test "17. R5 Driver Upgrade Orchestration (Test-AimDriverBinaryChanged, zero-unit/zero-RamDyn, user-mode vs driver-change, REBOOT_REQUIRED cleanup)" {
+        $drvA = Join-Path $testRoot "r5_installed.sys"
+        $extDir = Join-Path $testRoot "r5_extract"
+        $extDrvDir = Join-Path $extDir "driver\Win10\x64"
+        [System.IO.Directory]::CreateDirectory($extDrvDir) | Out-Null
+        [System.IO.File]::WriteAllText($drvA, "driver-v1")
+        [System.IO.File]::WriteAllText((Join-Path $extDrvDir "phdskmnt.sys"), "driver-v1")
+        $fakePkg = [pscustomobject]@{ StageDir = $extDir; ExtractDir = $extDir; ConfigExe = (Join-Path $extDir 'config.exe'); ArchiveSha256 = ('1' * 64) }
+
+        Assert-Equal (Test-AimDriverBinaryChanged -StagedPackage $fakePkg -DriverPath $drvA) $false "Identical driver SHA-256 -> false"
+        [System.IO.File]::WriteAllText((Join-Path $extDrvDir "phdskmnt.sys"), "driver-v2")
+        Assert-Equal (Test-AimDriverBinaryChanged -StagedPackage $fakePkg -DriverPath $drvA) $true "Changed driver SHA-256 -> true"
+        Assert-Equal (Test-AimDriverBinaryChanged -StagedPackage $fakePkg -DriverPath (Join-Path $testRoot "missing.sys")) $true "Missing installed driver -> true"
+
+        $r5Child = Invoke-ProvisionerDotSourcedChild @"
+`$oldDrv = '$($script:substDrive)'
+[System.IO.File]::WriteAllText("`${oldDrv}:\proj_data.txt", 'data')
+`$extDir = '$extDir'
+`$stgBase = Join-Path '$testRoot' 'r5_stg'
+[System.IO.Directory]::CreateDirectory(`$stgBase) | Out-Null
+[System.IO.File]::WriteAllText((Join-Path `$extDir 'aim_ll.exe'), 'MZ-staged')
+
+function Expand-VerifiedAimPackage {
+    param([string]`$InstallerPath, [string]`$ExpectedSha256, [switch]`$AllowUnpinnedInstaller)
+    return [pscustomobject]@{ StageDir = `$extDir; ExtractDir = `$extDir; ConfigExe = (Join-Path `$extDir 'config.exe'); ArchiveSha256 = ('1' * 64) }
+}
+function Remove-StagingDirsSafe { param([pscustomobject]`$StagedPackage) }
+function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
+function Test-AimLlSigned { }
+function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) }
+function New-OnDiskStagingRunDir { param([string]`$StagingBase, [string]`$UserSid) `$d = Join-Path `$StagingBase ('run_' + [guid]::NewGuid().ToString('N').Substring(0,6)); [System.IO.Directory]::CreateDirectory(`$d) | Out-Null; return `$d }
+function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) }
+function Get-AimLlFullListOutput { param([string]`$AimLlPath) return '' }
+function Get-CimAimDisks { param([string]`$ExcludeDriveUpper='') return @() }
+function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
+
+# 17a. Active RamDyn.exe with -DismountOtherAimDisks:false aborts BEFORE Step 3 and preserves staged data
+`$script:installerRan = `$false
+function Invoke-VerifiedAimInstaller { param([pscustomobject]`$StagedPackage) `$script:installerRan = `$true }
+function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @([pscustomobject]@{ Source = 'RamDynProcess'; DriveLetter = 'T'; Detail = 'RamDyn T:' }) }
+function Get-AimLlUnitIdList { param([string]`$AimLlPath) return @() }
+
+`$Action = 'Rebuild'
+`$DriveLetter = `$oldDrv
+`$OldDriveLetter = `$oldDrv
+`$Label = 'REB'
+`$SizeGB = 4
+`$Dynamic = 1
+`$BlockSizeExp = 17
+`$UserSid = 'S-1-5-21-1-2-3'
+`$InstallerPath = 'C:\dummy\aim.zip'
+`$ExpectedSha256 = ('1' * 64)
+`$MigrationMode = 'OnDisk'
+`$StagingDir = `$stgBase
+`$DismountOtherAimDisks = `$false
+`$threwOther = `$false
+try {
+    Invoke-AimActionRebuild -ScExe 'sc.exe' | Out-Null
+} catch {
+    `$threwOther = `$_.Exception.Message -match 'DismountOtherAimDisks.*false' -and `$_.Exception.Message -match 'Staged data preserved'
+}
+if (-not `$threwOther -or `$script:installerRan) { throw 'Must abort before Step 3 and preserve staged data when other RamDyn.exe remains' }
+
+# 17b. Zombie unit 000002 dismounted via -d -u 000002; user-mode-only (Test-AimDriverBinaryChanged=false) skips Invoke-StagedCleanAimTeardown
+# Keep real Get-AimListDisks unstubbed so AimLlDevice from drive-letterless unit 000002 proves it no longer blocks zombie cleanup.
+`$script:zombieDismounts = New-Object System.Collections.Generic.List[string]
+`$script:teardownCalls = 0
+`$script:unitListPass = 0
+function Get-AimLlFullListOutput { param([string]`$AimLlPath) return "Device number 000002``r``nNo volumes attached.``r``n1 devices found." }
+`$realDiskList = @(Get-AimListDisks -ExcludeDriveUpper '' -AimListOutput (Get-AimLlFullListOutput -AimLlPath 'aim_ll.exe'))
+if (`$realDiskList.Count -ne 1 -or `$realDiskList[0].Source -ne 'AimLlDevice') {
+    throw "Expected real Get-AimListDisks to emit AimLlDevice for zombie unit 000002 (got: `$(`$realDiskList | ConvertTo-Json -Compress))"
+}
+function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @() }
+function Get-AimLlUnitIdList {
+    param([string]`$AimLlPath)
+    `$script:unitListPass++
+    if (`$script:unitListPass -eq 1) { return @('000002') }
+    return @()
+}
+function Invoke-NativeProcess {
+    param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0)
+    if (`$FilePath -like '*aim_ll.exe' -and (`$Arguments -join ' ') -eq '-d -u 000002') {
+        `$script:zombieDismounts.Add('000002')
+    }
+    return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+}
+function Test-AimDriverBinaryChanged { param([pscustomobject]`$StagedPackage, [string]`$DriverPath='') return `$false }
+function Invoke-StagedCleanAimTeardown { param([pscustomobject]`$StagedPackage, [string]`$ScExe, [switch]`$Force, [switch]`$PreserveExternalAimConfig, [string]`$CleanupDriveLetter='') `$script:teardownCalls++ }
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
+function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag) return 0 }
+
+`$rcUserMode = Invoke-AimActionRebuild -ScExe 'sc.exe'
+if (`$rcUserMode -ne 0 -or (`$script:zombieDismounts -notcontains '000002') -or `$script:teardownCalls -ne 0 -or (-not `$script:installerRan)) {
+    throw "User-mode upgrade failed (rc=`$rcUserMode, zombies=`$(`$script:zombieDismounts -join ','), teardown=`$script:teardownCalls, inst=`$script:installerRan)"
+}
+
+# 17c. Driver-changing upgrade + Step 3 REBOOT_REQUIRED calls Invoke-StagedCleanAimTeardown and deletes OnDisk runStagingDir
+`$script:teardownCalls = 0
+`$script:unitListPass = 0
+function Get-AimLlFullListOutput { param([string]`$AimLlPath) return '' }
+function Get-AimLlUnitIdList { param([string]`$AimLlPath) return @() }
+function Test-AimDriverBinaryChanged { param([pscustomobject]`$StagedPackage, [string]`$DriverPath='') return `$true }
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
+`$stgBaseReb = Join-Path '$testRoot' 'r5_stg_reb'
+[System.IO.Directory]::CreateDirectory(`$stgBaseReb) | Out-Null
+`$StagingDir = `$stgBaseReb
+`$rcDrvReb = Invoke-AimActionRebuild -ScExe 'sc.exe'
+if (`$rcDrvReb -ne 0 -or `$script:teardownCalls -ne 1) {
+    throw "Driver-changing upgrade must call Invoke-StagedCleanAimTeardown once (got `$script:teardownCalls)"
+}
+if ([System.IO.Directory]::Exists(`$stgBaseReb)) {
+    throw 'OnDisk staging dir must be deleted when -InstallerPath upgrade hits REBOOT_REQUIRED'
+}
+Write-Output 'R5_UPGRADE_OK'
+"@
+        Assert-Equal $r5Child.ExitCode 0 "R5 child failed: $($r5Child.Output)"
+        Assert-True ($r5Child.Output -match 'R5_UPGRADE_OK') "Expected R5_UPGRADE_OK"
+    }
 }
 finally {
     if ($script:substMapped) {

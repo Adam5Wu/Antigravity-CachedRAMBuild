@@ -9,6 +9,7 @@ import {
   validateDriveLetter,
   validateIntRange,
   validateLabel,
+  validateMigrationMode,
   validateRootSubfolder,
 } from '../config.mjs';
 import { isSubPath, isVolumeWritable } from '../fsSafe.mjs';
@@ -31,10 +32,36 @@ export function createInstallActions({
   setJobProgress,
   finalizeUiJobSnapshot,
   setLastErrorBanner,
+  probeMigration = null,
 }) {
   function hasExistingTrackedProjects() {
     const store = configStore.readProjectsSync();
     return Object.values(store.projects).some((e) => e && e.sourcePath && fs.existsSync(e.sourcePath));
+  }
+
+  async function doProbeMigration(params) {
+    if (typeof probeMigration === 'function') {
+      return probeMigration(params);
+    }
+    return {
+      userDataBytes: 0,
+      hasUserData: false,
+      neededMB: 0,
+      directMoveNeededMB: 0,
+      estimatedWriteMB: 0,
+      freeCommitMB: 8192,
+      totalPhysMB: 8192,
+      vmDynamicMemoryEnabled: false,
+      maxMemoryMB: 0,
+      potentialHeadroomMB: 8192,
+      tempRamDriveLetter: null,
+      fitsInNewSize: true,
+      inRamEligible: false,
+      inRamReason: 'Driver upgrades require on-disk staging.',
+      needsVmWarmup: false,
+      directMoveEligible: false,
+      onDisk: { eligible: false, stagingBase: null, stagingDrive: null, freeBytes: 0, estimatedWriteMB: 0, reason: '' },
+    };
   }
 
   async function runMountFlow({ actionName, mountSpec, trustPre = null, prevCfg, oldDriveLetterForRefresh = null }) {
@@ -250,6 +277,21 @@ export function createInstallActions({
       false,
       'allowUnpinnedInstaller'
     );
+    const dismountOtherAimDisks = validateBooleanStrict(
+      rawPayload.dismountOtherAimDisks,
+      false,
+      'dismountOtherAimDisks'
+    );
+    const forceDismount = validateBooleanStrict(rawPayload.forceDismount, false, 'forceDismount');
+    const preserveData =
+      rawPayload.preserveData === undefined
+        ? false
+        : validateBooleanStrict(rawPayload.preserveData, false, 'preserveData');
+    const migrationMode = validateMigrationMode(rawPayload.migrationMode, '');
+    if (isAimUpdateOnly && migrationMode === 'in-ram') {
+      throw badRequest('In-RAM temporary RAMDisk migration cannot be used for AIM Toolkit driver upgrades.');
+    }
+
     const defaultSource = localInstallerPath ? 'local' : 'pinned';
     const aimSource = validateAimSource(rawPayload.aimSource, defaultSource);
     if ((aimSource === 'pinned' || aimSource === 'latest') && localInstallerPath) {
@@ -259,12 +301,34 @@ export function createInstallActions({
       throw badRequest("localInstallerPath is required when aimSource is 'local'.");
     }
 
+    const rawTrustResolution =
+      typeof rawPayload.aimTrustResolution === 'string' ? rawPayload.aimTrustResolution.trim() : '';
+    const confirmCleanReinstall = validateBooleanStrict(
+      rawPayload.confirmCleanReinstall,
+      false,
+      'confirmCleanReinstall'
+    );
+    let effectiveUpdateAimSource = aimSource;
+    let effectiveUpdateCleanReinstall = false;
+    if (isAimUpdateOnly && rawTrustResolution === 'clean_reinstall_latest') {
+      if (allowUnpinnedInstaller !== true) {
+        throw badRequest("aimTrustResolution 'clean_reinstall_latest' requires allowUnpinnedInstaller: true.");
+      }
+      if (localInstallerPath) {
+        throw badRequest("localInstallerPath cannot be used when aimSource is 'latest'.");
+      }
+      effectiveUpdateAimSource = 'latest';
+      effectiveUpdateCleanReinstall = Boolean(confirmCleanReinstall);
+    }
+
     const installCcache = validateBooleanStrict(rawPayload.installCcache, false, 'installCcache');
     const updateAim = isAimUpdateOnly || validateBooleanStrict(rawPayload.updateAim, false, 'updateAim');
     const jobAction = isAimUpdateOnly ? 'UpdateAim' : 'Install';
 
     const hadCachedProbe = Boolean(scanner.getCachedSystemProbe());
-    let sys = scanner.getCachedSystemProbe();
+    let sys = isAimUpdateOnly && cfg.state === 'active' && cfg.ownershipMode === 'managed'
+      ? await scanner.detectSystemEnvironment()
+      : scanner.getCachedSystemProbe();
     if (!sys) {
       setJobProgress({
         action: jobAction,
@@ -326,6 +390,284 @@ export function createInstallActions({
       throw conflictError(elev.remediation);
     }
 
+    // R5: Active managed disk zero-reboot Rebuild upgrade orchestration
+    if (isAimUpdateOnly && cfg.state === 'active' && cfg.ownershipMode === 'managed' && driveLetter) {
+      const activeUpper = driveLetter.toUpperCase();
+      const otherAimDisks = (sys?.aimDisks || []).filter(
+        (d) => String(d.driveLetter || '').toUpperCase() !== activeUpper
+      );
+      if (otherAimDisks.length === 0 || dismountOtherAimDisks) {
+        const updateSid = await elevatedClient.resolveCurrentUserSid();
+        if (!updateSid) {
+          throw new Error('Unable to resolve current Windows user SID (expected S-1-5-21-... or S-1-12-1-...).');
+        }
+        const activeRamRoot = computeRamRoot(activeUpper, cfg.build.rootSubfolder);
+        const tempRelPath = cfg.build.rootSubfolder ? `${cfg.build.rootSubfolder}\\temp` : 'temp';
+        const useOnDisk = migrationMode === 'on-disk' || (migrationMode !== 'wipe' && migrationMode !== 'none' && preserveData);
+
+        let elevMountedNewVolume = false;
+        return withPendingJob(
+          {
+            action: 'UpdateAim',
+            targetDriveLetter: activeUpper,
+            scope: 'volume',
+            ramRoot: fs.existsSync(`${activeUpper}:\\`) ? activeRamRoot : null,
+            nextState: 'rebuilding',
+            emitProgress: true,
+            rollbackConfig: (fresh, prevCfg) => {
+              if (elevMountedNewVolume) {
+                return {
+                  ...prevCfg,
+                  state: 'active',
+                  pendingJob: null,
+                  pendingPostRebootMount: null,
+                };
+              }
+              const prevDrive = prevCfg.volume.driveLetter;
+              const prevDriveRoot = prevDrive ? `${prevDrive}:\\` : null;
+              const prevMountedWritable = Boolean(
+                prevDriveRoot && fs.existsSync(prevDriveRoot) && isVolumeWritable(prevDriveRoot)
+              );
+              const restoredState =
+                prevCfg.state === 'reboot_required'
+                  ? 'reboot_required'
+                  : prevMountedWritable
+                    ? 'active'
+                    : prevDrive
+                      ? 'unmounted'
+                      : 'dormant';
+              return { ...prevCfg, state: restoredState, pendingJob: null };
+            },
+          },
+          async ({ prevCfg }) => {
+            let psMigrationMode = 'None';
+            let stagingDir = '';
+            if (useOnDisk && fs.existsSync(`${activeUpper}:\\`)) {
+              const plan = await doProbeMigration({
+                targetDriveLetter: activeUpper,
+                sizeGB: prevCfg.volume.sizeGB,
+                dynamic: prevCfg.volume.dynamic,
+                blockSizeExp: prevCfg.volume.blockSizeExp,
+                isDriverUpgrade: true,
+              });
+              if (plan?.hasUserData) {
+                if (!plan.onDisk?.eligible || !plan.onDisk?.stagingBase) {
+                  const err = conflictError(
+                    plan.onDisk?.reason || 'No eligible persistent on-disk staging directory is available.'
+                  );
+                  err.code = 'MIGRATION_CONFIRM_REQUIRED';
+                  err.migrationPlan = plan;
+                  throw err;
+                }
+                psMigrationMode = 'OnDisk';
+                stagingDir = plan.onDisk.stagingBase;
+              }
+            }
+
+            let installerInfo = null;
+            try {
+              try {
+                installerInfo = await installer.acquireAimInstaller({
+                  aimSource: effectiveUpdateAimSource,
+                  localInstallerPath,
+                });
+              } catch (dlErr) {
+                if (dlErr?.isPinnedUnavailable) {
+                  const aimLatest = await installer.checkAimLatestRelease({ allowNetwork: true }).catch(() => null);
+                  const affected = buildAffectedDisksSummary(sys, prevCfg, null, 'update-aim');
+                  const planErr = conflictError(dlErr.message);
+                  planErr.code = 'AIM_PINNED_UNAVAILABLE';
+                  planErr.resolutionPlan = buildPinnedUnavailablePlan({
+                    error: dlErr,
+                    aimLatest,
+                    affectedDisks: affected,
+                    alreadyInstalled: false,
+                  });
+                  throw planErr;
+                }
+                throw dlErr;
+              }
+              if (installerInfo && !installerInfo.isPinned && allowUnpinnedInstaller !== true) {
+                throw badRequest('Unpinned AIM Toolkit installer requires allowUnpinnedInstaller: true.');
+              }
+
+              setJobProgress({
+                action: 'UpdateAim',
+                phase: 'updating',
+                message: 'Updating AIM Toolkit…',
+              });
+
+              const defenderFlag = sys?.defenderAvailable && prevCfg.volume.defenderExclusion ? '1' : '0';
+              const psArgs = [
+                '-Action',
+                'Rebuild',
+                '-DriveLetter',
+                activeUpper,
+                '-OldDriveLetter',
+                activeUpper,
+                '-Label',
+                prevCfg.volume.label,
+                '-SizeGB',
+                String(prevCfg.volume.sizeGB),
+                '-Dynamic',
+                prevCfg.volume.dynamic ? '1' : '0',
+                '-BlockSizeExp',
+                String(prevCfg.volume.blockSizeExp),
+                '-WaitTimeoutSec',
+                '30',
+                '-UserSid',
+                updateSid,
+                '-TempRelPath',
+                tempRelPath,
+                '-OldSizeGB',
+                String(prevCfg.volume.sizeGB),
+                '-SetDefenderExclusion',
+                defenderFlag,
+                '-InstallerPath',
+                installerInfo.installerPath,
+                '-ExpectedSha256',
+                installerInfo.sha256,
+                '-MigrationMode',
+                psMigrationMode,
+              ];
+              if (psMigrationMode === 'OnDisk' && stagingDir) {
+                psArgs.push('-StagingDir', stagingDir);
+              }
+              if (!installerInfo.isPinned) {
+                psArgs.push('-AllowUnpinnedInstaller');
+              }
+              if (effectiveUpdateCleanReinstall) {
+                psArgs.push('-CleanReinstall');
+              }
+              if (dismountOtherAimDisks) {
+                psArgs.push('-DismountOtherAimDisks');
+              }
+              if (forceDismount) {
+                psArgs.push('-ForceDismount');
+              }
+
+              const reason = buildElevatedReason('Update AIM Toolkit', {
+                cleanReinstall: effectiveUpdateCleanReinstall,
+                affectedDiskLetters: effectiveUpdateCleanReinstall
+                  ? buildAffectedDisksSummary(sys, prevCfg, null, 'update-aim').map((d) => d.driveLetter)
+                  : [],
+                allowUnpinnedInstaller: Boolean(installerInfo && !installerInfo.isPinned),
+                installerSha256: installerInfo?.sha256 || '',
+              });
+              const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+              if (!elevRes.ok) {
+                const msg = formatElevatedFailure(elevRes);
+                const err = new Error(msg);
+                err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;
+                err.exitCode = elevRes.exitCode;
+                err.outcome = elevRes.outcome;
+                throw err;
+              }
+
+              const nextAimVersion = installerInfo?.version || sys?.aimToolkit?.version || prevCfg.volume.aimVersion;
+              if (elevRes.rebootRequired) {
+                scanner.setRebootRequiredWhileMounted(Boolean(fs.existsSync(`${activeUpper}:\\`)));
+                const pendingPost = {
+                  driveLetter: activeUpper,
+                  previousDriveLetter: null,
+                  sizeGB: prevCfg.volume.sizeGB,
+                  dynamic: prevCfg.volume.dynamic,
+                  blockSizeExp: prevCfg.volume.blockSizeExp,
+                  label: prevCfg.volume.label,
+                  defenderExclusion: Boolean(sys?.defenderAvailable && prevCfg.volume.defenderExclusion),
+                  createdAt: new Date().toISOString(),
+                };
+                setJobProgress({
+                  action: 'UpdateAim',
+                  phase: 'saving',
+                  elevatedState: null,
+                  message: 'Saving configuration…',
+                });
+                await configStore.updateConfigAtomic((fresh) => ({
+                  ...fresh,
+                  state: 'reboot_required',
+                  pendingJob: null,
+                  pendingPostRebootMount: pendingPost,
+                  volume: {
+                    ...fresh.volume,
+                    aimVersion: nextAimVersion,
+                  },
+                }));
+              } else {
+                scanner.setRebootRequiredWhileMounted(false);
+                const activeDriveRoot = `${activeUpper}:\\`;
+                if (fs.existsSync(activeDriveRoot)) {
+                  elevMountedNewVolume = isVolumeWritable(activeDriveRoot);
+                  ensureRamRootLayout(activeRamRoot, prevCfg.build.ccacheMaxSizeMB);
+                  setJobProgress({
+                    action: 'UpdateAim',
+                    phase: 'refreshing-explorer',
+                    elevatedState: null,
+                    message: 'Refreshing Explorer drive cache…',
+                  });
+                  await elevatedClient.refreshWindowsExplorerVolumeCache(activeUpper);
+                  if (hasExistingTrackedProjects()) {
+                    setJobProgress({
+                      action: 'UpdateAim',
+                      phase: 'relinking',
+                      elevatedState: null,
+                      message: 'Relinking tracked project junctions…',
+                    });
+                  }
+                  await runPsProjectJunctionHelper('relink-all', {
+                    oldRamRoot: activeRamRoot,
+                    newRamRoot: activeRamRoot,
+                    generateManualReadme: prevCfg.build.generateManualReadme,
+                  });
+                }
+                setJobProgress({
+                  action: 'UpdateAim',
+                  phase: 'saving',
+                  elevatedState: null,
+                  message: 'Saving configuration…',
+                });
+                await configStore.updateConfigAtomic((fresh) => ({
+                  ...fresh,
+                  state: elevMountedNewVolume ? 'active' : 'unmounted',
+                  pendingJob: null,
+                  pendingPostRebootMount: null,
+                  volume: {
+                    ...fresh.volume,
+                    aimVersion: nextAimVersion,
+                  },
+                }));
+              }
+
+              setJobProgress({
+                action: 'UpdateAim',
+                phase: 'finalizing',
+                elevatedState: null,
+                message: 'Refreshing environment state…',
+              });
+              const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+              finalizeUiJobSnapshot(snap);
+              return { ok: true, rebootRequired: elevRes.rebootRequired, state: snap };
+            } catch (err) {
+              if (
+                err?.code !== 'AIM_PINNED_UNAVAILABLE' &&
+                err?.code !== 'AIM_TRUST_CONFIRM_REQUIRED' &&
+                err?.code !== 'MIGRATION_CONFIRM_REQUIRED'
+              ) {
+                setLastErrorBanner(err.message);
+              }
+              throw err;
+            } finally {
+              if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
+                try {
+                  fs.rmSync(installerInfo.installerPath, { force: true });
+                } catch {}
+              }
+            }
+          }
+        );
+      }
+    }
+
     const userSid = isAimUpdateOnly ? '' : await elevatedClient.resolveCurrentUserSid();
     if (!isAimUpdateOnly && !userSid) {
       throw new Error('Unable to resolve current Windows user SID (expected S-1-5-21-... or S-1-12-1-...).');
@@ -349,9 +691,11 @@ export function createInstallActions({
           preProbedSys: hadCachedProbe ? null : sys,
         })
       : null;
-    const isCleanReinstall = Boolean(trustPre?.cleanReinstall);
-    const effectiveAimSource = isCleanReinstall ? trustPre.aimSource : aimSource;
-    const effectiveAllowUnpinned = isCleanReinstall ? Boolean(trustPre.allowUnpinnedInstaller) : allowUnpinnedInstaller;
+    const isCleanReinstall = Boolean(trustPre?.cleanReinstall) || effectiveUpdateCleanReinstall;
+    const effectiveAimSource = trustPre?.cleanReinstall ? trustPre.aimSource : effectiveUpdateAimSource;
+    const effectiveAllowUnpinned = trustPre?.cleanReinstall
+      ? Boolean(trustPre.allowUnpinnedInstaller)
+      : allowUnpinnedInstaller;
     const needsAcquire = willAcquireInstaller || isCleanReinstall;
 
     return withPendingJob(
@@ -431,7 +775,7 @@ export function createInstallActions({
             }
             if (isCleanReinstall) {
               psArgs.push('-CleanReinstall');
-              if (trustPre.forceDismount) psArgs.push('-ForceDismount');
+              if (trustPre?.forceDismount || forceDismount) psArgs.push('-ForceDismount');
             }
           } else if (trustPre?.refreshTrustedAimHashes) {
             psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);

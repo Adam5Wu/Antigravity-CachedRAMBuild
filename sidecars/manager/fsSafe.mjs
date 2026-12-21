@@ -297,13 +297,14 @@ export function runExe(filePath, args, { timeoutMs = 15000, dataDir = null, extr
   });
 }
 
-export function runPowerShellJson(scriptName, argsObj = {}, { psDir, dataDir = null, timeoutMs = 25000, extraEnv = {} } = {}) {
+export function runPowerShellJson(scriptName, argsObj = {}, { psDir, dataDir = null, timeoutMs = 25000, extraEnv = {}, sta = false } = {}) {
   return new Promise((resolve, reject) => {
     const scriptPath = path.join(psDir, scriptName);
     const argsB64 = Buffer.from(JSON.stringify(argsObj ?? {}), 'utf8').toString('base64');
+    const psArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...(sta ? ['-STA'] : []), '-File', scriptPath];
     execFile(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      psArgs,
       {
         timeout: timeoutMs,
         windowsHide: true,

@@ -601,7 +601,7 @@ process.exit(0);
         $cfg1 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
         Assert-Equal $cfg1.pendingJob $null "pendingJob must be null after rootSubfolder 409 rollback"
 
-        $rReb = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; volume = @{ label = "NEWLBL" }; confirmRebuild = $true }
+        $rReb = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; volume = @{ sizeGB = 8; label = "NEWLBL" }; confirmRebuild = $true }
         Assert-Equal $rReb.Status 409 "Rebuild must return 409 when locked: $($rReb.Text)"
         $cfg2 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
         Assert-Equal $cfg2.pendingJob $null "pendingJob must be null after Rebuild 409 rollback"

@@ -15,9 +15,16 @@ import {
   ensureDirSync,
   hardenDataDirAcls,
   readJsonSafe,
+  runPowerShellJson,
   writeAtomicUtf8,
 } from './fsSafe.mjs';
-import { computeSuggestedRootSubfolder, createConfigStore } from './config.mjs';
+import {
+  computeSuggestedRootSubfolder,
+  createConfigStore,
+  validateBooleanStrict,
+  validateDriveLetter,
+  validateIntRange,
+} from './config.mjs';
 import { createDefaultSystemProbe, createEmptyCcacheInfo, createScanner } from './scanner.mjs';
 import { createInstaller, PINNED_AIM_RELEASE } from './installer.mjs';
 import { createElevatedClient } from './elevatedClient.mjs';
@@ -367,6 +374,97 @@ export async function startManager(options = {}) {
     return backgroundRefreshPromise;
   }
 
+  async function probeMigration(params = {}) {
+    const cfg = configStore.readConfigSync();
+    const sys = scanner.getCachedSystemProbe();
+    const currentDriveLetter = cfg.volume.driveLetter || null;
+    const rawTarget = params?.targetDriveLetter;
+    const targetDriveLetter =
+      rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== ''
+        ? validateDriveLetter(rawTarget)
+        : currentDriveLetter;
+    const sizeGB = validateIntRange(params?.sizeGB, cfg.volume.sizeGB, {
+      min: 1,
+      max: 128,
+      name: 'RAMDisk sizeGB',
+    });
+    const dynamic = validateBooleanStrict(params?.dynamic, cfg.volume.dynamic, 'dynamic');
+    const blockSizeExp = validateIntRange(params?.blockSizeExp, cfg.volume.blockSizeExp, {
+      min: 12,
+      max: 30,
+      name: 'blockSizeExp',
+    });
+    const isDriverUpgrade = validateBooleanStrict(params?.isDriverUpgrade, false, 'isDriverUpgrade');
+    const rootSubfolder = cfg.build.rootSubfolder || '';
+    const tempRelPath = rootSubfolder ? `${rootSubfolder}\\temp` : 'temp';
+
+    const probeArgs = {
+      currentDriveLetter,
+      targetDriveLetter,
+      sizeGB,
+      dynamic,
+      blockSizeExp,
+      rootSubfolder,
+      tempRelPath,
+      isDriverUpgrade,
+      ...(Number.isInteger(sys?.maxStaticSizeGB) && sys.maxStaticSizeGB > 0
+        ? { maxStaticSizeGB: sys.maxStaticSizeGB }
+        : {}),
+    };
+
+    if (typeof options.probeMigration === 'function') {
+      return options.probeMigration({ ...probeArgs, cfg, sys });
+    }
+    if (process.platform !== 'win32') {
+      return {
+        userDataBytes: 0,
+        hasUserData: false,
+        neededMB: 0,
+        directMoveNeededMB: dynamic ? 0 : sizeGB * 1024 + 512,
+        estimatedWriteMB: 0,
+        freeCommitMB: 8192,
+        totalPhysMB: 8192,
+        vmDynamicMemoryEnabled: false,
+        maxMemoryMB: 0,
+        potentialHeadroomMB: 8192,
+        tempRamDriveLetter: 'Z',
+        fitsInNewSize: true,
+        inRamEligible: !isDriverUpgrade,
+        inRamReason: isDriverUpgrade ? 'Driver upgrades require on-disk staging.' : '',
+        needsVmWarmup: false,
+        directMoveEligible: true,
+        onDisk: {
+          eligible: true,
+          stagingBase: os.tmpdir(),
+          stagingDrive: '/',
+          freeBytes: 100 * 1024 * 1024 * 1024,
+          estimatedWriteMB: 0,
+          reason: '',
+        },
+      };
+    }
+    return runPowerShellJson('probe-migration.ps1', probeArgs, {
+      psDir: PS_DIR,
+      dataDir: DATA_DIR,
+      timeoutMs: 25000,
+    });
+  }
+
+  async function warmupVmMemory(neededMB = 0) {
+    const reqMB = Math.max(0, Math.trunc(Number(neededMB) || 0));
+    if (typeof options.warmupVmMemory === 'function') {
+      return options.warmupVmMemory({ neededMB: reqMB, toolsDir: TOOLS_DIR });
+    }
+    if (process.platform !== 'win32') {
+      return { ok: true, finalFreeCommitMB: 8192, hotAddedMB: 0, reason: 'NonWindows' };
+    }
+    return runPowerShellJson(
+      'warmup-vm-memory.ps1',
+      { toolsDir: TOOLS_DIR, neededMB: reqMB },
+      { psDir: PS_DIR, dataDir: DATA_DIR, timeoutMs: 45000 }
+    );
+  }
+
   const actions = createActionDispatcher({
     dataDir: DATA_DIR,
     downloadsDir: DOWNLOADS_DIR,
@@ -384,6 +482,8 @@ export async function startManager(options = {}) {
     },
     bumpSeq,
     resolveProcessStartTimesOpt: options.resolveProcessStartTimes,
+    probeMigration,
+    warmupVmMemory,
   });
 
   const ipc = createIpcServer({
@@ -417,6 +517,8 @@ export async function startManager(options = {}) {
     webRoot: __dirname,
     logoPath: LOGO_PATH,
     bootAssetVersion: Date.now().toString(36),
+    psDir: PS_DIR,
+    dataDir: DATA_DIR,
     getSeq: () => stateSeq,
     streamWaiters,
     getCachedSystemProbe: scanner.getCachedSystemProbe,
@@ -424,6 +526,8 @@ export async function startManager(options = {}) {
     buildStateSnapshot,
     scheduleBackgroundRefresh,
     handleAction: actions.handleAction,
+    probeMigration,
+    browseAimInstallerOpt: options.browseAimInstaller || null,
   });
 
   const webServer = await app.run();

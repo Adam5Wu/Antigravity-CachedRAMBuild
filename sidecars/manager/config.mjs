@@ -16,6 +16,7 @@ export const LABEL_RE = /^[A-Za-z0-9 _-]{1,32}$/;
 export const USER_SID_RE = /^S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*$/;
 export const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 export const VALID_AIM_SOURCES = new Set(['pinned', 'latest', 'local']);
+export const VALID_MIGRATION_MODES = new Set(['', 'auto', 'in-ram', 'on-disk', 'wipe', 'none', 'direct']);
 export const VALID_AIM_TRUST_RESOLUTIONS = new Set([
   '',
   'trust_current',
@@ -240,6 +241,18 @@ export function validateAimSource(raw, fallback = 'pinned') {
   const s = raw.trim();
   if (!VALID_AIM_SOURCES.has(s)) {
     throw badRequest(`Invalid aimSource '${raw}'. Must be 'pinned', 'latest', or 'local'.`);
+  }
+  return s;
+}
+
+export function validateMigrationMode(raw, fallback = '') {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw !== 'string') {
+    throw badRequest("migrationMode must be a string ('auto', 'in-ram', 'on-disk', 'wipe', or 'direct').");
+  }
+  const s = raw.trim().toLowerCase();
+  if (!VALID_MIGRATION_MODES.has(s)) {
+    throw badRequest(`Invalid migrationMode '${raw}'.`);
   }
   return s;
 }
@@ -512,6 +525,16 @@ export function validateApplySettings(rawPayload, cfg, sys) {
 
   const confirmRebuild = validateBooleanStrict(rawPayload?.confirmRebuild, false, 'confirmRebuild');
   const forceDismount = validateBooleanStrict(rawPayload?.forceDismount, false, 'forceDismount');
+  const migrationMode = validateMigrationMode(rawPayload?.migrationMode, '');
+  const preserveData =
+    rawPayload?.preserveData === undefined
+      ? null
+      : validateBooleanStrict(rawPayload.preserveData, true, 'preserveData');
+  const dismountOtherAimDisks = validateBooleanStrict(
+    rawPayload?.dismountOtherAimDisks,
+    false,
+    'dismountOtherAimDisks'
+  );
 
   const nextBuild = {
     rootSubfolder:
@@ -562,6 +585,9 @@ export function validateApplySettings(rawPayload, cfg, sys) {
     nextBuild,
     confirmRebuild,
     forceDismount,
+    migrationMode,
+    preserveData,
+    dismountOtherAimDisks,
   };
 }
 

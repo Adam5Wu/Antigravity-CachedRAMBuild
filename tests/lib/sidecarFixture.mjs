@@ -291,6 +291,9 @@ export async function createIsolatedFixture(opts = {}) {
     resolveProcessStartTimes: opts.resolveProcessStartTimes,
     probeProvisionerMutex: opts.probeProvisionerMutex,
     inspectAimCab: opts.inspectAimCab,
+    probeMigration: opts.probeMigration,
+    warmupVmMemory: opts.warmupVmMemory,
+    browseAimInstaller: opts.browseAimInstaller,
   });
 
   const apiPost = (reqPath, body = {}) =>
@@ -440,7 +443,7 @@ export function parseHtmlDom(html) {
   };
 }
 
-export async function createAppJsHarness({ initialSnap, actionHandler, fakeTimers = false } = {}) {
+export async function createAppJsHarness({ initialSnap, actionHandler, migrationPlanHandler, browseHandler, fakeTimers = false } = {}) {
   const appJsCode = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'app.js'), 'utf8');
   const elements = new Map();
   const fieldRows = new Map();
@@ -495,13 +498,19 @@ export async function createAppJsHarness({ initialSnap, actionHandler, fakeTimer
       dispatch: async (t, ev = {}) => {
         for (const fn of listeners.get(t) || []) await fn({ preventDefault: () => {}, ...ev });
       },
+      dispatchEvent: async (ev = {}) => {
+        const t = ev?.type;
+        if (!t) return true;
+        for (const fn of listeners.get(t) || []) await fn(ev);
+        return true;
+      },
     };
     return el;
   };
   const checkboxIds = new Set([
     'set-dynamic', 'set-defender', 'set-ccache-enabled', 'set-warmup-enabled', 'set-manual-readme',
     'inst-dynamic', 'inst-defender', 'inst-ccache', 'dormant-update-aim',
-    'chk-uninstall-driver', 'rebuild-force-dismount',
+    'chk-uninstall-driver', 'rebuild-force-dismount', 'rebuild-dismount-other-disks', 'rebuild-preserve-data',
     'set-update-confirm-unpinned', 'aim-trust-force-dismount',
   ]);
   const getEl = (id) => {
@@ -547,6 +556,22 @@ export async function createAppJsHarness({ initialSnap, actionHandler, fakeTimer
     querySelector: (sel) => {
       const m = sel.match(/\.field-row\[data-field="([^"]+)"\]/);
       return m ? fieldRows.get(m[1]) || null : null;
+    },
+    querySelectorAll: (sel) => {
+      if (sel === '#builds-list button, #plugins-list button') {
+        const btns = [];
+        for (const listId of ['builds-list', 'plugins-list']) {
+          const listEl = getEl(listId);
+          for (const row of listEl.children || []) {
+            const act = row.children?.[1];
+            for (const b of act?.children || []) {
+              if (b.tagName === 'BUTTON') btns.push(b);
+            }
+          }
+        }
+        return btns;
+      }
+      return [];
     },
     addEventListener: (t, fn) => {
       if (!docListeners.has(t)) docListeners.set(t, []);
@@ -616,6 +641,47 @@ export async function createAppJsHarness({ initialSnap, actionHandler, fakeTimer
         fetch: async (p, opts = {}) => {
           if (p === '/api/state') return { ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) };
           if (p === '/api/stream') return new Promise((resolve) => { streamResolver = resolve; });
+          if (p === '/api/migration-plan') {
+            const payload = opts?.body ? JSON.parse(opts.body) : {};
+            if (migrationPlanHandler) {
+              const custom = await migrationPlanHandler(payload, snapObj);
+              if (custom) return custom;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                plan: {
+                  userDataBytes: 0,
+                  hasUserData: false,
+                  neededMB: 0,
+                  directMoveNeededMB: 0,
+                  estimatedWriteMB: 0,
+                  freeCommitMB: 8192,
+                  totalPhysMB: 8192,
+                  vmDynamicMemoryEnabled: false,
+                  maxMemoryMB: 0,
+                  potentialHeadroomMB: 8192,
+                  tempRamDriveLetter: 'Z',
+                  fitsInNewSize: true,
+                  inRamEligible: true,
+                  inRamReason: '',
+                  needsVmWarmup: false,
+                  directMoveEligible: true,
+                  onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 0, reason: '' },
+                },
+              }),
+            };
+          }
+          if (p === '/api/browse-aim-installer') {
+            const payload = opts?.body ? JSON.parse(opts.body) : {};
+            if (browseHandler) {
+              const custom = await browseHandler(payload, snapObj);
+              if (custom) return custom;
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true, cancelled: true, path: null }) };
+          }
           if (p === '/api/action') {
             const payload = opts?.body ? JSON.parse(opts.body) : {};
             postedActions.push(payload);

@@ -1,7 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { runPowerShellJson } from './fsSafe.mjs';
 
 export const MAX_STREAM_WAIT_MS = 15000;
+
+function computeSafeInitialDir(rawCurrentPath) {
+  if (rawCurrentPath === undefined || rawCurrentPath === null) return '';
+  const trimmed = rawCurrentPath.trim();
+  if (!trimmed || /^[/\\]{2}/.test(trimmed) || !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return '';
+  }
+  try {
+    const st = fs.statSync(trimmed);
+    if (st.isDirectory()) return trimmed;
+    const parent = path.win32.dirname(trimmed);
+    if (parent && /^[A-Za-z]:[\\/]/.test(parent) && fs.existsSync(parent)) {
+      return parent;
+    }
+  } catch {
+    try {
+      const parent = path.win32.dirname(trimmed);
+      if (parent && /^[A-Za-z]:[\\/]/.test(parent) && fs.existsSync(parent)) {
+        return parent;
+      }
+    } catch {}
+  }
+  return '';
+}
 
 export function registerUiApi(
   app,
@@ -10,6 +35,8 @@ export function registerUiApi(
     webRoot,
     logoPath,
     bootAssetVersion,
+    psDir,
+    dataDir,
     getSeq,
     streamWaiters,
     getCachedSystemProbe,
@@ -17,8 +44,11 @@ export function registerUiApi(
     buildStateSnapshot,
     scheduleBackgroundRefresh,
     handleAction,
+    probeMigration,
+    browseAimInstallerOpt = null,
   }
 ) {
+  let browseInFlight = false;
   function getAssetVersion(filename) {
     try {
       return Math.trunc(fs.statSync(path.join(webRoot, filename)).mtimeMs).toString(36);
@@ -126,6 +156,109 @@ export function registerUiApi(
   );
 
   app.api(
+    '/api/migration-plan',
+    async (data) => {
+      try {
+        if (data !== undefined && data !== null && (typeof data !== 'object' || Array.isArray(data))) {
+          return new Response(JSON.stringify({ ok: false, error: 'Invalid migration-plan payload.' }), {
+            status: 400,
+            contentType: 'application/json; charset=utf-8',
+          });
+        }
+        const plan = await probeMigration(data || {});
+        return { ok: true, plan };
+      } catch (err) {
+        const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: err?.message || 'Failed to compute migration plan.',
+            code: err?.code ?? null,
+          }),
+          {
+            status,
+            contentType: 'application/json; charset=utf-8',
+          }
+        );
+      }
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/browse-aim-installer',
+    async (data) => {
+      if (browseInFlight) {
+        return new Response(
+          JSON.stringify({ ok: false, error: 'A file picker dialog is already open.' }),
+          {
+            status: 409,
+            contentType: 'application/json; charset=utf-8',
+          }
+        );
+      }
+      if (data !== undefined && data !== null && (typeof data !== 'object' || Array.isArray(data))) {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid browse payload.' }), {
+          status: 400,
+          contentType: 'application/json; charset=utf-8',
+        });
+      }
+      const rawCurrent = data?.currentPath;
+      if (
+        rawCurrent !== undefined &&
+        rawCurrent !== null &&
+        (typeof rawCurrent !== 'string' || /[\x00-\x1F]/.test(rawCurrent))
+      ) {
+        return new Response(JSON.stringify({ ok: false, error: 'currentPath must be a valid string without control characters.' }), {
+          status: 400,
+          contentType: 'application/json; charset=utf-8',
+        });
+      }
+
+      const initialDir = computeSafeInitialDir(rawCurrent);
+      const pickerArgs = {
+        title: 'Select AIM Toolkit Package',
+        filter: 'AIM Toolkit Package (*.zip;*.cab)|*.zip;*.cab|All files (*.*)|*.*',
+        initialDir,
+      };
+
+      browseInFlight = true;
+      try {
+        const res =
+          typeof browseAimInstallerOpt === 'function'
+            ? await browseAimInstallerOpt(pickerArgs)
+            : await runPowerShellJson('browse-file.ps1', pickerArgs, {
+                psDir,
+                dataDir,
+                timeoutMs: 300000,
+                sta: true,
+              });
+        const cancelled = Boolean(res?.cancelled) || !res?.path;
+        return {
+          ok: true,
+          cancelled,
+          path: cancelled ? null : String(res.path),
+        };
+      } catch (err) {
+        const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: err?.message || 'File picker failed.',
+          }),
+          {
+            status,
+            contentType: 'application/json; charset=utf-8',
+          }
+        );
+      } finally {
+        browseInFlight = false;
+      }
+    },
+    'POST'
+  );
+
+  app.api(
     '/api/action',
     async (data) => {
       try {
@@ -140,6 +273,7 @@ export function registerUiApi(
             code: err?.code ?? null,
             trust: err?.trust ?? null,
             resolutionPlan: err?.resolutionPlan ?? null,
+            migrationPlan: err?.migrationPlan ?? null,
             exitCode: err?.exitCode ?? null,
             outcome: err?.outcome ?? null,
             ...(state ? { state } : {}),
