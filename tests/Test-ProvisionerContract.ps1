@@ -1254,6 +1254,9 @@ if (-not `$threwBad) { throw 'Mismatched unrecorded install must throw AIM_TRUST
 `$aimTkSub = '$hkcuSeed\AIM-tk'
 Write-AimDriveRegistryKeys -DriveLetter 'R' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'CRB' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
 Write-AimDriveRegistryKeys -DriveLetter 'S' -SizeGB 2 -Dynamic 1 -BlockSizeExp 17 -Label 'EXT' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+`$akSeed = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$true)
+`$akSeed.SetValue('DriverVersion', '20251022', [Microsoft.Win32.RegistryValueKind]::String)
+`$akSeed.Close()
 `$fakePkg = [pscustomobject]@{ StageDir = `$stageExt; ExtractDir = `$stageExt }
 if (-not (Get-Command Get-CimAimDisks).Parameters.ContainsKey('ExcludeDriveUpper')) { throw 'Get-CimAimDisks must declare -ExcludeDriveUpper' }
 if (-not (Get-Command Get-RamDynProcessDisks).Parameters.ContainsKey('ExcludeDriveUpper')) { throw 'Get-RamDynProcessDisks must declare -ExcludeDriveUpper' }
@@ -1267,7 +1270,7 @@ function Get-CimAimDisks { param([string]`$ExcludeDriveUpper='') return @() }
 function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @() }
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
 
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -CleanupDriveLetter 'R' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -CleanupDriveLetter 'R' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0
 foreach (`$cp in `$script:nativeCalls) {
     if (`$cp.StartsWith(`$aimDir, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Invoke-StagedCleanAimTeardown executed on-disk binary: `$cp"
@@ -1278,9 +1281,18 @@ if (([System.IO.Directory]::GetFileSystemEntries(`$aimDir)).Count -ne 0) { throw
 if (`$null -eq `$ak -or `$null -ne `$ak.GetValue('R_DriveSize', `$null) -or `$null -eq `$ak.GetValue('S_DriveSize', `$null)) {
     throw 'PreserveExternalAimConfig did not preserve S_* while removing R_*'
 }
+if (`$null -ne `$ak.GetValue('DriverVersion', `$null)) {
+    `$ak.Close()
+    throw 'PreserveExternalAimConfig must remove AIM-tk\DriverVersion so config.exe performs a clean reinstall'
+}
 `$ak.Close()
+`$ukCheck = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$uninstSub, `$false)
+if (`$null -ne `$ukCheck) {
+    `$ukCheck.Close()
+    throw 'PreserveExternalAimConfig must delete Uninstall\AIM-tk so config.exe performs a clean reinstall'
+}
 
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0
 `$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
 if (`$null -ne `$ak2) { `$ak2.Close(); throw 'Full clean teardown must remove AIM-tk key' }
 
@@ -1359,6 +1371,70 @@ Write-Output 'CLEAN_REINSTALL_CONTRACT_OK'
 "@
             Assert-Equal $seedChild.ExitCode 0 "Clean reinstall contract child failed: $($seedChild.Output)"
             Assert-True ($seedChild.Output -match 'CLEAN_REINSTALL_CONTRACT_OK') "Expected CLEAN_REINSTALL_CONTRACT_OK"
+
+            $retryAndFlagsChild = Invoke-ProvisionerDotSourcedChild @"
+`$hive = [Microsoft.Win32.RegistryHive]::CurrentUser
+`$trustSub = '$hkcuSeed\TrustedAimDigests'
+`$aimTkSub = '$hkcuSeed\AIM-tk'
+`$uninstSub = '$hkcuSeed\Uninstall'
+`$aimDir = '$aimSeedDir'
+`$stageExt = Join-Path '$testRoot' 'staged_retry_ext'
+[System.IO.Directory]::CreateDirectory(`$stageExt) | Out-Null
+[System.IO.File]::WriteAllText((Join-Path `$stageExt 'aim_ll.exe'), 'MZ-staged-retry')
+`$fakePkg = [pscustomobject]@{ StageDir = `$stageExt; ExtractDir = `$stageExt }
+`$script:uninstCalls = 0
+function Get-CimAimDisks { param([string]`$ExcludeDriveUpper='') return @() }
+function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @() }
+function Get-Service {
+    param([string]`$Name, [string]`$ErrorAction='')
+    if (`$Name -eq 'phdskmnt') {
+        return [pscustomobject]@{ Name = 'phdskmnt'; Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped }
+    }
+    return `$null
+}
+function Invoke-NativeProcess {
+    param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0)
+    if ((`$Arguments -join ' ') -eq '--uninstall') {
+        `$script:uninstCalls++
+        if (`$script:uninstCalls -eq 1) {
+            return [pscustomobject]@{ ExitCode = 3; StdOut = '1 device(s) removed.'; StdErr = 'Access denied' }
+        }
+    }
+    return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+}
+`$retryWarns = @()
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0 -WarningVariable retryWarns 3>`$null
+if (`$script:uninstCalls -ne 2) { throw "Expected 2 --uninstall calls on exit-3 retry, got `$script:uninstCalls" }
+if (`$retryWarns.Count -ne 0) { throw "Expected zero warnings when --uninstall retry succeeds, got: `$(`$retryWarns -join '; ')" }
+
+`$script:capturedCfgArgs = @()
+function Invoke-NativeProcess {
+    param([string]`$FilePath, [string[]]`$Arguments, [string]`$WorkingDirectory='', [int]`$TimeoutMs=0)
+    if (`$FilePath -like '*config.exe') {
+        `$script:capturedCfgArgs = @(`$Arguments)
+    }
+    return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
+}
+function Test-InstalledAimAuthenticode {}
+function Ensure-AimTkRdService {}
+function Get-InstalledAimBinarySnapshot { return [pscustomobject]@{ Files = @{}; ManifestSha256 = ('0' * 64) } }
+function Write-TrustedAimDigests { param(`$Snapshot, [string]`$DisplayVersion, [string]`$TrustSource, [string]`$InstallerSha256, `$RegistryHive, [string]`$RegistrySubKey) }
+`$ukRecreate = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey(`$uninstSub, `$true)
+`$ukRecreate.SetValue('DisplayVersion', '20260420', [Microsoft.Win32.RegistryValueKind]::String)
+`$ukRecreate.Close()
+`$cfgPkgDir = Join-Path '$testRoot' 'cfg_args_stage'
+[System.IO.Directory]::CreateDirectory(`$cfgPkgDir) | Out-Null
+`$cfgPkg = [pscustomobject]@{ StageDir = `$cfgPkgDir; ExtractDir = `$cfgPkgDir; ConfigExe = (Join-Path `$cfgPkgDir 'config.exe'); ArchiveSha256 = ('1' * 64) }
+Invoke-VerifiedAimInstaller -StagedPackage `$cfgPkg -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -UninstallSubKey `$uninstSub
+foreach (`$reqFlag in @('/fullsilent', '/ramdiskui:1', '/mountimg:1', '/shortcuts_desktop:0', '/menu_entries:0')) {
+    if (`$script:capturedCfgArgs -notcontains `$reqFlag) {
+        throw "Invoke-VerifiedAimInstaller missing required config.exe flag '`$reqFlag' (got: `$(`$script:capturedCfgArgs -join ' '))"
+    }
+}
+Write-Output 'RETRY_AND_FLAGS_OK'
+"@
+            Assert-Equal $retryAndFlagsChild.ExitCode 0 "Retry and component flags child failed: $($retryAndFlagsChild.Output)"
+            Assert-True ($retryAndFlagsChild.Output -match 'RETRY_AND_FLAGS_OK') "Expected RETRY_AND_FLAGS_OK"
         }
         finally {
             try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuSeed, $false) } catch {}

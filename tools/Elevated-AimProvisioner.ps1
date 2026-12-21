@@ -2498,10 +2498,14 @@ function Invoke-VerifiedAimInstaller {
 
     try {
         # Invoke config.exe via [System.Diagnostics.Process] with /UAC <configExe> /fullsilent
+        # Explicitly enable /ramdiskui:1 and /mountimg:1 so all 10 AIM Toolkit binaries are installed
+        # even when repairing or reinstalling over a partial/empty installation directory.
         $cfgRes = Invoke-NativeProcess -FilePath $extractedConfigExe -Arguments @(
             '/UAC',
             $extractedConfigExe,
             '/fullsilent',
+            '/ramdiskui:1',
+            '/mountimg:1',
             '/shortcuts_desktop:0',
             '/menu_entries:0'
         ) -WorkingDirectory $extractDir -TimeoutMs 180000
@@ -3387,7 +3391,11 @@ function Invoke-StagedCleanAimTeardown {
         [string]$AimRegistrySubKey = $script:AimRegSubKey,
 
         [Parameter(Mandatory = $false)]
-        [string]$UninstallSubKey = $script:AimUninstallSubKey
+        [string]$UninstallSubKey = $script:AimUninstallSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [ValidateRange(0, 10000)]
+        [int]$DriverUnloadRetryDelayMs = 1000
     )
 
     # SECURITY INVARIANT: Never execute any binary from $AimInstallDir.
@@ -3499,11 +3507,32 @@ function Invoke-StagedCleanAimTeardown {
     }
 
     # Step 3: Uninstall kernel driver using verified staged aim_ll.exe
+    # Immediately after removing ROOT\SCSIADAPTER\0000 ("1 device(s) removed"), Windows may take
+    # a short moment to finish unloading phdskmnt.sys, causing DeleteFile Access Denied (exit 3).
+    # Wait for phdskmnt to stop/unload and retry --uninstall once when the first call returns non-zero.
     $phdskSvc = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
     if ($null -ne $phdskSvc) {
         $unDrv = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('--uninstall') -TimeoutMs 60000
         if ($unDrv.ExitCode -ne 0) {
-            Write-Warning "Staged aim_ll.exe --uninstall returned exit $($unDrv.ExitCode): $($unDrv.StdOut) $($unDrv.StdErr)"
+            $swDrv = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($swDrv.Elapsed.TotalSeconds -lt 5) {
+                $curDrv = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
+                if ($null -eq $curDrv -or $curDrv.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+                    break
+                }
+                Start-Sleep -Milliseconds 200
+            }
+            $swDrv.Stop()
+            if ($DriverUnloadRetryDelayMs -gt 0) {
+                Start-Sleep -Milliseconds $DriverUnloadRetryDelayMs
+            }
+            $curDrvAfter = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
+            if ($null -ne $curDrvAfter) {
+                $unDrvRetry = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('--uninstall') -TimeoutMs 60000
+                if ($unDrvRetry.ExitCode -ne 0) {
+                    Write-Warning "Staged aim_ll.exe --uninstall returned exit $($unDrvRetry.ExitCode) after retry (initial exit $($unDrv.ExitCode)): $($unDrvRetry.StdOut) $($unDrvRetry.StdErr)"
+                }
+            }
         }
     }
 
@@ -3533,6 +3562,26 @@ function Invoke-StagedCleanAimTeardown {
                 }
                 Remove-AimDriveRegistryKeys -DriveLetter $cleanupUpper -RegistryHive $RegistryHive -RegistrySubKey $AimRegistrySubKey | Out-Null
             }
+        }
+        # Clear Uninstall\AIM-tk and AIM-tk\DriverVersion while keeping external <Drive>_* keys,
+        # so the subsequent config.exe /fullsilent performs a full fresh driver + 10-file install
+        # instead of entering partial upgrade mode over the purged AIM Toolkit folder.
+        $baseKeyKeep = $null
+        try {
+            $baseKeyKeep = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+            $baseKeyKeep.DeleteSubKeyTree($UninstallSubKey, $false)
+            $aimRegKeep = $baseKeyKeep.OpenSubKey($AimRegistrySubKey, $true)
+            if ($null -ne $aimRegKeep) {
+                try {
+                    $aimRegKeep.DeleteValue('DriverVersion', $false)
+                }
+                finally {
+                    $aimRegKeep.Close()
+                }
+            }
+        }
+        finally {
+            if ($null -ne $baseKeyKeep) { $baseKeyKeep.Close() }
         }
     }
     else {
