@@ -145,8 +145,10 @@ export async function startManager(options = {}) {
   let lastErrorBanner = null;
 
   function clearActiveUiJob() {
+    const hadJob = Boolean(activeUiJob);
     activeUiJob = null;
     lastJobLogReplaceable = false;
+    return hadJob;
   }
 
   function appendJobLogLine(line, { replaceLast = false } = {}) {

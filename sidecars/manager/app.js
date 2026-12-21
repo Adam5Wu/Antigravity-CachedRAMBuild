@@ -7,9 +7,8 @@
 
   const CONFIRM_GUARD_MS = 250;
   const CONFIRM_TIMEOUT_MS = 1500;
-  const DOCK_ERROR_AUTOCLOSE_MS = 5000;
-  const DOCK_ERROR_RESUME_MIN_MS = 1500;
   const DOCK_JOB_AUTOCLOSE_MS = 5000;
+  const COMPACT_SUCCESS_AUTOCLOSE_MS = 3600;
   const DELAYED_PROGRESS_MS = 200;
   const ELEV_INSTALL_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#installation--registration';
   const ELEV_RUNNER_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#step-2--one-time-elevated-runner-bootstrap-administrator-powershell';
@@ -30,11 +29,10 @@
     rebuildConfirmOpen: false,
     aimTrustModal: null, // { action, payload, opOpts, trust, resolutionPlan, code, selectedOptionId, optionCards }
     activeOp: null, // { action, title, message, lockView, progressVisible, progressTimerId, isSettingsApply }
-    jobProgress: null, // { status, title, elevatedState, initialLine, serverLines, extraLines, outcome, timerId }
+    jobProgress: null, // { status, title, elevatedState, priorLines, initialLine, serverLines, extraLines, outcome, compact, persistent, autoCloseMs, timerId }
     jobPopoverHovered: false,
     jobPopoverFocused: false,
     lastRenderedJobLogText: null,
-    dockError: null, // { title, message, persistent, timerId, remainingMs, startedAt, paused }
     lastSeenServerError: null,
     initialized: false,
   };
@@ -94,97 +92,10 @@
       err.code = data?.code ?? null;
       err.trust = data?.trust ?? null;
       err.resolutionPlan = data?.resolutionPlan ?? null;
+      err.state = data?.state ?? null;
       throw err;
     }
     return data;
-  }
-
-  function showToast(msg) {
-    const banner = $('toast-banner');
-    if (!banner) return;
-    banner.textContent = msg;
-    banner.classList.remove('error');
-    banner.classList.remove('hidden');
-    clearTimeout(showToast._timer);
-    showToast._timer = setTimeout(() => {
-      banner.classList.add('hidden');
-    }, 3600);
-  }
-
-  // ---------- Shared Floating Error Facility ----------
-  function startDockErrorTimer(ms) {
-    if (!ui.dockError || ui.dockError.persistent || !(ms > 0)) return;
-    if (ui.dockError.timerId) {
-      clearTimeout(ui.dockError.timerId);
-      ui.dockError.timerId = null;
-    }
-    ui.dockError.remainingMs = ms;
-    ui.dockError.startedAt = Date.now();
-    ui.dockError.paused = false;
-    const errRef = ui.dockError;
-    errRef.timerId = setTimeout(() => {
-      if (ui.dockError === errRef) {
-        clearDockError();
-      }
-    }, ms);
-  }
-
-  function pauseDockErrorTimer() {
-    const err = ui.dockError;
-    if (!err || err.persistent || err.paused || !err.timerId) return;
-    clearTimeout(err.timerId);
-    err.timerId = null;
-    const elapsed = Date.now() - err.startedAt;
-    err.remainingMs = Math.max(DOCK_ERROR_RESUME_MIN_MS, err.remainingMs - elapsed);
-    err.paused = true;
-  }
-
-  function resumeDockErrorTimer() {
-    const err = ui.dockError;
-    if (!err || err.persistent || !err.paused) return;
-    startDockErrorTimer(Math.max(DOCK_ERROR_RESUME_MIN_MS, err.remainingMs));
-  }
-
-  function showDockError(msg, { title = 'Operation Failed', persistent = false, autoCloseMs = DOCK_ERROR_AUTOCLOSE_MS } = {}) {
-    if (ui.dockError?.timerId) {
-      clearTimeout(ui.dockError.timerId);
-    }
-    const text = msg ? String(msg) : '';
-    if (!text) {
-      clearDockError();
-      return;
-    }
-    ui.dockError = {
-      title: String(title || 'Operation Failed'),
-      message: text,
-      persistent: Boolean(persistent),
-      timerId: null,
-      remainingMs: autoCloseMs,
-      startedAt: Date.now(),
-      paused: false,
-    };
-    const titleEl = $('dock-error-title');
-    if (titleEl) titleEl.textContent = ui.dockError.title;
-    const textEl = $('dock-error-text');
-    if (textEl) textEl.textContent = ui.dockError.message;
-    const popover = $('dock-error-popover');
-    if (popover) popover.classList.remove('hidden');
-    if (!ui.dockError.persistent && autoCloseMs > 0) {
-      startDockErrorTimer(autoCloseMs);
-    }
-    syncFloatingDock();
-  }
-
-  function clearDockError({ sync = true } = {}) {
-    if (ui.dockError?.timerId) {
-      clearTimeout(ui.dockError.timerId);
-    }
-    ui.dockError = null;
-    const textEl = $('dock-error-text');
-    if (textEl) textEl.textContent = '';
-    const popover = $('dock-error-popover');
-    if (popover) popover.classList.add('hidden');
-    if (sync) syncFloatingDock();
   }
 
   function formatBytesMB(bytes) {
@@ -374,7 +285,9 @@
   }
 
   function openAimTrustModal({ action, payload = {}, opOpts = {}, trust = null, resolutionPlan = null, code = null }) {
-    clearDockError({ sync: false });
+    if (ui.jobProgress?.status === 'error') {
+      clearJobProgress({ sync: false });
+    }
     const plan = resolutionPlan || {
       scenario: trust?.status || 'unrecorded',
       severity: trust?.status === 'signature_invalid' ? 'error' : 'warn',
@@ -488,11 +401,34 @@
     syncViewLockUi();
   }
 
-  function closeAimTrustModal() {
+  function closeAimTrustModal({ cancelled = true, resumeLine = null } = {}) {
     if (!ui.aimTrustModal) return;
     disarmConfirm();
     ui.aimTrustModal = null;
     if ($('aim-trust-force-dismount')) $('aim-trust-force-dismount').checked = false;
+    if (cancelled) {
+      if (ui.jobProgress?.status === 'awaiting') {
+        completeJobProgress({
+          outcome: 'cancelled',
+          completionLine: 'Operation cancelled.',
+        });
+      }
+    } else if (ui.jobProgress?.status === 'awaiting') {
+      const jp = ui.jobProgress;
+      const snapshotLines = computeJobLogLines(jp);
+      const resumeText = String(resumeLine ?? '').trim();
+      if (resumeText && (snapshotLines.length === 0 || snapshotLines[snapshotLines.length - 1] !== resumeText)) {
+        snapshotLines.push(resumeText);
+      }
+      jp.priorLines = snapshotLines;
+      jp.initialLine = '';
+      jp.serverLines = [];
+      jp.extraLines = [];
+      jp.status = 'running';
+      jp.outcome = null;
+      jp.elevatedState = null;
+      renderJobProgressState();
+    }
     syncViewLockUi();
   }
 
@@ -501,20 +437,31 @@
   }
 
   function formatJobTitle(action, fallback = 'Running Operation') {
+    const raw = String(action || '').trim();
+    if (!raw || raw === 'job') return fallback;
+    const norm = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
     const map = {
-      Rebuild: 'Rebuild',
-      Unmount: 'Removing RAMDisk',
-      UninstallAll: 'Removing RAMDisk & Driver',
-      Disconnect: 'Disconnecting RAMDisk',
-      UpdateAim: 'Updating AIM Toolkit',
-      SetDefenderExclusion: 'Updating Defender Exclusion',
-      Install: 'Installing RAMDisk',
-      Mount: 'Remounting RAMDisk',
-      FinishPostRebootMount: 'Mounting RAMDisk',
+      rebuild: 'Rebuild',
+      unmount: 'Removing RAMDisk',
+      uninstall: 'Removing RAMDisk',
+      uninstallall: 'Removing RAMDisk & Driver',
+      disconnect: 'Disconnecting RAMDisk',
+      returntodormant: 'Returning to Dormant',
+      updateaim: 'Updating AIM Toolkit',
+      setdefenderexclusion: 'Updating Defender Exclusion',
+      install: 'Installing RAMDisk',
+      mount: 'Remounting RAMDisk',
+      finishpostrebootmount: 'Mounting RAMDisk',
+      applysettings: 'Applying Settings',
+      moverootsubfolder: 'Moving Root Subfolder',
+      deletebuild: 'Deleting Build',
+      deleteplugindata: 'Deleting Plugin Data',
+      clearcaches: 'Clearing Caches',
+      clearpooleddeps: 'Clearing Pooled Dependencies',
+      pruneorphans: 'Pruning Orphan Builds',
     };
-    if (action && map[action]) return map[action];
-    if (action && action !== 'job') return action;
-    return fallback;
+    if (map[norm]) return map[norm];
+    return raw;
   }
 
   function syncFloatingDock() {
@@ -527,13 +474,10 @@
     const showAimTrust = Boolean(ui.aimTrustModal);
     $('aim-trust-modal')?.classList.toggle('hidden', !showAimTrust);
 
-    const showError = Boolean(ui.dockError);
-    $('dock-error-popover')?.classList.toggle('hidden', !showError);
-
     const jobPop = $('dock-job-popover');
     const showJob = Boolean(jobPop && !jobPop.classList.contains('hidden'));
 
-    const showDock = showSettingsFooter || showRebuild || showAimTrust || showError || showJob;
+    const showDock = showSettingsFooter || showRebuild || showAimTrust || showJob;
     $('floating-dock')?.classList.toggle('hidden', !showDock);
   }
 
@@ -636,8 +580,12 @@
     } = opts;
 
     if (ui.actionBusy) return { ok: false, busy: true };
-    if (clearPriorError) clearDockError({ sync: false });
-    if (ui.jobProgress?.status === 'completed') clearJobProgress({ sync: false });
+    if (clearPriorError && ui.jobProgress?.status === 'error') {
+      clearJobProgress({ sync: false });
+    }
+    if (ui.jobProgress?.status === 'completed') {
+      clearJobProgress({ sync: false });
+    }
 
     ui.actionBusy = true;
     const op = {
@@ -673,6 +621,7 @@
         code: err.code ?? null,
         trust: err.trust ?? null,
         resolutionPlan: err.resolutionPlan ?? null,
+        state: err.state ?? null,
         httpStatus: err.httpStatus ?? null,
       };
     } finally {
@@ -703,7 +652,9 @@
         syncJobProgressView(ui.snapshot);
         syncViewLockUi();
       }
-      if (successToast && !keptPopover) showToast(successToast);
+      if (successToast && !keptPopover) {
+        showCompactSuccessNotice({ title: title || 'Done', message: successToast });
+      }
       return res;
     }
 
@@ -711,26 +662,51 @@
       (res?.code === 'AIM_TRUST_CONFIRM_REQUIRED' && (res?.trust || res?.resolutionPlan)) ||
       (res?.code === 'AIM_PINNED_UNAVAILABLE' && res?.resolutionPlan)
     ) {
-      clearJobProgress({ sync: false });
-      if (res?.trust && ui.snapshot) {
-        const prereqs = ui.snapshot.prerequisites || {};
-        const aimToolkit = prereqs.aimToolkit || {};
-        ui.snapshot = {
-          ...ui.snapshot,
-          prerequisites: {
-            ...prereqs,
-            aimToolkit: {
-              ...aimToolkit,
-              trust: res.trust,
-            },
-          },
-        };
-      }
+      const pauseLine =
+        res?.code === 'AIM_PINNED_UNAVAILABLE'
+          ? 'Verified AIM Toolkit unavailable — waiting for your selection.'
+          : 'AIM Toolkit trust confirmation required — waiting for your choice.';
+      pauseJobProgressForConfirmation({
+        title,
+        line: pauseLine,
+      });
       if (ui.rebuildConfirmOpen) {
         ui.rebuildConfirmOpen = false;
         $('rebuild-modal')?.classList.add('hidden');
       }
-      syncJobProgressView(ui.snapshot);
+      if (res?.state) {
+        const nextSnap = res.trust
+          ? {
+              ...res.state,
+              prerequisites: {
+                ...(res.state.prerequisites || {}),
+                aimToolkit: {
+                  ...(res.state.prerequisites?.aimToolkit || {}),
+                  trust: res.trust,
+                },
+              },
+            }
+          : res.state;
+        ui.lastSeenServerError = nextSnap.lastError || null;
+        applySnapshot(nextSnap);
+      } else {
+        if (ui.snapshot) {
+          const nextSnap = { ...ui.snapshot, activeJob: null };
+          if (res?.trust) {
+            const prereqs = nextSnap.prerequisites || {};
+            const aimToolkit = prereqs.aimToolkit || {};
+            nextSnap.prerequisites = {
+              ...prereqs,
+              aimToolkit: {
+                ...aimToolkit,
+                trust: res.trust,
+              },
+            };
+          }
+          ui.snapshot = nextSnap;
+        }
+        syncJobProgressView(ui.snapshot);
+      }
       openAimTrustModal({
         action,
         payload,
@@ -742,15 +718,22 @@
       return res;
     }
 
-    clearJobProgress({ sync: false });
     const errMsg = res?.error || `${errorTitle}.`;
-    if (op.lockView && ui.snapshot?.activeJob && !/Another action\b.*in progress/i.test(errMsg)) {
-      ui.snapshot = { ...ui.snapshot, activeJob: null };
+    failJobProgress({
+      title: errorTitle,
+      message: errMsg,
+      persistent: persistentError,
+    });
+    ui.lastSeenServerError = res?.state?.lastError || errMsg;
+    if (res?.state) {
+      applySnapshot(res.state);
+    } else {
+      if (op.lockView && ui.snapshot?.activeJob && !/Another action\b.*in progress/i.test(errMsg)) {
+        ui.snapshot = { ...ui.snapshot, activeJob: null };
+      }
+      syncJobProgressView(ui.snapshot);
+      syncViewLockUi();
     }
-    ui.lastSeenServerError = errMsg;
-    showDockError(errMsg, { title: errorTitle, persistent: persistentError });
-    syncJobProgressView(ui.snapshot);
-    syncViewLockUi();
     return res;
   }
 
@@ -858,8 +841,8 @@
       ui.rebuildConfirmOpen = false;
       $('rebuild-modal')?.classList.add('hidden');
     }
-    if (!hasDirty && ui.dockError?.persistent) {
-      clearDockError({ sync: false });
+    if (!hasDirty) {
+      clearPersistentDockError({ sync: false });
     }
 
     const isSettingsLocked = isViewLocked();
@@ -1508,7 +1491,20 @@
       delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-build', b.projectKey, () => {
-          runOperation('delete-build', { projectKey: b.projectKey }, { errorTitle: 'Failed to Delete Build' });
+          const buildLabel = b.worktreeId ? `${b.name} / ${b.worktreeId}` : b.name;
+          runOperation(
+            'delete-build',
+            { projectKey: b.projectKey },
+            {
+              lockView: true,
+              progressDelayMs: DELAYED_PROGRESS_MS,
+              title: 'Deleting Build',
+              initialMessage: `Deleting build directory for ${buildLabel}…`,
+              completionMessage: `Deleted build for ${buildLabel}.`,
+              errorTitle: 'Failed to Delete Build',
+              successToast: `Deleted build for ${buildLabel}.`,
+            }
+          );
         });
       });
       actions.appendChild(delBtn);
@@ -1563,7 +1559,19 @@
       delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-plugin', p.pluginName, () => {
-          runOperation('delete-plugin-data', { pluginName: p.pluginName }, { errorTitle: 'Failed to Delete Plugin Data' });
+          runOperation(
+            'delete-plugin-data',
+            { pluginName: p.pluginName },
+            {
+              lockView: true,
+              progressDelayMs: DELAYED_PROGRESS_MS,
+              title: 'Deleting Plugin Data',
+              initialMessage: `Deleting plugin data for ${p.pluginName}…`,
+              completionMessage: `Deleted plugin data for ${p.pluginName}.`,
+              errorTitle: 'Failed to Delete Plugin Data',
+              successToast: `Deleted plugin data for ${p.pluginName}.`,
+            }
+          );
         });
       });
       actions.appendChild(delBtn);
@@ -1583,6 +1591,7 @@
         lines.push(text);
       }
     };
+    for (const line of Array.isArray(jp.priorLines) ? jp.priorLines : []) pushUnique(line);
     const serverLines = Array.isArray(jp.serverLines) ? jp.serverLines : [];
     const firstServer = serverLines.length > 0 ? String(serverLines[0] ?? '').trim() : '';
     if (jp.initialLine && (!firstServer || firstServer !== String(jp.initialLine).trim())) {
@@ -1604,6 +1613,14 @@
     return Boolean(ui.jobPopoverHovered || ui.jobPopoverFocused);
   }
 
+  function canJobAutoClose(jp) {
+    return Boolean(
+      jp &&
+      (jp.status === 'completed' || (jp.status === 'error' && !jp.persistent)) &&
+      (jp.autoCloseMs ?? DOCK_JOB_AUTOCLOSE_MS) > 0
+    );
+  }
+
   function clearJobProgress({ sync = true } = {}) {
     clearJobProgressTimer();
     ui.jobProgress = null;
@@ -1613,10 +1630,26 @@
     const card = $('dock-job-popover');
     if (card) {
       card.classList.add('hidden');
-      card.classList.remove('is-complete', 'is-reboot', 'is-autoclose-running', 'is-autoclose-paused');
+      card.classList.remove(
+        'is-complete',
+        'is-reboot',
+        'is-cancelled',
+        'is-awaiting',
+        'is-error',
+        'is-compact',
+        'is-autoclose-running',
+        'is-autoclose-paused'
+      );
+      card.setAttribute('role', 'status');
+      card.setAttribute('aria-live', 'polite');
     }
     $('dock-job-autoclose-track')?.classList.add('hidden');
     $('btn-dismiss-dock-job')?.classList.add('hidden');
+    const badgeEl = $('dock-job-elev-badge');
+    if (badgeEl) {
+      badgeEl.textContent = '';
+      badgeEl.className = 'summary-badge info hidden';
+    }
     const logEl = $('dock-job-log-output');
     if (logEl) {
       logEl.textContent = '';
@@ -1624,14 +1657,21 @@
     if (sync) syncFloatingDock();
   }
 
+  function clearPersistentDockError({ sync = true } = {}) {
+    if (ui.jobProgress?.status === 'error' && ui.jobProgress.persistent) {
+      clearJobProgress({ sync });
+    }
+  }
+
   function startJobAutoCloseCountdown() {
     const jp = ui.jobProgress;
-    if (!jp || jp.status !== 'completed') return;
+    if (!canJobAutoClose(jp)) return;
+    const ms = jp.autoCloseMs ?? DOCK_JOB_AUTOCLOSE_MS;
     clearJobProgressTimer();
     const card = $('dock-job-popover');
     if (card) {
       if (typeof card.style?.setProperty === 'function') {
-        card.style.setProperty('--crb-job-autoclose-ms', `${DOCK_JOB_AUTOCLOSE_MS}ms`);
+        card.style.setProperty('--crb-job-autoclose-ms', `${ms}ms`);
       }
       card.classList.remove('is-autoclose-running', 'is-autoclose-paused');
       if (isJobAutoCloseHeld()) {
@@ -1648,12 +1688,12 @@
       if (ui.jobProgress === jp) {
         clearJobProgress();
       }
-    }, DOCK_JOB_AUTOCLOSE_MS);
+    }, ms);
   }
 
   function pauseAndResetJobAutoClose() {
     const jp = ui.jobProgress;
-    if (!jp || jp.status !== 'completed') return;
+    if (!canJobAutoClose(jp)) return;
     clearJobProgressTimer();
     const card = $('dock-job-popover');
     if (card) {
@@ -1668,17 +1708,44 @@
     const jp = ui.jobProgress;
     if (!jp) {
       card.classList.add('hidden');
-      card.classList.remove('is-complete', 'is-reboot', 'is-autoclose-running', 'is-autoclose-paused');
+      card.classList.remove(
+        'is-complete',
+        'is-reboot',
+        'is-cancelled',
+        'is-awaiting',
+        'is-error',
+        'is-compact',
+        'is-autoclose-running',
+        'is-autoclose-paused'
+      );
+      card.setAttribute('role', 'status');
+      card.setAttribute('aria-live', 'polite');
       $('dock-job-autoclose-track')?.classList.add('hidden');
       $('btn-dismiss-dock-job')?.classList.add('hidden');
       return;
     }
 
+    const isAwaiting = jp.status === 'awaiting';
     const isComplete = jp.status === 'completed';
+    const isError = jp.status === 'error';
     const isReboot = isComplete && jp.outcome === 'reboot';
+    const isCancelled = isComplete && jp.outcome === 'cancelled';
+    const isCompact = Boolean(jp.compact);
+    const showDismiss = isComplete || isError;
+    const showTrack = canJobAutoClose(jp);
+
     card.classList.remove('hidden');
+    card.classList.toggle('is-awaiting', isAwaiting);
     card.classList.toggle('is-complete', isComplete);
     card.classList.toggle('is-reboot', isReboot);
+    card.classList.toggle('is-cancelled', isCancelled);
+    card.classList.toggle('is-error', isError);
+    card.classList.toggle('is-compact', isCompact);
+    if (!showTrack) {
+      card.classList.remove('is-autoclose-running', 'is-autoclose-paused');
+    }
+    card.setAttribute('role', isError ? 'alert' : 'status');
+    card.setAttribute('aria-live', isError ? 'assertive' : 'polite');
 
     const titleEl = $('dock-job-title');
     if (titleEl) {
@@ -1687,9 +1754,17 @@
 
     const badgeEl = $('dock-job-elev-badge');
     if (badgeEl) {
-      if (isComplete) {
-        badgeEl.textContent = isReboot ? 'Reboot Required' : 'Done';
-        badgeEl.className = `summary-badge ${isReboot ? 'warn' : 'live'}`;
+      if (isAwaiting) {
+        badgeEl.textContent = 'Action Required';
+        badgeEl.className = 'summary-badge warn';
+        badgeEl.classList.remove('hidden');
+      } else if (isError) {
+        badgeEl.textContent = 'Failed';
+        badgeEl.className = 'summary-badge error';
+        badgeEl.classList.remove('hidden');
+      } else if (isComplete) {
+        badgeEl.textContent = isCancelled ? 'Cancelled' : isReboot ? 'Reboot Required' : 'Done';
+        badgeEl.className = `summary-badge ${isCancelled ? '' : isReboot ? 'warn' : 'live'}`.trim();
         badgeEl.classList.remove('hidden');
       } else if (jp.elevatedState) {
         badgeEl.textContent = jp.elevatedState;
@@ -1700,8 +1775,8 @@
       }
     }
 
-    $('btn-dismiss-dock-job')?.classList.toggle('hidden', !isComplete);
-    $('dock-job-autoclose-track')?.classList.toggle('hidden', !isComplete);
+    $('btn-dismiss-dock-job')?.classList.toggle('hidden', !showDismiss);
+    $('dock-job-autoclose-track')?.classList.toggle('hidden', !showTrack);
 
     const logEl = $('dock-job-log-output');
     if (logEl) {
@@ -1721,12 +1796,51 @@
     }
   }
 
-  function completeJobProgress({ outcome = 'success', completionLine = 'Operation completed.' } = {}) {
+  function pauseJobProgressForConfirmation({ title = 'Running Operation', line = 'Waiting for user confirmation…' } = {}) {
+    clearJobProgressTimer();
+    const text = String(line ?? '').trim();
+    if (!ui.jobProgress || ui.jobProgress.status === 'completed' || ui.jobProgress.status === 'error') {
+      ui.jobProgress = {
+        status: 'awaiting',
+        title: title || 'Running Operation',
+        elevatedState: null,
+        priorLines: [],
+        initialLine: '',
+        serverLines: [],
+        extraLines: text ? [text] : [],
+        outcome: null,
+        compact: false,
+        persistent: false,
+        autoCloseMs: DOCK_JOB_AUTOCLOSE_MS,
+        timerId: null,
+      };
+    } else {
+      ui.jobProgress.status = 'awaiting';
+      if (title) ui.jobProgress.title = title;
+      ui.jobProgress.elevatedState = null;
+      ui.jobProgress.outcome = null;
+      ui.jobProgress.compact = false;
+      ui.jobProgress.persistent = false;
+      if (text) {
+        ui.jobProgress.extraLines = [...(Array.isArray(ui.jobProgress.extraLines) ? ui.jobProgress.extraLines : []), text];
+      }
+    }
+    renderJobProgressState();
+    syncFloatingDock();
+  }
+
+  function completeJobProgress({
+    outcome = 'success',
+    completionLine = 'Operation completed.',
+    autoCloseMs = DOCK_JOB_AUTOCLOSE_MS,
+  } = {}) {
     const jp = ui.jobProgress;
     if (!jp) return false;
     jp.status = 'completed';
     jp.outcome = outcome;
     jp.elevatedState = null;
+    jp.persistent = false;
+    jp.autoCloseMs = autoCloseMs;
     const text = String(completionLine ?? '').trim();
     if (text) {
       jp.extraLines = [...(Array.isArray(jp.extraLines) ? jp.extraLines : []), text];
@@ -1737,7 +1851,83 @@
     return true;
   }
 
+  function failJobProgress({
+    title = 'Operation Failed',
+    message,
+    persistent = false,
+    autoCloseMs = DOCK_JOB_AUTOCLOSE_MS,
+  } = {}) {
+    const text = message ? String(message).trim() : '';
+    if (!text) {
+      clearJobProgress();
+      return;
+    }
+    clearJobProgressTimer();
+    const jp = ui.jobProgress;
+    if (jp && (jp.status === 'running' || jp.status === 'awaiting') && !jp.compact) {
+      jp.status = 'error';
+      jp.title = String(title || jp.title || 'Operation Failed');
+      jp.elevatedState = null;
+      jp.outcome = null;
+      jp.persistent = Boolean(persistent);
+      jp.autoCloseMs = autoCloseMs;
+      jp.extraLines = [...(Array.isArray(jp.extraLines) ? jp.extraLines : []), text];
+    } else {
+      ui.jobProgress = {
+        status: 'error',
+        title: String(title || 'Operation Failed'),
+        elevatedState: null,
+        priorLines: [],
+        initialLine: '',
+        serverLines: [],
+        extraLines: [text],
+        outcome: null,
+        compact: true,
+        persistent: Boolean(persistent),
+        autoCloseMs,
+        timerId: null,
+      };
+    }
+    renderJobProgressState();
+    if (canJobAutoClose(ui.jobProgress)) {
+      startJobAutoCloseCountdown();
+    }
+    syncFloatingDock();
+  }
+
+  function showCompactSuccessNotice({
+    title = 'Done',
+    message,
+    autoCloseMs = COMPACT_SUCCESS_AUTOCLOSE_MS,
+  } = {}) {
+    const text = message ? String(message).trim() : '';
+    if (!text) return;
+    clearJobProgressTimer();
+    ui.jobProgress = {
+      status: 'completed',
+      title: String(title || 'Done'),
+      elevatedState: null,
+      priorLines: [],
+      initialLine: '',
+      serverLines: [],
+      extraLines: [text],
+      outcome: 'success',
+      compact: true,
+      persistent: false,
+      autoCloseMs,
+      timerId: null,
+    };
+    renderJobProgressState();
+    startJobAutoCloseCountdown();
+    syncFloatingDock();
+  }
+
   function syncJobProgressView(snap) {
+    if (ui.jobProgress?.status === 'awaiting') {
+      renderJobProgressState();
+      return;
+    }
+
     const serverJob = snap?.activeJob || null;
     if (serverJob) {
       const serverLines =
@@ -1747,16 +1937,20 @@
             ? [String(serverJob.message)]
             : [];
       const title = formatJobTitle(serverJob.action, ui.activeOp?.title || 'Running Operation');
-      if (!ui.jobProgress || ui.jobProgress.status === 'completed') {
+      if (!ui.jobProgress || ui.jobProgress.status === 'completed' || ui.jobProgress.status === 'error') {
         clearJobProgressTimer();
         ui.jobProgress = {
           status: 'running',
           title,
           elevatedState: serverJob.elevatedState || null,
+          priorLines: [],
           initialLine: ui.activeOp?.message || '',
           serverLines,
           extraLines: [],
           outcome: null,
+          compact: false,
+          persistent: false,
+          autoCloseMs: DOCK_JOB_AUTOCLOSE_MS,
           timerId: null,
         };
       } else {
@@ -1772,16 +1966,20 @@
     }
 
     if (ui.activeOp?.progressVisible) {
-      if (!ui.jobProgress || ui.jobProgress.status === 'completed') {
+      if (!ui.jobProgress || ui.jobProgress.status === 'completed' || ui.jobProgress.status === 'error') {
         clearJobProgressTimer();
         ui.jobProgress = {
           status: 'running',
           title: ui.activeOp.title || 'Running Operation',
           elevatedState: null,
+          priorLines: [],
           initialLine: ui.activeOp.message || '',
           serverLines: [],
           extraLines: [],
           outcome: null,
+          compact: false,
+          persistent: false,
+          autoCloseMs: DOCK_JOB_AUTOCLOSE_MS,
           timerId: null,
         };
       }
@@ -1791,7 +1989,11 @@
 
     if (ui.jobProgress?.status === 'running' && !ui.activeOp) {
       if (snap?.lastError) {
-        clearJobProgress({ sync: false });
+        failJobProgress({
+          title: ui.jobProgress.title || 'Operation Failed',
+          message: snap.lastError,
+          persistent: false,
+        });
         return;
       }
       completeJobProgress({
@@ -1801,11 +2003,6 @@
             ? 'Operation complete — reboot required to finish.'
             : 'Operation completed.',
       });
-      return;
-    }
-
-    if (ui.jobProgress?.status === 'completed') {
-      renderJobProgressState();
       return;
     }
 
@@ -1852,7 +2049,7 @@
       statusBadge.textContent = 'Dormant';
     }
 
-    // Surface uninitiated/external server errors in the floating auto-closing dock error card
+    // Surface uninitiated/external server errors in the unified floating popover
     if (!ui.initialized) {
       ui.initialized = true;
       ui.lastSeenServerError = snap.lastError || null;
@@ -1860,7 +2057,11 @@
       ui.lastSeenServerError = null;
     } else if (isNewSeq && snap.lastError !== ui.lastSeenServerError && !ui.activeOp) {
       ui.lastSeenServerError = snap.lastError;
-      showDockError(snap.lastError, { title: 'Operation Failed', persistent: false });
+      failJobProgress({
+        title: ui.jobProgress?.status === 'running' ? (ui.jobProgress.title || 'Operation Failed') : 'Operation Failed',
+        message: snap.lastError,
+        persistent: false,
+      });
     }
 
     // Active job progress popover (unified in shared bottom floating dock)
@@ -1869,7 +2070,7 @@
     if (cfg.state === 'dormant') {
       ui.settingsOpen = false;
       ui.rebuildConfirmOpen = false;
-      if (ui.dockError?.persistent) clearDockError({ sync: false });
+      clearPersistentDockError({ sync: false });
     }
 
     $('btn-settings').classList.toggle('hidden', cfg.state === 'dormant');
@@ -1929,7 +2130,7 @@
       if (res?.state) applySnapshot(res.state);
     } catch (err) {
       if (signal?.aborted || err?.name === 'AbortError' || gen !== ui.pollGen) return;
-      showDockError(err.message, { title: 'Failed to Refresh State', persistent: false });
+      failJobProgress({ title: 'Failed to Refresh State', message: err.message, persistent: false });
     }
   }
 
@@ -1976,21 +2177,13 @@
   }
 
   // ---------- Event Wiring ----------
-  $('dock-error-popover')?.addEventListener('mouseenter', pauseDockErrorTimer);
-  $('dock-error-popover')?.addEventListener('mouseleave', resumeDockErrorTimer);
-  $('dock-error-popover')?.addEventListener('focusin', pauseDockErrorTimer);
-  $('dock-error-popover')?.addEventListener('focusout', resumeDockErrorTimer);
-  $('btn-dismiss-dock-error')?.addEventListener('click', () => {
-    clearDockError();
-  });
-
   $('dock-job-popover')?.addEventListener('mouseenter', () => {
     ui.jobPopoverHovered = true;
     pauseAndResetJobAutoClose();
   });
   $('dock-job-popover')?.addEventListener('mouseleave', () => {
     ui.jobPopoverHovered = false;
-    if (ui.jobProgress?.status === 'completed' && !isJobAutoCloseHeld()) {
+    if (canJobAutoClose(ui.jobProgress) && !isJobAutoCloseHeld()) {
       startJobAutoCloseCountdown();
     }
   });
@@ -2004,7 +2197,7 @@
       return;
     }
     ui.jobPopoverFocused = false;
-    if (ui.jobProgress?.status === 'completed' && !isJobAutoCloseHeld()) {
+    if (canJobAutoClose(ui.jobProgress) && !isJobAutoCloseHeld()) {
       startJobAutoCloseCountdown();
     }
   });
@@ -2023,7 +2216,7 @@
     if (!ui.settingsOpen) {
       ui.rebuildConfirmOpen = false;
       $('rebuild-modal')?.classList.add('hidden');
-      if (ui.dockError?.persistent) clearDockError({ sync: false });
+      clearPersistentDockError({ sync: false });
     }
     if (ui.snapshot) applySnapshot(ui.snapshot);
     else syncFloatingDock();
@@ -2034,7 +2227,7 @@
     ui.settingsOpen = false;
     ui.rebuildConfirmOpen = false;
     $('rebuild-modal')?.classList.add('hidden');
-    if (ui.dockError?.persistent) clearDockError({ sync: false });
+    clearPersistentDockError({ sync: false });
     if (ui.snapshot) applySnapshot(ui.snapshot);
     else syncFloatingDock();
   });
@@ -2090,8 +2283,9 @@
     const aimSource = $('inst-aim-source')?.value || 'pinned';
     const localInstallerPath = aimSource === 'local' ? ($('inst-local-aim')?.value.trim() || '') : '';
     if (aimSource === 'local' && !localInstallerPath) {
-      showDockError('Please provide a local .zip or .cab AIM Toolkit installer path.', {
+      failJobProgress({
         title: 'Failed to Install RAMDisk',
+        message: 'Please provide a local .zip or .cab AIM Toolkit installer path.',
         persistent: false,
       });
       return;
@@ -2138,12 +2332,36 @@
 
   $('btn-clear-caches').addEventListener('click', () => {
     handleTwoClickConfirm($('btn-clear-caches'), 'clear-caches', 'global', () => {
-      runOperation('clear-caches', {}, { errorTitle: 'Failed to Clear Caches' });
+      runOperation(
+        'clear-caches',
+        {},
+        {
+          lockView: true,
+          progressDelayMs: DELAYED_PROGRESS_MS,
+          title: 'Clearing Caches',
+          initialMessage: 'Clearing compiler & temp caches…',
+          completionMessage: 'Cleared compiler & temp caches.',
+          errorTitle: 'Failed to Clear Caches',
+          successToast: 'Cleared compiler & temp caches.',
+        }
+      );
     });
   });
 
   $('btn-prune-orphans').addEventListener('click', () =>
-    runOperation('prune-orphans', {}, { errorTitle: 'Failed to Prune Orphans' })
+    runOperation(
+      'prune-orphans',
+      {},
+      {
+        lockView: true,
+        progressDelayMs: DELAYED_PROGRESS_MS,
+        title: 'Pruning Orphan Builds',
+        initialMessage: 'Scanning orphaned build directories…',
+        completionMessage: 'Pruned orphaned build directories.',
+        errorTitle: 'Failed to Prune Orphans',
+        successToast: 'Pruned orphaned build directories.',
+      }
+    )
   );
   $('btn-remount').addEventListener('click', () => {
     if (isViewLocked()) return;
@@ -2273,7 +2491,7 @@
     ui.draftValues.clear();
     ui.rebuildConfirmOpen = false;
     $('rebuild-modal')?.classList.add('hidden');
-    if (ui.dockError?.persistent) clearDockError({ sync: false });
+    clearPersistentDockError({ sync: false });
     if (ui.snapshot) populateSettingsFromSnapshot(ui.snapshot, true);
     else syncFloatingDock();
   });
@@ -2363,7 +2581,7 @@
 
   $('btn-settings-apply').addEventListener('click', async () => {
     if (!ui.snapshot || isViewLocked()) return;
-    clearDockError({ sync: false });
+    clearPersistentDockError({ sync: false });
     const volDirty = [...ui.dirtyFields].some(
       (f) => f.startsWith('volume.') && f !== 'volume.defenderExclusion'
     );
@@ -2413,7 +2631,7 @@
       onSuccessBeforeApply: () => {
         ui.dirtyFields.clear();
         ui.draftValues.clear();
-        clearDockError({ sync: false });
+        clearPersistentDockError({ sync: false });
       },
     });
   });
@@ -2446,7 +2664,7 @@
       onSuccessBeforeApply: (okRes) => {
         ui.dirtyFields.clear();
         ui.draftValues.clear();
-        clearDockError({ sync: false });
+        clearPersistentDockError({ sync: false });
         if (okRes?.rebootRequired) {
           ui.settingsOpen = false;
         }
@@ -2543,7 +2761,7 @@
           ui.settingsOpen = false;
           ui.dirtyFields.clear();
           ui.draftValues.clear();
-          clearDockError({ sync: false });
+          clearPersistentDockError({ sync: false });
           delete $('adopt-root-subfolder').dataset.userEdited;
         },
       };
@@ -2568,7 +2786,8 @@
       const { action, payload, opOpts, trust } = ui.aimTrustModal;
       const selected = getSelectedTrustOption();
       const forceDismountChecked = Boolean($('aim-trust-force-dismount')?.checked);
-      closeAimTrustModal();
+      const resumeLine = selected?.label ? `Selected: ${selected.label}` : 'Resuming operation…';
+      closeAimTrustModal({ cancelled: false, resumeLine });
 
       const nextPayload = { ...payload };
       if (selected?.id === 'clean_reinstall_pinned') {
@@ -2624,10 +2843,9 @@
       disarmConfirm();
       if (ui.aimTrustModal) {
         closeAimTrustModal();
-      }
-      if (ui.rebuildConfirmOpen) {
+      } else if (ui.rebuildConfirmOpen) {
         setRebuildConfirmOpen(false);
-      } else if (!ui.aimTrustModal && ui.jobProgress?.status === 'completed') {
+      } else if (ui.jobProgress && (ui.jobProgress.status === 'completed' || ui.jobProgress.status === 'error')) {
         clearJobProgress();
       }
     }

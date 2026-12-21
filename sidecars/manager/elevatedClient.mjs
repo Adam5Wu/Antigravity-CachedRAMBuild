@@ -92,6 +92,7 @@ export function createElevatedClient({
   probeProvisionerMutexOpt = null,
 }) {
   let reconcileTimer = null;
+  let cachedUserSid = null;
 
   function detectElevatedExecPrereq() {
     const runnerPath = process.env.ELEVATED_EXEC_RUNNER_PATH || DEFAULT_RUNNER_PATH;
@@ -329,7 +330,7 @@ export function createElevatedClient({
       await runPowerShellJson(
         'refresh-explorer.ps1',
         { newDriveLetter: newLtr, oldDriveLetter: oldLtr },
-        { psDir, dataDir, timeoutMs: 5000 }
+        { psDir, dataDir, timeoutMs: 12000 }
       );
     } catch {}
   }
@@ -339,13 +340,19 @@ export function createElevatedClient({
       const cand = String(userSidOpt).trim();
       return USER_SID_RE.test(cand) ? cand : '';
     }
-    if (process.platform !== 'win32') return 'S-1-5-21-0-0-0-1000';
-    return new Promise((resolve) => {
+    if (cachedUserSid) return cachedUserSid;
+    if (process.platform !== 'win32') {
+      cachedUserSid = 'S-1-5-21-0-0-0-1000';
+      return cachedUserSid;
+    }
+    const sid = await new Promise((resolve) => {
       execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 2000, windowsHide: true }, (err, stdout) => {
         const match = !err && String(stdout || '').match(/"(S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*)"/);
         resolve(match ? match[1] : '');
       });
     });
+    if (sid) cachedUserSid = sid;
+    return sid;
   }
 
   async function probeProvisionerMutexState() {

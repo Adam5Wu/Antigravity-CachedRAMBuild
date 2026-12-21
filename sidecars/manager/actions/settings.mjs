@@ -24,10 +24,14 @@ export function createSettingsActions({
   runPsProjectJunctionHelper,
   buildStateSnapshot,
   setJobProgress,
-  clearActiveUiJob,
+  finalizeUiJobSnapshot,
   setLastErrorBanner,
-  bumpSeq,
 }) {
+  function hasExistingTrackedProjects() {
+    const store = configStore.readProjectsSync();
+    return Object.values(store.projects).some((e) => e && e.sourcePath && fs.existsSync(e.sourcePath));
+  }
+
   async function applyDefenderExclusion(driveLetter, enable) {
     setJobProgress({
       action: 'SetDefenderExclusion',
@@ -51,12 +55,6 @@ export function createSettingsActions({
       setLastErrorBanner(err.message);
       throw err;
     }
-    setJobProgress({
-      action: 'SetDefenderExclusion',
-      phase: 'finalizing',
-      elevatedState: null,
-      message: 'Refreshing environment state…',
-    });
   }
 
   async function applySettings(rawPayload = {}) {
@@ -87,6 +85,7 @@ export function createSettingsActions({
 
     const defenderChanged = Boolean(sys?.defenderAvailable) && nextDefender !== cfg.volume.defenderExclusion;
     const subfolderChanged = nextBuild.rootSubfolder !== cfg.build.rootSubfolder;
+    const buildChanged = JSON.stringify(nextBuild) !== JSON.stringify(cfg.build);
 
     if (volumeChanged && cfg.ownershipMode === 'adopted') {
       throw conflictError('Adopted RAMDisk volume settings are locked. Click "Take Over / Manage Volume" first.');
@@ -108,6 +107,7 @@ export function createSettingsActions({
         installer,
         configStore,
         actionName: 'rebuild',
+        jobAction: 'Rebuild',
         setJobProgress,
       });
       const oldRamRoot = cfg.volume.driveLetter
@@ -122,6 +122,7 @@ export function createSettingsActions({
           scope: 'volume',
           ramRoot: oldRamRoot,
           nextState: 'rebuilding',
+          emitProgress: true,
           rollbackConfig: (fresh, prevCfg) => {
             if (elevMountedNewVolume) {
               return {
@@ -242,16 +243,6 @@ export function createSettingsActions({
               throw err;
             }
 
-            setJobProgress({
-              action: 'Rebuild',
-              phase: 'finalizing',
-              elevatedState: null,
-              message:
-                oldRamRoot && !elevRes.rebootRequired
-                  ? 'Relinking project junctions & refreshing state…'
-                  : 'Refreshing environment state…',
-            });
-
             const newRamRoot = computeRamRoot(nextDrive, nextBuild.rootSubfolder);
             if (elevRes.rebootRequired) {
               scanner.setRebootRequiredWhileMounted(Boolean(fs.existsSync(`${nextDrive}:\\`)));
@@ -269,6 +260,12 @@ export function createSettingsActions({
                 defenderExclusion: nextDefender,
                 createdAt: new Date().toISOString(),
               };
+              setJobProgress({
+                action: 'Rebuild',
+                phase: 'saving',
+                elevatedState: null,
+                message: 'Saving configuration…',
+              });
               await configStore.updateConfigAtomic((fresh) => ({
                 ...fresh,
                 state: 'reboot_required',
@@ -292,8 +289,22 @@ export function createSettingsActions({
               if (fs.existsSync(nextDriveRoot)) {
                 elevMountedNewVolume = isVolumeWritable(nextDriveRoot);
                 ensureRamRootLayout(newRamRoot, nextBuild.ccacheMaxSizeMB);
+                setJobProgress({
+                  action: 'Rebuild',
+                  phase: 'refreshing-explorer',
+                  elevatedState: null,
+                  message: 'Refreshing Explorer drive cache…',
+                });
                 await elevatedClient.refreshWindowsExplorerVolumeCache(nextDrive, prevCfg.volume.driveLetter);
                 if (oldRamRoot) {
+                  if (hasExistingTrackedProjects()) {
+                    setJobProgress({
+                      action: 'Rebuild',
+                      phase: 'relinking',
+                      elevatedState: null,
+                      message: 'Relinking tracked project junctions…',
+                    });
+                  }
                   await runPsProjectJunctionHelper('relink-all', {
                     oldRamRoot,
                     newRamRoot,
@@ -301,6 +312,12 @@ export function createSettingsActions({
                   });
                 }
               }
+              setJobProgress({
+                action: 'Rebuild',
+                phase: 'saving',
+                elevatedState: null,
+                message: 'Saving configuration…',
+              });
               await configStore.updateConfigAtomic((fresh) => ({
                 ...fresh,
                 state: elevMountedNewVolume ? 'active' : 'unmounted',
@@ -320,10 +337,14 @@ export function createSettingsActions({
               }));
             }
 
+            setJobProgress({
+              action: 'Rebuild',
+              phase: 'finalizing',
+              elevatedState: null,
+              message: 'Refreshing environment state…',
+            });
             const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-            clearActiveUiJob();
-            snap.activeJob = null;
-            snap.seq = bumpSeq();
+            finalizeUiJobSnapshot(snap);
             return { ok: true, tier: 'rebuild', rebootRequired: elevRes.rebootRequired, state: snap };
           } finally {
             if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
@@ -362,6 +383,7 @@ export function createSettingsActions({
           targetDriveLetter: cfg.volume.driveLetter,
           scope: 'volume',
           ramRoot: oldRamRoot,
+          emitProgress: true,
         },
         async () => {
           if (!fs.existsSync(driveRoot) || !isVolumeWritable(driveRoot)) {
@@ -404,6 +426,11 @@ export function createSettingsActions({
             plannedMoves.push({ sPath, dPath, destWasEmptyDir: Boolean(dStat) });
           }
 
+          setJobProgress({
+            action: 'MoveRootSubfolder',
+            phase: 'moving',
+            message: 'Moving RAMDisk directories…',
+          });
           ensureDirSync(newRamRoot);
           const undoMoves = [];
           try {
@@ -417,6 +444,13 @@ export function createSettingsActions({
             }
 
             ensureRamRootLayout(newRamRoot, nextBuild.ccacheMaxSizeMB);
+            if (hasExistingTrackedProjects()) {
+              setJobProgress({
+                action: 'MoveRootSubfolder',
+                phase: 'relinking',
+                message: 'Relinking tracked project junctions…',
+              });
+            }
             await runPsProjectJunctionHelper('relink-all', {
               oldRamRoot,
               newRamRoot,
@@ -431,6 +465,11 @@ export function createSettingsActions({
             throw err;
           }
 
+          setJobProgress({
+            action: 'MoveRootSubfolder',
+            phase: 'saving',
+            message: 'Saving configuration…',
+          });
           await configStore.updateConfigAtomic((fresh) => ({
             ...fresh,
             pendingJob: null,
@@ -438,7 +477,7 @@ export function createSettingsActions({
           }));
         }
       );
-    } else {
+    } else if (buildChanged) {
       if (cfg.volume.driveLetter && fs.existsSync(`${cfg.volume.driveLetter}:\\`)) {
         const ramRoot = computeRamRoot(cfg.volume.driveLetter, nextBuild.rootSubfolder);
         syncCcacheConf(ramRoot, nextBuild.ccacheMaxSizeMB);
@@ -452,6 +491,12 @@ export function createSettingsActions({
     let appliedTier = 'instant';
     if (defenderChanged && sys?.defenderAvailable) {
       await applyDefenderExclusion(cfg.volume.driveLetter, nextDefender);
+      setJobProgress({
+        action: 'SetDefenderExclusion',
+        phase: 'saving',
+        elevatedState: null,
+        message: 'Saving configuration…',
+      });
       await configStore.updateConfigAtomic((fresh) => ({
         ...fresh,
         volume: { ...fresh.volume, defenderExclusion: nextDefender },
@@ -459,10 +504,16 @@ export function createSettingsActions({
       appliedTier = 'security';
     }
 
+    if ((subfolderChanged && cfg.volume.driveLetter) || (defenderChanged && sys?.defenderAvailable)) {
+      setJobProgress({
+        action: defenderChanged && sys?.defenderAvailable ? 'SetDefenderExclusion' : 'MoveRootSubfolder',
+        phase: 'finalizing',
+        elevatedState: null,
+        message: 'Refreshing environment state…',
+      });
+    }
     const snap = await buildStateSnapshot({ refreshScan: true });
-    clearActiveUiJob();
-    snap.activeJob = null;
-    snap.seq = bumpSeq();
+    finalizeUiJobSnapshot(snap);
     return { ok: true, tier: appliedTier, state: snap };
   }
 

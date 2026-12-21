@@ -20,22 +20,27 @@ export function createUninstallActions({
   runPsProjectJunctionHelper,
   buildStateSnapshot,
   setJobProgress,
-  clearActiveUiJob,
+  finalizeUiJobSnapshot,
   setLastErrorBanner,
-  bumpSeq,
 }) {
-  async function detachAllProjects(ramRoot) {
+  async function detachAllProjects(ramRoot, actionName) {
     const store = configStore.readProjectsSync();
-    for (const ent of Object.values(store.projects)) {
-      if (ent?.sourcePath && fs.existsSync(ent.sourcePath)) {
-        await runPsProjectJunctionHelper('remove-project-junctions', {
-          sourcePath: ent.sourcePath,
-          ramRoot: ramRoot || ent.ramRoot || '',
-          historicalRamRoots: ent.historicalRamRoots || [],
-          junctionedDirs: ent.junctionedDirs || [],
-        });
-      }
-    }
+    const entries = Object.values(store.projects)
+      .filter((ent) => ent?.sourcePath && fs.existsSync(ent.sourcePath))
+      .map((ent) => ({
+        sourcePath: ent.sourcePath,
+        ramRoot: ramRoot || ent.ramRoot || '',
+        historicalRamRoots: ent.historicalRamRoots || [],
+        junctionedDirs: ent.junctionedDirs || [],
+      }));
+    if (entries.length === 0) return;
+    setJobProgress({
+      action: actionName,
+      phase: 'detaching',
+      elevatedState: null,
+      message: 'Detaching tracked project junctions…',
+    });
+    await runPsProjectJunctionHelper('remove-project-junctions', { entries });
   }
 
   async function resetToDormant(prevBuild) {
@@ -68,35 +73,55 @@ export function createUninstallActions({
           targetDriveLetter: cfg.volume.driveLetter,
           scope: 'volume',
           ramRoot: mounted ? ramRoot : null,
+          emitProgress: true,
         },
         async ({ prevCfg }) => {
-          await detachAllProjects(ramRoot);
+          await detachAllProjects(ramRoot, 'Disconnect');
+          setJobProgress({
+            action: 'Disconnect',
+            phase: 'saving',
+            message: 'Saving configuration…',
+          });
           await resetToDormant(prevCfg.build);
-          const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-          bumpSeq();
+          setJobProgress({
+            action: 'Disconnect',
+            phase: 'finalizing',
+            elevatedState: null,
+            message: 'Refreshing environment state…',
+          });
+          const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: false });
+          finalizeUiJobSnapshot(snap);
           return { ok: true, state: snap };
         }
       );
     }
 
     // Managed disk unmount / uninstall
-    const sys = await scanner.detectSystemEnvironment();
-    const activeUpper = cfg.volume.driveLetter ? cfg.volume.driveLetter.toUpperCase() : null;
-    const otherAimDisks = (sys.aimDisks || []).filter(
-      (d) => !activeUpper || String(d.driveLetter).toUpperCase() !== activeUpper
-    );
-    if (uninstallDriver && otherAimDisks.length > 0) {
-      throw conflictError('Cannot uninstall AIM Toolkit driver while other non-managed AIM virtual disks exist.');
-    }
+    let trustPre = null;
+    if (uninstallDriver) {
+      setJobProgress({
+        action: 'UninstallAll',
+        phase: 'inspecting',
+        message: 'Inspecting AIM Toolkit & virtual disks…',
+      });
+      const sys = await scanner.detectSystemEnvironment();
+      const activeUpper = cfg.volume.driveLetter ? cfg.volume.driveLetter.toUpperCase() : null;
+      const otherAimDisks = (sys.aimDisks || []).filter(
+        (d) => !activeUpper || String(d.driveLetter).toUpperCase() !== activeUpper
+      );
+      if (otherAimDisks.length > 0) {
+        throw conflictError('Cannot uninstall AIM Toolkit driver while other non-managed AIM virtual disks exist.');
+      }
 
-    const trustPre = uninstallDriver
-      ? await preflightInstalledAimTrust(scanner, rawPayload, {
-          installer,
-          configStore,
-          actionName: 'uninstall',
-          setJobProgress,
-        })
-      : null;
+      trustPre = await preflightInstalledAimTrust(scanner, rawPayload, {
+        installer,
+        configStore,
+        actionName: 'uninstall',
+        jobAction: 'UninstallAll',
+        setJobProgress,
+        preProbedSys: sys,
+      });
+    }
     const isCleanUninstall = Boolean(uninstallDriver && trustPre?.mode === 'clean_uninstall');
     const provAction = uninstallDriver ? 'UninstallAll' : 'Unmount';
     return withPendingJob(
@@ -105,19 +130,18 @@ export function createUninstallActions({
         targetDriveLetter: cfg.volume.driveLetter,
         scope: 'volume',
         ramRoot: mounted ? ramRoot : null,
+        emitProgress: true,
       },
       async ({ prevCfg }) => {
         let installerInfo = null;
         try {
-          setJobProgress({
-            action: provAction,
-            phase: 'unmounting',
-            message: isCleanUninstall
-              ? 'Preparing clean uninstall of AIM Toolkit…'
-              : uninstallDriver
-                ? 'Preparing RAMDisk & AIM Toolkit removal…'
-                : 'Preparing RAMDisk removal…',
-          });
+          if (isCleanUninstall) {
+            setJobProgress({
+              action: provAction,
+              phase: 'unmounting',
+              message: 'Preparing clean uninstall of AIM Toolkit…',
+            });
+          }
 
           const psArgs = ['-Action', provAction, '-OldDriveLetter', prevCfg.volume.driveLetter, '-WaitTimeoutSec', '30'];
           if (forceDismount || trustPre?.forceDismount) psArgs.push('-ForceDismount');
@@ -184,13 +208,23 @@ export function createUninstallActions({
             throw err;
           }
 
+          await detachAllProjects(ramRoot, provAction);
+
           setJobProgress({
             action: provAction,
-            phase: 'detaching',
+            phase: 'refreshing-explorer',
             elevatedState: null,
-            message: 'Detaching tracked project junctions…',
+            message: 'Refreshing Explorer drive cache…',
           });
-          await detachAllProjects(ramRoot);
+          await elevatedClient.refreshWindowsExplorerVolumeCache(null, prevCfg.volume.driveLetter);
+
+          setJobProgress({
+            action: provAction,
+            phase: 'saving',
+            elevatedState: null,
+            message: 'Saving configuration…',
+          });
+          await resetToDormant(prevCfg.build);
 
           setJobProgress({
             action: provAction,
@@ -198,12 +232,8 @@ export function createUninstallActions({
             elevatedState: null,
             message: 'Refreshing environment state…',
           });
-          await elevatedClient.refreshWindowsExplorerVolumeCache(null, prevCfg.volume.driveLetter);
-          await resetToDormant(prevCfg.build);
           const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-          clearActiveUiJob();
-          snap.activeJob = null;
-          snap.seq = bumpSeq();
+          finalizeUiJobSnapshot(snap);
           return { ok: true, state: snap };
         } finally {
           if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {

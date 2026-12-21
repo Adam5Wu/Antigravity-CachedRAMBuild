@@ -255,6 +255,9 @@ async function evaluateLockCandidates(allFiles, opts = {}) {
     return { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks };
   }
 
+  if (typeof opts.onVerifyPids === 'function') {
+    opts.onVerifyPids(candidatePids);
+  }
   const livenessMap = await resolveProcessStartTimesBatch(candidatePids, opts);
   for (const item of aliveCandidates) {
     const info = livenessMap.get(item.pid) || { alive: false, unverified: false, startFileTimeUtc: null };

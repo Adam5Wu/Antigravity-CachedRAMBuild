@@ -446,9 +446,27 @@ export async function preflightInstalledAimTrust(scanner, rawPayload = {}, ctx =
     forceDismount,
     allowUnpinnedInstaller,
   } = params;
-  const { installer = null, configStore = null, actionName = '', setJobProgress = null } = ctx || {};
+  const {
+    installer = null,
+    configStore = null,
+    actionName = '',
+    jobAction = '',
+    setJobProgress = null,
+    preProbedSys = null,
+  } = ctx || {};
+  const progressAction = jobAction || actionName || 'preflight';
 
-  const sys = await scanner.detectSystemEnvironment();
+  let sys = preProbedSys;
+  if (!sys) {
+    if (typeof setJobProgress === 'function') {
+      setJobProgress({
+        action: progressAction,
+        phase: 'inspecting-aim',
+        message: 'Inspecting installed AIM Toolkit binaries & signatures…',
+      });
+    }
+    sys = await scanner.detectSystemEnvironment();
+  }
   const trust = sys?.aimToolkit?.trust ?? null;
   const cfg = configStore ? configStore.readConfigSync() : null;
   const scan = typeof scanner.getCachedScan === 'function' ? scanner.getCachedScan() : null;
@@ -548,6 +566,13 @@ export async function preflightInstalledAimTrust(scanner, rawPayload = {}, ctx =
   let aimLatest = null;
   if (installer) {
     if (typeof installer.checkAimLatestRelease === 'function') {
+      if (typeof setJobProgress === 'function') {
+        setJobProgress({
+          action: progressAction,
+          phase: 'checking-aim-release',
+          message: 'Checking latest AIM Toolkit release on SourceForge…',
+        });
+      }
       aimLatest = await installer.checkAimLatestRelease({ allowNetwork: true }).catch(() => null);
     }
     if (
@@ -557,7 +582,7 @@ export async function preflightInstalledAimTrust(scanner, rawPayload = {}, ctx =
     ) {
       if (typeof setJobProgress === 'function') {
         setJobProgress({
-          action: actionName || 'preflight',
+          action: progressAction,
           phase: 'verifying-aim',
           message: `Verifying installed AIM Toolkit v${trust.installedVersion} against SourceForge…`,
         });

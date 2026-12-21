@@ -29,10 +29,14 @@ export function createInstallActions({
   runPsProjectJunctionHelper,
   buildStateSnapshot,
   setJobProgress,
-  clearActiveUiJob,
+  finalizeUiJobSnapshot,
   setLastErrorBanner,
-  bumpSeq,
 }) {
+  function hasExistingTrackedProjects() {
+    const store = configStore.readProjectsSync();
+    return Object.values(store.projects).some((e) => e && e.sourcePath && fs.existsSync(e.sourcePath));
+  }
+
   async function runMountFlow({ actionName, mountSpec, trustPre = null, prevCfg, oldDriveLetterForRefresh = null }) {
     const driveLetter = validateDriveLetter(mountSpec.driveLetter);
     const sizeGB = validateIntRange(mountSpec.sizeGB, 4, { min: 1, max: 128, name: 'RAMDisk sizeGB' });
@@ -46,7 +50,7 @@ export function createInstallActions({
       throw new Error('Unable to resolve current Windows user SID (expected S-1-5-21-... or S-1-12-1-...).');
     }
 
-    const sys = scanner.getCachedSystemProbe() || (await scanner.detectSystemEnvironment());
+    const sys = trustPre?.sys || scanner.getCachedSystemProbe() || (await scanner.detectSystemEnvironment());
     const psArgs = [
       '-Action',
       'Mount',
@@ -135,26 +139,31 @@ export function createInstallActions({
         throw err;
       }
 
-      setJobProgress({
-        action: actionName,
-        phase: 'finalizing',
-        elevatedState: null,
-        message: 'Refreshing environment state…',
-      });
-
       const nextState = elevRes.rebootRequired ? 'reboot_required' : 'active';
       scanner.setRebootRequiredWhileMounted(elevRes.rebootRequired && fs.existsSync(`${driveLetter}:\\`));
 
       const newRamRoot = computeRamRoot(driveLetter, prevCfg.build.rootSubfolder);
       if (nextState === 'active' && fs.existsSync(`${driveLetter}:\\`)) {
         ensureRamRootLayout(newRamRoot, prevCfg.build.ccacheMaxSizeMB);
+        setJobProgress({
+          action: actionName,
+          phase: 'refreshing-explorer',
+          elevatedState: null,
+          message: 'Refreshing Explorer drive cache…',
+        });
         await elevatedClient.refreshWindowsExplorerVolumeCache(driveLetter, oldDriveLetterForRefresh);
-        if (actionName === 'FinishPostRebootMount') {
+        if (actionName === 'FinishPostRebootMount' && hasExistingTrackedProjects()) {
           const prevDrive = mountSpec.previousDriveLetter || null;
           const oldRamRoot =
             prevDrive && prevDrive.toUpperCase() !== driveLetter.toUpperCase()
               ? computeRamRoot(prevDrive, prevCfg.build.rootSubfolder)
               : '';
+          setJobProgress({
+            action: actionName,
+            phase: 'relinking',
+            elevatedState: null,
+            message: 'Relinking tracked project junctions…',
+          });
           await runPsProjectJunctionHelper('relink-all', {
             oldRamRoot,
             newRamRoot,
@@ -163,6 +172,12 @@ export function createInstallActions({
         }
       }
 
+      setJobProgress({
+        action: actionName,
+        phase: 'saving',
+        elevatedState: null,
+        message: 'Saving configuration…',
+      });
       await configStore.updateConfigAtomic((fresh) => ({
         ...fresh,
         state: nextState,
@@ -193,10 +208,14 @@ export function createInstallActions({
         },
       }));
 
+      setJobProgress({
+        action: actionName,
+        phase: 'finalizing',
+        elevatedState: null,
+        message: 'Refreshing environment state…',
+      });
       const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-      clearActiveUiJob();
-      snap.activeJob = null;
-      snap.seq = bumpSeq();
+      finalizeUiJobSnapshot(snap);
       return { ok: true, rebootRequired: elevRes.rebootRequired, state: snap };
     } finally {
       if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
@@ -242,8 +261,18 @@ export function createInstallActions({
 
     const installCcache = validateBooleanStrict(rawPayload.installCcache, false, 'installCcache');
     const updateAim = isAimUpdateOnly || validateBooleanStrict(rawPayload.updateAim, false, 'updateAim');
+    const jobAction = isAimUpdateOnly ? 'UpdateAim' : 'Install';
 
-    const sys = scanner.getCachedSystemProbe() || (await scanner.detectSystemEnvironment());
+    const hadCachedProbe = Boolean(scanner.getCachedSystemProbe());
+    let sys = scanner.getCachedSystemProbe();
+    if (!sys) {
+      setJobProgress({
+        action: jobAction,
+        phase: 'inspecting',
+        message: 'Inspecting AIM Toolkit & virtual disks…',
+      });
+      sys = await scanner.detectSystemEnvironment();
+    }
 
     let driveLetter = null;
     let sizeGB = cfg.volume.sizeGB;
@@ -315,7 +344,9 @@ export function createInstallActions({
           installer,
           configStore,
           actionName: isAimUpdateOnly ? 'update-aim' : 'install',
+          jobAction,
           setJobProgress,
+          preProbedSys: hadCachedProbe ? null : sys,
         })
       : null;
     const isCleanReinstall = Boolean(trustPre?.cleanReinstall);
@@ -325,12 +356,13 @@ export function createInstallActions({
 
     return withPendingJob(
       {
-        action: isAimUpdateOnly ? 'UpdateAim' : 'Install',
+        action: jobAction,
         targetDriveLetter: driveLetter,
         scope: 'volume',
         ramRoot: lockCheckRamRoot,
         secondaryRamRoot,
         nextState: isAimUpdateOnly ? null : 'provisioning',
+        emitProgress: true,
         preflightCheck: (fresh) => {
           if (!isAimUpdateOnly && fresh.state === 'active') {
             throw conflictError(
@@ -340,12 +372,6 @@ export function createInstallActions({
         },
       },
       async ({ prevCfg }) => {
-        setJobProgress({
-          action: isAimUpdateOnly ? 'UpdateAim' : 'Install',
-          phase: 'checking',
-          message: 'Checking prerequisites…',
-        });
-
         let installerInfo = null;
         try {
           if (needsAcquire) {
@@ -372,9 +398,11 @@ export function createInstallActions({
             }
           }
 
-          const ccacheNow = await scanner.detectCcacheInfo(prevCfg);
-          if (!isAimUpdateOnly && installCcache && !ccacheNow.installed) {
-            await installer.installCcacheNonElevated();
+          if (!isAimUpdateOnly && installCcache) {
+            const ccacheNow = await scanner.detectCcacheInfo(prevCfg);
+            if (!ccacheNow.installed) {
+              await installer.installCcacheNonElevated();
+            }
           }
 
           const psArgs = ['-Action', 'Install', '-WaitTimeoutSec', '30'];
@@ -432,13 +460,6 @@ export function createInstallActions({
             throw err;
           }
 
-          setJobProgress({
-            action: isAimUpdateOnly ? 'UpdateAim' : 'Install',
-            phase: 'finalizing',
-            elevatedState: null,
-            message: 'Refreshing environment state…',
-          });
-
           const nextAimVersion = installerInfo?.version || sys?.aimToolkit?.version || prevCfg.volume.aimVersion;
           const preservedOwnership = isAimUpdateOnly ? prevCfg.ownershipMode : 'managed';
 
@@ -457,6 +478,12 @@ export function createInstallActions({
                     createdAt: new Date().toISOString(),
                   }
                 : null;
+            setJobProgress({
+              action: jobAction,
+              phase: 'saving',
+              elevatedState: null,
+              message: 'Saving configuration…',
+            });
             await configStore.updateConfigAtomic((fresh) => ({
               ...fresh,
               state: 'reboot_required',
@@ -487,12 +514,24 @@ export function createInstallActions({
             if (!isAimUpdateOnly && driveLetter && fs.existsSync(`${driveLetter}:\\`)) {
               const ramRoot = computeRamRoot(driveLetter, rootSubfolder);
               ensureRamRootLayout(ramRoot, ccacheMaxSizeMB);
+              setJobProgress({
+                action: jobAction,
+                phase: 'refreshing-explorer',
+                elevatedState: null,
+                message: 'Refreshing Explorer drive cache…',
+              });
               await elevatedClient.refreshWindowsExplorerVolumeCache(driveLetter);
             } else if (isAimUpdateOnly && prevCfg.state !== 'dormant' && driveLetter && fs.existsSync(`${driveLetter}:\\`)) {
               const ramRoot = computeRamRoot(driveLetter, prevCfg.build.rootSubfolder);
               ensureRamRootLayout(ramRoot, prevCfg.build.ccacheMaxSizeMB);
             }
 
+            setJobProgress({
+              action: jobAction,
+              phase: 'saving',
+              elevatedState: null,
+              message: 'Saving configuration…',
+            });
             await configStore.updateConfigAtomic((fresh) => ({
               ...fresh,
               state: isAimUpdateOnly
@@ -527,10 +566,14 @@ export function createInstallActions({
             }));
           }
 
+          setJobProgress({
+            action: jobAction,
+            phase: 'finalizing',
+            elevatedState: null,
+            message: 'Refreshing environment state…',
+          });
           const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-          clearActiveUiJob();
-          snap.activeJob = null;
-          snap.seq = bumpSeq();
+          finalizeUiJobSnapshot(snap);
           return { ok: true, rebootRequired: elevRes.rebootRequired, state: snap };
         } catch (err) {
           if (err?.code !== 'AIM_PINNED_UNAVAILABLE' && err?.code !== 'AIM_TRUST_CONFIRM_REQUIRED') {
@@ -568,23 +611,26 @@ export function createInstallActions({
     }
 
     const mountSpec = postRebootSpec || cfg.volume;
+    const jobAction = postRebootSpec ? 'FinishPostRebootMount' : 'Mount';
     const trustPre = await preflightInstalledAimTrust(scanner, rawPayload, {
       installer,
       configStore,
       actionName: postRebootSpec ? 'finish-post-reboot-mount' : 'mount',
+      jobAction,
       setJobProgress,
     });
 
     return withPendingJob(
       {
-        action: postRebootSpec ? 'FinishPostRebootMount' : 'Mount',
+        action: jobAction,
         targetDriveLetter: mountSpec.driveLetter,
         scope: 'volume',
         ramRoot: null,
+        emitProgress: true,
       },
       async ({ prevCfg }) =>
         runMountFlow({
-          actionName: postRebootSpec ? 'FinishPostRebootMount' : 'Mount',
+          actionName: jobAction,
           mountSpec,
           trustPre,
           prevCfg,
@@ -607,6 +653,7 @@ export function createInstallActions({
       installer,
       configStore,
       actionName: 'finish-post-reboot-mount',
+      jobAction: 'FinishPostRebootMount',
       setJobProgress,
     });
 
@@ -616,6 +663,7 @@ export function createInstallActions({
         targetDriveLetter: mountSpec.driveLetter,
         scope: 'volume',
         ramRoot: null,
+        emitProgress: true,
         preflightCheck: (fresh) => {
           if (!fresh.pendingPostRebootMount) {
             throw conflictError('No pending post-reboot mount specification is present.');

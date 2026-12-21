@@ -17,7 +17,8 @@ export function createCleanupActions({
   withPendingJob,
   runPsProjectJunctionHelper,
   buildStateSnapshot,
-  bumpSeq,
+  setJobProgress,
+  finalizeUiJobSnapshot,
 }) {
   async function clearPendingJobFlag() {
     await configStore.updateConfigAtomic((fresh) => ({ ...fresh, pendingJob: null }));
@@ -53,6 +54,7 @@ export function createCleanupActions({
         scope: 'project',
         targetKey: projectKey,
         ramRoot,
+        emitProgress: true,
       },
       async () => {
         const meta = readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null);
@@ -60,6 +62,11 @@ export function createCleanupActions({
         const stored = store.projects[projectKey] || null;
         const sourcePath = meta?.sourcePath || stored?.sourcePath || '';
 
+        setJobProgress({
+          action: 'DeleteBuild',
+          phase: 'deleting',
+          message: 'Deleting build directory…',
+        });
         deleteDirectorySafe(ramBuildRoot);
         const parentDir = path.dirname(ramBuildRoot);
         try {
@@ -70,6 +77,11 @@ export function createCleanupActions({
         } catch {}
 
         if (sourcePath && fs.existsSync(sourcePath)) {
+          setJobProgress({
+            action: 'DeleteBuild',
+            phase: 'detaching',
+            message: 'Detaching project junctions…',
+          });
           await runPsProjectJunctionHelper('remove-project-junctions', {
             sourcePath,
             ramRoot,
@@ -78,11 +90,21 @@ export function createCleanupActions({
           });
         }
 
+        setJobProgress({
+          action: 'DeleteBuild',
+          phase: 'updating-registry',
+          message: 'Updating project registry…',
+        });
         await configStore.removeProjectsKeysSafe([projectKey]);
         await clearPendingJobFlag();
 
+        setJobProgress({
+          action: 'DeleteBuild',
+          phase: 'finalizing',
+          message: 'Refreshing environment state…',
+        });
         const snap = await buildStateSnapshot({ refreshScan: true });
-        bumpSeq();
+        finalizeUiJobSnapshot(snap);
         return { ok: true, state: snap };
       }
     );
@@ -103,14 +125,25 @@ export function createCleanupActions({
         scope: 'plugin',
         targetKey: pluginName,
         ramRoot,
+        emitProgress: true,
       },
       async () => {
+        setJobProgress({
+          action: 'DeletePluginData',
+          phase: 'deleting',
+          message: 'Deleting plugin data directory…',
+        });
         const pluginDir = path.join(ramRoot, 'plugins', pluginName);
         deleteDirectorySafe(pluginDir);
         await clearPendingJobFlag();
 
+        setJobProgress({
+          action: 'DeletePluginData',
+          phase: 'finalizing',
+          message: 'Refreshing environment state…',
+        });
         const snap = await buildStateSnapshot({ refreshScan: true });
-        bumpSeq();
+        finalizeUiJobSnapshot(snap);
         return { ok: true, state: snap };
       }
     );
@@ -129,8 +162,14 @@ export function createCleanupActions({
         targetDriveLetter: cfg.volume.driveLetter,
         scope: 'builds',
         ramRoot,
+        emitProgress: true,
       },
       async ({ prevCfg }) => {
+        setJobProgress({
+          action: 'ClearCaches',
+          phase: 'clearing',
+          message: 'Clearing compiler & temp caches…',
+        });
         const ccacheInfo = await scanner.detectCcacheInfo(prevCfg);
         const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
         let ccacheStat = null;
@@ -212,8 +251,13 @@ export function createCleanupActions({
         ensureDirSync(path.join(tempDir, 'ccache'));
 
         await clearPendingJobFlag();
+        setJobProgress({
+          action: 'ClearCaches',
+          phase: 'finalizing',
+          message: 'Refreshing environment state…',
+        });
         const snap = await buildStateSnapshot({ refreshScan: true });
-        bumpSeq();
+        finalizeUiJobSnapshot(snap);
         return { ok: true, state: snap };
       }
     );
@@ -232,8 +276,14 @@ export function createCleanupActions({
         targetDriveLetter: cfg.volume.driveLetter,
         scope: 'builds',
         ramRoot,
+        emitProgress: true,
       },
       async () => {
+        setJobProgress({
+          action: 'ClearPooledDeps',
+          phase: 'clearing',
+          message: 'Clearing pooled PlatformIO dependencies…',
+        });
         const poolDir = path.join(ramRoot, 'cache', 'deps', 'pio-libdeps');
         let poolStat = null;
         try {
@@ -248,11 +298,23 @@ export function createCleanupActions({
             deleteDirectorySafe(path.join(poolDir, ent));
           }
         }
+        if (fs.existsSync(path.join(ramRoot, 'builds'))) {
+          setJobProgress({
+            action: 'ClearPooledDeps',
+            phase: 'cleaning-libdeps',
+            message: 'Cleaning dangling libdeps junctions…',
+          });
+        }
         await runPsProjectJunctionHelper('clean-dangling-libdeps', { ramRoot });
         await clearPendingJobFlag();
 
+        setJobProgress({
+          action: 'ClearPooledDeps',
+          phase: 'finalizing',
+          message: 'Refreshing environment state…',
+        });
         const snap = await buildStateSnapshot({ refreshScan: true });
-        bumpSeq();
+        finalizeUiJobSnapshot(snap);
         return { ok: true, state: snap };
       }
     );
@@ -271,8 +333,14 @@ export function createCleanupActions({
         targetDriveLetter: cfg.volume.driveLetter,
         scope: 'orphans',
         ramRoot,
+        emitProgress: true,
       },
       async ({ prevCfg }) => {
+        setJobProgress({
+          action: 'PruneOrphans',
+          phase: 'scanning',
+          message: 'Scanning orphaned build directories…',
+        });
         const { scan } = await scanner.discoverAndScanRamDisk(prevCfg, await scanner.detectCcacheInfo(prevCfg), {
           skipProbe: true,
         });
@@ -283,10 +351,17 @@ export function createCleanupActions({
           );
         }
 
+        const orphans = scan.builds.filter((b) => b.isOrphan);
+        if (orphans.length > 0) {
+          setJobProgress({
+            action: 'PruneOrphans',
+            phase: 'pruning',
+            message: 'Removing orphaned build directories…',
+          });
+        }
         let pruned = 0;
         const orphanKeys = [];
-        for (const b of scan.builds) {
-          if (!b.isOrphan) continue;
+        for (const b of orphans) {
           if (deleteDirectorySafe(b.ramBuildRoot)) {
             pruned++;
           }
@@ -299,11 +374,21 @@ export function createCleanupActions({
           } catch {}
           orphanKeys.push(b.projectKey);
         }
+        setJobProgress({
+          action: 'PruneOrphans',
+          phase: 'updating-registry',
+          message: 'Updating project registry…',
+        });
         await configStore.removeProjectsKeysSafe(orphanKeys, { pruneMissingSources: true });
         await clearPendingJobFlag();
 
+        setJobProgress({
+          action: 'PruneOrphans',
+          phase: 'finalizing',
+          message: 'Refreshing environment state…',
+        });
         const snap = await buildStateSnapshot({ refreshScan: true });
-        bumpSeq();
+        finalizeUiJobSnapshot(snap);
         return { ok: true, pruned, state: snap };
       }
     );

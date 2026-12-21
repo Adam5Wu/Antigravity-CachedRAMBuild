@@ -456,6 +456,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, fakeTimer
   const makeEl = (id = '', tagName = 'DIV') => {
     const listeners = new Map();
     const children = [];
+    const attrs = {};
     let _innerHtml = '';
     const el = {
       id,
@@ -472,9 +473,16 @@ export async function createAppJsHarness({ initialSnap, actionHandler, fakeTimer
       set innerHTML(v) { _innerHtml = String(v ?? ''); if (_innerHtml === '') children.length = 0; },
       style: { setProperty(k, v) { this[k] = v; } },
       dataset: {},
+      attrs,
       children,
       classList: makeClassList(),
-      setAttribute: () => {},
+      setAttribute: (k, v) => { attrs[String(k).toLowerCase()] = String(v); },
+      getAttribute: (k) => {
+        const key = String(k).toLowerCase();
+        return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
+      },
+      hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, String(k).toLowerCase()),
+      removeAttribute: (k) => { delete attrs[String(k).toLowerCase()]; },
       appendChild: (c) => { children.push(c); return c; },
       append: (...c) => children.push(...c),
       remove: () => {},

@@ -442,40 +442,8 @@
       </section>
     </main>
 
-    <!-- Shared App-Wide Floating Bottom Dock (Error / Live Job Progress / Rebuild Confirmation / Settings Action Bar) -->
+    <!-- Shared App-Wide Floating Bottom Dock (Rebuild Confirmation / AIM Trust Modal / Unified Notification & Job Popover / Settings Action Bar) -->
     <div id="floating-dock" class="floating-dock hidden">
-      <!-- Unified Floating Error Popover (auto-close with hover-pause, or persistent for dirty Settings Apply/Rebuild) -->
-      <div id="dock-error-popover" class="card danger-card dock-popover dock-error-popover hidden" role="alert">
-        <div class="card-header">
-          <span id="dock-error-title" class="card-title dock-error-title">Error</span>
-          <button id="btn-dismiss-dock-error" type="button" class="icon-btn dock-error-close" title="Dismiss error" aria-label="Dismiss error">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-              <path d="M4 4l8 8M12 4l-8 8" />
-            </svg>
-          </button>
-        </div>
-        <div id="dock-error-text" class="dock-error-text"></div>
-      </div>
-
-      <!-- Unified Live Phased Job Progress Popover -->
-      <div id="dock-job-popover" class="card dock-popover dock-job-popover hidden" role="status" aria-live="polite">
-        <div class="card-header">
-          <span id="dock-job-title" class="card-title">Running Operation</span>
-          <div class="dock-job-header-actions">
-            <span id="dock-job-elev-badge" class="summary-badge info hidden"></span>
-            <button id="btn-dismiss-dock-job" type="button" class="icon-btn dock-job-close hidden" title="Dismiss log" aria-label="Dismiss log">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-                <path d="M4 4l8 8M12 4l-8 8" />
-              </svg>
-            </button>
-          </div>
-        </div>
-        <pre id="dock-job-log-output" class="job-log"></pre>
-        <div id="dock-job-autoclose-track" class="dock-job-autoclose-track hidden" aria-hidden="true">
-          <div id="dock-job-autoclose-bar" class="dock-job-autoclose-bar"></div>
-        </div>
-      </div>
-
       <!-- Destructive Rebuild Confirmation Overlay (Settings) -->
       <div id="rebuild-modal" class="card danger-card dock-popover rebuild-popover hidden" role="dialog" aria-labelledby="rebuild-modal-title">
         <div class="card-header">
@@ -522,6 +490,25 @@
         </div>
       </div>
 
+      <!-- Unified Live Phased Job Progress & Notification Popover -->
+      <div id="dock-job-popover" class="card dock-popover dock-job-popover hidden" role="status" aria-live="polite">
+        <div class="card-header">
+          <span id="dock-job-title" class="card-title">Running Operation</span>
+          <div class="dock-job-header-actions">
+            <span id="dock-job-elev-badge" class="summary-badge info hidden"></span>
+            <button id="btn-dismiss-dock-job" type="button" class="icon-btn dock-job-close hidden" title="Dismiss log" aria-label="Dismiss log">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <pre id="dock-job-log-output" class="job-log"></pre>
+        <div id="dock-job-autoclose-track" class="dock-job-autoclose-track hidden" aria-hidden="true">
+          <div id="dock-job-autoclose-bar" class="dock-job-autoclose-bar"></div>
+        </div>
+      </div>
+
       <!-- Settings Dirty Apply / Reset Bar (hidden unless Settings is open & dirty) -->
       <footer id="settings-sticky-footer" class="sticky-settings-footer hidden">
         <button id="btn-settings-reset" type="button" class="btn secondary" disabled>Reset</button>
@@ -531,8 +518,6 @@
         </button>
       </footer>
     </div>
-
-    <div id="toast-banner" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
   <script src="/app.js"></script>
 </body>

@@ -69,13 +69,18 @@ export function createScanner({
   let rebootRequiredWhileMounted = false;
 
   async function detectSystemEnvironment() {
+    let res;
     if (typeof probeSystemOpt === 'function') {
-      return probeSystemOpt();
+      res = await probeSystemOpt();
+    } else if (process.platform !== 'win32') {
+      res = createDefaultSystemProbe();
+    } else {
+      res = await runPowerShellJson('detect-env.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
     }
-    if (process.platform !== 'win32') {
-      return createDefaultSystemProbe();
+    if (res && typeof res === 'object') {
+      cachedSystemProbe = res;
     }
-    return runPowerShellJson('detect-env.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
+    return res;
   }
 
   async function detectCcacheInfo(config) {

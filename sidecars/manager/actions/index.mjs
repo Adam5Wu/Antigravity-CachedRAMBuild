@@ -20,6 +20,7 @@ export function createActionDispatcher(deps) {
     configStore,
     scanner,
     buildStateSnapshot,
+    setJobProgress,
     bumpSeq,
     setLastErrorBanner,
     clearActiveUiJob,
@@ -28,18 +29,49 @@ export function createActionDispatcher(deps) {
 
   let actionInFlight = null;
 
+  function finalizeUiJobSnapshot(snap) {
+    clearActiveUiJob();
+    if (snap && typeof snap === 'object') {
+      snap.activeJob = null;
+      snap.seq = bumpSeq();
+    } else {
+      bumpSeq();
+    }
+    return snap;
+  }
+
   async function runPsProjectJunctionHelper(mode, argsObj) {
     const commonPs = path.join(toolsDir, '_RamBuildCommon.ps1');
     if (!fs.existsSync(commonPs)) return;
 
     if (mode === 'remove-project-junctions') {
-      const { sourcePath, ramRoot = '', historicalRamRoots = [], junctionedDirs = [] } = argsObj;
+      if (Array.isArray(argsObj?.entries)) {
+        const validEntries = argsObj.entries.filter((e) => e && e.sourcePath && fs.existsSync(e.sourcePath));
+        if (validEntries.length === 0) return;
+        const res = await runPowerShellJson(
+          'detach-project.ps1',
+          { toolsDir, entries: validEntries },
+          { psDir, dataDir, timeoutMs: 45000 }
+        );
+        if (Array.isArray(res?.warnings)) {
+          for (const w of res.warnings) {
+            console.warn(w);
+          }
+        }
+        return;
+      }
+      const { sourcePath, ramRoot = '', historicalRamRoots = [], junctionedDirs = [] } = argsObj || {};
       if (!sourcePath || !fs.existsSync(sourcePath)) return;
-      await runPowerShellJson(
+      const res = await runPowerShellJson(
         'detach-project.ps1',
         { toolsDir, sourcePath, ramRoot, historicalRamRoots, junctionedDirs },
         { psDir, dataDir, timeoutMs: 45000 }
       );
+      if (Array.isArray(res?.warnings)) {
+        for (const w of res.warnings) {
+          console.warn(w);
+        }
+      }
       return;
     }
 
@@ -87,6 +119,7 @@ export function createActionDispatcher(deps) {
       nextState = null,
       preflightCheck = null,
       rollbackConfig = null,
+      emitProgress = false,
     },
     fn
   ) {
@@ -96,6 +129,14 @@ export function createActionDispatcher(deps) {
 
     const requestId = crypto.randomUUID();
     let prevCfg = null;
+
+    if (emitProgress && typeof setJobProgress === 'function') {
+      setJobProgress({
+        action,
+        phase: 'preparing',
+        message: 'Recording pending operation…',
+      });
+    }
 
     // Step 1: Atomically publish pendingJob to config.json FIRST (check-after-publish invariant)
     await configStore.updateConfigAtomic((fresh) => {
@@ -132,6 +173,16 @@ export function createActionDispatcher(deps) {
         dataDir,
         readProjectsSync: configStore.readProjectsSync,
         resolveProcessStartTimes: resolveProcessStartTimesOpt,
+        ...(emitProgress && typeof setJobProgress === 'function'
+          ? {
+              onVerifyPids: () =>
+                setJobProgress({
+                  action,
+                  phase: 'checking-locks',
+                  message: 'Verifying active build & plugin locks…',
+                }),
+            }
+          : {}),
       };
 
       if (ramRoot) {
@@ -165,6 +216,7 @@ export function createActionDispatcher(deps) {
     ...deps,
     withPendingJob,
     runPsProjectJunctionHelper,
+    finalizeUiJobSnapshot,
   };
 
   const adoptActions = createAdoptActions(shared);
@@ -215,11 +267,16 @@ export function createActionDispatcher(deps) {
 
     actionInFlight = rawAction || actionKey || 'action';
     setLastErrorBanner(null);
+    let failed = false;
     try {
       return await handler(rawPayload, actionKey);
+    } catch (err) {
+      failed = true;
+      throw err;
     } finally {
-      clearActiveUiJob();
+      const cleared = clearActiveUiJob();
       actionInFlight = null;
+      if (cleared || failed) bumpSeq();
     }
   }
 

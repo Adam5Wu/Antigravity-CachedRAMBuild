@@ -847,12 +847,16 @@ code, pre, .mono {
 }
 
 .dock-job-autoclose-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
   height: 3px;
-  width: 100%;
-  border-radius: 999px;
+  width: auto;
+  border-radius: 0;
   background: color-mix(in srgb, var(--crb-fg) 12%, transparent);
   overflow: hidden;
-  flex-shrink: 0;
+  pointer-events: none;
 }
 
 .dock-job-autoclose-bar {
@@ -954,6 +958,7 @@ code, pre, .mono {
   left: 11px;
   right: 11px;
   bottom: 8px;
+  max-height: calc(100vh - 60px);
   z-index: 20;
   display: flex;
   flex-direction: column;
@@ -970,43 +975,10 @@ code, pre, .mono {
   overflow-y: auto;
 }
 
-.dock-error-popover {
-  background: color-mix(in srgb, var(--crb-error) 10%, var(--crb-surface));
-  border: 1px solid color-mix(in srgb, var(--crb-error) 70%, var(--crb-border));
-  box-shadow:
-    0 -6px 22px rgba(15, 23, 42, 0.16),
-    0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-error) 24%, transparent);
-}
-
-:root[data-theme="dark"] .dock-error-popover {
-  background: color-mix(in srgb, var(--crb-error) 14%, var(--crb-surface));
-  box-shadow:
-    0 -8px 24px rgba(0, 0, 0, 0.62),
-    0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-error) 30%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.07);
-}
-
-.dock-error-title {
-  color: var(--crb-error);
-}
-
-.dock-error-close {
-  width: 22px;
-  height: 22px;
-  color: var(--crb-fg-muted);
-}
-
-.dock-error-text {
-  font-size: 11.5px;
-  color: var(--crb-error);
-  white-space: pre-wrap;
-  word-break: break-word;
-  user-select: text;
-}
-
 .dock-job-popover {
+  flex-shrink: 0;
+  position: relative;
+  overflow: hidden;
   background: color-mix(in srgb, var(--crb-info) 8%, var(--crb-surface));
   border: 1px solid color-mix(in srgb, var(--crb-info) 60%, var(--crb-border));
   box-shadow:
@@ -1021,6 +993,34 @@ code, pre, .mono {
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
     0 0 18px color-mix(in srgb, var(--crb-info) 28%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover .card-header {
+  min-height: 22px;
+}
+
+.dock-job-popover.is-compact .job-log {
+  height: auto;
+  min-height: 0;
+  max-height: calc(5 * 1.45em + 14px);
+}
+
+.dock-job-popover.is-awaiting {
+  background: color-mix(in srgb, var(--crb-warning) 9%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-warning) 62%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-awaiting {
+  background: color-mix(in srgb, var(--crb-warning) 13%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-warning) 26%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
@@ -1064,6 +1064,54 @@ code, pre, .mono {
   background: var(--crb-warning);
 }
 
+.dock-job-popover.is-complete.is-cancelled {
+  background: color-mix(in srgb, var(--crb-fg-muted) 8%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-warning) 52%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 14px color-mix(in srgb, var(--crb-warning) 18%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-complete.is-cancelled {
+  background: color-mix(in srgb, var(--crb-fg-muted) 12%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-cancelled .dock-job-autoclose-bar {
+  background: var(--crb-warning);
+}
+
+.dock-job-popover.is-error {
+  background: color-mix(in srgb, var(--crb-error) 10%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-error) 70%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-error) 24%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-error {
+  background: color-mix(in srgb, var(--crb-error) 14%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-error) 30%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-error .card-title {
+  color: var(--crb-error);
+}
+
+.dock-job-popover.is-error .dock-job-autoclose-bar {
+  background: var(--crb-error);
+}
+
 .dock-job-popover.is-autoclose-running .dock-job-autoclose-bar {
   animation: crb-recede var(--crb-job-autoclose-ms, 5000ms) linear forwards;
 }
@@ -1075,6 +1123,10 @@ code, pre, .mono {
 }
 
 .rebuild-popover {
+  max-height: none;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   background: color-mix(in srgb, var(--crb-error) 8%, var(--crb-surface));
   border: 1px solid color-mix(in srgb, var(--crb-error) 65%, var(--crb-border));
   box-shadow:
@@ -1271,25 +1323,4 @@ code, pre, .mono {
     0 8px 26px rgba(0, 0, 0, 0.70),
     0 0 18px color-mix(in srgb, var(--crb-warning) 30%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.09);
-}
-
-/* ---------- Floating Toast ---------- */
-.toast {
-  position: fixed;
-  left: 11px;
-  right: 11px;
-  bottom: 10px;
-  z-index: 40;
-  padding: 7px 10px;
-  border-radius: var(--r-md);
-  border: 1px solid color-mix(in srgb, var(--crb-fg) 18%, transparent);
-  background: color-mix(in srgb, var(--crb-surface) 92%, transparent);
-  backdrop-filter: blur(6px);
-  font-size: 11.5px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
-}
-
-.toast.error {
-  border-color: color-mix(in srgb, var(--crb-error) 65%, transparent);
-  color: var(--crb-error);
 }

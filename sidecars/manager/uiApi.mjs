@@ -132,6 +132,7 @@ export function registerUiApi(
         return await handleAction(data || {});
       } catch (err) {
         const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
+        const state = buildCachedStateSnapshotSync();
         return new Response(
           JSON.stringify({
             ok: false,
@@ -141,6 +142,7 @@ export function registerUiApi(
             resolutionPlan: err?.resolutionPlan ?? null,
             exitCode: err?.exitCode ?? null,
             outcome: err?.outcome ?? null,
+            ...(state ? { state } : {}),
           }),
           {
             status,
