@@ -250,8 +250,12 @@ if ($null -eq $agyNode -or $null -eq $loaderUri) {
 
 $serialMonitorPy = Join-Path $espRoot "tools\serial_monitor.py"
 $pioHelperPy = Join-Path $espRoot "tools\pio_hub4com_rfc2217.py"
-$brokerClientMjs = Join-Path $espRoot "sidecars\monitor\broker_client.mjs"
-$serialMainMjs = Join-Path $espRoot "sidecars\monitor\main.mjs"
+$espMonitorDir = Join-Path $espRoot "sidecars\monitor"
+$brokerIpcMjs = Join-Path $espMonitorDir "brokerIpc.mjs"
+$uiApiMjs = Join-Path $espMonitorDir "uiApi.mjs"
+$stateStoreMjs = Join-Path $espMonitorDir "stateStore.mjs"
+$streamManagerMjs = Join-Path $espMonitorDir "streamManager.mjs"
+$pathsMjs = Join-Path $espMonitorDir "paths.mjs"
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -493,7 +497,7 @@ console.log(await resp.text());
         Assert-True $streamJson.changed "Expected /api/stream changed=true"
     }
 
-    Assert-Test "2. Live dashboard Plugin Data segment, In Use badge & Antigravity-ESPRemoteSerial broker_client.mjs" {
+    Assert-Test "2. Live dashboard Plugin Data segment, In Use badge & Antigravity-ESPRemoteSerial brokerIpc.mjs / uiApi.mjs" {
         $s = Invoke-CrbApi -Port $webPort -Path "/api/state" -Body @{}
         Assert-Equal $s.Status 200 "/api/state status"
         Assert-True ($s.Json.state.scan.pluginsBytes -gt 0) "Expected pluginsBytes > 0"
@@ -505,16 +509,26 @@ console.log(await resp.text());
 
         $inspectEspPath = Join-Path $testRoot "inspect_esp.mjs"
         $inspectEspCode = @"
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const { listActiveBrokers } = await import(pathToFileURL(process.argv[2]).href);
 const { buildMergedTargets } = await import(pathToFileURL(process.argv[3]).href);
-const brokers = await listActiveBrokers();
-const targets = await buildMergedTargets();
-console.log(JSON.stringify({ brokers, targets }));
+const { createStateStore } = await import(pathToFileURL(process.argv[4]).href);
+const { BrokerStreamManager } = await import(pathToFileURL(process.argv[5]).href);
+const { resolveDataDir } = await import(pathToFileURL(process.argv[6]).href);
+const stateStore = createStateStore(join(resolveDataDir(), 'state.json'));
+const streamManager = new BrokerStreamManager();
+try {
+  const brokers = await listActiveBrokers();
+  const targets = await buildMergedTargets({ stateStore, streamManager });
+  console.log(JSON.stringify({ brokers, targets }));
+} finally {
+  streamManager.closeAll();
+}
 process.exit(0);
 "@
         [System.IO.File]::WriteAllText($inspectEspPath, $inspectEspCode, $utf8NoBom)
-        $espOut = (& $agyNode "--import=$loaderUri" $inspectEspPath $brokerClientMjs $serialMainMjs 2>&1 | Out-String)
+        $espOut = (& $agyNode "--import=$loaderUri" $inspectEspPath $brokerIpcMjs $uiApiMjs $stateStoreMjs $streamManagerMjs $pathsMjs 2>&1 | Out-String)
         Assert-Equal $LASTEXITCODE 0 "inspect_esp.mjs failed: $espOut"
         $espRes = $espOut | ConvertFrom-Json
         Assert-True ($espRes.brokers.Count -ge 1) "listActiveBrokers returned 0 brokers"
@@ -682,14 +696,24 @@ Write-Output 'SHELL_SYNERGY_OK'
 
         $checkMergePath = Join-Path $testRoot "check_failover_merge.mjs"
         $checkMergeCode = @"
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const { buildMergedTargets } = await import(pathToFileURL(process.argv[2]).href);
-const targets = await buildMergedTargets();
-console.log(JSON.stringify(targets));
+const { createStateStore } = await import(pathToFileURL(process.argv[3]).href);
+const { BrokerStreamManager } = await import(pathToFileURL(process.argv[4]).href);
+const { resolveDataDir } = await import(pathToFileURL(process.argv[5]).href);
+const stateStore = createStateStore(join(resolveDataDir(), 'state.json'));
+const streamManager = new BrokerStreamManager();
+try {
+  const targets = await buildMergedTargets({ stateStore, streamManager });
+  console.log(JSON.stringify(targets));
+} finally {
+  streamManager.closeAll();
+}
 process.exit(0);
 "@
         [System.IO.File]::WriteAllText($checkMergePath, $checkMergeCode, $utf8NoBom)
-        $mOut = (& $agyNode "--import=$loaderUri" $checkMergePath $serialMainMjs 2>&1 | Out-String)
+        $mOut = (& $agyNode "--import=$loaderUri" $checkMergePath $uiApiMjs $stateStoreMjs $streamManagerMjs $pathsMjs 2>&1 | Out-String)
         Assert-Equal $LASTEXITCODE 0 "buildMergedTargets after failover failed: $mOut"
         $mTargets = $mOut | ConvertFrom-Json
         $tRow = @($mTargets | Where-Object { $_.broker -and $_.broker.pid -eq $mon.pid })
