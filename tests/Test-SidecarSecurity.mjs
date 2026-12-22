@@ -1,0 +1,814 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  REPO_ROOT,
+  getFreeDriveLetters,
+  withSubstAllocationLock,
+  getProcessStartFileTimeUtc,
+  buildStoredZip,
+  createIsolatedFixture,
+} from './lib/sidecarFixture.mjs';
+import { startManager, ensureDirSync, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import {
+  normalizeConfig,
+  validateAimSource,
+  validateCcachePath,
+  validateExtraDefaultBuildDirs,
+  validatePluginName,
+  validateProjectKey,
+  validateApplySettings,
+  validateTrustRefreshParams,
+  validateTrustResolutionParams,
+} from '../sidecars/manager/config.mjs';
+import { toPublicElevatedExecPrereq } from '../sidecars/manager/elevatedClient.mjs';
+import { isSubPath, moveDirSameVolume, readJsonSafe, writeAtomicUtf8, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
+
+test('1. ensureDirSync Windows drive-root & junction guards', async () => {
+  ensureDirSync('C:\\');
+  ensureDirSync('C:/');
+
+  await withSubstAllocationLock(async () => {
+    const freeDrives = getFreeDriveLetters();
+    const freeDrive = freeDrives[freeDrives.length - 1];
+    assert.throws(() => ensureDirSync(`${freeDrive}:\\`), { code: 'ENOENT' });
+    assert.throws(() => ensureDirSync(`${freeDrive}:\\sub`), { code: 'ENOENT' });
+  });
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-ensuredir-'));
+  try {
+    const regFile = path.join(tmpRoot, 'file.txt');
+    fs.writeFileSync(regFile, 'hello');
+    assert.throws(() => ensureDirSync(regFile), { code: 'EEXIST' });
+    assert.throws(() => ensureDirSync(path.join(regFile, 'sub')), { code: 'ENOTDIR' });
+
+    const realTarget = path.join(tmpRoot, 'targetDir');
+    fs.mkdirSync(realTarget, { recursive: true });
+    const validJunction = path.join(tmpRoot, 'validJ');
+    execFileSync('cmd', ['/c', 'mklink', '/J', validJunction, realTarget], { windowsHide: true });
+    ensureDirSync(validJunction);
+
+    const missingTarget = path.join(tmpRoot, 'missingTarget');
+    fs.mkdirSync(missingTarget, { recursive: true });
+    const danglingJunction = path.join(tmpRoot, 'danglingJ');
+    execFileSync('cmd', ['/c', 'mklink', '/J', danglingJunction, missingTarget], { windowsHide: true });
+    fs.rmdirSync(missingTarget);
+    assert.throws(() => ensureDirSync(danglingJunction), { code: 'ENOENT' });
+
+    const nestedDir = path.join(tmpRoot, 'nested', 'dir');
+    ensureDirSync(nestedDir);
+    assert.equal(fs.statSync(nestedDir).isDirectory(), true);
+  } finally {
+    deleteDirectorySafe(tmpRoot);
+  }
+});
+
+test('2. deleteDirectorySafe unit tests: Windows NTFS junctions, dangling junctions, read-only files & root guards', () => {
+  assert.equal(deleteDirectorySafe(null), false);
+  assert.equal(deleteDirectorySafe(undefined), false);
+  assert.throws(() => deleteDirectorySafe(''), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('   '), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('C:\\'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('R:/'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('\\\\?\\R:\\'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('\\\\.\\R:\\'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('//?/R:/'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('R:\\\\'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('\\\\server\\share\\'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('R:\\.'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('R:\\sub\\..'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('\\\\?\\R:\\.'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('R:.'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('\\\\server\\share\\.'), /Refusing to delete/);
+  assert.throws(() => deleteDirectorySafe('\\\\?\\UNC\\server\\share\\.'), /Refusing to delete/);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-del-safe-'));
+  try {
+    assert.equal(deleteDirectorySafe(path.join(tmpRoot, 'does-not-exist')), false);
+
+    const targetDir = path.join(tmpRoot, 'targetDir');
+    fs.mkdirSync(path.join(targetDir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(targetDir, 'keep.txt'), 'keep-1');
+    fs.writeFileSync(path.join(targetDir, 'sub', 'keep2.txt'), 'keep-2');
+
+    const validJ = path.join(tmpRoot, 'validJ');
+    execFileSync('cmd', ['/c', 'mklink', '/J', validJ, targetDir], { windowsHide: true });
+    assert.equal(deleteDirectorySafe(validJ), true);
+    assert.throws(() => fs.lstatSync(validJ), { code: 'ENOENT' });
+    assert.equal(fs.readFileSync(path.join(targetDir, 'keep.txt'), 'utf8'), 'keep-1');
+    assert.equal(fs.readFileSync(path.join(targetDir, 'sub', 'keep2.txt'), 'utf8'), 'keep-2');
+
+    const validJExt = path.join(tmpRoot, 'validJExt');
+    execFileSync('cmd', ['/c', 'mklink', '/J', validJExt, targetDir], { windowsHide: true });
+    assert.equal(deleteDirectorySafe('\\\\?\\' + validJExt), true);
+    assert.throws(() => fs.lstatSync(validJExt), { code: 'ENOENT' });
+    assert.equal(fs.readFileSync(path.join(targetDir, 'keep.txt'), 'utf8'), 'keep-1');
+
+    const validSubdirExt = path.join(tmpRoot, 'validSubdirExt');
+    fs.mkdirSync(path.join(validSubdirExt, 'inner'), { recursive: true });
+    fs.writeFileSync(path.join(validSubdirExt, 'inner', 'f.txt'), 'ok');
+    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(validSubdirExt, 'jInner'), targetDir], { windowsHide: true });
+    assert.equal(deleteDirectorySafe('\\\\?\\' + validSubdirExt), true);
+    assert.throws(() => fs.lstatSync(validSubdirExt), { code: 'ENOENT' });
+    assert.equal(fs.readFileSync(path.join(targetDir, 'keep.txt'), 'utf8'), 'keep-1');
+
+    const missingDir = path.join(tmpRoot, 'missingTarget');
+    fs.mkdirSync(missingDir, { recursive: true });
+    const danglingJ = path.join(tmpRoot, 'danglingJ');
+    execFileSync('cmd', ['/c', 'mklink', '/J', danglingJ, missingDir], { windowsHide: true });
+    fs.rmdirSync(missingDir);
+    assert.equal(deleteDirectorySafe(danglingJ), true);
+    assert.throws(() => fs.lstatSync(danglingJ), { code: 'ENOENT' });
+
+    const tree = path.join(tmpRoot, 'tree');
+    fs.mkdirSync(path.join(tree, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(tree, 'sub', 'a.txt'), 'regular');
+    const roFile = path.join(tree, 'sub', 'ro.txt');
+    fs.writeFileSync(roFile, 'readonly');
+    fs.chmodSync(roFile, 0o444);
+
+    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(tree, 'jValid'), targetDir], { windowsHide: true });
+    const missingNested = path.join(tmpRoot, 'missingNested');
+    fs.mkdirSync(missingNested, { recursive: true });
+    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(tree, 'sub', 'jDang'), missingNested], { windowsHide: true });
+    fs.rmdirSync(missingNested);
+
+    assert.equal(deleteDirectorySafe(tree), true);
+    assert.throws(() => fs.lstatSync(tree), { code: 'ENOENT' });
+    assert.equal(fs.readFileSync(path.join(targetDir, 'keep.txt'), 'utf8'), 'keep-1');
+    assert.equal(fs.readFileSync(path.join(targetDir, 'sub', 'keep2.txt'), 'utf8'), 'keep-2');
+  } finally {
+    deleteDirectorySafe(tmpRoot);
+  }
+});
+
+test('3. Config validation: ccacheMaxSizeMB, strict booleans, ccachePath, extraDefaultBuildDirs, pluginName & projectKey', async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', freeBytes: 1e9 }],
+      defenderAvailable: false,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+
+    for (const badMax of [-5, 0, 'abc', 1.5, null, false, '']) {
+      const rInstBad = await fx.apiPost('/api/action', {
+        action: 'install',
+        driveLetter: fx.ramDrive,
+        ccacheMaxSizeMB: badMax,
+        installCcache: false,
+      });
+      assert.equal(rInstBad.status, 400, `install must reject ccacheMaxSizeMB=${JSON.stringify(badMax)}`);
+      const rAdoptBad = await fx.apiPost('/api/action', {
+        action: 'adopt',
+        driveLetter: fx.ramDrive,
+        ccacheMaxSizeMB: badMax,
+      });
+      assert.equal(rAdoptBad.status, 400, `adopt must reject ccacheMaxSizeMB=${JSON.stringify(badMax)}`);
+    }
+    assert.equal(fx.elevRequests.length, 0);
+
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: {
+          rootSubfolder: '',
+          ccacheEnabled: true,
+          ccacheMaxSizeMB: 2048,
+          vmWarmupTriggerMB: 1024,
+          vmWarmupTargetMB: 2048,
+          lowSpaceWarnMB: 1024,
+        },
+      })
+    );
+    for (const badMax of ['', null, false, 0, -50, 1.5, 'abc']) {
+      const r = await fx.apiPost('/api/action', { action: 'apply-settings', build: { ccacheMaxSizeMB: badMax } });
+      assert.equal(r.status, 400);
+    }
+    for (const field of ['lowSpaceWarnMB', 'vmWarmupTriggerMB', 'vmWarmupTargetMB']) {
+      for (const badNonNeg of ['', null, false, -1, 1.5, 'abc']) {
+        const r = await fx.apiPost('/api/action', { action: 'apply-settings', build: { [field]: badNonNeg } });
+        assert.equal(r.status, 400);
+      }
+    }
+
+    // Strict boolean rejection (string 'false' / 'true' / 1 must be 400)
+    for (const badBool of ['false', 'true', 1, 0, null]) {
+      assert.throws(() => validateApplySettings({ volume: { dynamic: badBool } }, normalizeConfig({})), { httpStatus: 400 });
+      const rBool = await fx.apiPost('/api/action', { action: 'apply-settings', build: { ccacheEnabled: badBool } });
+      assert.equal(rBool.status, 400, `Expected 400 for non-boolean ccacheEnabled=${JSON.stringify(badBool)}`);
+    }
+
+    // 0 is valid for non-negative fields
+    const rSetZeroOk = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      build: { lowSpaceWarnMB: 0, vmWarmupTriggerMB: 0, vmWarmupTargetMB: 0 },
+    });
+    assert.equal(rSetZeroOk.status, 200);
+    assert.equal(rSetZeroOk.json.state.config.build.lowSpaceWarnMB, 0);
+
+    // normalizeConfig fallbacks
+    const norm = normalizeConfig({
+      schemaVersion: 1,
+      state: 'dormant',
+      ownershipMode: 'managed',
+      volume: { driveLetter: null },
+      build: { ccacheMaxSizeMB: -9, lowSpaceWarnMB: -5, vmWarmupTriggerMB: false, vmWarmupTargetMB: 1.5 },
+    });
+    assert.equal(norm.build.ccacheMaxSizeMB, 2048);
+    assert.equal(norm.build.lowSpaceWarnMB, 1024);
+    assert.equal(norm.build.vmWarmupTriggerMB, 1024);
+    assert.equal(norm.build.vmWarmupTargetMB, 2048);
+
+    // validateCcachePath guards
+    assert.equal(validateCcachePath(''), '');
+    const fakeCcacheExe = path.join(fx.root, 'ccache.exe');
+    fs.writeFileSync(fakeCcacheExe, 'stub');
+    assert.equal(validateCcachePath(fakeCcacheExe), fakeCcacheExe);
+    for (const badCc of ['ccache.exe', 'relative\\ccache.exe', 'C:\\Tools\\ccache.cmd', 'C:\\Tools\\a"b\\ccache.exe', '..\\ccache.exe', path.join(fx.root, 'missing-ccache.exe')]) {
+      assert.throws(() => validateCcachePath(badCc), { httpStatus: 400 }, `Expected 400 for ccachePath='${badCc}'`);
+    }
+
+    // validateExtraDefaultBuildDirs guards
+    assert.deepEqual(validateExtraDefaultBuildDirs(['.cache/sub', 'out']), ['.cache\\sub', 'out']);
+    for (const badDirs of [['C:\\abs'], ['../escape'], ['a/../../b'], ['bad|dir'], [123], 'not-array']) {
+      assert.throws(() => validateExtraDefaultBuildDirs(badDirs), { httpStatus: 400 });
+    }
+
+    // validatePluginName & validateProjectKey guards
+    assert.equal(validatePluginName('serial-monitor'), 'serial-monitor');
+    for (const badPlug of ['.', '..', '...', 'a/b', 'a\\b', '../x', 'a b', '']) {
+      assert.throws(() => validatePluginName(badPlug), { httpStatus: 400 }, `Expected 400 for pluginName='${badPlug}'`);
+    }
+    assert.equal(validateProjectKey('Repo\\feat-1'), 'Repo\\feat-1');
+    for (const badKey of ['.', '..', 'Repo\\..', 'Repo\\...', '\\leading', 'C:\\abs', 'Repo\\sub\\extra', '']) {
+      assert.throws(() => validateProjectKey(badKey), { httpStatus: 400 }, `Expected 400 for projectKey='${badKey}'`);
+    }
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('4. Elevated token stripping, Entra/empty SID & fsSafe helpers', async () => {
+  // Token/port stripping in public elevatedExec prerequisite
+  const stripped = toPublicElevatedExecPrereq({
+    ready: true,
+    status: 'ready',
+    port: 49999,
+    token: 'super-secret-token',
+    pid: 1234,
+    runnerExists: true,
+    sidecarRunning: true,
+  });
+  assert.equal(stripped.ready, true);
+  assert.equal(stripped.status, 'ready');
+  assert.equal(stripped.runnerExists, true);
+  assert.equal('token' in stripped, false, 'Public prereq must never expose elevated-exec token');
+  assert.equal('port' in stripped, false, 'Public prereq must never expose elevated-exec port');
+  assert.equal('pid' in stripped, false, 'Public prereq must never expose elevated-exec pid');
+
+  // fsSafe atomic write, isSubPath & readJsonSafe
+  const tmpSafe = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-fssafe-'));
+  try {
+    const targetFile = path.join(tmpSafe, 'sub', 'cfg.json');
+    writeAtomicUtf8(targetFile, '{"ok":true}\n');
+    assert.deepEqual(readJsonSafe(targetFile, null), { ok: true });
+    assert.deepEqual(readJsonSafe(path.join(tmpSafe, 'missing.json'), { fallback: 1 }), { fallback: 1 });
+    assert.equal(isSubPath(tmpSafe, path.join(tmpSafe, 'sub')), true);
+    assert.equal(isSubPath(path.join(tmpSafe, 'sub'), tmpSafe), false);
+    assert.equal(moveDirSameVolume(path.join(tmpSafe, 'missing'), path.join(tmpSafe, 'dest')), false);
+  } finally {
+    deleteDirectorySafe(tmpSafe);
+  }
+
+  // Entra ID S-1-12-1-... SID acceptance + fail-fast empty SID before UAC elevation
+  const fxEntra = await createIsolatedFixture();
+  try {
+    const entraSid = 'S-1-12-1-123456789-987654321-111111111-222222222';
+    const mgrEntra = await startManager({
+      appDataDir: fxEntra.appDataDir,
+      elevatedDataDir: fxEntra.elevatedDataDir,
+      webPort: 0,
+      uiToken: 'entra-tok',
+      skipAclHardening: true,
+      useInProcessMutexOnly: true,
+      skipExplorerRefresh: true,
+      registerSignalHandlers: false,
+      disableAutoScan: true,
+      userSid: entraSid,
+      probeSystem: async () => ({
+        aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+        aimDisks: [],
+        defenderAvailable: false,
+        freeDriveLetters: [fxEntra.ramDrive],
+        recommendedDriveLetter: fxEntra.ramDrive,
+        recommendedSizeGB: 4,
+        maxStaticSizeGB: 8,
+      }),
+    });
+    try {
+      const resp = await fetch(`http://127.0.0.1:${mgrEntra.webPort}/api/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'entra-tok' },
+        body: JSON.stringify({ action: 'install', driveLetter: fxEntra.ramDrive, installCcache: false }),
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(fxEntra.elevRequests.length, 1);
+      const sidIdx = fxEntra.elevRequests[0].args.indexOf('-UserSid');
+      assert.ok(sidIdx >= 0);
+      assert.equal(fxEntra.elevRequests[0].args[sidIdx + 1], entraSid);
+    } finally {
+      await mgrEntra.close();
+    }
+
+    fxEntra.elevRequests.length = 0;
+    const mgrEmpty = await startManager({
+      appDataDir: path.join(fxEntra.root, 'emptySidAppData'),
+      elevatedDataDir: fxEntra.elevatedDataDir,
+      webPort: 0,
+      uiToken: 'empty-tok',
+      skipAclHardening: true,
+      useInProcessMutexOnly: true,
+      registerSignalHandlers: false,
+      disableAutoScan: true,
+      userSid: '',
+      probeSystem: async () => ({
+        aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+        aimDisks: [],
+        defenderAvailable: false,
+        freeDriveLetters: [fxEntra.ramDrive],
+        recommendedDriveLetter: fxEntra.ramDrive,
+        recommendedSizeGB: 4,
+        maxStaticSizeGB: 8,
+      }),
+    });
+    try {
+      const postEmpty = async (payload) => {
+        const r = await fetch(`http://127.0.0.1:${mgrEmpty.webPort}/api/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'empty-tok' },
+          body: JSON.stringify(payload),
+        });
+        return { status: r.status, json: await r.json().catch(() => null) };
+      };
+      const rInst = await postEmpty({ action: 'install', driveLetter: fxEntra.ramDrive, installCcache: false });
+      assert.equal(rInst.status, 500);
+      assert.match(rInst.json.error, /SID/i);
+
+      fs.writeFileSync(
+        path.join(mgrEmpty.dataDir, 'config.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          state: 'unmounted',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: fxEntra.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+          build: { rootSubfolder: '', ccacheMaxSizeMB: 2048 },
+        })
+      );
+      const rMount = await postEmpty({ action: 'mount' });
+      assert.equal(rMount.status, 500);
+      assert.match(rMount.json.error, /SID/i);
+
+      const rRebuild = await postEmpty({ action: 'apply-settings', volume: { sizeGB: 8, label: 'NEWLBL' }, confirmRebuild: true });
+      assert.equal(rRebuild.status, 500);
+      assert.match(rRebuild.json.error, /SID/i);
+      assert.equal(fxEntra.elevRequests.length, 0, 'Empty SID must fail fast before any elevated-exec UAC call');
+    } finally {
+      await mgrEmpty.close();
+    }
+  } finally {
+    await fxEntra.cleanup();
+  }
+});
+
+test('5. Live HTTP secret isolation, UNC/relative path 400 guards & CRB_PS_ARGS_B64 Unicode round-trip', async () => {
+  const secretToken = 'SUP3R-S3CR3T-BR0K3R-T0K3N-998877';
+  const fx = await createIsolatedFixture({ elevToken: secretToken, mountSubst: false });
+  try {
+    const elevRt = JSON.parse(fs.readFileSync(path.join(fx.elevatedDataDir, 'runtime.json'), 'utf8'));
+    const secretPort = String(elevRt.port);
+
+    // Warm cached probe so GET / injects #crb-initial-state
+    const rState = await fx.apiPost('/api/state');
+    assert.equal(rState.status, 200);
+    assert.equal(rState.json.state.prerequisites.elevatedExec.ready, true);
+
+    const htmlRes = await fetch(`http://127.0.0.1:${fx.handle.webPort}/`, {
+      headers: { 'x-sidecar-token': fx.uiToken },
+    });
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    const rStream = await fx.apiPost('/api/stream', { sinceSeq: 0, waitMs: 0 });
+    const rRefresh = await fx.apiPost('/api/action', { action: 'refresh' });
+
+    for (const [label, bodyText] of [
+      ['GET /', htmlText],
+      ['POST /api/state', rState.text],
+      ['POST /api/stream', rStream.text],
+      ['POST /api/action refresh', rRefresh.text],
+    ]) {
+      assert.equal(bodyText.includes(secretToken), false, `${label} must not leak elevated broker token`);
+      assert.equal(bodyText.includes(secretPort), false, `${label} must not leak elevated broker port (${secretPort})`);
+    }
+
+    // Reject UNC localInstallerPath & relative ccachePath via /api/action
+    const rUnc = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      localInstallerPath: '//server/share/aim.zip',
+      installCcache: false,
+    });
+    assert.equal(rUnc.status, 400, `Expected 400 for UNC localInstallerPath, got ${rUnc.status}`);
+
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 1024 },
+      })
+    );
+    const rRelCc = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      build: { ccachePath: '..\\..\\ccache.exe' },
+    });
+    assert.equal(rRelCc.status, 400, `Expected 400 for relative ccachePath, got ${rRelCc.status}`);
+
+    // CRB_PS_ARGS_B64 Unicode round-trip with U+2019 typographic apostrophe ("Adam’s Repo")
+    const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
+    const toolsDir = path.join(REPO_ROOT, 'tools');
+    const unicodeTarget = path.join(fx.root, 'unicode_cfg.json');
+    const expectedPayload = JSON.stringify({ note: 'Adam\u2019s Repo' }, null, 2) + '\n';
+    await runPowerShellJson(
+      'config-rmw.ps1',
+      { toolsDir, configPath: unicodeTarget, content: expectedPayload },
+      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
+    );
+    const actualWritten = fs.readFileSync(unicodeTarget, 'utf8');
+    assert.equal(actualWritten, expectedPayload, 'CRB_PS_ARGS_B64 must preserve U+2019 typographic apostrophe verbatim');
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('6. Model 5B config/security validators: validateAimSource, validateTrustRefreshParams, allowUnpinnedInstaller & UNC ordering', async () => {
+  // 6a. validateAimSource
+  assert.equal(validateAimSource(undefined), 'pinned');
+  assert.equal(validateAimSource(undefined, 'local'), 'local');
+  assert.equal(validateAimSource('pinned'), 'pinned');
+  assert.equal(validateAimSource('latest'), 'latest');
+  assert.equal(validateAimSource('local'), 'local');
+  for (const badSrc of [null, 123, '', 'custom', 'PINNED']) {
+    assert.throws(() => validateAimSource(badSrc), { httpStatus: 400 }, `Expected 400 for aimSource=${JSON.stringify(badSrc)}`);
+  }
+
+  // 6b. validateTrustRefreshParams
+  assert.deepEqual(validateTrustRefreshParams({}), { refreshTrustedAimHashes: false, expectedInstalledDigest: '' });
+  const lower64 = 'a1b2c3d4'.repeat(8);
+  assert.deepEqual(
+    validateTrustRefreshParams({ refreshTrustedAimHashes: true, expectedInstalledDigest: ` ${lower64} ` }),
+    { refreshTrustedAimHashes: true, expectedInstalledDigest: lower64.toUpperCase() }
+  );
+  for (const badBool of ['true', 1, 0, null]) {
+    assert.throws(() => validateTrustRefreshParams({ refreshTrustedAimHashes: badBool }), { httpStatus: 400 });
+  }
+  for (const badDig of [undefined, null, '', 'abc', 'g'.repeat(64), 'a'.repeat(63), 123]) {
+    assert.throws(
+      () => validateTrustRefreshParams({ refreshTrustedAimHashes: true, expectedInstalledDigest: badDig }),
+      { httpStatus: 400 },
+      `Expected 400 for refresh=true with digest=${JSON.stringify(badDig)}`
+    );
+  }
+  assert.throws(
+    () => validateTrustRefreshParams({ refreshTrustedAimHashes: false, expectedInstalledDigest: lower64 }),
+    { httpStatus: 400 }
+  );
+
+  // 6b-2. validateTrustResolutionParams
+  assert.equal(validateTrustResolutionParams({}).resolution, '');
+  assert.equal(validateTrustResolutionParams({ aimTrustResolution: 'clean_reinstall_pinned', confirmCleanReinstall: true }).resolution, 'clean_reinstall_pinned');
+  assert.equal(
+    validateTrustResolutionParams({
+      aimTrustResolution: 'clean_reinstall_latest',
+      confirmCleanReinstall: true,
+      allowUnpinnedInstaller: true,
+    }).resolution,
+    'clean_reinstall_latest'
+  );
+  assert.throws(() => validateTrustResolutionParams({ aimTrustResolution: 'bad_res' }), { httpStatus: 400 });
+  assert.throws(() => validateTrustResolutionParams({ aimTrustResolution: 'clean_reinstall_pinned', confirmCleanReinstall: false }), { httpStatus: 400 });
+  assert.throws(() => validateTrustResolutionParams({ aimTrustResolution: 'clean_reinstall_latest', confirmCleanReinstall: true, allowUnpinnedInstaller: false }), { httpStatus: 400 });
+  assert.throws(() => validateTrustResolutionParams({ aimTrustResolution: 'clean_uninstall', confirmCleanReinstall: 'true' }), { httpStatus: 400 });
+  assert.throws(
+    () => validateTrustResolutionParams({
+      aimTrustResolution: 'clean_reinstall_pinned',
+      confirmCleanReinstall: true,
+      refreshTrustedAimHashes: true,
+      expectedInstalledDigest: lower64,
+    }),
+    { httpStatus: 400 }
+  );
+
+  // 6c. normalizeConfig drops legacy pendingPostRebootMount.allowUnpinnedAim
+  const norm = normalizeConfig({
+    state: 'reboot_required',
+    pendingPostRebootMount: {
+      driveLetter: 'r',
+      sizeGB: 4,
+      dynamic: true,
+      blockSizeExp: 17,
+      label: 'RAMBUILD',
+      defenderExclusion: false,
+      allowUnpinnedAim: true,
+    },
+  });
+  assert.equal('allowUnpinnedAim' in norm.pendingPostRebootMount, false);
+
+  // 6d. HTTP /api/action install security guards: UNC ahead of aimSource/allowUnpinnedInstaller, strict booleans, aimSource conflicts
+  const fx = await createIsolatedFixture({ mountSubst: false });
+  try {
+    fx.setProbeState({
+      aimToolkit: {
+        installed: true,
+        version: '20260420',
+        rebootPending: false,
+        trust: {
+          status: 'signature_invalid',
+          installedVersion: '20260420',
+          manifestSha256: 'A'.repeat(64),
+          signatureErrors: ['Tampered aim_ll.exe'],
+          changedFiles: [],
+        },
+      },
+      aimDisks: [],
+      defenderAvailable: false,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+
+    // UNC rejection runs ahead of aimSource conflicts and allowUnpinnedInstaller type checks
+    const rUncFirst = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      aimSource: 'pinned',
+      localInstallerPath: '\\\\server\\share\\AIMtk.zip',
+      allowUnpinnedInstaller: 'true',
+      installCcache: false,
+    });
+    assert.equal(rUncFirst.status, 400);
+    assert.match(rUncFirst.json.error, /UNC/i);
+
+    for (const badAllow of ['true', 'false', 1, 0, null]) {
+      const rBadAllow = await fx.apiPost('/api/action', {
+        action: 'install',
+        driveLetter: fx.ramDrive,
+        allowUnpinnedInstaller: badAllow,
+        installCcache: false,
+      });
+      assert.equal(rBadAllow.status, 400);
+    }
+
+    const rPinWithLocal = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      aimSource: 'pinned',
+      localInstallerPath: 'C:\\Temp\\AIMtk.zip',
+      installCcache: false,
+    });
+    assert.equal(rPinWithLocal.status, 400);
+
+    const rLocalEmpty = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      aimSource: 'local',
+      localInstallerPath: '   ',
+      installCcache: false,
+    });
+    assert.equal(rLocalEmpty.status, 400);
+
+    // install reusing existing AIM fails closed (409) when signature_invalid and offers Clean Re-install only (never trust_current)
+    const rSigBad = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      installCcache: false,
+    });
+    assert.equal(rSigBad.status, 409);
+    assert.match(rSigBad.json.error, /Authenticode/i);
+    assert.equal(rSigBad.json.resolutionPlan?.scenario, 'signature_invalid');
+    assert.equal(rSigBad.json.resolutionPlan.options.some((o) => o.id === 'trust_current'), false);
+    assert.equal(rSigBad.json.resolutionPlan.options.some((o) => o.id === 'clean_reinstall_pinned'), true);
+    assert.equal(fx.elevRequests.length, 0);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('7. R4 & R6 security guards: server-side stagingDir authority, migrationMode validation, browse-aim-installer 400/UNC & Unicode CRB_PS_ARGS_B64', async () => {
+  const verifiedTrust = {
+    status: 'verified',
+    installedVersion: '20260420',
+    recordedVersion: '20260420',
+    manifestSha256: 'A'.repeat(64),
+    recordedManifestSha256: 'A'.repeat(64),
+    signatureErrors: [],
+    changedFiles: [],
+  };
+
+  let lastBrowseArgs = null;
+  const serverStagingDir = 'C:\\ServerAuthoritative\\staging';
+  const fx = await createIsolatedFixture({
+    mountSubst: true,
+    inspectAimCab: async () => ({ version: '20260420' }),
+    probeMigration: async () => ({
+      userDataBytes: 4096,
+      hasUserData: true,
+      neededMB: 513,
+      directMoveNeededMB: 513,
+      estimatedWriteMB: 1,
+      freeCommitMB: 8192,
+      totalPhysMB: 8192,
+      vmDynamicMemoryEnabled: false,
+      maxMemoryMB: 0,
+      potentialHeadroomMB: 8192,
+      tempRamDriveLetter: 'Z',
+      fitsInNewSize: true,
+      inRamEligible: false,
+      inRamReason: 'Simulated low commit for in-ram',
+      needsVmWarmup: false,
+      directMoveEligible: true,
+      onDisk: {
+        eligible: true,
+        stagingBase: serverStagingDir,
+        stagingDrive: 'C:\\',
+        freeBytes: 50 * 1024 * 1024 * 1024,
+        estimatedWriteMB: 1,
+        reason: '',
+      },
+    }),
+    browseAimInstaller: async (pickerArgs) => {
+      lastBrowseArgs = pickerArgs;
+      return { ok: true, cancelled: false, path: 'C:\\Temp\\Adam\u2019s \u6d4b\u8bd5\\AIMtk.zip' };
+    },
+  });
+
+  try {
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: verifiedTrust },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' }],
+      defenderAvailable: false,
+      freeDriveLetters: [],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+      })
+    );
+
+    // 7a. Server-side stagingDir authority: client-supplied stagingDir is ignored in apply-settings
+    const evilStagingDir = '\\\\evil-server\\share\\drop';
+    const rReb = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      volume: { sizeGB: 8 },
+      confirmRebuild: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+      stagingDir: evilStagingDir,
+    });
+    assert.equal(rReb.status, 200);
+    const rebuildArgs = fx.elevRequests.at(-1).args;
+    const stageIdx = rebuildArgs.indexOf('-StagingDir');
+    assert.ok(stageIdx >= 0, 'Expected -StagingDir in Rebuild args');
+    assert.equal(rebuildArgs[stageIdx + 1], serverStagingDir, 'Server must ignore client-supplied stagingDir');
+    assert.equal(rebuildArgs.includes(evilStagingDir), false);
+
+    // Server-side stagingDir authority on update-aim + rejection of migrationMode: 'in-ram'
+    const rUpdInRam = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      migrationMode: 'in-ram',
+    });
+    assert.equal(rUpdInRam.status, 400);
+
+    const localPkg = path.join(fx.root, 'local_aim.zip');
+    fs.writeFileSync(localPkg, buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-sec') }]));
+    const rUpdOnDisk = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'local',
+      localInstallerPath: localPkg,
+      allowUnpinnedInstaller: true,
+      migrationMode: 'on-disk',
+      preserveData: true,
+      stagingDir: evilStagingDir,
+    });
+    assert.equal(rUpdOnDisk.status, 200);
+    const updArgs = fx.elevRequests.at(-1).args;
+    const updStageIdx = updArgs.indexOf('-StagingDir');
+    assert.ok(updStageIdx >= 0);
+    assert.equal(updArgs[updStageIdx + 1], serverStagingDir);
+    assert.equal(updArgs.includes(evilStagingDir), false);
+
+    // Invalid migrationMode / boolean guards
+    assert.equal(
+      (await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 6 }, confirmRebuild: true, migrationMode: 'bogus' })).status,
+      400
+    );
+    assert.equal(
+      (await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 6 }, confirmRebuild: true, preserveData: 'true' })).status,
+      400
+    );
+    assert.equal(
+      (await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 6 }, confirmRebuild: true, dismountOtherAimDisks: 'false' })).status,
+      400
+    );
+
+    // 7b. POST /api/browse-aim-installer validation: non-string, control chars -> 400; UNC stripped -> initialDir ''
+    for (const badBody of [{ currentPath: 123 }, { currentPath: true }, { currentPath: 'C:\\Temp\\bad\x00.zip' }, { currentPath: 'C:\\Temp\\bad\n.zip' }, { currentPath: 'C:\\Temp\\bad\r.zip' }]) {
+      const rBad = await fx.apiPost('/api/browse-aim-installer', badBody);
+      assert.equal(rBad.status, 400, `Expected 400 for browse payload ${JSON.stringify(badBody)}`);
+    }
+
+    lastBrowseArgs = null;
+    const rUncBrowse = await fx.apiPost('/api/browse-aim-installer', { currentPath: '\\\\fileserver\\share\\AIMtk.zip' });
+    assert.equal(rUncBrowse.status, 200);
+    assert.equal(lastBrowseArgs?.initialDir, '', 'UNC currentPath must be stripped to empty initialDir');
+    assert.equal(rUncBrowse.json.path, 'C:\\Temp\\Adam\u2019s \u6d4b\u8bd5\\AIMtk.zip');
+
+    const localSubDir = path.join(fx.root, 'local\u2019s \u6d4b\u8bd5');
+    fs.mkdirSync(localSubDir, { recursive: true });
+    const localFileInSub = path.join(localSubDir, 'pkg.zip');
+    fs.writeFileSync(localFileInSub, 'zip');
+    lastBrowseArgs = null;
+    const rLocalBrowse = await fx.apiPost('/api/browse-aim-installer', { currentPath: localFileInSub });
+    assert.equal(rLocalBrowse.status, 200);
+    assert.equal(lastBrowseArgs?.initialDir, localSubDir, 'Valid local file currentPath must resolve to parent directory');
+
+    // 7c. ps/browse-file.ps1 UNC initialDir guard & UTF-8 CRB_PS_ARGS_B64 Unicode round-trip
+    const browsePsPath = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps', 'browse-file.ps1');
+    const browsePsText = fs.readFileSync(browsePsPath, 'utf8').replace(/^\uFEFF/, '');
+    assert.match(browsePsText, /\[Console\]::OutputEncoding\s*=\s*\[System\.Text\.UTF8Encoding\]::new\(\$false\)/);
+    assert.match(browsePsText, /TopMost\s*=\s*\$true/);
+    assert.match(browsePsText, /CheckFileExists\s*=\s*\$true/);
+    assert.match(browsePsText, /DereferenceLinks\s*=\s*\$true/);
+    assert.match(browsePsText, /Multiselect\s*=\s*\$false/);
+
+    // Execute the exact arg-parsing & UNC-filtering preamble from browse-file.ps1 (before WinForms UI) with CRB_PS_ARGS_B64
+    const preambleEnd = browsePsText.indexOf('Add-Type -AssemblyName System.Windows.Forms');
+    assert.ok(preambleEnd > 0, 'Expected WinForms Add-Type marker in browse-file.ps1');
+    const psCommonPath = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps', '_ps-common.ps1');
+    const psCommonSingleQuoted = `'${psCommonPath.replace(/'/g, "''")}'`;
+    const preambleSlice = browsePsText
+      .slice(0, preambleEnd)
+      .replace(/^#Requires[^\r\n]*\r?\n/i, '')
+      .replace(/^\s*\.\s+[^\r\n]*_ps-common\.ps1[^\r\n]*$/gim, `. ${psCommonSingleQuoted}`);
+    const preambleFnBody = `${preambleSlice}\n[ordered]@{ title=$title; filter=$filter; resolvedInitialDir=$resolvedInitialDir }`;
+    const b64Payload = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
+
+    const batchedBrowseCmd = `
+      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      function Invoke-BrowsePreamble([string]$b64) {
+        $env:CRB_PS_ARGS_B64 = $b64
+        ${preambleFnBody}
+      }
+      @((Invoke-BrowsePreamble $env:CRB_TEST_BROWSE_1), (Invoke-BrowsePreamble $env:CRB_TEST_BROWSE_2)) | ConvertTo-Json -Compress
+    `;
+    const [uncParsed, unicodeParsed] = JSON.parse(
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', batchedBrowseCmd], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CRB_TEST_BROWSE_1: b64Payload({ title: 'Pick \u2019 \u6d4b\u8bd5', initialDir: '\\\\unc-host\\share\\dir' }),
+          CRB_TEST_BROWSE_2: b64Payload({ title: 'Select', initialDir: localSubDir }),
+        },
+        windowsHide: true,
+      }).trim()
+    );
+    assert.equal(uncParsed.title, 'Pick \u2019 \u6d4b\u8bd5');
+    assert.equal(uncParsed.resolvedInitialDir.startsWith('\\\\'), false, 'browse-file.ps1 must never resolve initialDir to a UNC path');
+    assert.equal(unicodeParsed.resolvedInitialDir, localSubDir, 'browse-file.ps1 must preserve UTF-8/Unicode local initialDir via CRB_PS_ARGS_B64');
+  } finally {
+    await fx.cleanup();
+  }
+});

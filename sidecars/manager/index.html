@@ -8,6 +8,17 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+    <defs>
+      <symbol id="icon-uac-shield" viewBox="0 0 16 18">
+        <path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round" />
+        <path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB" />
+        <path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15" />
+        <path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15" />
+        <path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB" />
+      </symbol>
+    </defs>
+  </svg>
   <div class="app">
     <header class="header">
       <div class="title-row">
@@ -41,7 +52,7 @@
           <div class="card-header">
             <span class="card-title">Prerequisites</span>
           </div>
-          <div id="prereq-list" class="prereq-list">
+          <div class="prereq-list">
             <div id="prereq-elev-row" class="prereq-row"></div>
             <div id="prereq-remediation" class="callout warn hidden"></div>
             <div id="prereq-auto-list" class="prereq-divider"></div>
@@ -130,7 +141,7 @@
               </div>
             </div>
           </div>
-          <label class="check-row" id="inst-ccache-row">
+          <label class="check-row">
             <input type="checkbox" id="inst-ccache" checked />
             <span id="inst-ccache-label">Install ccache (user-space via Scoop / portable zip)</span>
           </label>
@@ -140,16 +151,27 @@
           </div>
 
           <details class="advanced-details">
-            <summary>Advanced (Offline AIM Installer Override)</summary>
+            <summary>Advanced</summary>
             <div class="field-row">
-              <label for="inst-local-aim"><span>Local <code>.zip</code> or <code>.cab</code> Path</span></label>
-              <input type="text" id="inst-local-aim" placeholder="Optional: C:\path\to\AIMtk.zip or files.cab" />
+              <label for="inst-aim-source">AIM Toolkit Source</label>
+              <select id="inst-aim-source">
+                <option value="pinned" selected>Verified v20260420 (Recommended)</option>
+                <option value="local">Local .zip or .cab file</option>
+              </select>
             </div>
+            <div id="inst-local-aim-wrap" class="field-row hidden">
+              <label for="inst-local-aim"><span>Local <code>.zip</code> or <code>.cab</code> Path</span></label>
+              <div class="input-with-btn">
+                <input type="text" id="inst-local-aim" placeholder="C:\path\to\AIMtk.zip or files.cab" />
+                <button id="btn-browse-local-aim" type="button" class="btn secondary compact-btn">Browse…</button>
+              </div>
+            </div>
+            <div id="inst-aim-source-warning" class="callout warn hidden"></div>
           </details>
 
           <div class="btn-row">
             <button id="btn-install" type="button" class="btn primary full-width">
-              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span>Install &amp; Mount</span>
             </button>
           </div>
@@ -163,12 +185,12 @@
             <span class="card-title">RAMDisk Usage</span>
             <span id="usage-summary-text" class="mono muted-inline"></span>
           </div>
-          <div class="usage-bar" id="usage-bar" role="img" aria-label="RAMDisk space breakdown">
+          <div class="usage-bar" role="img" aria-label="RAMDisk space breakdown">
             <div id="seg-builds" class="usage-seg builds"></div>
             <div id="seg-caches" class="usage-seg caches"></div>
             <div id="seg-plugins" class="usage-seg plugins hidden"></div>
             <div id="seg-other" class="usage-seg other hidden"></div>
-            <div id="seg-free" class="usage-seg free"></div>
+            <div class="usage-seg free"></div>
           </div>
           <div id="usage-legend" class="usage-legend"></div>
           <div id="low-space-warn" class="callout warn hidden"></div>
@@ -210,7 +232,7 @@
           <p id="unmounted-diag" class="muted-note"></p>
           <div id="unmounted-managed-actions" class="btn-row wrap-row hidden">
             <button id="btn-remount" type="button" class="btn primary">
-              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span>Remount</span>
             </button>
             <button id="btn-unmounted-settings" type="button" class="btn secondary">Settings</button>
@@ -230,11 +252,15 @@
             <span class="card-title">Reboot Required</span>
             <span class="summary-badge warn">Pending Restart</span>
           </div>
-          <p class="muted-note">
+          <p id="reboot-diag" class="muted-note">
             Windows must reboot before the AIM Toolkit <code>phdskmnt</code> driver can mount the configured RAMDisk volume.
             After rebooting, click <strong>Recheck Now</strong> to activate the dashboard.
           </p>
           <div class="btn-row wrap-row">
+            <button id="btn-finish-post-reboot-mount" type="button" class="btn primary hidden">
+              <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
+              <span>Finish Mount After Reboot</span>
+            </button>
             <button id="btn-recheck-reboot" type="button" class="btn primary">Recheck</button>
             <button id="btn-reboot-dormant" type="button" class="btn secondary">Go Dormant</button>
           </div>
@@ -252,7 +278,6 @@
         <div id="settings-volume-card" class="card">
           <div class="card-header">
             <span class="card-title">RAMDisk Volume</span>
-            <span class="summary-badge warn" title="Requires administrator elevation (UAC)"><svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>Triggers Rebuild</span>
           </div>
           <div id="adopted-lock-banner" class="callout info hidden">
             <div>This RAMDisk is in <strong>Adopted</strong> safe mode. Volume resizing/unmounting is locked.</div>
@@ -295,7 +320,6 @@
         <div id="set-security-card" class="card">
           <div class="card-header">
             <span class="card-title">Volume Security</span>
-            <span class="summary-badge info" title="Requires administrator elevation (UAC)"><svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>In-Place · No Wipe</span>
           </div>
           <div class="field-row check-field" id="set-defender-wrap" data-field="volume.defenderExclusion">
             <label class="check-row">
@@ -309,7 +333,6 @@
         <div id="settings-build-card" class="card">
           <div class="card-header">
             <span class="card-title">Build, Cache &amp; Warm-Up</span>
-            <span class="summary-badge live">Instant · No Wipe</span>
           </div>
           <div class="settings-fields">
             <div class="field-pair">
@@ -396,9 +419,16 @@
             <div>
               <div class="row-title">AIM Toolkit Update Available</div>
               <div id="settings-aim-update-note" class="muted-note"></div>
+              <div id="set-update-unpinned-wrap" class="update-unpinned-wrap hidden">
+                <div id="set-update-unpinned-callout" class="callout warn"></div>
+                <label class="check-row compact">
+                  <input type="checkbox" id="set-update-confirm-unpinned" />
+                  <span>Allow unverified AIM Toolkit release</span>
+                </label>
+              </div>
             </div>
             <button id="btn-settings-update-aim" type="button" class="btn secondary">
-              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span>Update AIM…</span>
             </button>
           </div>
@@ -415,7 +445,7 @@
             </div>
             <button id="btn-uninstall" type="button" class="btn danger clear-audit-btn" data-confirm-role="uninstall">
               <span class="clear-audit-progress"></span>
-              <svg id="btn-uninstall-shield" class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg id="btn-uninstall-shield" class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span class="clear-audit-label" id="btn-uninstall-label" data-idle-label="Remove">Remove</span>
             </button>
           </div>
@@ -423,32 +453,9 @@
       </section>
     </main>
 
-    <!-- Shared App-Wide Floating Bottom Dock (Error / Live Job Progress / Rebuild Confirmation / Settings Action Bar) -->
+    <!-- Shared App-Wide Floating Bottom Dock (Rebuild Confirmation / AIM Trust Modal / Unified Notification & Job Popover / Settings Action Bar) -->
     <div id="floating-dock" class="floating-dock hidden">
-      <!-- Unified Floating Error Popover (auto-close with hover-pause, or persistent for dirty Settings Apply/Rebuild) -->
-      <div id="dock-error-popover" class="card danger-card dock-popover dock-error-popover hidden" role="alert">
-        <div class="card-header">
-          <span id="dock-error-title" class="card-title dock-error-title">Error</span>
-          <button id="btn-dismiss-dock-error" type="button" class="icon-btn dock-error-close" title="Dismiss error" aria-label="Dismiss error">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-              <path d="M4 4l8 8M12 4l-8 8" />
-            </svg>
-          </button>
-        </div>
-        <div id="dock-error-text" class="dock-error-text"></div>
-      </div>
-
-      <!-- Unified Live Phased Job Progress Popover -->
-      <div id="dock-job-popover" class="card dock-popover dock-job-popover hidden" role="status" aria-live="polite">
-        <div class="card-header">
-          <span id="dock-job-title" class="card-title">Running Operation</span>
-          <span id="dock-job-elev-badge" class="summary-badge info hidden"></span>
-        </div>
-        <div id="dock-job-phase-text" class="job-phase-text"></div>
-        <pre id="dock-job-log-output" class="job-log hidden"></pre>
-      </div>
-
-      <!-- Destructive Rebuild Confirmation Overlay (Settings) -->
+      <!-- Rebuild / Migration / Update AIM Confirmation Overlay (Settings) -->
       <div id="rebuild-modal" class="card danger-card dock-popover rebuild-popover hidden" role="dialog" aria-labelledby="rebuild-modal-title">
         <div class="card-header">
           <span id="rebuild-modal-title" class="card-title">Confirm Destructive RAMDisk Rebuild</span>
@@ -456,16 +463,74 @@
         <div id="rebuild-diff-list" class="muted-note rebuild-diff"></div>
         <div id="rebuild-impact-text" class="callout warn"></div>
         <div id="rebuild-lock-blocker" class="callout error hidden"></div>
-        <label class="check-row">
+        <div id="rebuild-other-disks-wrap" class="rebuild-option-block hidden">
+          <div id="rebuild-other-disks-note" class="callout warn hidden"></div>
+          <label class="check-row">
+            <input type="checkbox" id="rebuild-dismount-other-disks" />
+            <span id="rebuild-dismount-other-disks-label">Also dismount other AIM virtual disks before upgrade (data on those disks will be lost)</span>
+          </label>
+        </div>
+        <div id="rebuild-preserve-data-wrap" class="rebuild-option-block hidden">
+          <label class="check-row">
+            <input type="checkbox" id="rebuild-preserve-data" />
+            <span id="rebuild-preserve-data-label">Preserve RAMDisk contents during migration</span>
+          </label>
+          <div id="rebuild-preserve-data-note" class="muted-note hidden"></div>
+        </div>
+        <label id="rebuild-force-dismount-wrap" class="check-row">
           <input type="checkbox" id="rebuild-force-dismount" />
-          <span>Force dismount if open handles remain (<code>aim_ll.exe -D</code>)</span>
+          <span>Force unmount if files are still open</span>
         </label>
         <div class="btn-row">
           <button id="btn-confirm-rebuild" type="button" class="btn danger">
-            <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
-            <span>Rebuild</span>
+            <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
+            <span id="btn-confirm-rebuild-label">Rebuild</span>
           </button>
           <button id="btn-cancel-rebuild" type="button" class="btn secondary">Cancel</button>
+        </div>
+      </div>
+
+      <!-- Shared Pre-Escalation AIM Trust & Clean Re-install Resolution Modal -->
+      <div id="aim-trust-modal" class="card danger-card dock-popover rebuild-popover hidden" role="dialog" aria-labelledby="aim-trust-modal-title">
+        <div class="card-header">
+          <span id="aim-trust-modal-title" class="card-title">Verify AIM Toolkit</span>
+        </div>
+        <div id="aim-trust-summary" class="callout warn"></div>
+        <div id="aim-trust-detail" class="muted-note hidden"></div>
+        <div id="aim-trust-diff-heading" class="form-section-label hidden">Changed Files</div>
+        <div id="aim-trust-diff-list" class="trust-diff-list muted-note hidden"></div>
+        <div id="aim-trust-options" class="trust-options-list" role="radiogroup" aria-label="Resolution options"></div>
+        <div id="aim-trust-disks-warning" class="callout warn hidden"></div>
+        <label id="aim-trust-force-dismount-wrap" class="check-row compact hidden">
+          <input type="checkbox" id="aim-trust-force-dismount" />
+          <span>Force unmount if files are still open</span>
+        </label>
+        <div class="btn-row">
+          <button id="btn-confirm-aim-trust" type="button" class="btn warn clear-audit-btn" data-confirm-role="aim-trust-confirm">
+            <span class="clear-audit-progress"></span>
+            <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
+            <span class="clear-audit-label" id="btn-confirm-aim-trust-label" data-idle-label="Trust &amp; Continue">Trust &amp; Continue</span>
+          </button>
+          <button id="btn-cancel-aim-trust" type="button" class="btn secondary">Cancel</button>
+        </div>
+      </div>
+
+      <!-- Unified Live Phased Job Progress & Notification Popover -->
+      <div id="dock-job-popover" class="card dock-popover dock-job-popover hidden" role="status" aria-live="polite">
+        <div class="card-header">
+          <span id="dock-job-title" class="card-title">Running Operation</span>
+          <div class="dock-job-header-actions">
+            <span id="dock-job-elev-badge" class="summary-badge info hidden"></span>
+            <button id="btn-dismiss-dock-job" type="button" class="icon-btn dock-job-close hidden" title="Dismiss log" aria-label="Dismiss log">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <pre id="dock-job-log-output" class="job-log"></pre>
+        <div id="dock-job-autoclose-track" class="dock-job-autoclose-track hidden" aria-hidden="true">
+          <div id="dock-job-autoclose-bar" class="dock-job-autoclose-bar"></div>
         </div>
       </div>
 
@@ -473,14 +538,17 @@
       <footer id="settings-sticky-footer" class="sticky-settings-footer hidden">
         <button id="btn-settings-reset" type="button" class="btn secondary" disabled>Reset</button>
         <button id="btn-settings-apply" type="button" class="btn primary" disabled>
-          <svg id="btn-apply-shield" class="uac-shield hidden" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+          <svg id="btn-apply-shield" class="uac-shield hidden" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
           <span id="btn-apply-label">Apply</span>
         </button>
       </footer>
     </div>
-
-    <div id="toast-banner" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
-  <script src="/app.js"></script>
+  <script src="/ui/state.js"></script>
+  <script src="/ui/dock.js"></script>
+  <script src="/ui/modals.js"></script>
+  <script src="/ui/settings.js"></script>
+  <script src="/ui/render.js"></script>
+  <script src="/ui/events.js"></script>
 </body>
 </html>

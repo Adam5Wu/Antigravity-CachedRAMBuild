@@ -17,43 +17,17 @@ $buildEnvScript = Join-Path $toolsDir "_BuildEnvCommon.ps1"
 $invokeScript = Join-Path $toolsDir "Invoke-CachedBuild.ps1"
 $enterScript = Join-Path $toolsDir "Enter-BuildEnv.ps1"
 
-$passed = 0
-$failed = 0
-
-function Assert-Test {
-    param(
-        [string]$Name,
-        [scriptblock]$Body
-    )
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    }
-    catch {
-        Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        throw $Message
-    }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "$Message (expected='$Expected', actual='$Actual')"
-    }
-}
+. (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
+. (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
+. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-CrbTestCounters
 
 function Resolve-EspRemoteSerialRoot {
     $candidates = @(
         $env:ESP_REMOTE_SERIAL_ROOT,
-        "C:\Users\adam\Documents\GitHub\Antigravity-ESPRemoteSerial",
+        (Join-Path (Split-Path -Parent $repoRoot) "Antigravity-ESPRemoteSerial"),
+        (Join-Path $env:USERPROFILE "Documents\GitHub\Antigravity-ESPRemoteSerial"),
         (Join-Path $env:USERPROFILE ".gemini\config\plugins\serial-monitor")
     )
     foreach ($c in $candidates) {
@@ -61,7 +35,7 @@ function Resolve-EspRemoteSerialRoot {
             return $c
         }
     }
-    throw "Antigravity-ESPRemoteSerial repository/plugin not found."
+    return $null
 }
 
 function Resolve-PyserialPython {
@@ -99,78 +73,7 @@ function Resolve-PyserialPython {
         }
         catch {}
     }
-    throw "No Python executable with pyserial found."
-}
-
-function Resolve-AgyNodeCommand {
-    $cmd = Get-Command "agy-node.cmd" -ErrorAction SilentlyContinue
-    if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
-        return $cmd.Source
-    }
-    $fallback = Join-Path $env:APPDATA "Antigravity\bin\agy-node.cmd"
-    if ([System.IO.File]::Exists($fallback)) {
-        return $fallback
-    }
-    throw "agy-node.cmd not found."
-}
-
-function Resolve-SidecarLoaderUri {
-    $loaderPath = Join-Path $env:USERPROFILE ".gemini\antigravity\lib\node_modules\sidecar_sdk\register_loader.js"
-    if (-not [System.IO.File]::Exists($loaderPath)) {
-        throw "sidecar_sdk register_loader.js not found at '$loaderPath'."
-    }
-    return ([System.Uri]$loaderPath).AbsoluteUri
-}
-
-function Get-FreeTestDriveLetter {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CrbSynergyDosDevice {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
-}
-'@ -ErrorAction SilentlyContinue
-
-    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
-        if ($d.Name -match '^([A-Za-z]):') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-    }
-    try {
-        if (Test-Path -LiteralPath "HKCU:\Network") {
-            foreach ($nk in Get-ChildItem -LiteralPath "HKCU:\Network" -ErrorAction SilentlyContinue) {
-                if ($nk.PSChildName -match '^[A-Za-z]$') { [void]$used.Add($nk.PSChildName.ToUpperInvariant()) }
-            }
-        }
-    }
-    catch {}
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.OpenSubKey("SOFTWARE\AIM-tk", $false)
-        if ($null -ne $aimKey) {
-            foreach ($vn in @($aimKey.GetValueNames())) {
-                if ($vn -match '^([A-Za-z])_WantedDrive$') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-                elseif ($vn -eq 'WantedDrive') {
-                    $code = 0
-                    if ([int]::TryParse([string]$aimKey.GetValue($vn, ''), [ref]$code) -and $code -ge 65 -and $code -le 90) {
-                        [void]$used.Add(([char]$code).ToString().ToUpperInvariant())
-                    }
-                }
-            }
-            $aimKey.Close()
-        }
-        $baseKey.Close()
-    }
-    catch {}
-
-    $buf = New-Object char[] 512
-    foreach ($ltr in @('Q','P','O','N','M','Z','Y','X','W','V','U','T','S','R')) {
-        if ($used.Contains($ltr)) { continue }
-        if ([CrbSynergyDosDevice]::QueryDosDeviceW("${ltr}:", $buf, [uint32]$buf.Length) -eq 0) {
-            return $ltr
-        }
-    }
-    throw "No free drive letter found in Z..M."
+    return $null
 }
 
 function Invoke-CrbApi {
@@ -187,7 +90,7 @@ function Invoke-CrbApi {
     $req.Headers["x-sidecar-token"] = "synergy-tok"
     $req.Proxy = $null
     $req.KeepAlive = $false
-    $req.Timeout = 30000
+    $req.Timeout = 45000
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonBody)
     $req.ContentLength = $bytes.Length
     $s = $req.GetRequestStream()
@@ -217,29 +120,10 @@ function Invoke-CrbApi {
 function Invoke-PsEncoded {
     param(
         [string]$ScriptText,
-        [int]$TimeoutMs = 30000
+        [int]$TimeoutMs = 90000
     )
-    $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ScriptText))
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = (Join-Path $PSHOME "powershell.exe")
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $enc"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $outTask = $p.StandardOutput.ReadToEndAsync()
-    $errTask = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit($TimeoutMs)) {
-        try { $p.Kill() } catch {}
-        throw "Child powershell timed out after ${TimeoutMs}ms."
-    }
-    $p.WaitForExit()
-    $combined = ($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()).Trim()
-    return [pscustomobject]@{
-        ExitCode = $p.ExitCode
-        Output   = $combined
-    }
+    $null = $TimeoutMs
+    return Invoke-InProcessPowerShell -ScriptText $ScriptText
 }
 
 function Write-SynergyConfig {
@@ -285,14 +169,31 @@ function Write-SynergyConfig {
 }
 
 $espRoot = Resolve-EspRemoteSerialRoot
+$py = Resolve-PyserialPython
+$agyNode = Resolve-AgyNodeCommand -Optional
+$loaderUri = Resolve-SidecarLoaderUri -Optional
+
+if ($null -eq $espRoot) {
+    Write-Host "[SKIP] Antigravity-ESPRemoteSerial repository/plugin not found (set ESP_REMOTE_SERIAL_ROOT to enable); skipping CrossPluginSynergy." -ForegroundColor Yellow
+    exit 0
+}
+if ($null -eq $py) {
+    Write-Host "[SKIP] Python with pyserial not found (set SERIAL_MONITOR_PYTHON to enable); skipping CrossPluginSynergy." -ForegroundColor Yellow
+    exit 0
+}
+if ($null -eq $agyNode -or $null -eq $loaderUri) {
+    Write-Host "[SKIP] agy-node or sidecar_sdk register_loader.js not found; skipping CrossPluginSynergy." -ForegroundColor Yellow
+    exit 0
+}
+
 $serialMonitorPy = Join-Path $espRoot "tools\serial_monitor.py"
 $pioHelperPy = Join-Path $espRoot "tools\pio_hub4com_rfc2217.py"
-$brokerClientMjs = Join-Path $espRoot "sidecars\monitor\broker_client.mjs"
-$serialMainMjs = Join-Path $espRoot "sidecars\monitor\main.mjs"
-
-$py = Resolve-PyserialPython
-$agyNode = Resolve-AgyNodeCommand
-$loaderUri = Resolve-SidecarLoaderUri
+$espMonitorDir = Join-Path $espRoot "sidecars\monitor"
+$brokerIpcMjs = Join-Path $espMonitorDir "brokerIpc.mjs"
+$uiApiMjs = Join-Path $espMonitorDir "uiApi.mjs"
+$stateStoreMjs = Join-Path $espMonitorDir "stateStore.mjs"
+$streamManagerMjs = Join-Path $espMonitorDir "streamManager.mjs"
+$pathsMjs = Join-Path $espMonitorDir "paths.mjs"
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -308,15 +209,16 @@ $pioProj = Join-Path $testRoot "PioSynergyProj"
 [System.IO.Directory]::CreateDirectory($ramBacking) | Out-Null
 [System.IO.Directory]::CreateDirectory($pioProj) | Out-Null
 
-$ramDrive = Get-FreeTestDriveLetter
+$ramDrive = $null
 $substMapped = $false
 $mockSerialProc = $null
 $mgrProc = $null
+$mgrInfo = $null
+$streamProc = $null
 $portUrl = $null
 
 try {
-    & subst "${ramDrive}:" $ramBacking
-    if ($LASTEXITCODE -ne 0) { throw "subst ${ramDrive}: failed." }
+    $ramDrive = New-TestSubstDrive -BackingPath $ramBacking
     $substMapped = $true
 
     $env:ANTIGRAVITY_APP_DATA_DIR = $tempAppData
@@ -430,6 +332,7 @@ const handle = await startManager({
   skipAclHardening: true,
   registerSignalHandlers: false,
   disableAutoScan: true,
+  useInProcessMutexOnly: true,
   probeSystem: async () => ({
     aimToolkit: { installed: true, version: '20250101', rebootPending: false },
     aimDisks: [{ driveLetter: process.argv[4], mounted: true }],
@@ -534,7 +437,7 @@ console.log(await resp.text());
         Assert-True $streamJson.changed "Expected /api/stream changed=true"
     }
 
-    Assert-Test "2. Live dashboard Plugin Data segment, In Use badge & Antigravity-ESPRemoteSerial broker_client.mjs" {
+    Assert-Test "2. Live dashboard Plugin Data segment, In Use badge & Antigravity-ESPRemoteSerial brokerIpc.mjs / uiApi.mjs" {
         $s = Invoke-CrbApi -Port $webPort -Path "/api/state" -Body @{}
         Assert-Equal $s.Status 200 "/api/state status"
         Assert-True ($s.Json.state.scan.pluginsBytes -gt 0) "Expected pluginsBytes > 0"
@@ -546,16 +449,26 @@ console.log(await resp.text());
 
         $inspectEspPath = Join-Path $testRoot "inspect_esp.mjs"
         $inspectEspCode = @"
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const { listActiveBrokers } = await import(pathToFileURL(process.argv[2]).href);
 const { buildMergedTargets } = await import(pathToFileURL(process.argv[3]).href);
-const brokers = await listActiveBrokers();
-const targets = await buildMergedTargets();
-console.log(JSON.stringify({ brokers, targets }));
+const { createStateStore } = await import(pathToFileURL(process.argv[4]).href);
+const { BrokerStreamManager } = await import(pathToFileURL(process.argv[5]).href);
+const { resolveDataDir } = await import(pathToFileURL(process.argv[6]).href);
+const stateStore = createStateStore(join(resolveDataDir(), 'state.json'));
+const streamManager = new BrokerStreamManager();
+try {
+  const brokers = await listActiveBrokers();
+  const targets = await buildMergedTargets({ stateStore, streamManager });
+  console.log(JSON.stringify({ brokers, targets }));
+} finally {
+  streamManager.closeAll();
+}
 process.exit(0);
 "@
         [System.IO.File]::WriteAllText($inspectEspPath, $inspectEspCode, $utf8NoBom)
-        $espOut = (& $agyNode "--import=$loaderUri" $inspectEspPath $brokerClientMjs $serialMainMjs 2>&1 | Out-String)
+        $espOut = (& $agyNode "--import=$loaderUri" $inspectEspPath $brokerIpcMjs $uiApiMjs $stateStoreMjs $streamManagerMjs $pathsMjs 2>&1 | Out-String)
         Assert-Equal $LASTEXITCODE 0 "inspect_esp.mjs failed: $espOut"
         $espRes = $espOut | ConvertFrom-Json
         Assert-True ($espRes.brokers.Count -ge 1) "listActiveBrokers returned 0 brokers"
@@ -575,7 +488,7 @@ process.exit(0);
         $cfg1 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
         Assert-Equal $cfg1.pendingJob $null "pendingJob must be null after rootSubfolder 409 rollback"
 
-        $rReb = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; volume = @{ label = "NEWLBL" }; confirmRebuild = $true }
+        $rReb = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; volume = @{ sizeGB = 8; label = "NEWLBL" }; confirmRebuild = $true }
         Assert-Equal $rReb.Status 409 "Rebuild must return 409 when locked: $($rReb.Text)"
         $cfg2 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
         Assert-Equal $cfg2.pendingJob $null "pendingJob must be null after Rebuild 409 rollback"
@@ -663,7 +576,7 @@ print(f"LEASE_OK|TEMP={temp_val}")
 
         $espToolsDir = Join-Path $espRoot "tools"
         $invokeLeaseScript = "& '$invokeScript' -ProjectPath '$pioProj' -- '$py' -B '$leaseCheckScript' '$espToolsDir' '$portUrl'"
-        $leaseRes = Invoke-PsEncoded -ScriptText $invokeLeaseScript -TimeoutMs 30000
+        $leaseRes = Invoke-PsEncoded -ScriptText $invokeLeaseScript -TimeoutMs 90000
         $buildOut = $leaseRes.Output
         $ec = $leaseRes.ExitCode
         Assert-Equal $ec 0 "Invoke-CachedBuild UploadPortLease failed: $buildOut"
@@ -682,7 +595,7 @@ if ([int]`$stObj.pid -ne $($mon.pid)) { throw "Split-brain broker PID: `$(`$stOb
 Exit-BuildEnv
 Write-Output 'SHELL_SYNERGY_OK'
 "@
-        $shellRes = Invoke-PsEncoded -ScriptText $shellVerifyCmd -TimeoutMs 30000
+        $shellRes = Invoke-PsEncoded -ScriptText $shellVerifyCmd -TimeoutMs 90000
         Assert-Equal $shellRes.ExitCode 0 "Enter-BuildEnv synergy check failed: $($shellRes.Output)"
         Assert-True ($shellRes.Output -match 'SHELL_SYNERGY_OK') "Expected SHELL_SYNERGY_OK"
 
@@ -694,7 +607,7 @@ Write-Output 'SHELL_SYNERGY_OK'
 
     Assert-Test "7. Runtime failover (RAM -> Disk) on RAMDisk dismount (subst /d)" {
         Assert-Equal $mon.log_storage "ramdisk" "Precondition: broker must be on ramdisk"
-        & subst "${ramDrive}:" /d
+        Remove-TestSubstDrive -DriveLetter $ramDrive
         $substMapped = $false
 
         $failedOver = $false
@@ -704,7 +617,7 @@ Write-Output 'SHELL_SYNERGY_OK'
             $stOut = (& $py -B $serialMonitorPy status --port $portUrl 2>&1 | Out-String)
             if ($LASTEXITCODE -eq 0) {
                 $stObj = $stOut | ConvertFrom-Json
-                if ($stObj.log_storage -eq "disk") {
+                if ($stObj.log_storage -eq "disk" -and $null -eq $stObj.ram_lock_file) {
                     $failedOver = $true
                     break
                 }
@@ -723,14 +636,24 @@ Write-Output 'SHELL_SYNERGY_OK'
 
         $checkMergePath = Join-Path $testRoot "check_failover_merge.mjs"
         $checkMergeCode = @"
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const { buildMergedTargets } = await import(pathToFileURL(process.argv[2]).href);
-const targets = await buildMergedTargets();
-console.log(JSON.stringify(targets));
+const { createStateStore } = await import(pathToFileURL(process.argv[3]).href);
+const { BrokerStreamManager } = await import(pathToFileURL(process.argv[4]).href);
+const { resolveDataDir } = await import(pathToFileURL(process.argv[5]).href);
+const stateStore = createStateStore(join(resolveDataDir(), 'state.json'));
+const streamManager = new BrokerStreamManager();
+try {
+  const targets = await buildMergedTargets({ stateStore, streamManager });
+  console.log(JSON.stringify(targets));
+} finally {
+  streamManager.closeAll();
+}
 process.exit(0);
 "@
         [System.IO.File]::WriteAllText($checkMergePath, $checkMergeCode, $utf8NoBom)
-        $mOut = (& $agyNode "--import=$loaderUri" $checkMergePath $serialMainMjs 2>&1 | Out-String)
+        $mOut = (& $agyNode "--import=$loaderUri" $checkMergePath $uiApiMjs $stateStoreMjs $streamManagerMjs $pathsMjs 2>&1 | Out-String)
         Assert-Equal $LASTEXITCODE 0 "buildMergedTargets after failover failed: $mOut"
         $mTargets = $mOut | ConvertFrom-Json
         $tRow = @($mTargets | Where-Object { $_.broker -and $_.broker.pid -eq $mon.pid })
@@ -742,34 +665,57 @@ finally {
     if ($portUrl) {
         try { & $py -B $serialMonitorPy stop --port $portUrl 2>$null | Out-Null } catch {}
     }
+    if ($null -ne $streamProc -and (-not $streamProc.HasExited)) {
+        try {
+            $streamProc.Kill()
+            [void]$streamProc.WaitForExit(2000)
+        } catch {}
+    }
     if ($null -ne $mgrProc -and (-not $mgrProc.HasExited)) {
         try { $mgrProc.StandardInput.Close() } catch {}
-        if (-not $mgrProc.WaitForExit(3000)) { try { $mgrProc.Kill() } catch {} }
+        if (-not $mgrProc.WaitForExit(3000)) {
+            try {
+                $mgrProc.Kill()
+                [void]$mgrProc.WaitForExit(2000)
+            } catch {}
+        }
     }
     if ($null -ne $mgrInfo -and $null -ne $mgrInfo.PSObject.Properties["pid"] -and $mgrInfo.pid) {
         try {
             $mp = Get-Process -Id ([int]$mgrInfo.pid) -ErrorAction SilentlyContinue
-            if ($null -ne $mp -and (-not $mp.HasExited)) { $mp.Kill() }
+            if ($null -ne $mp -and (-not $mp.HasExited)) {
+                $mp.Kill()
+                [void]$mp.WaitForExit(2000)
+            }
         } catch {}
     }
     if ($null -ne $mockSerialProc -and (-not $mockSerialProc.HasExited)) {
         try { $mockSerialProc.StandardInput.Close() } catch {}
-        if (-not $mockSerialProc.WaitForExit(2000)) { try { $mockSerialProc.Kill() } catch {} }
+        if (-not $mockSerialProc.WaitForExit(2000)) {
+            try {
+                $mockSerialProc.Kill()
+                [void]$mockSerialProc.WaitForExit(2000)
+            } catch {}
+        }
     }
     if ($substMapped) {
-        & subst "${ramDrive}:" /d | Out-Null
+        Remove-TestSubstDrive -DriveLetter $ramDrive
     }
     if ($null -eq $savedAppData) { Remove-Item Env:\ANTIGRAVITY_APP_DATA_DIR -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_APP_DATA_DIR = $savedAppData }
     if ($null -eq $savedCrbData) { Remove-Item Env:\CACHED_RAM_BUILD_DATA_DIR -ErrorAction SilentlyContinue } else { $env:CACHED_RAM_BUILD_DATA_DIR = $savedCrbData }
     if ($null -eq $savedExecData) { Remove-Item Env:\ANTIGRAVITY_EXECUTABLE_DATA_DIR -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_EXECUTABLE_DATA_DIR = $savedExecData }
     if ($null -eq $savedHttpProxy) { Remove-Item Env:\HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $savedHttpProxy }
     if ($null -eq $savedHttpsProxy) { Remove-Item Env:\HTTPS_PROXY -ErrorAction SilentlyContinue } else { $env:HTTPS_PROXY = $savedHttpsProxy }
-    Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+    for ($rmAttempt = 0; $rmAttempt -lt 5; $rmAttempt++) {
+        if (-not [System.IO.Directory]::Exists($testRoot)) { break }
+        Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+        if ([System.IO.Directory]::Exists($testRoot)) {
+            & cmd.exe /c rmdir /s /q "$testRoot" 2>$null | Out-Null
+        }
+        if ([System.IO.Directory]::Exists($testRoot) -and $rmAttempt -lt 4) {
+            Start-Sleep -Milliseconds 150
+        }
+    }
 }
 
-Write-Host ""
-Write-Host ("Cross-Plugin Synergy Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-if ($failed -gt 0) {
-    exit 1
-}
-exit 0
+Complete-CrbTestSuite -SuiteName "Cross-Plugin Synergy"

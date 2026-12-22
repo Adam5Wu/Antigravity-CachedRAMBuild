@@ -43,215 +43,230 @@ param(
     [Parameter(Mandatory = $false)]
     [AllowEmptyString()]
     [AllowNull()]
-    [string]$RamDiskRoot = ""
+    [string]$RamDiskRoot = "",
+
+    [Parameter(Mandatory = $false)]
+    [int]$BuildLockTimeoutSec = 600
 )
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
-
-. (Join-Path $PSScriptRoot "_BuildEnvCommon.ps1")
-
-# If already inside an active build env, cleanly exit first so snapshot restores original baseline
-$existingSnapVar = Get-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -ErrorAction SilentlyContinue
-if ((Test-Path -LiteralPath "Function:\Exit-BuildEnv") -and ($null -ne $existingSnapVar) -and ($null -ne $existingSnapVar.Value)) {
-    Exit-BuildEnv
-}
-
 if ($MyInvocation.InvocationName -ne '.') {
-    Write-Warning "Enter-BuildEnv.ps1 should be dot-sourced ('. `"$PSCommandPath`"') so session helpers (e.g., Invoke-VmMemoryWarmup) enter your current shell scope."
+    throw "Enter-BuildEnv.ps1 must be dot-sourced: . '$PSCommandPath' [-ProjectPath ...]"
 }
 
-$resolvedProjectPath = Resolve-CrbCallerPath -Path $ProjectPath -ExplicitlyBound:($PSBoundParameters.ContainsKey('ProjectPath')) -ParameterName "ProjectPath"
-$ctx = Get-ProjectRamContext -Path $resolvedProjectPath
-$stackInfo = Get-ProjectPrimaryBuildStack -ProjectRoot $ctx.ProjectRoot
-$ramCfg = Resolve-ActiveRamConfig -RamDiskRoot $RamDiskRoot
-Assert-SafeBuildDirs -BuildDirs $BuildDirs -ExtraDefaultBuildDirs @($ramCfg.ExtraDefaultBuildDirs) -ProjectContext $ctx
+& {
+    param([hashtable]$Opts)
 
-$prep = $null
-$lockHandle = $null
+    $ErrorActionPreference = "Stop"
+    $null = New-Module -Name "CrbBuildEnvPrivate" -AsCustomObject -ErrorAction Stop -ArgumentList @(,$Opts) -ScriptBlock {
+        param([hashtable]$P)
 
-if ($ramCfg.IsDormant -or (-not $ramCfg.IsActive)) {
-    $prep = Prepare-ProjectBuildEnv `
-        -ProjectPath $ctx.ProjectRoot `
-        -BuildDirs $BuildDirs `
-        -AllowSsdFallback:$AllowSsdFallback `
-        -NoCache:$NoCache `
-        -WarmupVmMemory:$false `
-        -RamDiskRoot $RamDiskRoot `
-        -ProjectContext $ctx `
-        -RamConfig $ramCfg `
-        -StackInfo $stackInfo
-}
-else {
-    $ramBuildRoot = Get-ProjectRamBuildRoot -ProjectKey $ctx.ProjectKey -RamDiskRoot $ramCfg.RamRoot
-    $lockHandle = Acquire-RamBuildLock `
-        -RamBuildRoot $ramBuildRoot `
-        -Kind "shell" `
-        -Command "Enter-BuildEnv" `
-        -CheckConfigActive:(-not $ramCfg.IsOverride)
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = "Stop"
 
-    try {
-        # Symmetrical check-after-publish TOCTOU guard
-        if (-not $ramCfg.IsOverride) {
-            $postCfg = Read-CrbConfig
-            if (($postCfg.state -ne "active") -or ($null -ne $postCfg.pendingJob)) {
-                $postAction = if ($null -ne $postCfg.pendingJob) { Get-CrbJsonPropertyValue $postCfg.pendingJob "action" "job" } else { $postCfg.state }
-                throw "RAMDisk state changed during shell lock acquisition ('$postAction', state='$($postCfg.state)')."
-            }
-            $postLetter = [string](Get-CrbJsonPropertyValue $postCfg.volume "driveLetter" "")
-            if ([string]::IsNullOrWhiteSpace($postLetter) -or ($postLetter -notmatch '^[A-Za-z]$') -or ($postLetter.ToUpperInvariant() -eq "C")) {
-                throw "RAMDisk driveLetter '$postLetter' became invalid during shell lock acquisition."
-            }
-            $postSub = Resolve-SafeRootSubfolder -RootSubfolder ([string](Get-CrbJsonPropertyValue $postCfg.build "rootSubfolder" ""))
-            $postDrive = $postLetter.ToUpperInvariant() + ":\"
-            $postRamRoot = if ([string]::IsNullOrEmpty($postSub)) { $postDrive } else { [System.IO.Path]::Combine($postDrive, $postSub) }
-            if (-not $postRamRoot.Equals($ramCfg.RamRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw "RAMDisk target changed from '$($ramCfg.RamRoot)' to '$postRamRoot' during shell lock acquisition."
-            }
+        . (Join-Path $P.ToolsDir "_BuildEnvCommon.ps1")
+
+        # If already inside an active build env, cleanly exit first so snapshot restores original baseline
+        $existingSnapVar = Get-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -ErrorAction SilentlyContinue
+        if ((Test-Path -LiteralPath "Function:\Exit-BuildEnv") -and ($null -ne $existingSnapVar) -and ($null -ne $existingSnapVar.Value)) {
+            Exit-BuildEnv
         }
 
-        $prep = Prepare-ProjectBuildEnv `
-            -ProjectPath $ctx.ProjectRoot `
-            -BuildDirs $BuildDirs `
-            -AllowSsdFallback:$AllowSsdFallback `
-            -NoCache:$NoCache `
-            -RefreshDeps:$RefreshDeps `
-            -IsolatedDeps:$IsolatedDeps `
-            -WarmupVmMemory:$false `
-            -RamDiskRoot $ramCfg.RamRoot `
-            -ProjectContext $ctx `
-            -RamConfig $ramCfg `
-            -StackInfo $stackInfo
+        $resolvedProjectPath = Resolve-CrbCallerPath -Path $P.ProjectPath -ExplicitlyBound:$P.HasProjectPath -ParameterName "ProjectPath"
+        $ramCfg = Resolve-ActiveRamConfig -RamDiskRoot $P.RamDiskRoot
+        $ctxRamArg = if (-not [string]::IsNullOrWhiteSpace([string]$ramCfg.RamRoot)) { [string]$ramCfg.RamRoot } else { "" }
+        $ctx = Get-ProjectRamContext -Path $resolvedProjectPath -RamDiskRoot $ctxRamArg
+        $stackInfo = Get-ProjectPrimaryBuildStack -ProjectRoot $ctx.ProjectRoot
+        $gitCfgDirs = Get-ProjectGitConfigBuildDirs -ProjectContext $ctx
+        Assert-SafeBuildDirs -BuildDirs $P.BuildDirs -ExtraDefaultBuildDirs @($ramCfg.ExtraDefaultBuildDirs) -ProjectContext $ctx -GitConfigBuildDirs $gitCfgDirs
 
-        Write-ProjectRamMeta -ProjectContext $ctx -RamBuildRoot $ramBuildRoot -Stack $stackInfo.Stack | Out-Null
-        Upsert-CrbProjectEntry -ProjectContext $ctx -RamRoot $ramCfg.RamRoot -JunctionedDirs @($prep.JunctionedDirs) -Stack $stackInfo.Stack | Out-Null
-    }
-    catch {
-        Release-RamBuildLock -LockHandle $lockHandle | Out-Null
-        throw
-    }
-}
+        $prep = $null
+        $lockHandle = $null
 
-$savedEnv = @{}
-foreach ($key in $prep.EnvOverrides.Keys) {
-    if (Test-Path -LiteralPath "Env:\$key") {
-        $savedEnv[$key] = (Get-Item -LiteralPath "Env:\$key").Value
-    }
-    else {
-        $savedEnv[$key] = $null
-    }
-}
+        if ($ramCfg.IsDormant -or (-not $ramCfg.IsActive)) {
+            $prep = Prepare-ProjectBuildEnv `
+                -ProjectPath $ctx.ProjectRoot `
+                -BuildDirs $P.BuildDirs `
+                -AllowSsdFallback:$P.AllowSsdFallback `
+                -NoCache:$P.NoCache `
+                -WarmupVmMemory:$false `
+                -RamDiskRoot $P.RamDiskRoot `
+                -ProjectContext $ctx `
+                -RamConfig $ramCfg `
+                -StackInfo $stackInfo
+        }
+        else {
+            $ramBuildRoot = Get-ProjectRamBuildRoot -ProjectKey $ctx.ProjectKey -RamDiskRoot $ramCfg.RamRoot
+            $expectedRam = if ($ramCfg.IsOverride) { "" } else { [string]$ramCfg.RamRoot }
 
-$originalPrompt = if (Test-Path -LiteralPath "Function:\prompt") {
-    (Get-Item -LiteralPath "Function:\prompt").ScriptBlock
-}
-else {
-    $null
-}
+            $setupRes = Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.DisplayId -TimeoutSec $P.BuildLockTimeoutSec -ScriptBlock {
+                $lh = Acquire-RamBuildLock `
+                    -RamBuildRoot $ramBuildRoot `
+                    -Kind "shell" `
+                    -Command "Enter-BuildEnv" `
+                    -CheckConfigActive:(-not $ramCfg.IsOverride) `
+                    -ExpectedRamRoot $expectedRam
 
-$global:__CrbBuildEnvSnapshot = [pscustomobject]@{
-    SavedEnv       = $savedEnv
-    OriginalPrompt = $originalPrompt
-    ProjectRoot    = $ctx.ProjectRoot
-    ProjectKey     = $ctx.ProjectKey
-    DisplayId      = $ctx.DisplayId
-    UsingRamDisk   = [bool]$prep.UsingRamDisk
-    RamDiskRoot    = $prep.RamDiskRoot
-    LockHandle     = $lockHandle
-}
-
-foreach ($kv in $prep.EnvOverrides.GetEnumerator()) {
-    if ($null -eq $kv.Value) {
-        Remove-Item -LiteralPath "Env:\$($kv.Key)" -ErrorAction SilentlyContinue
-    }
-    else {
-        Set-Item -LiteralPath "Env:\$($kv.Key)" -Value $kv.Value
-    }
-}
-
-function global:prompt {
-    $snapVar = Get-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -ErrorAction SilentlyContinue
-    $snap = if ($null -ne $snapVar) { $snapVar.Value } else { $null }
-    $prefix = ""
-    if ($null -ne $snap) {
-        $tag = if ($snap.UsingRamDisk) { "[RAM:$($snap.DisplayId)]" } else { "[SSD:$($snap.DisplayId)]" }
-        $inside = $false
-        $loc = Get-Location
-        if (($null -ne $loc) -and ($null -ne $loc.Provider) -and ($loc.Provider.Name -eq "FileSystem")) {
-            $fsPath = if (-not [string]::IsNullOrWhiteSpace($loc.ProviderPath)) { $loc.ProviderPath } else { $loc.Path }
-            if (-not [string]::IsNullOrWhiteSpace($fsPath)) {
                 try {
-                    $normCur = [System.IO.Path]::GetFullPath($fsPath).TrimEnd('\', '/')
-                    $normProj = $snap.ProjectRoot.TrimEnd('\', '/')
-                    $inside = $normCur.Equals($normProj, [System.StringComparison]::OrdinalIgnoreCase) -or
-                              $normCur.StartsWith(($normProj + "\"), [System.StringComparison]::OrdinalIgnoreCase)
+                    $prepRes = Prepare-ProjectBuildEnv `
+                        -ProjectPath $ctx.ProjectRoot `
+                        -BuildDirs $P.BuildDirs `
+                        -AllowSsdFallback:$P.AllowSsdFallback `
+                        -NoCache:$P.NoCache `
+                        -RefreshDeps:$P.RefreshDeps `
+                        -IsolatedDeps:$P.IsolatedDeps `
+                        -WarmupVmMemory:$false `
+                        -RamDiskRoot $ramCfg.RamRoot `
+                        -ProjectContext $ctx `
+                        -RamConfig $ramCfg `
+                        -StackInfo $stackInfo
+
+                    Write-ProjectRamMeta -ProjectContext $ctx -RamBuildRoot $ramBuildRoot -Stack $stackInfo.Stack | Out-Null
+                    Upsert-CrbProjectEntry -ProjectContext $ctx -RamRoot $ramCfg.RamRoot -JunctionedDirs @($prepRes.JunctionedDirs) -Stack $stackInfo.Stack | Out-Null
+
+                    return [pscustomobject]@{
+                        Prep       = $prepRes
+                        LockHandle = $lh
+                    }
                 }
                 catch {
-                    $inside = $false
+                    Release-RamBuildLock -LockHandle $lh | Out-Null
+                    throw
                 }
             }
+
+            $prep = $setupRes.Prep
+            $lockHandle = $setupRes.LockHandle
         }
-        if ($inside) {
-            $prefix = "$tag "
+
+        try {
+            $savedEnv = Save-CrbEnvSnapshot -EnvOverrides $prep.EnvOverrides
+
+            $originalPrompt = if (Test-Path -LiteralPath "Function:\prompt") {
+                (Get-Item -LiteralPath "Function:\prompt").ScriptBlock
+            }
+            else {
+                $null
+            }
+
+            $global:__CrbBuildEnvSnapshot = [pscustomobject]@{
+                SavedEnv       = $savedEnv
+                OriginalPrompt = $originalPrompt
+                ProjectRoot    = $ctx.ProjectRoot
+                ProjectKey     = $ctx.ProjectKey
+                DisplayId      = $ctx.DisplayId
+                UsingRamDisk   = [bool]$prep.UsingRamDisk
+                RamDiskRoot    = $prep.RamDiskRoot
+                LockHandle     = $lockHandle
+            }
+
+            Apply-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+
+            # Export Invoke-VmMemoryWarmup globally (bound to this private module's SessionState)
+            # and remove the module-local copy so Exit-BuildEnv removes the global function cleanly.
+            $vmWarmupCmd = Get-Command -Name "Invoke-VmMemoryWarmup" -CommandType Function -ErrorAction Stop
+            $vmWarmupSb = $vmWarmupCmd.ScriptBlock
+            Remove-Item -LiteralPath "Function:\Invoke-VmMemoryWarmup" -ErrorAction SilentlyContinue
+            Set-Item -Path "Function:\global:Invoke-VmMemoryWarmup" -Value $vmWarmupSb
+
+            function global:prompt {
+                $snapVar = Get-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -ErrorAction SilentlyContinue
+                $snap = if ($null -ne $snapVar) { $snapVar.Value } else { $null }
+                $prefix = ""
+                if ($null -ne $snap) {
+                    $tag = if ($snap.UsingRamDisk) { "[RAM:$($snap.DisplayId)]" } else { "[SSD:$($snap.DisplayId)]" }
+                    $inside = $false
+                    $loc = Get-Location
+                    if (($null -ne $loc) -and ($null -ne $loc.Provider) -and ($loc.Provider.Name -eq "FileSystem")) {
+                        $fsPath = if (-not [string]::IsNullOrWhiteSpace($loc.ProviderPath)) { $loc.ProviderPath } else { $loc.Path }
+                        if (-not [string]::IsNullOrWhiteSpace($fsPath)) {
+                            try {
+                                $normCur = [System.IO.Path]::GetFullPath($fsPath).TrimEnd('\', '/')
+                                $normProj = $snap.ProjectRoot.TrimEnd('\', '/')
+                                $inside = $normCur.Equals($normProj, [System.StringComparison]::OrdinalIgnoreCase) -or
+                                          $normCur.StartsWith(($normProj + "\"), [System.StringComparison]::OrdinalIgnoreCase)
+                            }
+                            catch {
+                                $inside = $false
+                            }
+                        }
+                    }
+                    if ($inside) {
+                        $prefix = "$tag "
+                    }
+                    else {
+                        $prefix = "$tag[OUTSIDE-PROJECT!] "
+                    }
+                }
+
+                if ($null -ne $snap -and $null -ne $snap.OriginalPrompt) {
+                    return ($prefix + (& $snap.OriginalPrompt))
+                }
+                return ("${prefix}PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) ")
+            }
+
+            function global:Exit-BuildEnv {
+                $snapVar = Get-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -ErrorAction SilentlyContinue
+                $snap = if ($null -ne $snapVar) { $snapVar.Value } else { $null }
+                if ($null -eq $snap) {
+                    Write-Warning "No active cached-ram-build environment to exit."
+                    return
+                }
+
+                Restore-CrbEnvSnapshot -SavedEnv $snap.SavedEnv
+
+                if ($null -ne $snap.OriginalPrompt) {
+                    Set-Item -Path "Function:\global:prompt" -Value $snap.OriginalPrompt
+                }
+                else {
+                    Remove-Item -LiteralPath "Function:\prompt" -ErrorAction SilentlyContinue
+                }
+
+                if ($null -ne $snap.LockHandle) {
+                    Release-RamBuildLock -LockHandle $snap.LockHandle | Out-Null
+                    Send-CrbIpcNotify -EventName "shell-end" -Payload @{
+                        projectKey = $snap.ProjectKey
+                        pid        = $PID
+                    } | Out-Null
+                }
+
+                $global:__CrbBuildEnvSnapshot = $null
+                Remove-Item -LiteralPath "Function:\Invoke-VmMemoryWarmup" -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath "Function:\Exit-BuildEnv" -ErrorAction SilentlyContinue
+                Write-Host "==> Exited build environment (env vars and prompt restored)." -ForegroundColor Green
+            }
+
+            if ($prep.UsingRamDisk) {
+                Send-CrbIpcNotify -EventName "shell-start" -Payload @{
+                    projectKey = $ctx.ProjectKey
+                    pid        = $PID
+                } | Out-Null
+                Write-Host "==> Entered RAMDisk build env for '$($ctx.DisplayId)' ($($ctx.ProjectKey)) — run 'Exit-BuildEnv' when done." -ForegroundColor Green
+            }
+            elseif ($ramCfg.IsDormant) {
+                Write-Host "[cached-ram-build] Dormant mode — entered SSD build env for '$($ctx.DisplayId)' (run 'Exit-BuildEnv' when done)." -ForegroundColor DarkGray
+            }
+            else {
+                Write-Host "==> Entered SSD-fallback build env for '$($ctx.DisplayId)' (run 'Exit-BuildEnv' when done)." -ForegroundColor Yellow
+            }
         }
-        else {
-            $prefix = "$tag[OUTSIDE-PROJECT!] "
+        catch {
+            if ($null -ne $lockHandle) {
+                Release-RamBuildLock -LockHandle $lockHandle | Out-Null
+            }
+            throw
         }
-    }
 
-    if ($null -ne $snap -and $null -ne $snap.OriginalPrompt) {
-        return ($prefix + (& $snap.OriginalPrompt))
+        Export-ModuleMember -Function @()
     }
-    return ("${prefix}PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) ")
-}
-
-function global:Exit-BuildEnv {
-    $snapVar = Get-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -ErrorAction SilentlyContinue
-    $snap = if ($null -ne $snapVar) { $snapVar.Value } else { $null }
-    if ($null -eq $snap) {
-        Write-Warning "No active cached-ram-build environment to exit."
-        return
-    }
-
-    foreach ($kv in $snap.SavedEnv.GetEnumerator()) {
-        if ($null -eq $kv.Value) {
-            Remove-Item -LiteralPath "Env:\$($kv.Key)" -ErrorAction SilentlyContinue
-        }
-        else {
-            Set-Item -LiteralPath "Env:\$($kv.Key)" -Value $kv.Value
-        }
-    }
-
-    if ($null -ne $snap.OriginalPrompt) {
-        $function:global:prompt = $snap.OriginalPrompt
-    }
-    else {
-        Remove-Item -Path "Function:\prompt" -ErrorAction SilentlyContinue
-    }
-
-    if ($null -ne $snap.LockHandle) {
-        Release-RamBuildLock -LockHandle $snap.LockHandle | Out-Null
-        Send-CrbIpcNotify -EventName "shell-end" -Payload @{
-            projectKey = $snap.ProjectKey
-            pid        = $PID
-        } | Out-Null
-    }
-
-    $global:__CrbBuildEnvSnapshot = $null
-    Remove-Item -Path "Function:\Exit-BuildEnv" -ErrorAction SilentlyContinue
-    Write-Host "==> Exited build environment (env vars and prompt restored)." -ForegroundColor Green
-}
-
-if ($prep.UsingRamDisk) {
-    Send-CrbIpcNotify -EventName "shell-start" -Payload @{
-        projectKey = $ctx.ProjectKey
-        pid        = $PID
-    } | Out-Null
-    Write-Host "==> Entered RAMDisk build env for '$($ctx.DisplayId)' ($($ctx.ProjectKey)) — run 'Exit-BuildEnv' when done." -ForegroundColor Green
-}
-elseif ($ramCfg.IsDormant) {
-    Write-Host "[cached-ram-build] Dormant mode — entered SSD build env for '$($ctx.DisplayId)' (run 'Exit-BuildEnv' when done)." -ForegroundColor DarkGray
-}
-else {
-    Write-Host "==> Entered SSD-fallback build env for '$($ctx.DisplayId)' (run 'Exit-BuildEnv' when done)." -ForegroundColor Yellow
+} @{
+    ToolsDir            = $PSScriptRoot
+    ProjectPath         = $ProjectPath
+    HasProjectPath      = $PSBoundParameters.ContainsKey('ProjectPath')
+    BuildDirs           = $BuildDirs
+    AllowSsdFallback    = [bool]$AllowSsdFallback
+    NoCache             = [bool]$NoCache
+    RefreshDeps         = [bool]$RefreshDeps
+    IsolatedDeps        = [bool]$IsolatedDeps
+    RamDiskRoot         = $RamDiskRoot
+    BuildLockTimeoutSec = $BuildLockTimeoutSec
 }

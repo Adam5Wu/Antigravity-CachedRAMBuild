@@ -5,14 +5,14 @@
 
 .DESCRIPTION
     By default, copies a complete, self-contained plugin bundle (manifest, README,
-    assets, tools, skill, and sidecar manager/UI) into
-    `$HOME\.gemini\config\plugins\cached-ram-build` and stamps
-    `sidecars\manager\sidecar.json` (UTF-8 without BOM) with
+    docs, assets, tools, skill, and sidecar manager/UI) into
+    `$HOME\.gemini\config\plugins\cached-ram-build`, prunes stale bundle files, and
+    writes `sidecars\manager\sidecar.json` (UTF-8 without BOM) with
     `CACHED_RAM_BUILD_SYNCED_AT`.
 
     Pass `-LinkSource` during active development in a worktree to point `sidecar.json`
-    directly at this checkout's `sidecars/manager/main.mjs` and create an NTFS
-    directory junction for `tools/` so edits take effect immediately.
+    directly at this checkout's `sidecars/manager/main.mjs`, prune stale copied sidecar
+    files, and create an NTFS directory junction for `tools/` so edits take effect immediately.
 
     Pass `-InstallAgentToolingShims` to install thin WIN11DEV forwarding shims into
     `$AgentToolingDir` (`$HOME\Documents\AgentTooling`).
@@ -30,17 +30,21 @@ param(
     [switch]$InstallAgentToolingShims,
 
     [Parameter(Mandatory = $false)]
-    [string]$AgentToolingDir = (Join-Path $HOME 'Documents\AgentTooling')
+    [string]$AgentToolingDir = (Join-Path $HOME 'Documents\AgentTooling'),
+
+    [Parameter(Mandatory = $false)]
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $srcRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
-$regDir = [System.IO.Path]::GetFullPath($PluginRoot)
+$regDir = [System.IO.Path]::GetFullPath($PSCmdlet.GetUnresolvedProviderPathFromPSPath($PluginRoot))
 $sameLocation = $srcRoot.TrimEnd('\', '/').Equals($regDir.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
 
 function Remove-DirOrJunctionSafe {
@@ -60,8 +64,223 @@ function Remove-DirOrJunctionSafe {
     }
 }
 
+function Assert-SafePluginRoot {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $false)][switch]$AllowForce
+    )
+
+    if ($AllowForce) {
+        return
+    }
+
+    $defaultPluginsRoot = [System.IO.Path]::GetFullPath((Join-Path $HOME '.gemini\config\plugins')).TrimEnd('\', '/')
+    $normTarget = $TargetDir.TrimEnd('\', '/')
+    if ($normTarget.StartsWith(($defaultPluginsRoot + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $TargetDir)) {
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
+        throw "Refusing to modify non-directory PluginRoot '$TargetDir' outside '$defaultPluginsRoot'. Pass -Force to override."
+    }
+
+    $entries = @([System.IO.Directory]::GetFileSystemEntries($TargetDir))
+    if ($entries.Count -eq 0) {
+        return
+    }
+
+    $existingManifest = Join-Path $TargetDir 'plugin.json'
+    if (Test-Path -LiteralPath $existingManifest -PathType Leaf) {
+        try {
+            $parsedManifest = ([System.IO.File]::ReadAllText($existingManifest, $utf8Strict)) | ConvertFrom-Json
+            if ($null -ne $parsedManifest -and $parsedManifest.PSObject.Properties['name'] -and ([string]$parsedManifest.name -eq 'cached-ram-build')) {
+                return
+            }
+        }
+        catch {}
+    }
+
+    throw "Refusing to modify or prune non-empty directory '$TargetDir' outside '$defaultPluginsRoot' without a 'cached-ram-build' plugin.json. Pass -Force to override."
+}
+
+function Test-ExcludedMirrorEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $false)][string[]]$ExcludeNames = @(),
+        [Parameter(Mandatory = $false)][string[]]$ExcludePatterns = @()
+    )
+
+    foreach ($ex in $ExcludeNames) {
+        if ($Name.Equals($ex, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    foreach ($pat in $ExcludePatterns) {
+        if ($Name -ilike $pat) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Remove-EmptySubdirectoriesBottomUp {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootDir,
+        [Parameter(Mandatory = $false)][string[]]$ExcludeNames = @()
+    )
+
+    if (-not (Test-Path -LiteralPath $RootDir -PathType Container)) {
+        return
+    }
+    $rootItem = Get-Item -LiteralPath $RootDir -Force
+    if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return
+    }
+
+    $dirInfo = New-Object System.IO.DirectoryInfo($RootDir)
+    foreach ($sub in $dirInfo.GetDirectories()) {
+        if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            continue
+        }
+        if (Test-ExcludedMirrorEntry -Name $sub.Name -ExcludeNames $ExcludeNames) {
+            continue
+        }
+        Remove-EmptySubdirectoriesBottomUp -RootDir $sub.FullName -ExcludeNames $ExcludeNames
+        try {
+            $remaining = @([System.IO.Directory]::GetFileSystemEntries($sub.FullName))
+            if ($remaining.Count -eq 0) {
+                [System.IO.Directory]::Delete($sub.FullName, $false)
+            }
+        }
+        catch {}
+    }
+}
+
+function Prune-StaleMirrorEntries {
+    param(
+        [Parameter(Mandatory = $true)][string]$DestDir,
+        [Parameter(Mandatory = $true)][System.Collections.Generic.HashSet[string]]$ExpectedRelPaths,
+        [Parameter(Mandatory = $false)][string[]]$ExcludeNames = @('node_modules', '__pycache__', '.git', 'runtime.json'),
+        [Parameter(Mandatory = $false)][string[]]$ExcludePatterns = @('*.log')
+    )
+
+    if (-not (Test-Path -LiteralPath $DestDir -PathType Container)) {
+        return
+    }
+    $destItem = Get-Item -LiteralPath $DestDir -Force
+    if (($destItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return
+    }
+
+    $normDest = [System.IO.Path]::GetFullPath($DestDir).TrimEnd('\', '/')
+    $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $stack.Push((New-Object System.IO.DirectoryInfo($normDest)))
+
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        foreach ($sub in $cur.GetDirectories()) {
+            if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                continue
+            }
+            if (Test-ExcludedMirrorEntry -Name $sub.Name -ExcludeNames $ExcludeNames) {
+                continue
+            }
+            $stack.Push($sub)
+        }
+        foreach ($file in $cur.GetFiles()) {
+            if (Test-ExcludedMirrorEntry -Name $file.Name -ExcludeNames $ExcludeNames -ExcludePatterns $ExcludePatterns) {
+                continue
+            }
+            $rel = $file.FullName.Substring($normDest.Length).TrimStart('\')
+            if (-not $ExpectedRelPaths.Contains($rel)) {
+                [System.IO.File]::Delete($file.FullName)
+            }
+        }
+    }
+
+    Remove-EmptySubdirectoriesBottomUp -RootDir $normDest -ExcludeNames $ExcludeNames
+}
+
+function Sync-DirectoryMirror {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$DestDir,
+        [Parameter(Mandatory = $false)][string[]]$ExcludeNames = @('node_modules', '__pycache__', '.git', 'runtime.json'),
+        [Parameter(Mandatory = $false)][string[]]$ExcludePatterns = @('*.log'),
+        [Parameter(Mandatory = $false)][string[]]$ExcludeSourceRelPaths = @(),
+        [Parameter(Mandatory = $false)][string[]]$PreserveDestRelPaths = @()
+    )
+
+    $normSrc = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
+    $normDest = [System.IO.Path]::GetFullPath($DestDir).TrimEnd('\', '/')
+
+    if (Test-Path -LiteralPath $normDest) {
+        $destItem = Get-Item -LiteralPath $normDest -Force
+        if (($destItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            [System.IO.Directory]::Delete($normDest, $false)
+        }
+        elseif (-not $destItem.PSIsContainer) {
+            Remove-Item -LiteralPath $normDest -Force
+        }
+    }
+    if (-not (Test-Path -LiteralPath $normDest -PathType Container)) {
+        New-Item -ItemType Directory -Path $normDest -Force | Out-Null
+    }
+
+    $skipSrcSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($sr in $ExcludeSourceRelPaths) {
+        if (-not [string]::IsNullOrWhiteSpace($sr)) {
+            [void]$skipSrcSet.Add(($sr -replace '/', '\').TrimStart('\'))
+        }
+    }
+
+    $expectedRelPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($pr in $PreserveDestRelPaths) {
+        if (-not [string]::IsNullOrWhiteSpace($pr)) {
+            [void]$expectedRelPaths.Add(($pr -replace '/', '\').TrimStart('\'))
+        }
+    }
+
+    $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $stack.Push((New-Object System.IO.DirectoryInfo($normSrc)))
+
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        foreach ($sub in $cur.GetDirectories()) {
+            if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                continue
+            }
+            if (Test-ExcludedMirrorEntry -Name $sub.Name -ExcludeNames $ExcludeNames) {
+                continue
+            }
+            $stack.Push($sub)
+        }
+        foreach ($file in $cur.GetFiles()) {
+            if (Test-ExcludedMirrorEntry -Name $file.Name -ExcludeNames $ExcludeNames -ExcludePatterns $ExcludePatterns) {
+                continue
+            }
+            $rel = $file.FullName.Substring($normSrc.Length).TrimStart('\')
+            if ($skipSrcSet.Contains($rel)) {
+                continue
+            }
+            $destFile = Join-Path $normDest $rel
+            $destParent = Split-Path -Parent $destFile
+            if (-not [System.IO.Directory]::Exists($destParent)) {
+                [System.IO.Directory]::CreateDirectory($destParent) | Out-Null
+            }
+            [System.IO.File]::Copy($file.FullName, $destFile, $true)
+            [void]$expectedRelPaths.Add($rel)
+        }
+    }
+
+    Prune-StaleMirrorEntries -DestDir $normDest -ExpectedRelPaths $expectedRelPaths -ExcludeNames $ExcludeNames -ExcludePatterns $ExcludePatterns
+}
+
 if (-not $sameLocation) {
-    $sidecarFiles = @('package.json', 'main.mjs', 'index.html', 'styles.css', 'app.js')
     $requiredSourceRelPaths = New-Object 'System.Collections.Generic.List[string]'
     $requiredSourceRelPaths.Add('plugin.json') | Out-Null
     $requiredSourceRelPaths.Add('assets\logo.svg') | Out-Null
@@ -73,12 +292,13 @@ if (-not $sameLocation) {
     $requiredSourceRelPaths.Add('tools\Manage-BuildRamDisk.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\pio_build_cache.py') | Out-Null
     $requiredSourceRelPaths.Add('tools\Elevated-AimProvisioner.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('tools\lib\CrbCore.ps1') | Out-Null
 
     if ($LinkSource) {
         $requiredSourceRelPaths.Add('sidecars\manager\main.mjs') | Out-Null
     }
     else {
-        foreach ($f in $sidecarFiles) {
+        foreach ($f in @('package.json', 'main.mjs', 'index.html', 'styles.css', 'ui\state.js', 'ui\dock.js', 'ui\modals.js', 'ui\settings.js', 'ui\render.js', 'ui\events.js')) {
             $requiredSourceRelPaths.Add("sidecars\manager\$f") | Out-Null
         }
     }
@@ -90,61 +310,64 @@ if (-not $sameLocation) {
         }
     }
 
-    $dirsToEnsure = @(
-        $regDir,
-        (Join-Path $regDir 'assets'),
-        (Join-Path $regDir 'skills\cached-ram-build'),
-        (Join-Path $regDir 'sidecars\manager')
-    )
-    foreach ($d in $dirsToEnsure) {
+    Assert-SafePluginRoot -TargetDir $regDir -AllowForce:$Force
+
+    foreach ($d in @($regDir, (Join-Path $regDir 'sidecars\manager'))) {
         if (-not (Test-Path -LiteralPath $d -PathType Container)) {
             New-Item -ItemType Directory -Path $d -Force | Out-Null
         }
     }
 
     Copy-Item -LiteralPath (Join-Path $srcRoot 'plugin.json') -Destination (Join-Path $regDir 'plugin.json') -Force
-    if (Test-Path -LiteralPath (Join-Path $srcRoot 'README.md') -PathType Leaf) {
-        Copy-Item -LiteralPath (Join-Path $srcRoot 'README.md') -Destination (Join-Path $regDir 'README.md') -Force
-    }
-
-    $srcAssetsDir = Join-Path $srcRoot 'assets'
-    if (Test-Path -LiteralPath $srcAssetsDir -PathType Container) {
-        $destAssetsDir = Join-Path $regDir 'assets'
-        Get-ChildItem -LiteralPath $srcAssetsDir -File | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $destAssetsDir $_.Name) -Force
+    foreach ($optTop in @('README.md', 'LICENSE', 'CHANGELOG.md')) {
+        $srcTop = Join-Path $srcRoot $optTop
+        $dstTop = Join-Path $regDir $optTop
+        if (Test-Path -LiteralPath $srcTop -PathType Leaf) {
+            Copy-Item -LiteralPath $srcTop -Destination $dstTop -Force
+        }
+        elseif (Test-Path -LiteralPath $dstTop -PathType Leaf) {
+            Remove-Item -LiteralPath $dstTop -Force
         }
     }
 
-    Copy-Item -LiteralPath (Join-Path $srcRoot 'skills\cached-ram-build\SKILL.md') -Destination (Join-Path $regDir 'skills\cached-ram-build\SKILL.md') -Force
+    Sync-DirectoryMirror -SourceDir (Join-Path $srcRoot 'assets') -DestDir (Join-Path $regDir 'assets')
+    Sync-DirectoryMirror -SourceDir (Join-Path $srcRoot 'skills\cached-ram-build') -DestDir (Join-Path $regDir 'skills\cached-ram-build')
+
+    $srcDocsDir = Join-Path $srcRoot 'docs'
+    $destDocsDir = Join-Path $regDir 'docs'
+    if (Test-Path -LiteralPath $srcDocsDir -PathType Container) {
+        Sync-DirectoryMirror -SourceDir $srcDocsDir -DestDir $destDocsDir
+    }
+    elseif (Test-Path -LiteralPath $destDocsDir) {
+        Remove-DirOrJunctionSafe -TargetPath $destDocsDir
+    }
 
     $srcToolsDir = Join-Path $srcRoot 'tools'
     $destToolsDir = Join-Path $regDir 'tools'
+    $srcSidecarDir = Join-Path $srcRoot 'sidecars\manager'
+    $destSidecarDir = Join-Path $regDir 'sidecars\manager'
 
     if ($LinkSource) {
         Remove-DirOrJunctionSafe -TargetPath $destToolsDir
         New-Item -ItemType Junction -Path $destToolsDir -Target $srcToolsDir | Out-Null
+
+        # Prune any previously copied sidecar files/subdirs so only sidecar.json remains
+        $keepSidecar = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        [void]$keepSidecar.Add('sidecar.json')
+        Prune-StaleMirrorEntries -DestDir $destSidecarDir -ExpectedRelPaths $keepSidecar
 
         $normSrcRoot = $srcRoot -replace '\\', '/'
         $sidecarArgs = @("$normSrcRoot/sidecars/manager/main.mjs")
         $targetDesc = "$normSrcRoot/sidecars/manager/main.mjs (linked)"
     }
     else {
-        if (Test-Path -LiteralPath $destToolsDir) {
-            $destToolsItem = Get-Item -LiteralPath $destToolsDir -Force
-            if (($destToolsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                [System.IO.Directory]::Delete($destToolsDir, $false)
-            }
-        }
-        if (-not (Test-Path -LiteralPath $destToolsDir -PathType Container)) {
-            New-Item -ItemType Directory -Path $destToolsDir -Force | Out-Null
-        }
-        Get-ChildItem -LiteralPath $srcToolsDir -File | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $destToolsDir $_.Name) -Force
-        }
+        Sync-DirectoryMirror -SourceDir $srcToolsDir -DestDir $destToolsDir
+        Sync-DirectoryMirror `
+            -SourceDir $srcSidecarDir `
+            -DestDir $destSidecarDir `
+            -ExcludeSourceRelPaths @('sidecar.json') `
+            -PreserveDestRelPaths @('sidecar.json')
 
-        foreach ($f in $sidecarFiles) {
-            Copy-Item -LiteralPath (Join-Path $srcRoot "sidecars\manager\$f") -Destination (Join-Path $regDir "sidecars\manager\$f") -Force
-        }
         $sidecarArgs = @('main.mjs')
         $targetDesc = (Join-Path $regDir 'sidecars\manager\main.mjs') + ' (self-contained)'
     }
@@ -158,7 +381,7 @@ if (-not $sameLocation) {
     $viewEntrypoint = 'SIDECAR_UI_ENTRYPOINT_AUX_PANE'
 
     if (Test-Path -LiteralPath $srcSidecarPath -PathType Leaf) {
-        $srcSidecarJson = [System.IO.File]::ReadAllText($srcSidecarPath, (New-Object System.Text.UTF8Encoding($false, $true)))
+        $srcSidecarJson = [System.IO.File]::ReadAllText($srcSidecarPath, $utf8Strict)
         $parsedSidecar = $srcSidecarJson | ConvertFrom-Json
         if ($parsedSidecar) {
             if ($parsedSidecar.PSObject.Properties['display_name'] -and $parsedSidecar.display_name) {
@@ -216,7 +439,21 @@ if (-not $sameLocation) {
     }
 
     $regSidecarPath = Join-Path $regDir 'sidecars\manager\sidecar.json'
-    [System.IO.File]::WriteAllText($regSidecarPath, ($sidecarObj | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+    $tmpSidecarPath = "$regSidecarPath.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
+    try {
+        [System.IO.File]::WriteAllText($tmpSidecarPath, ($sidecarObj | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+        if ([System.IO.File]::Exists($regSidecarPath)) {
+            [System.IO.File]::Replace($tmpSidecarPath, $regSidecarPath, [NullString]::Value)
+        }
+        else {
+            [System.IO.File]::Move($tmpSidecarPath, $regSidecarPath)
+        }
+    }
+    finally {
+        if ([System.IO.File]::Exists($tmpSidecarPath)) {
+            try { [System.IO.File]::Delete($tmpSidecarPath) } catch {}
+        }
+    }
     Write-Host "Registered plugin 'cached-ram-build' -> $targetDesc" -ForegroundColor Green
 }
 else {
@@ -229,17 +466,27 @@ if ($InstallAgentToolingShims) {
         New-Item -ItemType Directory -Path $resolvedShimDir -Force | Out-Null
     }
 
-    $helperHeader = @'
-function Resolve-CrbShimPluginToolsDir {
-    $candidates = @(
-        (Join-Path $HOME '.gemini\config\plugins\cached-ram-build\tools')
-    )
-    foreach ($cand in $candidates) {
-        if (Test-Path -LiteralPath $cand -PathType Container) {
-            return $cand
+    $invokeShimPath = Join-Path $resolvedShimDir 'Invoke-ProjectBuild.ps1'
+    $enterShimPath = Join-Path $resolvedShimDir 'Enter-BuildEnv.ps1'
+
+    if (-not $Force) {
+        foreach ($shimCheckPath in @($invokeShimPath, $enterShimPath)) {
+            if (Test-Path -LiteralPath $shimCheckPath -PathType Leaf) {
+                $existingShim = [System.IO.File]::ReadAllText($shimCheckPath)
+                if ($existingShim -notmatch 'Resolve-CrbShimPluginToolsDir') {
+                    throw "Refusing to overwrite existing non-CRB script '$shimCheckPath' (missing 'Resolve-CrbShimPluginToolsDir' marker). Pass -Force to override."
+                }
+            }
         }
     }
-    throw "Registered 'cached-ram-build' tools directory not found under '$HOME\.gemini\config\plugins\cached-ram-build\tools'."
+
+    $helperHeader = @'
+function Resolve-CrbShimPluginToolsDir {
+    $cand = Join-Path $HOME '.gemini\config\plugins\cached-ram-build\tools'
+    if (Test-Path -LiteralPath $cand -PathType Container) {
+        return $cand
+    }
+    throw "Registered 'cached-ram-build' tools directory not found under '$cand'."
 }
 
 function Resolve-CrbShimProjectPath {
@@ -373,8 +620,11 @@ param(
     [Parameter(Mandatory = `$false)]
     [string]`$RamDiskRoot = "",
 
-    [Parameter(Mandatory = `$true, ValueFromRemainingArguments = `$true)]
-    [string[]]`$Command
+    [Parameter(Mandatory = `$false)]
+    [int]`$BuildLockTimeoutSec = 600,
+
+    [Parameter(Mandatory = `$false, ValueFromRemainingArguments = `$true)]
+    [string[]]`$Command = @()
 )
 
 Set-StrictMode -Version Latest
@@ -400,12 +650,14 @@ if (`$SkipMemWarmup) { `$forward['SkipMemWarmup'] = `$true }
 if (`$PSBoundParameters.ContainsKey('MemWarmupTriggerMB') -and `$null -ne `$MemWarmupTriggerMB) { `$forward['MemWarmupTriggerMB'] = `$MemWarmupTriggerMB }
 if (`$PSBoundParameters.ContainsKey('MemWarmupTargetMB') -and `$null -ne `$MemWarmupTargetMB) { `$forward['MemWarmupTargetMB'] = `$MemWarmupTargetMB }
 if (`$PSBoundParameters.ContainsKey('RamDiskRoot')) { `$forward['RamDiskRoot'] = `$RamDiskRoot }
+if (`$PSBoundParameters.ContainsKey('BuildLockTimeoutSec')) { `$forward['BuildLockTimeoutSec'] = `$BuildLockTimeoutSec }
 
 `$cmdArgs = @(`$Command)
-if (`$cmdArgs.Count -eq 0 -or `$cmdArgs[0] -ne '--') {
+if (`$cmdArgs.Count -gt 0 -and `$cmdArgs[0] -ne '--') {
     `$cmdArgs = @('--') + `$cmdArgs
 }
 
+`$global:LASTEXITCODE = 0
 & `$targetScript @forward @cmdArgs
 `$ec = if (`$null -ne `$LASTEXITCODE) { [int]`$LASTEXITCODE } else { 0 }
 exit `$ec
@@ -435,7 +687,10 @@ param(
     [switch]`$IsolatedDeps,
 
     [Parameter(Mandatory = `$false)]
-    [string]`$RamDiskRoot = ""
+    [string]`$RamDiskRoot = "",
+
+    [Parameter(Mandatory = `$false)]
+    [int]`$BuildLockTimeoutSec = 600
 )
 
 Set-StrictMode -Version Latest
@@ -479,12 +734,14 @@ if (`$NoCache) { `$forward['NoCache'] = `$true }
 if (`$RefreshDeps) { `$forward['RefreshDeps'] = `$true }
 if (`$IsolatedDeps) { `$forward['IsolatedDeps'] = `$true }
 if (`$PSBoundParameters.ContainsKey('RamDiskRoot')) { `$forward['RamDiskRoot'] = `$RamDiskRoot }
+if (`$PSBoundParameters.ContainsKey('BuildLockTimeoutSec')) { `$forward['BuildLockTimeoutSec'] = `$BuildLockTimeoutSec }
 
+`$global:LASTEXITCODE = 0
 . `$targetScript @forward
 "@
 
-    [System.IO.File]::WriteAllText((Join-Path $resolvedShimDir 'Invoke-ProjectBuild.ps1'), ($invokeShim -replace "`r?`n", "`r`n"), $utf8Bom)
-    [System.IO.File]::WriteAllText((Join-Path $resolvedShimDir 'Enter-BuildEnv.ps1'), ($enterShim -replace "`r?`n", "`r`n"), $utf8Bom)
+    [System.IO.File]::WriteAllText($invokeShimPath, ($invokeShim -replace "`r?`n", "`r`n"), $utf8Bom)
+    [System.IO.File]::WriteAllText($enterShimPath, ($enterShim -replace "`r?`n", "`r`n"), $utf8Bom)
 
     # Remove legacy generated Manage-BuildRamDisk.ps1 shim if present (call the plugin's
     # tools\Manage-BuildRamDisk.ps1 directly instead); leave non-generated custom files untouched.

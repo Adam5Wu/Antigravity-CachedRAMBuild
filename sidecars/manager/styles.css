@@ -190,6 +190,8 @@ code, pre, .mono {
 }
 
 .uac-shield {
+  width: 13px;
+  height: 14px;
   flex-shrink: 0;
   display: inline-block;
 }
@@ -411,6 +413,22 @@ code, pre, .mono {
   color: var(--crb-fg);
 }
 
+.input-with-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field-row .input-with-btn input[type="text"] {
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.input-with-btn .btn {
+  flex-shrink: 0;
+}
+
 .field-row select option {
   background: var(--crb-surface);
   color: var(--crb-fg);
@@ -457,6 +475,9 @@ code, pre, .mono {
 .advanced-details {
   border-top: 1px solid var(--crb-border);
   padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .advanced-details summary {
@@ -464,6 +485,13 @@ code, pre, .mono {
   font-size: 11.5px;
   color: var(--crb-fg-muted);
   user-select: none;
+}
+
+.update-unpinned-wrap {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }
 
 /* ---------- Buttons ---------- */
@@ -804,22 +832,58 @@ code, pre, .mono {
 }
 
 /* ---------- Job Progress & Settings Footer ---------- */
-.job-phase-text {
-  font-size: 12px;
-  font-weight: 500;
+.dock-job-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dock-job-close {
+  width: 22px;
+  height: 22px;
+  color: var(--crb-fg-muted);
 }
 
 .job-log {
   margin: 0;
-  padding: 7px;
-  max-height: 150px;
+  padding: 6px 8px;
+  height: calc(5 * 1.45em + 14px);
+  min-height: calc(5 * 1.45em + 14px);
+  max-height: calc(5 * 1.45em + 14px);
   overflow-y: auto;
+  overflow-x: hidden;
   border-radius: var(--r-sm);
   background: var(--crb-field);
   border: 1px solid var(--crb-border);
   font-size: 11px;
+  line-height: 1.45;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
+  user-select: text;
+}
+
+.dock-job-autoclose-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  width: auto;
+  border-radius: 0;
+  background: color-mix(in srgb, var(--crb-fg) 12%, transparent);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.dock-job-autoclose-bar {
+  height: 100%;
+  width: 100%;
+  border-radius: inherit;
+  background: var(--crb-success);
+  transform-origin: left center;
+  transform: scaleX(1);
 }
 
 .settings-top-bar {
@@ -912,6 +976,7 @@ code, pre, .mono {
   left: 11px;
   right: 11px;
   bottom: 8px;
+  max-height: calc(100vh - 60px);
   z-index: 20;
   display: flex;
   flex-direction: column;
@@ -928,43 +993,10 @@ code, pre, .mono {
   overflow-y: auto;
 }
 
-.dock-error-popover {
-  background: color-mix(in srgb, var(--crb-error) 10%, var(--crb-surface));
-  border: 1px solid color-mix(in srgb, var(--crb-error) 70%, var(--crb-border));
-  box-shadow:
-    0 -6px 22px rgba(15, 23, 42, 0.16),
-    0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-error) 24%, transparent);
-}
-
-:root[data-theme="dark"] .dock-error-popover {
-  background: color-mix(in srgb, var(--crb-error) 14%, var(--crb-surface));
-  box-shadow:
-    0 -8px 24px rgba(0, 0, 0, 0.62),
-    0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-error) 30%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.07);
-}
-
-.dock-error-title {
-  color: var(--crb-error);
-}
-
-.dock-error-close {
-  width: 22px;
-  height: 22px;
-  color: var(--crb-fg-muted);
-}
-
-.dock-error-text {
-  font-size: 11.5px;
-  color: var(--crb-error);
-  white-space: pre-wrap;
-  word-break: break-word;
-  user-select: text;
-}
-
 .dock-job-popover {
+  flex-shrink: 0;
+  position: relative;
+  overflow: hidden;
   background: color-mix(in srgb, var(--crb-info) 8%, var(--crb-surface));
   border: 1px solid color-mix(in srgb, var(--crb-info) 60%, var(--crb-border));
   box-shadow:
@@ -982,7 +1014,137 @@ code, pre, .mono {
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
+.dock-job-popover .card-header {
+  min-height: 22px;
+}
+
+.dock-job-popover.is-compact .job-log {
+  height: auto;
+  min-height: 0;
+  max-height: calc(5 * 1.45em + 14px);
+}
+
+.dock-job-popover.is-awaiting {
+  background: color-mix(in srgb, var(--crb-warning) 9%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-warning) 62%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-awaiting {
+  background: color-mix(in srgb, var(--crb-warning) 13%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-warning) 26%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-complete {
+  background: color-mix(in srgb, var(--crb-success) 8%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-success) 60%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-success) 20%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-complete {
+  background: color-mix(in srgb, var(--crb-success) 12%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-success) 26%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-complete.is-reboot {
+  background: color-mix(in srgb, var(--crb-warning) 9%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-warning) 62%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-complete.is-reboot {
+  background: color-mix(in srgb, var(--crb-warning) 13%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-warning) 26%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-reboot .dock-job-autoclose-bar {
+  background: var(--crb-warning);
+}
+
+.dock-job-popover.is-complete.is-cancelled {
+  background: color-mix(in srgb, var(--crb-fg-muted) 8%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-warning) 52%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 14px color-mix(in srgb, var(--crb-warning) 18%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-complete.is-cancelled {
+  background: color-mix(in srgb, var(--crb-fg-muted) 12%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-cancelled .dock-job-autoclose-bar {
+  background: var(--crb-warning);
+}
+
+.dock-job-popover.is-error {
+  background: color-mix(in srgb, var(--crb-error) 10%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-error) 70%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-error) 24%, transparent);
+}
+
+:root[data-theme="dark"] .dock-job-popover.is-error {
+  background: color-mix(in srgb, var(--crb-error) 14%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-error) 30%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.dock-job-popover.is-error .card-title {
+  color: var(--crb-error);
+}
+
+.dock-job-popover.is-error .dock-job-autoclose-bar {
+  background: var(--crb-error);
+}
+
+.dock-job-popover.is-autoclose-running .dock-job-autoclose-bar {
+  animation: crb-recede var(--crb-job-autoclose-ms, 5000ms) linear forwards;
+}
+
+.dock-job-popover.is-autoclose-paused .dock-job-autoclose-bar {
+  animation: none;
+  transform: scaleX(1);
+  transition: transform 140ms ease-out;
+}
+
 .rebuild-popover {
+  max-height: none;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   background: color-mix(in srgb, var(--crb-error) 8%, var(--crb-surface));
   border: 1px solid color-mix(in srgb, var(--crb-error) 65%, var(--crb-border));
   box-shadow:
@@ -1023,6 +1185,152 @@ code, pre, .mono {
   border: 1px solid color-mix(in srgb, var(--crb-warning) 42%, transparent);
 }
 
+.rebuild-option-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--crb-border);
+  border-radius: var(--r-md);
+  background: var(--crb-field);
+}
+
+.rebuild-option-block .muted-note {
+  padding-left: 20px;
+}
+
+.rebuild-popover.is-safe-migration {
+  background: color-mix(in srgb, var(--crb-info) 6%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--crb-info) 55%, var(--crb-border));
+  box-shadow:
+    0 -6px 22px rgba(15, 23, 42, 0.16),
+    0 10px 28px rgba(15, 23, 42, 0.22),
+    0 0 16px color-mix(in srgb, var(--crb-info) 18%, transparent);
+}
+
+:root[data-theme="dark"] .rebuild-popover.is-safe-migration {
+  background: color-mix(in srgb, var(--crb-info) 10%, var(--crb-surface));
+  box-shadow:
+    0 -8px 24px rgba(0, 0, 0, 0.62),
+    0 12px 30px rgba(0, 0, 0, 0.72),
+    0 0 18px color-mix(in srgb, var(--crb-info) 24%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.trust-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 5px 7px;
+  border: 1px solid var(--crb-border);
+  border-radius: var(--r-sm);
+  background: var(--crb-field);
+}
+
+.trust-diff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.trust-diff-name {
+  font-family: var(--crb-mono);
+  word-break: break-all;
+}
+
+.trust-diff-kind {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--crb-badge-bg);
+}
+
+.trust-diff-kind.modified {
+  background: color-mix(in srgb, var(--crb-warning) 20%, transparent);
+  color: var(--crb-warning);
+}
+
+.trust-diff-kind.added {
+  background: color-mix(in srgb, var(--crb-info) 20%, transparent);
+  color: var(--crb-info);
+}
+
+.trust-diff-kind.removed {
+  background: color-mix(in srgb, var(--crb-error) 20%, transparent);
+  color: var(--crb-error);
+}
+
+.trust-options-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.trust-option-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 8px;
+  border: 1px solid var(--crb-border);
+  border-radius: var(--r-md);
+  background: var(--crb-field);
+  cursor: pointer;
+  transition: border-color 110ms ease, background-color 110ms ease;
+}
+
+.trust-option-card:hover {
+  background: var(--crb-hover);
+}
+
+.trust-option-card.is-selected {
+  border-color: color-mix(in srgb, var(--crb-primary) 65%, var(--crb-border));
+  background: color-mix(in srgb, var(--crb-primary) 10%, var(--crb-field));
+}
+
+.trust-option-card.is-discouraged {
+  border-color: color-mix(in srgb, var(--crb-error) 45%, var(--crb-border));
+}
+
+.trust-option-card.is-discouraged.is-selected {
+  border-color: color-mix(in srgb, var(--crb-error) 75%, var(--crb-border));
+  background: color-mix(in srgb, var(--crb-error) 10%, var(--crb-field));
+}
+
+.trust-option-card input[type="radio"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.trust-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.trust-option-header {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--crb-fg);
+}
+
+.trust-option-desc {
+  font-size: 11px;
+  color: var(--crb-fg-muted);
+}
+
+.trust-disk-item {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 .sticky-settings-footer {
   display: flex;
   align-items: center;
@@ -1059,25 +1367,4 @@ code, pre, .mono {
     0 8px 26px rgba(0, 0, 0, 0.70),
     0 0 18px color-mix(in srgb, var(--crb-warning) 30%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.09);
-}
-
-/* ---------- Floating Toast ---------- */
-.toast {
-  position: fixed;
-  left: 11px;
-  right: 11px;
-  bottom: 10px;
-  z-index: 40;
-  padding: 7px 10px;
-  border-radius: var(--r-md);
-  border: 1px solid color-mix(in srgb, var(--crb-fg) 18%, transparent);
-  background: color-mix(in srgb, var(--crb-surface) 92%, transparent);
-  backdrop-filter: blur(6px);
-  font-size: 11.5px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
-}
-
-.toast.error {
-  border-color: color-mix(in srgb, var(--crb-error) 65%, transparent);
-  color: var(--crb-error);
 }
