@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import {
   computeRamRoot,
+  computeSuggestedRootSubfolder,
   conflictError,
   ensureRamRootLayout,
   validateBooleanStrict,
@@ -42,20 +43,10 @@ export function createAdoptActions({
       throw conflictError(`AIM RAMDisk '${driveLetter}:\\' is not mounted.`);
     }
 
-    let rootSubfolder = '';
-    if (rawPayload.rootSubfolder !== undefined) {
-      rootSubfolder = validateRootSubfolder(rawPayload.rootSubfolder);
-    } else {
-      const rootBuilds = fs.existsSync(`${driveLetter}:\\builds`) || fs.existsSync(`${driveLetter}:\\cache`);
-      if (rootBuilds) {
-        rootSubfolder = '';
-      } else {
-        const entries = fs
-          .readdirSync(`${driveLetter}:\\`)
-          .filter((n) => !/^(System Volume Information|\$RECYCLE\.BIN)$/i.test(n));
-        rootSubfolder = entries.length > 0 ? 'rambuild' : '';
-      }
-    }
+    const rootSubfolder =
+      rawPayload.rootSubfolder !== undefined
+        ? validateRootSubfolder(rawPayload.rootSubfolder)
+        : computeSuggestedRootSubfolder(driveLetter, true);
 
     const ramRoot = computeRamRoot(driveLetter, rootSubfolder);
 

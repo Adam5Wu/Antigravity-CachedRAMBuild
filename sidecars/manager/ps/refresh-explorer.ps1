@@ -3,12 +3,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 
-$rawB64 = $env:CRB_PS_ARGS_B64
-$argsObj = if ([string]::IsNullOrWhiteSpace($rawB64)) {
-    [pscustomobject]@{ newDriveLetter = ''; oldDriveLetter = '' }
-} else {
-    [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($rawB64)) | ConvertFrom-Json
-}
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
+
+$argsObj = Get-CrbPsArgs -Optional
 
 $cs = @'
 using System;
@@ -33,8 +30,8 @@ if (-not ('CrbShellRefresh' -as [type])) {
 }
 
 $flags = [uint32]0x1005
-$newLtr = [string]$argsObj.newDriveLetter
-$oldLtr = [string]$argsObj.oldDriveLetter
+$newLtr = [string](Get-CrbPsProp -Object $argsObj -Name 'newDriveLetter' -Default '')
+$oldLtr = [string](Get-CrbPsProp -Object $argsObj -Name 'oldDriveLetter' -Default '')
 
 if ($newLtr -match '^[A-Za-z]$') {
     $drive = $newLtr.ToUpperInvariant() + ':\'

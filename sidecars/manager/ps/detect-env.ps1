@@ -2,6 +2,9 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
+
+$argsObj = Get-CrbPsArgs -Optional
 
 if (-not ('CrbDriveProbe' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -42,44 +45,31 @@ if ($null -ne $pfro) {
     }
 }
 
-$pinnedAimVersion = '20260420'
-$pinnedAimInstalledFiles = @{
-    'aim_cli.exe'         = '28986A8432CD4612A29F9EDDD01F41F364C9DDF658F38BDBB69FEA585058FA15'
-    'aim_ll.exe'          = '667F63680654184998232D599E508D46EE16EBC4EA81580D0C3DEBB9882CE607'
-    'aimapi.dll'          = '7DCA99ED272E1FFFCAD79D0A068A24E95057C28E2D3BA2EF5485617C5AF7B575'
-    'aimtk-dlg.exe'       = '096293F2B09E3FAD98271506B534C9BF67AD4428083DBE776E46AB6DB329969D'
-    'aimtk-svc.exe'       = 'F2E0F0D029A6C1DD551136F2E68FEA3CB4DA82026844235DE8443FCFD8827219'
-    'config.exe'          = '75FA96818D6122FD2F6496D168ADD83637E4D62B8F8FE293A8C4D1B5950D802D'
-    'driver:phdskmnt.sys' = '3C23DF3D22D2BD9ED34F4BBD12713EF9ADB131B6178F88C0CD3DBFCBDA9DF6F9'
-    'mountimg.exe'        = '7169EA487B8F9787D615AE709C3D82B4EEE5D6850E113A07AF586D0C17AE44D9'
-    'ramdiskui.exe'       = '294C6FEB7A7B5C4BD0A24BB855F05605D03540C47F40D0CA4761B8C7489A94C7'
-    'ramdyn.exe'          = 'D3AD871D5FA825CA93E52EA133F8F66101267859D30F58BC3F7CA87E5AAAED8B'
-}
-
-$computeManifestSha256 = {
-    param([hashtable]$FileMap)
-    $sortedKeys = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($k in $FileMap.Keys) { $sortedKeys.Add([string]$k) }
-    $sortedKeys.Sort([System.StringComparer]::Ordinal)
-
-    $manifestLines = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($k in $sortedKeys) {
-        $manifestLines.Add("${k}=$($FileMap[$k])")
+$pinnedAimVersion = [string](Get-CrbPsProp -Object $argsObj -Name 'pinnedAimVersion' -Default '' -TrimString)
+$rawPinnedFiles = Get-CrbPsProp -Object $argsObj -Name 'pinnedAimInstalledFiles' -Default $null
+$pinnedAimInstalledFiles = @{}
+if ($null -ne $rawPinnedFiles) {
+    if ($rawPinnedFiles -is [System.Collections.IDictionary]) {
+        foreach ($k in $rawPinnedFiles.Keys) {
+            $ks = [string]$k
+            $vs = [string]$rawPinnedFiles[$k]
+            if (-not [string]::IsNullOrWhiteSpace($ks) -and -not [string]::IsNullOrWhiteSpace($vs)) {
+                $pinnedAimInstalledFiles[$ks.Trim().ToLowerInvariant()] = $vs.Trim().ToUpperInvariant()
+            }
+        }
     }
-    $canonicalText = ($manifestLines.ToArray() -join "`n")
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $canonicalBytes = $utf8NoBom.GetBytes($canonicalText)
-    $mSha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $mHashBytes = $mSha.ComputeHash($canonicalBytes)
-        return ([System.BitConverter]::ToString($mHashBytes) -replace '-', '').ToUpperInvariant()
-    }
-    finally {
-        $mSha.Dispose()
+    else {
+        foreach ($prop in $rawPinnedFiles.PSObject.Properties) {
+            $ks = [string]$prop.Name
+            $vs = if ($null -ne $prop.Value) { [string]$prop.Value } else { '' }
+            if (-not [string]::IsNullOrWhiteSpace($ks) -and -not [string]::IsNullOrWhiteSpace($vs)) {
+                $pinnedAimInstalledFiles[$ks.Trim().ToLowerInvariant()] = $vs.Trim().ToUpperInvariant()
+            }
+        }
     }
 }
-
-$pinnedAimManifestSha256 = & $computeManifestSha256 $pinnedAimInstalledFiles
+$hasPinnedManifest = (-not [string]::IsNullOrWhiteSpace($pinnedAimVersion)) -and ($pinnedAimInstalledFiles.Count -gt 0)
+$pinnedAimManifestSha256 = if ($hasPinnedManifest) { Get-CrbManifestSha256Hex -FileMap $pinnedAimInstalledFiles } else { $null }
 
 $aimTrust = [ordered]@{
     status                 = 'not_installed'
@@ -177,25 +167,6 @@ if ($aimBinsOk) {
             }
         }
 
-        $verifySig = {
-            param([string]$FilePath, [string]$ExpectedCn)
-            $sig = Get-AuthenticodeSignature -LiteralPath $FilePath -ErrorAction Stop
-            if ($null -eq $sig -or $sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-                $stStr = if ($null -ne $sig) { [string]$sig.Status } else { 'Null' }
-                $signatureErrors.Add("Authenticode signature invalid for '${FilePath}' (Status=${stStr}).")
-                return
-            }
-            if ($null -eq $sig.SignerCertificate -or [string]::IsNullOrWhiteSpace($sig.SignerCertificate.Subject)) {
-                $signatureErrors.Add("Authenticode signature for '${FilePath}' is missing SignerCertificate Subject.")
-                return
-            }
-            $escapedCn = [regex]::Escape($ExpectedCn)
-            $subj = [string]$sig.SignerCertificate.Subject
-            if ($subj -notmatch "(?i)(?:^|,\s*)CN=`"?${escapedCn}`"?(?:,|$)") {
-                $signatureErrors.Add("Authenticode signer mismatch for '${FilePath}': expected CN='${ExpectedCn}', got '${subj}'.")
-            }
-        }
-
         if ($aimDirSafe) {
             foreach ($arsenalName in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll')) {
                 if ($reparseAimFileNames.Contains($arsenalName)) { continue }
@@ -207,37 +178,24 @@ if ($aimBinsOk) {
                     $signatureErrors.Add("ReparsePoint detected on signed binary '${p}'.")
                 }
                 else {
-                    & $verifySig $p 'Arsenal Consulting, Inc.'
+                    $sigErr = Test-CrbAuthenticodeSigner -FilePath $p -ExpectedCn 'Arsenal Consulting, Inc.'
+                    if ($null -ne $sigErr) { $signatureErrors.Add($sigErr) }
                 }
             }
         }
 
         if ($driverFileSafe) {
-            & $verifySig $driverPath 'Microsoft Windows Hardware Compatibility Publisher'
-        }
-
-        $computeFileSha256 = {
-            param([string]$FilePath)
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            $fs = $null
-            try {
-                $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-                $hashBytes = $sha.ComputeHash($fs)
-                return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
-            }
-            finally {
-                if ($null -ne $fs) { $fs.Dispose() }
-                $sha.Dispose()
-            }
+            $sigErr = Test-CrbAuthenticodeSigner -FilePath $driverPath -ExpectedCn 'Microsoft Windows Hardware Compatibility Publisher'
+            if ($null -ne $sigErr) { $signatureErrors.Add($sigErr) }
         }
 
         $actualFiles = @{}
         foreach ($fi in $nonReparseAimFiles) {
             $key = $fi.Name.ToLowerInvariant()
-            $actualFiles[$key] = & $computeFileSha256 $fi.FullName
+            $actualFiles[$key] = Get-CrbFileSha256Hex -FilePath $fi.FullName
         }
         if ($driverFileSafe) {
-            $actualFiles['driver:phdskmnt.sys'] = & $computeFileSha256 $driverPath
+            $actualFiles['driver:phdskmnt.sys'] = Get-CrbFileSha256Hex -FilePath $driverPath
         }
 
         if ($actualFiles.Count -gt 0) {
@@ -247,7 +205,7 @@ if ($aimBinsOk) {
             foreach ($k in $sortedActualKeys) {
                 $installedFilesOrdered[$k] = $actualFiles[$k]
             }
-            $manifestSha256 = & $computeManifestSha256 $actualFiles
+            $manifestSha256 = Get-CrbManifestSha256Hex -FileMap $actualFiles
         }
 
         $diffFileMaps = {
@@ -341,8 +299,8 @@ if ($aimBinsOk) {
             if ($null -ne $baseKey) { $baseKey.Close() }
         }
 
-        $pinnedDiff = if ($actualFiles.Count -gt 0) { & $diffFileMaps $pinnedAimInstalledFiles $actualFiles } else { New-Object System.Collections.Generic.List[object] }
-        $isExactPinnedMatch = ($actualFiles.Count -gt 0) -and ($manifestSha256 -eq $pinnedAimManifestSha256) -and ($pinnedDiff.Count -eq 0)
+        $pinnedDiff = if ($hasPinnedManifest -and ($actualFiles.Count -gt 0)) { & $diffFileMaps $pinnedAimInstalledFiles $actualFiles } else { New-Object System.Collections.Generic.List[object] }
+        $isExactPinnedMatch = $hasPinnedManifest -and ($actualFiles.Count -gt 0) -and ($null -ne $pinnedAimManifestSha256) -and ($manifestSha256 -eq $pinnedAimManifestSha256) -and ($pinnedDiff.Count -eq 0)
 
         if ($recordValid) {
             $changedFiles = & $diffFileMaps $recordedFiles $actualFiles
@@ -351,7 +309,7 @@ if ($aimBinsOk) {
         if ($signatureErrors.Count -gt 0) {
             $trustStatus = 'signature_invalid'
             $pinnedMatch = $false
-            $pinnedVersionMismatch = ($aimVersion -eq $pinnedAimVersion)
+            $pinnedVersionMismatch = $hasPinnedManifest -and ($aimVersion -eq $pinnedAimVersion)
             $needsHklmSeed = $false
         }
         elseif (-not $recordValid) {
@@ -367,7 +325,7 @@ if ($aimBinsOk) {
                 $trustStatus = 'unrecorded'
                 $pinnedMatch = $false
                 $needsHklmSeed = $false
-                if ($aimVersion -eq $pinnedAimVersion) {
+                if ($hasPinnedManifest -and ($aimVersion -eq $pinnedAimVersion)) {
                     $pinnedVersionMismatch = $true
                     $changedFiles = $pinnedDiff
                 }
@@ -380,7 +338,7 @@ if ($aimBinsOk) {
         elseif ($changedFiles.Count -gt 0 -or $manifestSha256 -ne $recordedManifestSha256) {
             $trustStatus = 'drifted'
             $pinnedMatch = $isExactPinnedMatch
-            $pinnedVersionMismatch = ($aimVersion -eq $pinnedAimVersion) -and (-not $isExactPinnedMatch)
+            $pinnedVersionMismatch = $hasPinnedManifest -and ($aimVersion -eq $pinnedAimVersion) -and (-not $isExactPinnedMatch)
             $needsHklmSeed = $false
         }
         else {
@@ -393,7 +351,7 @@ if ($aimBinsOk) {
     catch {
         $trustStatus = 'signature_invalid'
         $pinnedMatch = $false
-        $pinnedVersionMismatch = ($aimVersion -eq $pinnedAimVersion)
+        $pinnedVersionMismatch = $hasPinnedManifest -and ($aimVersion -eq $pinnedAimVersion)
         $needsHklmSeed = $false
         $signatureErrors.Add($_.Exception.Message)
     }

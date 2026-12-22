@@ -19,58 +19,8 @@ $psExe = Join-Path $PSHOME "powershell.exe"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-
-$passed = 0
-$failed = 0
-
-function Assert-Test {
-    param(
-        [string]$Name,
-        [scriptblock]$Body
-    )
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    }
-    catch {
-        Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        throw $Message
-    }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "$Message (expected='$Expected', actual='$Actual')"
-    }
-}
-
-function Assert-Throws {
-    param([scriptblock]$Body, [string]$ExpectedPattern, [string]$Message)
-    $threw = $false
-    $errMsg = ""
-    try {
-        & $Body | Out-Null
-    }
-    catch {
-        $threw = $true
-        $errMsg = $_.Exception.Message
-    }
-    if (-not $threw) {
-        throw "$Message (did not throw)"
-    }
-    if ($ExpectedPattern -and ($errMsg -notmatch $ExpectedPattern)) {
-        throw "$Message (error '$errMsg' did not match '$ExpectedPattern')"
-    }
-}
+. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+Initialize-CrbTestCounters
 
 function Invoke-ProvisionerCli {
     param([string[]]$CliArgs)
@@ -1566,13 +1516,36 @@ function Test-ActiveAimVolume { param([string]`$DriveLetter) return (`$DriveLett
 `$rcLbl2 = Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub
 if (-not `$script:setVolCalled) { throw 'SetVolumeLabel did not call Set-Volume for mounted drive' }
 
-# 15c. MoveDriveLetter REBOOT_REQUIRED guard: never robocopy, never dismount OldDriveLetter
+# 15c. Real Invoke-MountAimVolume -SkipPreMountChecks keeps Ensure-AimTkRdService active & emits REBOOT_REQUIRED even with -SuppressStatusLine
+`$script:ensureSvcCalls = 0
+function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) throw 'MUST_SKIP_HEADROOM' }
+function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') throw 'MUST_SKIP_TRUST' }
+function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') throw 'MUST_SKIP_UNOCCUPIED' }
+function Ensure-AimTkRdService { `$script:ensureSvcCalls++ }
+function Write-AimDriveRegistryKeys { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label) return @() }
+function Get-Service { param([string]`$Name, [string]`$ErrorAction='') if (`$Name -eq 'AIMtkRD') { return [pscustomobject]@{ Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped } }; return `$null }
+function Start-Service { param([string]`$Name, [string]`$ErrorAction='') }
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
+[Console]::Out.WriteLine('---REAL_SKIP_CHECKS_BEGIN---')
+`$rcRealSkip = Invoke-MountAimVolume -DriveLetter '$r3SecondDrive' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'MOVED' -UserSid 'S-1-5-21-1-2-3' -WaitTimeoutSec 5 -DefenderExclusionFlag 0 -SkipPreMountChecks -SuppressStatusLine
+[Console]::Out.WriteLine('---REAL_SKIP_CHECKS_END---')
+if (`$rcRealSkip -ne 0 -or `$script:ensureSvcCalls -ne 1) {
+    throw "Real Invoke-MountAimVolume -SkipPreMountChecks failed (rc=`$rcRealSkip, ensureSvc=`$script:ensureSvcCalls)"
+}
+
+# 15d. MoveDriveLetter REBOOT_REQUIRED guard, single Assert-InstalledAimTrusted call, single STATUS=OK on success & zero STATUS=OK on rollback
 `$script:robocopyCalls = New-Object System.Collections.Generic.List[string]
 `$script:dismountCalls = New-Object System.Collections.Generic.List[string]
-function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
+`$script:trustCalls = 0
+function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') `$script:trustCalls++ }
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') }
-function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='') return 0 }
+function Invoke-MountAimVolume {
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='', [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine)
+    if (-not `$SkipPreMountChecks) { Assert-InstalledAimTrusted }
+    if (-not `$SuppressStatusLine) { [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=`${DriveLetter}:") }
+    return 0
+}
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
 function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$true }
 function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) `$script:robocopyCalls.Add("`$SourceDir->`$DestDir") }
@@ -1592,22 +1565,40 @@ function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force
 if (`$rcMoveReb -ne 0 -or `$script:robocopyCalls.Count -ne 0 -or `$script:dismountCalls.Count -ne 0) {
     throw 'MoveDriveLetter REBOOT_REQUIRED guard failed: must NOT robocopy or dismount OldDriveLetter'
 }
+if (`$script:trustCalls -ne 1) {
+    throw "MoveDriveLetter REBOOT_REQUIRED must call Assert-InstalledAimTrusted exactly once (got `$script:trustCalls)"
+}
 
-# MoveDriveLetter robocopy failure rolls back NewDriveLetter and preserves OldDriveLetter
+# MoveDriveLetter success emits exactly one STATUS=OK and calls Assert-InstalledAimTrusted exactly once
 `$oldSubstDrive = '$($script:substDrive)'
 `$newTargetDrive = '$r3SecondDrive'
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
+`$script:trustCalls = 0
+`$script:robocopyCalls.Clear()
+`$script:dismountCalls.Clear()
+[Console]::Out.WriteLine('---MOVE_OK_BEGIN---')
+`$rcMoveOk = Invoke-AimActionMoveDriveLetter
+[Console]::Out.WriteLine('---MOVE_OK_END---')
+if (`$rcMoveOk -ne 0 -or `$script:robocopyCalls.Count -ne 1 -or `$script:dismountCalls.Count -ne 1 -or `$script:dismountCalls[0] -ne `$oldSubstDrive) {
+    throw "MoveDriveLetter success path mismatch (rc=`$rcMoveOk, rcCalls=`$(`$script:robocopyCalls.Count), dismounts=`$(`$script:dismountCalls -join ','))"
+}
+if (`$script:trustCalls -ne 1) {
+    throw "MoveDriveLetter success must call Assert-InstalledAimTrusted exactly once (got `$script:trustCalls)"
+}
+
+# MoveDriveLetter robocopy failure rolls back NewDriveLetter, preserves OldDriveLetter & emits zero STATUS=OK
 function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) throw 'ROBOCOPY_FAIL' }
 `$DriveLetter = `$newTargetDrive
 `$OldDriveLetter = `$oldSubstDrive
 `$script:dismountCalls.Clear()
 `$threwRc = `$false
+[Console]::Out.WriteLine('---MOVE_FAIL_BEGIN---')
 try { Invoke-AimActionMoveDriveLetter | Out-Null } catch { `$threwRc = `$_.Exception.Message -match 'ROBOCOPY_FAIL' }
 if (-not `$threwRc -or (`$script:dismountCalls -notcontains `$newTargetDrive) -or (`$script:dismountCalls -contains `$oldSubstDrive)) {
     throw "MoveDriveLetter robocopy failure must rollback `$newTargetDrive and preserve `$oldSubstDrive (dismounts: `$(`$script:dismountCalls -join ','))"
 }
 
-# MoveDriveLetter dismount OldUpper failure rolls back NewUpper
+# MoveDriveLetter dismount OldUpper failure rolls back NewUpper & emits zero STATUS=OK
 function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$false }
 function Invoke-DismountAimVolume {
     param([string]`$DriveLetter, [switch]`$Force)
@@ -1617,6 +1608,7 @@ function Invoke-DismountAimVolume {
 `$script:dismountCalls.Clear()
 `$threwOld = `$false
 try { Invoke-AimActionMoveDriveLetter | Out-Null } catch { `$threwOld = `$_.Exception.Message -match 'OLD_DISMOUNT_LOCKED' }
+[Console]::Out.WriteLine('---MOVE_FAIL_END---')
 if (-not `$threwOld -or (`$script:dismountCalls -notcontains `$oldSubstDrive) -or (`$script:dismountCalls -notcontains `$newTargetDrive)) {
     throw "MoveDriveLetter dismount failure must rollback `$newTargetDrive (dismounts: `$(`$script:dismountCalls -join ','))"
 }
@@ -1625,6 +1617,15 @@ Write-Output 'R3_PROVISIONER_OK'
 "@
             Assert-Equal $r3Child.ExitCode 0 "R3 child failed: $($r3Child.Output)"
             Assert-True ($r3Child.Output -match 'R3_PROVISIONER_OK') "Expected R3_PROVISIONER_OK"
+            Assert-True ($r3Child.Output -match '(?s)---REAL_SKIP_CHECKS_BEGIN---\r?\n(.*?)\r?\n---REAL_SKIP_CHECKS_END---') "Missing REAL_SKIP_CHECKS block"
+            Assert-True ($Matches[1] -match 'STATUS=REBOOT_REQUIRED') "-SuppressStatusLine must never suppress STATUS=REBOOT_REQUIRED: $($Matches[1])"
+            Assert-True ($r3Child.Output -match '(?s)---MOVE_OK_BEGIN---\r?\n(.*?)\r?\n---MOVE_OK_END---') "Missing MOVE_OK block"
+            $moveOkLines = @($Matches[1] -split "`r?`n" | Where-Object { $_ -match 'STATUS=OK' })
+            Assert-Equal $moveOkLines.Count 1 "MoveDriveLetter success must emit exactly 1 STATUS=OK (got $($moveOkLines.Count): $($Matches[1]))"
+            Assert-True ($moveOkLines[0] -eq "[cached-ram-build] STATUS=OK DRIVE=${r3SecondDrive}: OLD_DRIVE=$($script:substDrive):") "Unexpected MoveDriveLetter STATUS=OK line: $($moveOkLines[0])"
+            Assert-True ($r3Child.Output -match '(?s)---MOVE_FAIL_BEGIN---\r?\n(.*?)---MOVE_FAIL_END---') "Missing MOVE_FAIL block"
+            $moveFailLines = @($Matches[1] -split "`r?`n" | Where-Object { $_ -match 'STATUS=OK' })
+            Assert-Equal $moveFailLines.Count 0 "MoveDriveLetter rollback failures must emit zero STATUS=OK (got: $($moveFailLines -join '; '))"
         }
         finally {
             if ($r3SecondMapped) { Remove-TestSubstDrive -DriveLetter $r3SecondDrive }
@@ -1688,12 +1689,17 @@ Write-Output 'R3_PROVISIONER_OK'
 `$script:removedRegDrives = New-Object System.Collections.Generic.List[string]
 `$script:robocopyExcludes = @()
 `$script:preservedOut = New-Object System.Collections.Generic.List[string]
+`$script:mountSuppressFlags = New-Object System.Collections.Generic.List[bool]
 function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Get-SpareTempDriveLetter { param([string[]]`$ExcludeLetters=@()) return `$oldDrv }
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag)
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine)
+    `$script:mountSuppressFlags.Add([bool]`$SuppressStatusLine)
     `$script:steps.Add("Mount:`${DriveLetter}:`${Label}")
+    if (-not `$SuppressStatusLine) {
+        [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=`${DriveLetter}:")
+    }
     return 0
 }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
@@ -1726,8 +1732,13 @@ function Remove-AimDriveRegistryKeys {
 `$MigrationMode = 'TempRamDisk'
 `$TempRelPath = 'rambuild\temp'
 `$SetDefenderExclusion = 0
+[Console]::Out.WriteLine('---TRAM_OK_BEGIN---')
 `$rc1 = Invoke-AimActionRebuild -ScExe 'sc.exe'
+[Console]::Out.WriteLine('---TRAM_OK_END---')
 if (`$rc1 -ne 0) { throw "TempRamDisk rebuild returned `$rc1" }
+if (`$script:mountSuppressFlags.Count -ne 2 -or (`$script:mountSuppressFlags -contains `$false)) {
+    throw "TempRamDisk rebuild must pass -SuppressStatusLine to both Invoke-MountAimVolume calls (got: `$(`$script:mountSuppressFlags -join ','))"
+}
 if (`$script:robocopyExcludes -notcontains "`${oldDrv}:\rambuild\temp") { throw "Expected exact TempRelPath exclusion, got: `$(`$script:robocopyExcludes -join ',')" }
 `$expectedOrder = "Mount:`${oldDrv}:CRB_STAGE|Robocopy:`${oldDrv}:\->`${oldDrv}:\|Dismount:`${oldDrv}|Mount:`${oldDrv}:REB|Robocopy:`${oldDrv}:\->`${oldDrv}:\|Dismount:`${oldDrv}"
 if ((`$script:steps -join '|') -ne `$expectedOrder) {
@@ -1740,7 +1751,7 @@ if ((`$script:steps -join '|') -ne `$expectedOrder) {
 `$script:steps.Clear()
 `$script:mountCount = 0
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag)
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine)
     `$script:mountCount++
     `$script:steps.Add("Mount:`$DriveLetter")
     return 0
@@ -1776,7 +1787,7 @@ if (`$script:dismountedDrives -contains `$oldDrv) {
 }
 
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag)
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine)
     throw 'STEP1_TEMP_MOUNT_FAIL'
 }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
@@ -1801,6 +1812,11 @@ Write-Output 'R4_MIGRATION_OK'
         Assert-Equal $r4Child.ExitCode 0 "R4 migration child failed: $($r4Child.Output)"
         Assert-True ($r4Child.Output -match 'R4_MIGRATION_OK') "Expected R4_MIGRATION_OK"
         Assert-True ($r4Child.Output -match 'STAGED_DATA_PRESERVED=') "Expected STAGED_DATA_PRESERVED output marker"
+        Assert-True ($r4Child.Output -match '(?s)---TRAM_OK_BEGIN---\r?\n(.*?)\r?\n---TRAM_OK_END---') "Missing TRAM_OK block"
+        $tramStatusLines = @($Matches[1] -split "`r?`n" | Where-Object { $_ -match 'STATUS=OK' })
+        Assert-Equal $tramStatusLines.Count 1 "TempRamDisk rebuild must emit exactly 1 STATUS=OK line (got $($tramStatusLines.Count): $($Matches[1]))"
+        Assert-True ($tramStatusLines[0] -eq "[cached-ram-build] STATUS=OK DRIVE=$($script:substDrive):") "Unexpected TempRamDisk STATUS=OK line: $($tramStatusLines[0])"
+        Assert-True ($tramStatusLines[0] -notmatch 'CRB_STAGE') "CRB_STAGE must never emit STATUS=OK"
     }
 
     Assert-Test "17. R5 Driver Upgrade Orchestration (Test-AimDriverBinaryChanged, zero-unit/zero-RamDyn, user-mode vs driver-change, REBOOT_REQUIRED cleanup)" {
@@ -1891,9 +1907,9 @@ function Invoke-NativeProcess {
     return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
 }
 function Test-AimDriverBinaryChanged { param([pscustomobject]`$StagedPackage, [string]`$DriverPath='') return `$false }
-function Invoke-StagedCleanAimTeardown { param([pscustomobject]`$StagedPackage, [string]`$ScExe, [switch]`$Force, [switch]`$PreserveExternalAimConfig, [string]`$CleanupDriveLetter='') `$script:teardownCalls++ }
+function Invoke-StagedCleanAimTeardown { param([pscustomobject]`$StagedPackage, [string]`$ScExe, [switch]`$Force, [switch]`$PreserveExternalAimConfig, [string]`$CleanupDriveLetter='', [switch]`$SkipDismount) `$script:teardownCalls++ }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
-function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag) return 0 }
+function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine) return 0 }
 
 `$rcUserMode = Invoke-AimActionRebuild -ScExe 'sc.exe'
 if (`$rcUserMode -ne 0 -or (`$script:zombieDismounts -notcontains '000002') -or `$script:teardownCalls -ne 0 -or (-not `$script:installerRan)) {
@@ -1930,9 +1946,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host ""
-Write-Host ("Provisioner Contract Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-if ($failed -gt 0) {
-    exit 1
-}
-exit 0
+Complete-CrbTestSuite -SuiteName "Provisioner Contract"

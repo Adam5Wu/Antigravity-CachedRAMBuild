@@ -3,12 +3,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$rawB64 = $env:CRB_PS_ARGS_B64
-$argsObj = if ([string]::IsNullOrWhiteSpace($rawB64)) {
-    [pscustomobject]@{ pids = @() }
-} else {
-    [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($rawB64)) | ConvertFrom-Json
-}
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
+
+$argsObj = Get-CrbPsArgs -Optional
 
 $cs = @'
 using System;
@@ -94,7 +91,8 @@ if (-not ('CrbProcLiveness' -as [type])) {
 }
 
 $out = @{}
-foreach ($pRaw in @($argsObj.pids)) {
+$pidsRaw = Get-CrbPsProp -Object $argsObj -Name 'pids' -Default @()
+foreach ($pRaw in @($pidsRaw)) {
     $pidVal = 0
     if ([int]::TryParse([string]$pRaw, [ref]$pidVal) -and $pidVal -gt 0) {
         $info = [CrbProcLiveness]::Query($pidVal)

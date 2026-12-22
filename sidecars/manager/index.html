@@ -8,6 +8,17 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+    <defs>
+      <symbol id="icon-uac-shield" viewBox="0 0 16 18">
+        <path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round" />
+        <path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB" />
+        <path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15" />
+        <path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15" />
+        <path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB" />
+      </symbol>
+    </defs>
+  </svg>
   <div class="app">
     <header class="header">
       <div class="title-row">
@@ -41,7 +52,7 @@
           <div class="card-header">
             <span class="card-title">Prerequisites</span>
           </div>
-          <div id="prereq-list" class="prereq-list">
+          <div class="prereq-list">
             <div id="prereq-elev-row" class="prereq-row"></div>
             <div id="prereq-remediation" class="callout warn hidden"></div>
             <div id="prereq-auto-list" class="prereq-divider"></div>
@@ -130,7 +141,7 @@
               </div>
             </div>
           </div>
-          <label class="check-row" id="inst-ccache-row">
+          <label class="check-row">
             <input type="checkbox" id="inst-ccache" checked />
             <span id="inst-ccache-label">Install ccache (user-space via Scoop / portable zip)</span>
           </label>
@@ -160,7 +171,7 @@
 
           <div class="btn-row">
             <button id="btn-install" type="button" class="btn primary full-width">
-              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span>Install &amp; Mount</span>
             </button>
           </div>
@@ -174,12 +185,12 @@
             <span class="card-title">RAMDisk Usage</span>
             <span id="usage-summary-text" class="mono muted-inline"></span>
           </div>
-          <div class="usage-bar" id="usage-bar" role="img" aria-label="RAMDisk space breakdown">
+          <div class="usage-bar" role="img" aria-label="RAMDisk space breakdown">
             <div id="seg-builds" class="usage-seg builds"></div>
             <div id="seg-caches" class="usage-seg caches"></div>
             <div id="seg-plugins" class="usage-seg plugins hidden"></div>
             <div id="seg-other" class="usage-seg other hidden"></div>
-            <div id="seg-free" class="usage-seg free"></div>
+            <div class="usage-seg free"></div>
           </div>
           <div id="usage-legend" class="usage-legend"></div>
           <div id="low-space-warn" class="callout warn hidden"></div>
@@ -221,7 +232,7 @@
           <p id="unmounted-diag" class="muted-note"></p>
           <div id="unmounted-managed-actions" class="btn-row wrap-row hidden">
             <button id="btn-remount" type="button" class="btn primary">
-              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span>Remount</span>
             </button>
             <button id="btn-unmounted-settings" type="button" class="btn secondary">Settings</button>
@@ -247,7 +258,7 @@
           </p>
           <div class="btn-row wrap-row">
             <button id="btn-finish-post-reboot-mount" type="button" class="btn primary hidden">
-              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span>Finish Mount After Reboot</span>
             </button>
             <button id="btn-recheck-reboot" type="button" class="btn primary">Recheck</button>
@@ -417,7 +428,7 @@
               </div>
             </div>
             <button id="btn-settings-update-aim" type="button" class="btn secondary">
-              <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span>Update AIM…</span>
             </button>
           </div>
@@ -434,7 +445,7 @@
             </div>
             <button id="btn-uninstall" type="button" class="btn danger clear-audit-btn" data-confirm-role="uninstall">
               <span class="clear-audit-progress"></span>
-              <svg id="btn-uninstall-shield" class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+              <svg id="btn-uninstall-shield" class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
               <span class="clear-audit-label" id="btn-uninstall-label" data-idle-label="Remove">Remove</span>
             </button>
           </div>
@@ -460,7 +471,7 @@
           </label>
         </div>
         <div id="rebuild-preserve-data-wrap" class="rebuild-option-block hidden">
-          <label class="check-row" id="rebuild-preserve-data-row">
+          <label class="check-row">
             <input type="checkbox" id="rebuild-preserve-data" />
             <span id="rebuild-preserve-data-label">Preserve RAMDisk contents during migration</span>
           </label>
@@ -472,7 +483,7 @@
         </label>
         <div class="btn-row">
           <button id="btn-confirm-rebuild" type="button" class="btn danger">
-            <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+            <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
             <span id="btn-confirm-rebuild-label">Rebuild</span>
           </button>
           <button id="btn-cancel-rebuild" type="button" class="btn secondary">Cancel</button>
@@ -497,7 +508,7 @@
         <div class="btn-row">
           <button id="btn-confirm-aim-trust" type="button" class="btn warn clear-audit-btn" data-confirm-role="aim-trust-confirm">
             <span class="clear-audit-progress"></span>
-            <svg class="uac-shield" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+            <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
             <span class="clear-audit-label" id="btn-confirm-aim-trust-label" data-idle-label="Trust &amp; Continue">Trust &amp; Continue</span>
           </button>
           <button id="btn-cancel-aim-trust" type="button" class="btn secondary">Cancel</button>
@@ -527,12 +538,17 @@
       <footer id="settings-sticky-footer" class="sticky-settings-footer hidden">
         <button id="btn-settings-reset" type="button" class="btn secondary" disabled>Reset</button>
         <button id="btn-settings-apply" type="button" class="btn primary" disabled>
-          <svg id="btn-apply-shield" class="uac-shield hidden" width="13" height="14" viewBox="0 0 16 18" fill="none" aria-hidden="true"><path d="M8 0.9L14.6 3.3V8.7C14.6 12.8 11.8 15.9 8 17.1C4.2 15.9 1.4 12.8 1.4 8.7V3.3L8 0.9Z" fill="#F8FAFC" stroke="#475569" stroke-width="0.9" stroke-linejoin="round"/><path d="M8 2.2L2.6 4.2V8.7H8V2.2Z" fill="#2563EB"/><path d="M8 2.2L13.4 4.2V8.7H8V2.2Z" fill="#FACC15"/><path d="M2.6 8.7H8V15.7C5.0 14.6 2.6 12.0 2.6 8.7Z" fill="#FACC15"/><path d="M8 8.7H13.4C13.4 12.0 11.0 14.6 8 15.7V8.7Z" fill="#2563EB"/></svg>
+          <svg id="btn-apply-shield" class="uac-shield hidden" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
           <span id="btn-apply-label">Apply</span>
         </button>
       </footer>
     </div>
   </div>
-  <script src="/app.js"></script>
+  <script src="/ui/state.js"></script>
+  <script src="/ui/dock.js"></script>
+  <script src="/ui/modals.js"></script>
+  <script src="/ui/settings.js"></script>
+  <script src="/ui/render.js"></script>
+  <script src="/ui/events.js"></script>
 </body>
 </html>

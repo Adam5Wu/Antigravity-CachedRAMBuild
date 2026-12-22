@@ -224,6 +224,63 @@ function Initialize-HighIlHklmPath {
     $env:PATH = [System.Environment]::SystemDirectory
 }
 
+function Invoke-WithRegistry64Key {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$SubKey = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Writable,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Create,
+
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Callback
+    )
+
+    $baseKey = $null
+    $sub = $null
+    try {
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+        if ([string]::IsNullOrEmpty($SubKey)) {
+            return (& $Callback $baseKey $null)
+        }
+        $sub = if ($Create) {
+            $baseKey.CreateSubKey($SubKey, $true)
+        }
+        else {
+            $baseKey.OpenSubKey($SubKey, [bool]$Writable)
+        }
+        return (& $Callback $baseKey $sub)
+    }
+    finally {
+        if ($null -ne $sub) { $sub.Close() }
+        if ($null -ne $baseKey) { $baseKey.Close() }
+    }
+}
+
+function Initialize-DosDeviceQueryType {
+    [CmdletBinding()]
+    param()
+
+    if (-not ('CrbProvDosDeviceQuery' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CrbProvDosDeviceQuery {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
+}
+'@ -ErrorAction Stop
+    }
+}
+
 # ==============================================================================
 # Strict Input & Security Validation Helpers
 # ==============================================================================
@@ -300,6 +357,118 @@ function Assert-ValidSha256 {
     return $Sha256.ToLowerInvariant()
 }
 
+function Resolve-ValidatedLocalPathSegments {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$Path,
+
+        [Parameter(Mandatory = $false)]
+        [string]$EmptyMessage = 'Path must not be empty.',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ErrorPrefix = 'Unsafe path',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$AllowNonExistentTail,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$RequireLeafDirectory
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw $EmptyMessage
+    }
+    if ($Path.StartsWith('\\') -or $Path -match '\A[A-Za-z][A-Za-z0-9+.-]*://') {
+        throw "${ErrorPrefix} '${Path}': UNC paths, device paths, and URIs are forbidden."
+    }
+    if (-not [regex]::IsMatch($Path, '\A[A-Za-z]:\\') -or -not [System.IO.Path]::IsPathRooted($Path)) {
+        throw "${ErrorPrefix} '${Path}': must be a rooted local drive path (e.g. C:\...)."
+    }
+
+    $rawParts = $Path.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
+    if ($rawParts -contains '..') {
+        throw "${ErrorPrefix} '${Path}': parent traversal '..' segments are forbidden."
+    }
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    if ($fullPath.Length -gt 3) {
+        $fullPath = $fullPath.TrimEnd('\')
+    }
+
+    $root = [System.IO.Path]::GetPathRoot($fullPath)
+    if (-not [regex]::IsMatch($root, '\A[A-Za-z]:\\\z')) {
+        throw "${ErrorPrefix} '${Path}': unsupported root '${root}'."
+    }
+
+    $segments = New-Object System.Collections.Generic.List[string]
+    $segments.Add($root)
+    if ($fullPath.Length -gt $root.Length) {
+        $rel = $fullPath.Substring($root.Length)
+        $parts = @($rel.Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))
+        $acc = $root.TrimEnd('\')
+        foreach ($part in $parts) {
+            $acc = "$acc\$part"
+            $segments.Add($acc)
+        }
+    }
+
+    $deepestExisting = $root
+    if ($AllowNonExistentTail) {
+        foreach ($seg in $segments) {
+            if ([System.IO.File]::Exists($seg)) {
+                throw "${ErrorPrefix} '${Path}': '${seg}' is a regular file, expected directory."
+            }
+            if ([System.IO.Directory]::Exists($seg)) {
+                $attrs = [System.IO.File]::GetAttributes($seg)
+                if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "${ErrorPrefix} '${Path}': ReparsePoint detected at ancestor '${seg}'."
+                }
+                $deepestExisting = $seg
+            }
+            else {
+                break
+            }
+        }
+    }
+    else {
+        for ($i = 0; $i -lt $segments.Count; $i++) {
+            $seg = $segments[$i]
+            $isDir = [System.IO.Directory]::Exists($seg)
+            $isFile = [System.IO.File]::Exists($seg)
+            if (-not $isDir -and -not $isFile) {
+                throw "Path does not exist at segment '${seg}'."
+            }
+
+            $attrs = [System.IO.File]::GetAttributes($seg)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "${ErrorPrefix} '${Path}': ReparsePoint detected at '${seg}'."
+            }
+
+            $isLast = ($i -eq ($segments.Count - 1))
+            if (-not $isLast -or $RequireLeafDirectory) {
+                if (-not $isDir) {
+                    throw "Expected directory at '${seg}'."
+                }
+            }
+            else {
+                if ($isDir) {
+                    throw "Expected regular file at '${seg}', found directory."
+                }
+            }
+            $deepestExisting = $seg
+        }
+    }
+
+    return [pscustomobject]@{
+        FullPath        = $fullPath
+        Root            = $root
+        DeepestExisting = $deepestExisting
+    }
+}
+
 function Assert-SafeLocalPathChain {
     [CmdletBinding()]
     param(
@@ -315,76 +484,20 @@ function Assert-SafeLocalPathChain {
         [string[]]$AllowedExtensions = @()
     )
 
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        throw 'Installer path must not be empty.'
-    }
-    if ($Path.StartsWith('\\') -or $Path -match '\A[A-Za-z][A-Za-z0-9+.-]*://') {
-        throw "Unsafe path '${Path}': UNC paths, device paths, and URIs are forbidden."
-    }
-    if (-not [regex]::IsMatch($Path, '\A[A-Za-z]:\\') -or -not [System.IO.Path]::IsPathRooted($Path)) {
-        throw "Unsafe path '${Path}': must be a rooted local drive path (e.g. C:\...)."
-    }
+    $resolved = Resolve-ValidatedLocalPathSegments `
+        -Path $Path `
+        -EmptyMessage 'Installer path must not be empty.' `
+        -ErrorPrefix 'Unsafe path' `
+        -RequireLeafDirectory:$RequireLeafDirectory
 
-    $rawParts = $Path.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
-    if ($rawParts -contains '..') {
-        throw "Unsafe path '${Path}': parent traversal '..' segments are forbidden."
-    }
-
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    if ($fullPath.Length -gt 3) {
-        $fullPath = $fullPath.TrimEnd('\')
-    }
-
-    $root = [System.IO.Path]::GetPathRoot($fullPath)
-    if (-not [regex]::IsMatch($root, '\A[A-Za-z]:\\\z')) {
-        throw "Unsafe path '${Path}': unsupported root '${root}'."
-    }
-
-    $driveInfo = New-Object System.IO.DriveInfo($root)
+    $driveInfo = New-Object System.IO.DriveInfo($resolved.Root)
     if ($driveInfo.DriveType -eq [System.IO.DriveType]::Network -or
         $driveInfo.DriveType -eq [System.IO.DriveType]::Unknown -or
         $driveInfo.DriveType -eq [System.IO.DriveType]::NoRootDirectory) {
         throw "Unsafe path '${Path}': disallowed drive type '$($driveInfo.DriveType)'."
     }
 
-    $segments = New-Object System.Collections.Generic.List[string]
-    $segments.Add($root)
-    if ($fullPath.Length -gt $root.Length) {
-        $rel = $fullPath.Substring($root.Length)
-        $parts = @($rel.Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))
-        $acc = $root.TrimEnd('\')
-        foreach ($part in $parts) {
-            $acc = "$acc\$part"
-            $segments.Add($acc)
-        }
-    }
-
-    for ($i = 0; $i -lt $segments.Count; $i++) {
-        $seg = $segments[$i]
-        $isDir = [System.IO.Directory]::Exists($seg)
-        $isFile = [System.IO.File]::Exists($seg)
-        if (-not $isDir -and -not $isFile) {
-            throw "Path does not exist at segment '${seg}'."
-        }
-
-        $attrs = [System.IO.File]::GetAttributes($seg)
-        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Unsafe path '${Path}': ReparsePoint detected at '${seg}'."
-        }
-
-        $isLast = ($i -eq ($segments.Count - 1))
-        if (-not $isLast -or $RequireLeafDirectory) {
-            if (-not $isDir) {
-                throw "Expected directory at '${seg}'."
-            }
-        }
-        else {
-            if ($isDir) {
-                throw "Expected regular file at '${seg}', found directory."
-            }
-        }
-    }
-
+    $fullPath = $resolved.FullPath
     if ($null -ne $AllowedExtensions -and $AllowedExtensions.Count -gt 0) {
         $ext = [System.IO.Path]::GetExtension($fullPath).ToLowerInvariant()
         $normalizedAllowed = @($AllowedExtensions | ForEach-Object { ([string]$_).ToLowerInvariant() })
@@ -540,16 +653,7 @@ function Get-SpareTempDriveLetter {
         [string[]]$ExcludeLetters = @()
     )
 
-    if (-not ('CrbProvDosDeviceQuery' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CrbProvDosDeviceQuery {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
-}
-'@ -ErrorAction Stop
-    }
+    Initialize-DosDeviceQueryType
 
     $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     [void]$used.Add('C')
@@ -574,31 +678,21 @@ public static class CrbProvDosDeviceQuery {
     }
     catch {}
     try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-        try {
-            $aimKey = $baseKey.OpenSubKey($script:AimRegSubKey, $false)
-            if ($null -ne $aimKey) {
-                try {
-                    foreach ($vn in @($aimKey.GetValueNames())) {
-                        if ($vn -match '\A([A-Za-z])_WantedDrive\z') {
-                            [void]$used.Add($matches[1].ToUpperInvariant())
-                        }
-                        elseif ($vn -eq 'WantedDrive') {
-                            $code = 0
-                            if ([int]::TryParse([string]$aimKey.GetValue($vn, ''), [ref]$code) -and $code -ge 65 -and $code -le 90) {
-                                [void]$used.Add(([char]$code).ToString().ToUpperInvariant())
-                            }
-                        }
+        Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:AimRegSubKey -Callback {
+            param($baseKey, $aimKey)
+            if ($null -eq $aimKey) { return }
+            foreach ($vn in @($aimKey.GetValueNames())) {
+                if ($vn -match '\A([A-Za-z])_WantedDrive\z') {
+                    [void]$used.Add($matches[1].ToUpperInvariant())
+                }
+                elseif ($vn -eq 'WantedDrive') {
+                    $code = 0
+                    if ([int]::TryParse([string]$aimKey.GetValue($vn, ''), [ref]$code) -and $code -ge 65 -and $code -le 90) {
+                        [void]$used.Add(([char]$code).ToString().ToUpperInvariant())
                     }
                 }
-                finally {
-                    $aimKey.Close()
-                }
             }
-        }
-        finally {
-            $baseKey.Close()
-        }
+        } | Out-Null
     }
     catch {}
 
@@ -631,42 +725,14 @@ function Assert-SafeOnDiskStagingDir {
         [string]$NewDriveLetter = ''
     )
 
-    if ([string]::IsNullOrWhiteSpace($StagingDir)) {
-        throw 'StagingDir must not be empty when -MigrationMode OnDisk is selected.'
-    }
-    if ($StagingDir.StartsWith('\\') -or $StagingDir -match '\A[A-Za-z][A-Za-z0-9+.-]*://') {
-        throw "Unsafe -StagingDir '${StagingDir}': UNC paths, device paths, and URIs are forbidden."
-    }
-    if (-not [regex]::IsMatch($StagingDir, '\A[A-Za-z]:\\') -or -not [System.IO.Path]::IsPathRooted($StagingDir)) {
-        throw "Unsafe -StagingDir '${StagingDir}': must be a rooted local drive path (e.g. C:\...)."
-    }
+    $resolved = Resolve-ValidatedLocalPathSegments `
+        -Path $StagingDir `
+        -EmptyMessage 'StagingDir must not be empty when -MigrationMode OnDisk is selected.' `
+        -ErrorPrefix 'Unsafe -StagingDir' `
+        -AllowNonExistentTail
 
-    $rawParts = $StagingDir.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
-    if ($rawParts -contains '..') {
-        throw "Unsafe -StagingDir '${StagingDir}': parent traversal '..' segments are forbidden."
-    }
-
-    $fullPath = [System.IO.Path]::GetFullPath($StagingDir)
-    if ($fullPath.Length -gt 3) {
-        $fullPath = $fullPath.TrimEnd('\')
-    }
-
-    $root = [System.IO.Path]::GetPathRoot($fullPath)
-    if (-not [regex]::IsMatch($root, '\A[A-Za-z]:\\\z')) {
-        throw "Unsafe -StagingDir '${StagingDir}': unsupported root '${root}'."
-    }
-
-    $rootLetter = $root.Substring(0, 1).ToUpperInvariant()
-    if (-not ('CrbProvDosDeviceQuery' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CrbProvDosDeviceQuery {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
-}
-'@ -ErrorAction SilentlyContinue | Out-Null
-    }
+    $rootLetter = $resolved.Root.Substring(0, 1).ToUpperInvariant()
+    try { Initialize-DosDeviceQueryType } catch {}
     $lettersToCheck = New-Object System.Collections.Generic.List[string]
     $lettersToCheck.Add($rootLetter)
     try {
@@ -734,39 +800,9 @@ public static class CrbProvDosDeviceQuery {
         }
     }
 
-    # Walk segments from root down through deepest existing ancestor; reject ReparsePoint on any existing ancestor
-    $segments = New-Object System.Collections.Generic.List[string]
-    $segments.Add($root)
-    if ($fullPath.Length -gt $root.Length) {
-        $rel = $fullPath.Substring($root.Length)
-        $parts = @($rel.Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))
-        $acc = $root.TrimEnd('\')
-        foreach ($part in $parts) {
-            $acc = "$acc\$part"
-            $segments.Add($acc)
-        }
-    }
-
-    $deepestExisting = $root
-    foreach ($seg in $segments) {
-        if ([System.IO.File]::Exists($seg)) {
-            throw "Unsafe -StagingDir '${StagingDir}': '${seg}' is a regular file, expected directory."
-        }
-        if ([System.IO.Directory]::Exists($seg)) {
-            $attrs = [System.IO.File]::GetAttributes($seg)
-            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Unsafe -StagingDir '${StagingDir}': ReparsePoint detected at ancestor '${seg}'."
-            }
-            $deepestExisting = $seg
-        }
-        else {
-            break
-        }
-    }
-
     return [pscustomobject]@{
-        StagingBase     = $fullPath
-        DeepestExisting = $deepestExisting
+        StagingBase     = $resolved.FullPath
+        DeepestExisting = $resolved.DeepestExisting
         RootLetter      = $rootLetter
     }
 }
@@ -1253,11 +1289,8 @@ function Write-AimDriveRegistryKeys {
         -BlockSizeExp $BlockSizeExp `
         -Label $Label
 
-    $baseKey = $null
-    $aimKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.CreateSubKey($RegistrySubKey, $true)
+    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Create -Callback {
+        param($baseKey, $aimKey)
         if ($null -eq $aimKey) {
             throw "Failed to open or create registry key '${RegistryHive}:\${RegistrySubKey}'."
         }
@@ -1276,11 +1309,7 @@ function Write-AimDriveRegistryKeys {
         foreach ($gEntry in $spec.GlobalEntries) {
             $aimKey.SetValue($gEntry.Name, $gEntry.Value, $gEntry.Kind)
         }
-    }
-    finally {
-        if ($null -ne $aimKey) { $aimKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    } | Out-Null
 
     return $spec
 }
@@ -1301,14 +1330,9 @@ function Remove-AimDriveRegistryKeys {
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $deleted = New-Object System.Collections.Generic.List[string]
 
-    $baseKey = $null
-    $aimKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.OpenSubKey($RegistrySubKey, $true)
-        if ($null -eq $aimKey) {
-            return @()
-        }
+    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Writable -Callback {
+        param($baseKey, $aimKey)
+        if ($null -eq $aimKey) { return }
 
         $existingNames = @($aimKey.GetValueNames())
         $unprefWanted = $aimKey.GetValue('WantedDrive', $null)
@@ -1318,11 +1342,7 @@ function Remove-AimDriveRegistryKeys {
             $aimKey.DeleteValue($delName, $false)
             $deleted.Add($delName)
         }
-    }
-    finally {
-        if ($null -ne $aimKey) { $aimKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    } | Out-Null
 
     return @($deleted.ToArray())
 }
@@ -1347,11 +1367,8 @@ function Set-AimDriveLabelRegistry {
     $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
     $targetCode = [int][char]$upper
 
-    $baseKey = $null
-    $aimKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.CreateSubKey($RegistrySubKey, $true)
+    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Create -Callback {
+        param($baseKey, $aimKey)
         if ($null -eq $aimKey) {
             throw "Failed to open or create registry key '${RegistryHive}:\${RegistrySubKey}'."
         }
@@ -1363,11 +1380,7 @@ function Set-AimDriveLabelRegistry {
         if ($null -ne $unprefWanted -and [int]::TryParse([string]$unprefWanted, [ref]$unprefCode) -and $unprefCode -eq $targetCode) {
             $aimKey.SetValue('Label', [string]$validLabel, [Microsoft.Win32.RegistryValueKind]::String)
         }
-    }
-    finally {
-        if ($null -ne $aimKey) { $aimKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    } | Out-Null
 }
 
 # ==============================================================================
@@ -1461,21 +1474,13 @@ function Get-AimRegistryDisks {
 
     if ($null -eq $RegistrySnapshot) {
         $RegistrySnapshot = @{}
-        $baseKey = $null
-        $aimKey = $null
-        try {
-            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-            $aimKey = $baseKey.OpenSubKey($script:AimRegSubKey, $false)
-            if ($null -ne $aimKey) {
-                foreach ($vn in @($aimKey.GetValueNames())) {
-                    $RegistrySnapshot[$vn] = $aimKey.GetValue($vn, $null)
-                }
+        Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:AimRegSubKey -Callback {
+            param($baseKey, $aimKey)
+            if ($null -eq $aimKey) { return }
+            foreach ($vn in @($aimKey.GetValueNames())) {
+                $RegistrySnapshot[$vn] = $aimKey.GetValue($vn, $null)
             }
-        }
-        finally {
-            if ($null -ne $aimKey) { $aimKey.Close() }
-            if ($null -ne $baseKey) { $baseKey.Close() }
-        }
+        } | Out-Null
     }
 
     foreach ($k in $RegistrySnapshot.Keys) {
@@ -1867,21 +1872,15 @@ function Test-AimRebootRequired {
     # 1. Check PendingFileRenameOperations strictly for AIM/phdskmnt-specific entries
     if ($null -eq $PendingFileRenameOperations) {
         $PendingFileRenameOperations = @()
-        $baseKey = $null
-        $smKey = $null
-        try {
-            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-            $smKey = $baseKey.OpenSubKey($script:SessionManagerSubKey, $false)
+        $rawPfro = Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:SessionManagerSubKey -Callback {
+            param($baseKey, $smKey)
             if ($null -ne $smKey) {
-                $rawPfro = $smKey.GetValue('PendingFileRenameOperations', $null)
-                if ($null -ne $rawPfro) {
-                    $PendingFileRenameOperations = @($rawPfro | ForEach-Object { [string]$_ })
-                }
+                return $smKey.GetValue('PendingFileRenameOperations', $null)
             }
+            return $null
         }
-        finally {
-            if ($null -ne $smKey) { $smKey.Close() }
-            if ($null -ne $baseKey) { $baseKey.Close() }
+        if ($null -ne $rawPfro) {
+            $PendingFileRenameOperations = @($rawPfro | ForEach-Object { [string]$_ })
         }
     }
 
@@ -2066,6 +2065,57 @@ function Resolve-AimDriverPath {
     return (Get-System32ToolPath -ToolName 'drivers\phdskmnt.sys')
 }
 
+function Test-AimCoreBinariesSigned {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$AimInstallDir = $script:DefaultAimInstallDir,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DriverPath = '',
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$ArsenalBinaries,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$VerifyDriverBinary,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipServiceCheck
+    )
+
+    $resolvedDriver = Resolve-AimDriverPath -DriverPath $DriverPath
+    $driverParent = [System.IO.Path]::GetDirectoryName($resolvedDriver)
+
+    Assert-PathNotReparsePoint -Path $AimInstallDir -ExpectDirectory -Context 'AIM Toolkit install directory'
+    Assert-PathNotReparsePoint -Path $driverParent -ExpectDirectory -Context 'AIM driver parent directory'
+    if ($VerifyDriverBinary) {
+        Assert-PathNotReparsePoint -Path $resolvedDriver -Context 'AIM driver binary'
+    }
+    elseif ([System.IO.File]::Exists($resolvedDriver) -or [System.IO.Directory]::Exists($resolvedDriver)) {
+        Assert-PathNotReparsePoint -Path $resolvedDriver -Context 'AIM driver binary'
+    }
+
+    foreach ($arsenalBin in $ArsenalBinaries) {
+        $binPath = [System.IO.Path]::Combine($AimInstallDir, $arsenalBin)
+        Assert-PathNotReparsePoint -Path $binPath -Context "AIM signed binary '${arsenalBin}'"
+        Test-AimAuthenticodeSubject -FilePath $binPath -ExpectedCommonName 'Arsenal Consulting, Inc.'
+    }
+
+    if ($VerifyDriverBinary) {
+        Test-AimAuthenticodeSubject -FilePath $resolvedDriver -ExpectedCommonName 'Microsoft Windows Hardware Compatibility Publisher'
+    }
+
+    if (-not $SkipServiceCheck) {
+        $drv = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
+        if ($null -eq $drv) {
+            throw 'AIM Toolkit driver service "phdskmnt" is not registered.'
+        }
+    }
+}
+
 function Test-InstalledAimAuthenticode {
     [CmdletBinding()]
     param(
@@ -2081,27 +2131,12 @@ function Test-InstalledAimAuthenticode {
         [switch]$SkipServiceCheck
     )
 
-    $resolvedDriver = Resolve-AimDriverPath -DriverPath $DriverPath
-    $driverParent = [System.IO.Path]::GetDirectoryName($resolvedDriver)
-
-    Assert-PathNotReparsePoint -Path $AimInstallDir -ExpectDirectory -Context 'AIM Toolkit install directory'
-    Assert-PathNotReparsePoint -Path $driverParent -ExpectDirectory -Context 'AIM driver parent directory'
-    Assert-PathNotReparsePoint -Path $resolvedDriver -Context 'AIM driver binary'
-
-    foreach ($arsenalBin in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll')) {
-        $binPath = [System.IO.Path]::Combine($AimInstallDir, $arsenalBin)
-        Assert-PathNotReparsePoint -Path $binPath -Context "AIM signed binary '${arsenalBin}'"
-        Test-AimAuthenticodeSubject -FilePath $binPath -ExpectedCommonName 'Arsenal Consulting, Inc.'
-    }
-
-    Test-AimAuthenticodeSubject -FilePath $resolvedDriver -ExpectedCommonName 'Microsoft Windows Hardware Compatibility Publisher'
-
-    if (-not $SkipServiceCheck) {
-        $drv = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
-        if ($null -eq $drv) {
-            throw 'AIM Toolkit driver service "phdskmnt" is not registered.'
-        }
-    }
+    Test-AimCoreBinariesSigned `
+        -AimInstallDir $AimInstallDir `
+        -DriverPath $DriverPath `
+        -ArsenalBinaries @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll') `
+        -VerifyDriverBinary `
+        -SkipServiceCheck:$SkipServiceCheck
 }
 
 function Test-AimLlSigned {
@@ -2119,27 +2154,11 @@ function Test-AimLlSigned {
         [switch]$SkipServiceCheck
     )
 
-    $resolvedDriver = Resolve-AimDriverPath -DriverPath $DriverPath
-    $driverParent = [System.IO.Path]::GetDirectoryName($resolvedDriver)
-
-    Assert-PathNotReparsePoint -Path $AimInstallDir -ExpectDirectory -Context 'AIM Toolkit install directory'
-    Assert-PathNotReparsePoint -Path $driverParent -ExpectDirectory -Context 'AIM driver parent directory'
-    if ([System.IO.File]::Exists($resolvedDriver) -or [System.IO.Directory]::Exists($resolvedDriver)) {
-        Assert-PathNotReparsePoint -Path $resolvedDriver -Context 'AIM driver binary'
-    }
-
-    foreach ($arsenalBin in @('aim_ll.exe', 'aimapi.dll')) {
-        $binPath = [System.IO.Path]::Combine($AimInstallDir, $arsenalBin)
-        Assert-PathNotReparsePoint -Path $binPath -Context "AIM signed binary '${arsenalBin}'"
-        Test-AimAuthenticodeSubject -FilePath $binPath -ExpectedCommonName 'Arsenal Consulting, Inc.'
-    }
-
-    if (-not $SkipServiceCheck) {
-        $drv = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
-        if ($null -eq $drv) {
-            throw 'AIM Toolkit driver service "phdskmnt" is not registered.'
-        }
-    }
+    Test-AimCoreBinariesSigned `
+        -AimInstallDir $AimInstallDir `
+        -DriverPath $DriverPath `
+        -ArsenalBinaries @('aim_ll.exe', 'aimapi.dll') `
+        -SkipServiceCheck:$SkipServiceCheck
 }
 
 function Get-CanonicalAimManifestSha256 {
@@ -2297,12 +2316,8 @@ function Read-TrustedAimDigests {
         [string]$RegistrySubKey = $script:TrustedAimRegSubKey
     )
 
-    $baseKey = $null
-    $rootKey = $null
-    $filesKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $rootKey = $baseKey.OpenSubKey($RegistrySubKey, $false)
+    return (Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Callback {
+        param($baseKey, $rootKey)
         if ($null -eq $rootKey) {
             return $null
         }
@@ -2323,22 +2338,28 @@ function Read-TrustedAimDigests {
             return $null
         }
 
-        $filesKey = $rootKey.OpenSubKey('Files', $false)
-        if ($null -eq $filesKey) {
-            return $null
-        }
-
-        $files = @{}
-        foreach ($vn in @($filesKey.GetValueNames())) {
-            if ([string]::IsNullOrWhiteSpace($vn)) { continue }
-            $val = [string]$filesKey.GetValue($vn, '')
-            if (-not [regex]::IsMatch($val, '\A[0-9a-fA-F]{64}\z')) {
+        $filesKey = $null
+        try {
+            $filesKey = $rootKey.OpenSubKey('Files', $false)
+            if ($null -eq $filesKey) {
                 return $null
             }
-            $files[$vn.ToLowerInvariant()] = $val.ToUpperInvariant()
+
+            $files = @{}
+            foreach ($vn in @($filesKey.GetValueNames())) {
+                if ([string]::IsNullOrWhiteSpace($vn)) { continue }
+                $val = [string]$filesKey.GetValue($vn, '')
+                if (-not [regex]::IsMatch($val, '\A[0-9a-fA-F]{64}\z')) {
+                    return $null
+                }
+                $files[$vn.ToLowerInvariant()] = $val.ToUpperInvariant()
+            }
+            if ($files.Count -eq 0) {
+                return $null
+            }
         }
-        if ($files.Count -eq 0) {
-            return $null
+        finally {
+            if ($null -ne $filesKey) { $filesKey.Close() }
         }
 
         return [pscustomobject]@{
@@ -2350,12 +2371,7 @@ function Read-TrustedAimDigests {
             ManifestSha256  = $manifestSha.ToUpperInvariant()
             Files           = $files
         }
-    }
-    finally {
-        if ($null -ne $filesKey) { $filesKey.Close() }
-        if ($null -ne $rootKey) { $rootKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    })
 }
 
 function Write-TrustedAimDigests {
@@ -2406,12 +2422,8 @@ function Write-TrustedAimDigests {
     $normDisplayVer = if ($null -eq $DisplayVersion) { '' } else { [string]$DisplayVersion }
     $recordedAtUtc = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
 
-    $baseKey = $null
-    $rootKey = $null
-    $filesKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $rootKey = $baseKey.CreateSubKey($RegistrySubKey, $true)
+    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Create -Callback {
+        param($baseKey, $rootKey)
         if ($null -eq $rootKey) {
             throw "Failed to open or create registry key '${RegistryHive}:\${RegistrySubKey}'."
         }
@@ -2421,17 +2433,21 @@ function Write-TrustedAimDigests {
         $rootKey.DeleteValue('ManifestSha256', $false)
 
         $rootKey.DeleteSubKeyTree('Files', $false)
-        $filesKey = $rootKey.CreateSubKey('Files', $true)
-        if ($null -eq $filesKey) {
-            throw "Failed to create registry subkey '${RegistryHive}:\${RegistrySubKey}\Files'."
-        }
-
-        foreach ($entryKey in $Snapshot.Files.Keys) {
-            $entryHash = ([string]$Snapshot.Files[$entryKey]).Trim().ToUpperInvariant()
-            $filesKey.SetValue([string]$entryKey, $entryHash, [Microsoft.Win32.RegistryValueKind]::String)
-        }
-        $filesKey.Close()
         $filesKey = $null
+        try {
+            $filesKey = $rootKey.CreateSubKey('Files', $true)
+            if ($null -eq $filesKey) {
+                throw "Failed to create registry subkey '${RegistryHive}:\${RegistrySubKey}\Files'."
+            }
+
+            foreach ($entryKey in $Snapshot.Files.Keys) {
+                $entryHash = ([string]$Snapshot.Files[$entryKey]).Trim().ToUpperInvariant()
+                $filesKey.SetValue([string]$entryKey, $entryHash, [Microsoft.Win32.RegistryValueKind]::String)
+            }
+        }
+        finally {
+            if ($null -ne $filesKey) { $filesKey.Close() }
+        }
 
         $rootKey.SetValue('DisplayVersion', $normDisplayVer, [Microsoft.Win32.RegistryValueKind]::String)
         $rootKey.SetValue('RecordedAtUtc', $recordedAtUtc, [Microsoft.Win32.RegistryValueKind]::String)
@@ -2440,12 +2456,7 @@ function Write-TrustedAimDigests {
 
         $rootKey.SetValue('ManifestSha256', $manifestUpper, [Microsoft.Win32.RegistryValueKind]::String)
         $rootKey.SetValue('SchemaVersion', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
-    }
-    finally {
-        if ($null -ne $filesKey) { $filesKey.Close() }
-        if ($null -ne $rootKey) { $rootKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    } | Out-Null
 }
 
 function Remove-TrustedAimDigests {
@@ -2458,14 +2469,49 @@ function Remove-TrustedAimDigests {
         [string]$RegistrySubKey = $script:TrustedAimRegSubKey
     )
 
-    $baseKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -Callback {
+        param($baseKey, $sub)
         $baseKey.DeleteSubKeyTree($RegistrySubKey, $false)
-    }
-    finally {
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    } | Out-Null
+}
+
+function Get-InstalledAimDisplayVersion {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$UninstallSubKey = $script:AimUninstallSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$DefaultVersion = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Required
+    )
+
+    return (Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $UninstallSubKey -Callback {
+        param($baseKey, $uninstKey)
+        if ($null -eq $uninstKey) {
+            if ($Required) {
+                throw "AIM Toolkit Uninstall registry key '${RegistryHive}:\${UninstallSubKey}' missing after installation."
+            }
+            return $DefaultVersion
+        }
+        $rawDisp = $uninstKey.GetValue('DisplayVersion', '')
+        $dispStr = if ($null -eq $rawDisp) { '' } else { [string]$rawDisp }
+        if ([string]::IsNullOrWhiteSpace($dispStr)) {
+            if ($Required) {
+                throw "AIM Toolkit DisplayVersion missing in '${RegistryHive}:\${UninstallSubKey}' after installation."
+            }
+            if (-not [string]::IsNullOrWhiteSpace($DefaultVersion)) {
+                return $DefaultVersion
+            }
+        }
+        return $dispStr
+    })
 }
 
 function Assert-InstalledAimTrusted {
@@ -2506,6 +2552,7 @@ function Assert-InstalledAimTrusted {
     # 2. Compute current canonical snapshot & read recorded digests
     $snapshot = Get-InstalledAimBinarySnapshot -AimInstallDir $AimInstallDir -DriverPath $DriverPath
     $recorded = Read-TrustedAimDigests -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey
+    $changed = @()
 
     if ($null -ne $recorded) {
         $changed = @(Get-AimChangedFiles -RecordedFiles $recorded.Files -ActualFiles $snapshot.Files)
@@ -2514,23 +2561,7 @@ function Assert-InstalledAimTrusted {
         }
     }
     elseif (Test-SnapshotMatchesPinnedAim -Snapshot $snapshot) {
-        $dispVerAuto = $script:PinnedAimVersion
-        $baseKeyAuto = $null
-        $uninstKeyAuto = $null
-        try {
-            $baseKeyAuto = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-            $uninstKeyAuto = $baseKeyAuto.OpenSubKey($UninstallSubKey, $false)
-            if ($null -ne $uninstKeyAuto) {
-                $rawDispAuto = $uninstKeyAuto.GetValue('DisplayVersion', '')
-                if ($null -ne $rawDispAuto -and -not [string]::IsNullOrWhiteSpace([string]$rawDispAuto)) {
-                    $dispVerAuto = [string]$rawDispAuto
-                }
-            }
-        }
-        finally {
-            if ($null -ne $uninstKeyAuto) { $uninstKeyAuto.Close() }
-            if ($null -ne $baseKeyAuto) { $baseKeyAuto.Close() }
-        }
+        $dispVerAuto = Get-InstalledAimDisplayVersion -RegistryHive $RegistryHive -UninstallSubKey $UninstallSubKey -DefaultVersion $script:PinnedAimVersion
 
         Write-TrustedAimDigests `
             -Snapshot $snapshot `
@@ -2549,7 +2580,6 @@ function Assert-InstalledAimTrusted {
         if ($null -eq $recorded) {
             throw "AIM_TRUST_UNRECORDED: AIM Toolkit installed binaries have no trusted digest record in ${RegistryHive}:\${RegistrySubKey} (ManifestSha256=$($snapshot.ManifestSha256))."
         }
-        $changed = @(Get-AimChangedFiles -RecordedFiles $recorded.Files -ActualFiles $snapshot.Files)
         $changedDesc = if ($changed.Count -gt 0) {
             ($changed | ForEach-Object { "$($_.kind):$($_.name)" }) -join ', '
         }
@@ -2568,23 +2598,7 @@ function Assert-InstalledAimTrusted {
         throw "AIM_TRUST_DIGEST_MISMATCH: expected installed ManifestSha256 '${expectedUpper}', actual on-disk ManifestSha256 is '$($snapshot.ManifestSha256)'."
     }
 
-    $dispVer = ''
-    $baseKey = $null
-    $uninstKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $uninstKey = $baseKey.OpenSubKey($UninstallSubKey, $false)
-        if ($null -ne $uninstKey) {
-            $rawDisp = $uninstKey.GetValue('DisplayVersion', '')
-            if ($null -ne $rawDisp) {
-                $dispVer = [string]$rawDisp
-            }
-        }
-    }
-    finally {
-        if ($null -ne $uninstKey) { $uninstKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    $dispVer = Get-InstalledAimDisplayVersion -RegistryHive $RegistryHive -UninstallSubKey $UninstallSubKey
 
     Write-TrustedAimDigests `
         -Snapshot $snapshot `
@@ -3065,25 +3079,8 @@ function Invoke-VerifiedAimInstaller {
             throw "AIM config.exe installer failed (exit $($cfgRes.ExitCode)): $($cfgRes.StdOut) $($cfgRes.StdErr)"
         }
 
-        $dispVer = ''
-        $baseKey = $null
-        $uninstKey = $null
-        try {
-            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-            $uninstKey = $baseKey.OpenSubKey($UninstallSubKey, $false)
-            if ($null -eq $uninstKey) {
-                throw "AIM Toolkit Uninstall registry key '${RegistryHive}:\${UninstallSubKey}' missing after installation."
-            }
-            $dispVer = [string]$uninstKey.GetValue('DisplayVersion', '')
-            if ([string]::IsNullOrWhiteSpace($dispVer)) {
-                throw "AIM Toolkit DisplayVersion missing in '${RegistryHive}:\${UninstallSubKey}' after installation."
-            }
-            [Console]::Out.WriteLine("[cached-ram-build] AIM_INSTALLED VERSION=${dispVer}")
-        }
-        finally {
-            if ($null -ne $uninstKey) { $uninstKey.Close() }
-            if ($null -ne $baseKey) { $baseKey.Close() }
-        }
+        $dispVer = Get-InstalledAimDisplayVersion -RegistryHive $RegistryHive -UninstallSubKey $UninstallSubKey -Required
+        [Console]::Out.WriteLine("[cached-ram-build] AIM_INSTALLED VERSION=${dispVer}")
 
         # Independently verify installed signed binaries + driver Authenticode and record canonical manifest
         Test-InstalledAimAuthenticode
@@ -3178,11 +3175,8 @@ function Test-ManagedAimDriveRegistry {
 
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $targetCode = [int][char]$upper
-    $baseKey = $null
-    $aimKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.OpenSubKey($RegistrySubKey, $false)
+    return (Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Callback {
+        param($baseKey, $aimKey)
         if ($null -eq $aimKey) {
             return $false
         }
@@ -3196,11 +3190,7 @@ function Test-ManagedAimDriveRegistry {
             return $true
         }
         return $false
-    }
-    finally {
-        if ($null -ne $aimKey) { $aimKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    })
 }
 
 function Test-DefenderAvailable {
@@ -3273,14 +3263,9 @@ function Test-TrimEnabledWarning {
     [CmdletBinding()]
     param()
 
-    $baseKey = $null
-    $fsKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-        $fsKey = $baseKey.OpenSubKey($script:FileSystemSubKey, $false)
-        if ($null -eq $fsKey) {
-            return
-        }
+    Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:FileSystemSubKey -Callback {
+        param($baseKey, $fsKey)
+        if ($null -eq $fsKey) { return }
 
         foreach ($valName in @('NtfsDisableDeleteNotification', 'DisableDeleteNotification')) {
             $raw = $fsKey.GetValue($valName, $null)
@@ -3291,11 +3276,7 @@ function Test-TrimEnabledWarning {
                 }
             }
         }
-    }
-    finally {
-        if ($null -ne $fsKey) { $fsKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    } | Out-Null
 }
 
 # ==============================================================================
@@ -3312,11 +3293,8 @@ function Get-ShellHWDetectionOriginalStart {
         [string]$AimRegistrySubKey = $script:AimRegSubKey
     )
 
-    $baseKey = $null
-    $aimKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.OpenSubKey($AimRegistrySubKey, $false)
+    return (Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $AimRegistrySubKey -Callback {
+        param($baseKey, $aimKey)
         if ($null -eq $aimKey) {
             return $null
         }
@@ -3329,11 +3307,7 @@ function Get-ShellHWDetectionOriginalStart {
             return $parsed
         }
         return $null
-    }
-    finally {
-        if ($null -ne $aimKey) { $aimKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    })
 }
 
 function Save-ShellHWDetectionOriginalStart {
@@ -3349,12 +3323,8 @@ function Save-ShellHWDetectionOriginalStart {
         [string]$ShellHwServiceSubKey = $script:ShellHwServiceSubKey
     )
 
-    $baseKey = $null
-    $aimKey = $null
-    $shwKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.CreateSubKey($AimRegistrySubKey, $true)
+    return (Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $AimRegistrySubKey -Create -Callback {
+        param($baseKey, $aimKey)
         if ($null -eq $aimKey) {
             return $null
         }
@@ -3368,25 +3338,26 @@ function Save-ShellHWDetectionOriginalStart {
             return $null
         }
 
-        $shwKey = $baseKey.OpenSubKey($ShellHwServiceSubKey, $false)
-        if ($null -eq $shwKey) {
-            return $null
-        }
+        $shwKey = $null
+        try {
+            $shwKey = $baseKey.OpenSubKey($ShellHwServiceSubKey, $false)
+            if ($null -eq $shwKey) {
+                return $null
+            }
 
-        $rawStart = $shwKey.GetValue('Start', $null)
-        $parsedStart = 0
-        if ($null -ne $rawStart -and [int]::TryParse([string]$rawStart, [ref]$parsedStart)) {
-            $aimKey.SetValue($script:CrbOrigShellHwValueName, [int]$parsedStart, [Microsoft.Win32.RegistryValueKind]::DWord)
-            return $parsedStart
+            $rawStart = $shwKey.GetValue('Start', $null)
+            $parsedStart = 0
+            if ($null -ne $rawStart -and [int]::TryParse([string]$rawStart, [ref]$parsedStart)) {
+                $aimKey.SetValue($script:CrbOrigShellHwValueName, [int]$parsedStart, [Microsoft.Win32.RegistryValueKind]::DWord)
+                return $parsedStart
+            }
+        }
+        finally {
+            if ($null -ne $shwKey) { $shwKey.Close() }
         }
 
         return $null
-    }
-    finally {
-        if ($null -ne $shwKey) { $shwKey.Close() }
-        if ($null -ne $aimKey) { $aimKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
+    })
 }
 
 function Restore-ShellHWDetectionOriginalStart {
@@ -3408,92 +3379,67 @@ function Restore-ShellHWDetectionOriginalStart {
         [string]$ShellHwServiceSubKey = $script:ShellHwServiceSubKey
     )
 
-    $origStart = $SavedStartType
-    $baseKey = $null
-    $aimKey = $null
-    $shwKey = $null
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.OpenSubKey($AimRegistrySubKey, $true)
+    $origStart = Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $AimRegistrySubKey -Writable -Callback {
+        param($baseKey, $aimKey)
+        $resolvedOrig = $SavedStartType
         if ($null -ne $aimKey) {
-            if ($null -eq $origStart) {
+            if ($null -eq $resolvedOrig) {
                 $rawOrig = $aimKey.GetValue($script:CrbOrigShellHwValueName, $null)
                 $parsedOrig = 0
                 if ($null -ne $rawOrig -and [int]::TryParse([string]$rawOrig, [ref]$parsedOrig)) {
-                    $origStart = $parsedOrig
+                    $resolvedOrig = $parsedOrig
                 }
             }
             $aimKey.DeleteValue('RunShellHWDetection', $false)
             $aimKey.DeleteValue($script:CrbOrigShellHwValueName, $false)
         }
+        return $resolvedOrig
+    }
 
-        $startMode = $null
-        if ($null -ne $origStart) {
-            switch ([int]$origStart) {
-                2 { $startMode = 'auto' }
-                3 { $startMode = 'demand' }
-                4 { $startMode = 'disabled' }
-            }
+    $startMode = $null
+    if ($null -ne $origStart) {
+        switch ([int]$origStart) {
+            2 { $startMode = 'auto' }
+            3 { $startMode = 'demand' }
+            4 { $startMode = 'disabled' }
         }
+    }
 
-        $startedService = $false
-        if ($null -ne $startMode) {
-            if ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
-                $resolvedSc = if ([string]::IsNullOrWhiteSpace($ScExe)) {
-                    Get-System32ToolPath -ToolName 'sc.exe'
-                }
-                else {
-                    $ScExe
-                }
-                $shwSvc = Get-Service -Name 'ShellHWDetection' -ErrorAction SilentlyContinue
-                if ($null -ne $shwSvc) {
-                    Invoke-NativeProcess -FilePath $resolvedSc -Arguments @('config', 'ShellHWDetection', 'start=', $startMode) -TimeoutMs 15000 | Out-Null
-                    if ([int]$origStart -eq 2) {
-                        if ($shwSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
-                            Start-Service -Name 'ShellHWDetection' -ErrorAction SilentlyContinue
-                        }
-                        $startedService = $true
-                    }
-                }
+    $startedService = $false
+    if ($null -ne $startMode) {
+        if ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
+            $resolvedSc = if ([string]::IsNullOrWhiteSpace($ScExe)) {
+                Get-System32ToolPath -ToolName 'sc.exe'
             }
             else {
-                $shwKey = $baseKey.CreateSubKey($ShellHwServiceSubKey, $true)
+                $ScExe
+            }
+            $shwSvc = Get-Service -Name 'ShellHWDetection' -ErrorAction SilentlyContinue
+            if ($null -ne $shwSvc) {
+                Invoke-NativeProcess -FilePath $resolvedSc -Arguments @('config', 'ShellHWDetection', 'start=', $startMode) -TimeoutMs 15000 | Out-Null
+                if ([int]$origStart -eq 2) {
+                    if ($shwSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                        Start-Service -Name 'ShellHWDetection' -ErrorAction SilentlyContinue
+                    }
+                    $startedService = $true
+                }
+            }
+        }
+        else {
+            Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $ShellHwServiceSubKey -Create -Callback {
+                param($baseKey, $shwKey)
                 if ($null -ne $shwKey) {
                     $shwKey.SetValue('Start', [int]$origStart, [Microsoft.Win32.RegistryValueKind]::DWord)
                 }
-                $startedService = ([int]$origStart -eq 2)
-            }
-        }
-
-        return [pscustomobject]@{
-            RestoredStart  = $origStart
-            StartMode      = $startMode
-            StartedService = $startedService
+            } | Out-Null
+            $startedService = ([int]$origStart -eq 2)
         }
     }
-    finally {
-        if ($null -ne $shwKey) { $shwKey.Close() }
-        if ($null -ne $aimKey) { $aimKey.Close() }
-        if ($null -ne $baseKey) { $baseKey.Close() }
-    }
-}
 
-function Stop-AndRemoveAimServices {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$ScExe
-    )
-
-    $aimSvc = Get-Service -Name 'AIMtkRD' -ErrorAction SilentlyContinue
-    if ($null -ne $aimSvc) {
-        if ($aimSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-            Stop-Service -Name 'AIMtkRD' -Force -ErrorAction SilentlyContinue
-        }
-        $delSvc = Invoke-NativeProcess -FilePath $ScExe -Arguments @('delete', 'AIMtkRD') -TimeoutMs 15000
-        if ($delSvc.ExitCode -ne 0) {
-            Write-Warning "sc.exe delete AIMtkRD returned exit $($delSvc.ExitCode): $($delSvc.StdErr)"
-        }
+    return [pscustomobject]@{
+        RestoredStart  = $origStart
+        StartMode      = $startMode
+        StartedService = $startedService
     }
 }
 
@@ -3615,16 +3561,26 @@ function Invoke-MountAimVolume {
         [Parameter(Mandatory = $false)]
         [AllowEmptyString()]
         [AllowNull()]
-        [string]$ExpectedInstalledDigest = ''
+        [string]$ExpectedInstalledDigest = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipPreMountChecks,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SuppressStatusLine
     )
 
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
     $validSid = Assert-ValidUserSid -Sid $UserSid
-    Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
-    Assert-InstalledAimTrusted -RefreshTrustedAimHashes:$RefreshTrustedAimHashes -ExpectedInstalledDigest $ExpectedInstalledDigest
+    if (-not $SkipPreMountChecks) {
+        Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
+        Assert-InstalledAimTrusted -RefreshTrustedAimHashes:$RefreshTrustedAimHashes -ExpectedInstalledDigest $ExpectedInstalledDigest
+    }
     Ensure-AimTkRdService
-    Assert-DriveUnoccupied -DriveLetter $upper -MessagePrefix 'Target drive'
+    if (-not $SkipPreMountChecks) {
+        Assert-DriveUnoccupied -DriveLetter $upper -MessagePrefix 'Target drive'
+    }
 
     $rootPath = "${upper}:\"
 
@@ -3729,7 +3685,9 @@ function Invoke-MountAimVolume {
         Set-DefenderPathExclusion -DriveLetter $upper -Enable:$true -NonFatal -AllowRegisteredAim | Out-Null
     }
 
-    [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${upper}:")
+    if (-not $SuppressStatusLine) {
+        [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${upper}:")
+    }
     return 0
 }
 
@@ -3740,7 +3698,7 @@ function Invoke-CleanupEmptyAimServices {
         [string]$ScExe
     )
 
-    Stop-AndRemoveAimServices -ScExe $ScExe
+    Stop-AndRemoveNamedService -ScExe $ScExe -ServiceName 'AIMtkRD'
     Restore-ShellHWDetectionOriginalStart -ScExe $ScExe | Out-Null
 }
 
@@ -3947,6 +3905,158 @@ function Get-PhdskmntOemInfNames {
     return @($results.ToArray())
 }
 
+function Stop-AimServicesAndProcesses {
+    [CmdletBinding()]
+    param()
+
+    foreach ($svcName in @('AIMtkRD', 'AIMtk-svc')) {
+        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if ($null -ne $svc -and $svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $taskkillExe = Get-System32ToolPath -ToolName 'taskkill.exe'
+    if ([System.IO.File]::Exists($taskkillExe)) {
+        foreach ($img in @('AIMtk-svc.exe', 'RamDyn.exe')) {
+            Invoke-NativeProcess -FilePath $taskkillExe -Arguments @('/F', '/IM', $img) -TimeoutMs 10000 | Out-Null
+        }
+    }
+}
+
+function Invoke-DismountAllAimUnits {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$AimLlPath,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Force,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$CleanManagedDriveRegistry,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$PrimaryOldDriveLetter = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$VerifyZeroUnitsAfter
+    )
+
+    $mountedLetters = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $unitOnlyIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $listText = Get-AimLlFullListOutput -AimLlPath $AimLlPath
+    if (-not [string]::IsNullOrWhiteSpace($listText)) {
+        foreach ($m in [regex]::Matches($listText, '(?im)Mounted at\s+([A-Za-z]):\\?')) {
+            [void]$mountedLetters.Add($m.Groups[1].Value.ToUpperInvariant())
+        }
+        $blocks = $listText -split '(?im)(?=^\s*(?:Device\s+number\s+[0-9a-f]+|Unit\s+\d+))'
+        foreach ($blk in $blocks) {
+            $um = [regex]::Match($blk, '(?im)^\s*(?:Device\s+number\s+([0-9a-f]{1,8})|Unit\s+(\d+))')
+            if ($um.Success -and ($blk -notmatch '(?im)Mounted at\s+[A-Za-z]:\\?')) {
+                $uid = if ($um.Groups[1].Success) { $um.Groups[1].Value } else { $um.Groups[2].Value }
+                [void]$unitOnlyIds.Add($uid)
+            }
+        }
+    }
+
+    foreach ($cf in @(Get-CimAimDisks -ExcludeDriveUpper '')) {
+        if (-not [string]::IsNullOrWhiteSpace($cf.DriveLetter)) {
+            [void]$mountedLetters.Add($cf.DriveLetter.ToUpperInvariant())
+        }
+    }
+    foreach ($pf in @(Get-RamDynProcessDisks -ExcludeDriveUpper '')) {
+        if (-not [string]::IsNullOrWhiteSpace($pf.DriveLetter)) {
+            [void]$mountedLetters.Add($pf.DriveLetter.ToUpperInvariant())
+        }
+    }
+
+    foreach ($ltr in @($mountedLetters)) {
+        if ($ltr -eq 'C') { continue }
+        $dismRes = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @('-d', '-m', "${ltr}:") -TimeoutMs 30000
+        if ($dismRes.ExitCode -ne 0) {
+            if ($Force) {
+                Write-Warning "Graceful dismount (-d) failed for ${ltr}: (exit $($dismRes.ExitCode)); retrying with forced dismount (-D)."
+                $forceRes = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @('-D', '-m', "${ltr}:") -TimeoutMs 30000
+                if ($forceRes.ExitCode -ne 0) {
+                    throw "Forced dismount (-D) failed for ${ltr}: (exit $($forceRes.ExitCode)): $($forceRes.StdOut) $($forceRes.StdErr)"
+                }
+            }
+            else {
+                throw "Failed to dismount ${ltr}: cleanly (exit $($dismRes.ExitCode)); open handles may be locking the volume. $($dismRes.StdErr)"
+            }
+        }
+        if ($CleanManagedDriveRegistry -and (Test-ManagedAimDriveRegistry -DriveLetter $ltr)) {
+            Set-DefenderPathExclusion -DriveLetter $ltr -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
+            Remove-AimDriveRegistryKeys -DriveLetter $ltr | Out-Null
+        }
+    }
+
+    foreach ($unitId in @($unitOnlyIds)) {
+        $dismUnit = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @('-d', '-u', $unitId) -TimeoutMs 30000
+        if ($dismUnit.ExitCode -ne 0) {
+            if ($Force) {
+                Write-Warning "Graceful dismount (-d) failed for unit ${unitId} (exit $($dismUnit.ExitCode)); retrying with forced dismount (-D)."
+                $forceUnit = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @('-D', '-u', $unitId) -TimeoutMs 30000
+                if ($forceUnit.ExitCode -ne 0) {
+                    throw "Forced dismount (-D) failed for unit ${unitId} (exit $($forceUnit.ExitCode)): $($forceUnit.StdOut) $($forceUnit.StdErr)"
+                }
+            }
+            else {
+                throw "Failed to dismount AIM unit ${unitId} cleanly (exit $($dismUnit.ExitCode))."
+            }
+        }
+    }
+
+    if ($CleanManagedDriveRegistry -and (-not [string]::IsNullOrWhiteSpace($PrimaryOldDriveLetter))) {
+        $oldClean = Assert-ValidDriveLetter -Letter $PrimaryOldDriveLetter -ParameterName 'OldDriveLetter'
+        if (Test-ManagedAimDriveRegistry -DriveLetter $oldClean) {
+            Set-DefenderPathExclusion -DriveLetter $oldClean -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
+            Remove-AimDriveRegistryKeys -DriveLetter $oldClean | Out-Null
+        }
+    }
+
+    if ($VerifyZeroUnitsAfter -or $mountedLetters.Count -gt 0 -or $unitOnlyIds.Count -gt 0) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $allExited = $false
+        while ($sw.Elapsed.TotalSeconds -lt 15) {
+            $stillMounted = $false
+            foreach ($ltr in @($mountedLetters)) {
+                if ($ltr -ne 'C' -and [System.IO.Directory]::Exists("${ltr}:\")) {
+                    $stillMounted = $true
+                    break
+                }
+            }
+            if ($VerifyZeroUnitsAfter) {
+                $remUnits = @(Get-AimLlUnitIdList -AimLlPath $AimLlPath)
+                $remRamDyn = @(Get-RamDynProcessDisks -ExcludeDriveUpper '')
+                if ((-not $stillMounted) -and ($remUnits.Count -eq 0) -and ($remRamDyn.Count -eq 0)) {
+                    $allExited = $true
+                    break
+                }
+            }
+            else {
+                $remRamDyn = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='RamDyn.exe'" -ErrorAction SilentlyContinue)
+                if ((-not $stillMounted) -and ($remRamDyn.Count -eq 0)) {
+                    $allExited = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        $sw.Stop()
+        if (-not $allExited) {
+            if ($VerifyZeroUnitsAfter) {
+                $remUnitsAfter = @(Get-AimLlUnitIdList -AimLlPath $AimLlPath)
+                $remRamDynAfter = @(Get-RamDynProcessDisks -ExcludeDriveUpper '')
+                throw "Timed out waiting for 0 AIM units ($($remUnitsAfter -join ',')) and 0 RamDyn.exe processes ($($remRamDynAfter.Count)) before upgrade."
+            }
+            throw 'Timed out waiting for AIM virtual disk(s) and RamDyn.exe processes to exit during clean teardown.'
+        }
+    }
+}
+
 function Invoke-StagedCleanAimTeardown {
     [CmdletBinding()]
     param(
@@ -3984,7 +4094,10 @@ function Invoke-StagedCleanAimTeardown {
 
         [Parameter(Mandatory = $false)]
         [ValidateRange(0, 10000)]
-        [int]$DriverUnloadRetryDelayMs = 1000
+        [int]$DriverUnloadRetryDelayMs = 1000,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipDismount
     )
 
     # SECURITY INVARIANT: Never execute any binary from $AimInstallDir.
@@ -3994,106 +4107,13 @@ function Invoke-StagedCleanAimTeardown {
         throw "Verified staged aim_ll.exe missing at '${stagedAimLl}'."
     }
 
-    $mountedLetters = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $unitOnlyIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-
-    $listText = Get-AimLlFullListOutput -AimLlPath $stagedAimLl
-    if (-not [string]::IsNullOrWhiteSpace($listText)) {
-        foreach ($m in [regex]::Matches($listText, '(?im)Mounted at\s+([A-Za-z]):\\?')) {
-            [void]$mountedLetters.Add($m.Groups[1].Value.ToUpperInvariant())
-        }
-        $blocks = $listText -split '(?im)(?=^\s*(?:Device\s+number\s+[0-9a-f]+|Unit\s+\d+))'
-        foreach ($blk in $blocks) {
-            $um = [regex]::Match($blk, '(?im)^\s*(?:Device\s+number\s+([0-9a-f]{1,8})|Unit\s+(\d+))')
-            if ($um.Success -and ($blk -notmatch '(?im)Mounted at\s+[A-Za-z]:\\?')) {
-                $uid = if ($um.Groups[1].Success) { $um.Groups[1].Value } else { $um.Groups[2].Value }
-                [void]$unitOnlyIds.Add($uid)
-            }
-        }
-    }
-
-    foreach ($cf in @(Get-CimAimDisks -ExcludeDriveUpper '')) {
-        if (-not [string]::IsNullOrWhiteSpace($cf.DriveLetter)) {
-            [void]$mountedLetters.Add($cf.DriveLetter.ToUpperInvariant())
-        }
-    }
-    foreach ($pf in @(Get-RamDynProcessDisks -ExcludeDriveUpper '')) {
-        if (-not [string]::IsNullOrWhiteSpace($pf.DriveLetter)) {
-            [void]$mountedLetters.Add($pf.DriveLetter.ToUpperInvariant())
-        }
-    }
-
     # Step 1: Dismount all active AIM virtual disks via verified staged aim_ll.exe
-    foreach ($ltr in @($mountedLetters)) {
-        if ($ltr -eq 'C') { continue }
-        $dismRes = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('-d', '-m', "${ltr}:") -TimeoutMs 30000
-        if ($dismRes.ExitCode -ne 0) {
-            if ($Force) {
-                Write-Warning "Graceful dismount (-d) failed for ${ltr}: (exit $($dismRes.ExitCode)); retrying with forced dismount (-D)."
-                $forceRes = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('-D', '-m', "${ltr}:") -TimeoutMs 30000
-                if ($forceRes.ExitCode -ne 0) {
-                    throw "Forced dismount (-D) failed for ${ltr}: (exit $($forceRes.ExitCode)): $($forceRes.StdOut) $($forceRes.StdErr)"
-                }
-            }
-            else {
-                throw "Failed to dismount ${ltr}: cleanly (exit $($dismRes.ExitCode)); open handles may be locking the volume. $($dismRes.StdErr)"
-            }
-        }
-    }
-
-    foreach ($unitId in @($unitOnlyIds)) {
-        $dismUnit = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('-d', '-u', $unitId) -TimeoutMs 30000
-        if ($dismUnit.ExitCode -ne 0) {
-            if ($Force) {
-                Write-Warning "Graceful dismount (-d) failed for unit ${unitId} (exit $($dismUnit.ExitCode)); retrying with forced dismount (-D)."
-                $forceUnit = Invoke-NativeProcess -FilePath $stagedAimLl -Arguments @('-D', '-u', $unitId) -TimeoutMs 30000
-                if ($forceUnit.ExitCode -ne 0) {
-                    throw "Forced dismount (-D) failed for unit ${unitId} (exit $($forceUnit.ExitCode)): $($forceUnit.StdOut) $($forceUnit.StdErr)"
-                }
-            }
-            else {
-                throw "Failed to dismount AIM unit ${unitId} cleanly (exit $($dismUnit.ExitCode))."
-            }
-        }
-    }
-
-    if ($mountedLetters.Count -gt 0 -or $unitOnlyIds.Count -gt 0) {
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $allExited = $false
-        while ($sw.Elapsed.TotalSeconds -lt 15) {
-            $stillMounted = $false
-            foreach ($ltr in @($mountedLetters)) {
-                if ($ltr -ne 'C' -and [System.IO.Directory]::Exists("${ltr}:\")) {
-                    $stillMounted = $true
-                    break
-                }
-            }
-            $remRamDyn = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='RamDyn.exe'" -ErrorAction SilentlyContinue)
-            if ((-not $stillMounted) -and ($remRamDyn.Count -eq 0)) {
-                $allExited = $true
-                break
-            }
-            Start-Sleep -Milliseconds 200
-        }
-        $sw.Stop()
-        if (-not $allExited) {
-            throw 'Timed out waiting for AIM virtual disk(s) and RamDyn.exe processes to exit during clean teardown.'
-        }
+    if (-not $SkipDismount) {
+        Invoke-DismountAllAimUnits -AimLlPath $stagedAimLl -Force:$Force
     }
 
     # Step 2: Stop AIM services & terminate residual helper processes after dismount succeeded
-    foreach ($svcName in @('AIMtkRD', 'AIMtk-svc')) {
-        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-        if ($null -ne $svc -and $svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-            Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-        }
-    }
-    $taskkillExe = Get-System32ToolPath -ToolName 'taskkill.exe'
-    if ([System.IO.File]::Exists($taskkillExe)) {
-        foreach ($img in @('AIMtk-svc.exe', 'RamDyn.exe')) {
-            Invoke-NativeProcess -FilePath $taskkillExe -Arguments @('/F', '/IM', $img) -TimeoutMs 10000 | Out-Null
-        }
-    }
+    Stop-AimServicesAndProcesses
 
     # Step 3: Uninstall kernel driver using verified staged aim_ll.exe, then unconditionally clean DriverStore via pnputil.exe
     # Immediately after removing ROOT\SCSIADAPTER\0000 ("1 device(s) removed"), Windows may take
@@ -4138,12 +4158,8 @@ function Invoke-StagedCleanAimTeardown {
     }
 
     # Step 4: Remove AIM services (including phdskmnt if still registered)
-    Stop-AndRemoveNamedService -ScExe $ScExe -ServiceName 'AIMtkRD'
-    Stop-AndRemoveNamedService -ScExe $ScExe -ServiceName 'AIMtk-svc'
-    $phdskAfter = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
-    if ($null -ne $phdskAfter) {
-        Stop-Service -Name 'phdskmnt' -Force -ErrorAction SilentlyContinue
-        Stop-AndRemoveNamedService -ScExe $ScExe -ServiceName 'phdskmnt'
+    foreach ($svcName in @('AIMtkRD', 'AIMtk-svc', 'phdskmnt')) {
+        Stop-AndRemoveNamedService -ScExe $ScExe -ServiceName $svcName
     }
 
     # Step 5: Purge all files/subdirectories inside $AimInstallDir (reparse-safe)
@@ -4175,23 +4191,20 @@ function Invoke-StagedCleanAimTeardown {
         # Clear Uninstall\AIM-tk and AIM-tk\DriverVersion while keeping external <Drive>_* keys,
         # so the subsequent config.exe /fullsilent performs a full fresh driver + 10-file install
         # instead of entering partial upgrade mode over the purged AIM Toolkit folder.
-        $baseKeyKeep = $null
-        try {
-            $baseKeyKeep = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+        Invoke-WithRegistry64Key -RegistryHive $RegistryHive -Callback {
+            param($baseKeyKeep, $sub)
             $baseKeyKeep.DeleteSubKeyTree($UninstallSubKey, $false)
-            $aimRegKeep = $baseKeyKeep.OpenSubKey($AimRegistrySubKey, $true)
-            if ($null -ne $aimRegKeep) {
-                try {
+            $aimRegKeep = $null
+            try {
+                $aimRegKeep = $baseKeyKeep.OpenSubKey($AimRegistrySubKey, $true)
+                if ($null -ne $aimRegKeep) {
                     $aimRegKeep.DeleteValue('DriverVersion', $false)
                 }
-                finally {
-                    $aimRegKeep.Close()
-                }
             }
-        }
-        finally {
-            if ($null -ne $baseKeyKeep) { $baseKeyKeep.Close() }
-        }
+            finally {
+                if ($null -ne $aimRegKeep) { $aimRegKeep.Close() }
+            }
+        } | Out-Null
     }
     else {
         if (-not [string]::IsNullOrEmpty($cleanupUpper) -and $RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
@@ -4200,9 +4213,8 @@ function Invoke-StagedCleanAimTeardown {
             }
         }
         $savedShwStart = Get-ShellHWDetectionOriginalStart -RegistryHive $RegistryHive -AimRegistrySubKey $AimRegistrySubKey
-        $baseKey = $null
-        try {
-            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, [Microsoft.Win32.RegistryView]::Registry64)
+        Invoke-WithRegistry64Key -RegistryHive $RegistryHive -Callback {
+            param($baseKey, $sub)
             $baseKey.DeleteSubKeyTree($AimRegistrySubKey, $false)
             $baseKey.DeleteSubKeyTree($UninstallSubKey, $false)
             if ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
@@ -4214,11 +4226,81 @@ function Invoke-StagedCleanAimTeardown {
                     $baseKey.DeleteSubKeyTree($ctxKey, $false)
                 }
             }
-        }
-        finally {
-            if ($null -ne $baseKey) { $baseKey.Close() }
-        }
+        } | Out-Null
         Restore-ShellHWDetectionOriginalStart -ScExe $ScExe -SavedStartType $savedShwStart -RegistryHive $RegistryHive -AimRegistrySubKey $AimRegistrySubKey | Out-Null
+    }
+}
+
+function Invoke-CleanReinstallAndMount {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ScExe,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$RequireDriveUnoccupiedBeforeTeardown,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$IsUpdateOnly
+    )
+
+    $stagedPkg = Expand-VerifiedAimPackage `
+        -InstallerPath $InstallerPath `
+        -ExpectedSha256 $ExpectedSha256 `
+        -AllowUnpinnedInstaller:$AllowUnpinnedInstaller
+    try {
+        $driveUpper = ''
+        $validLabel = ''
+        $validSid = ''
+        if (-not $IsUpdateOnly) {
+            $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+            $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
+            $validSid = Assert-ValidUserSid -Sid $UserSid
+            Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
+            if ($RequireDriveUnoccupiedBeforeTeardown) {
+                Assert-DriveUnoccupied -DriveLetter $driveUpper -MessagePrefix 'Target drive'
+            }
+        }
+
+        Invoke-StagedCleanAimTeardown `
+            -StagedPackage $stagedPkg `
+            -ScExe $ScExe `
+            -Force:$ForceDismount `
+            -PreserveExternalAimConfig `
+            -CleanupDriveLetter $driveUpper
+
+        Invoke-VerifiedAimInstaller -StagedPackage $stagedPkg
+
+        if (Test-AimRebootRequired -MountSucceeded:$true) {
+            [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
+            return 0
+        }
+
+        if ($IsUpdateOnly) {
+            $extRegDisks = @(Get-AimRegistryDisks)
+            if ($extRegDisks.Count -gt 0) {
+                Ensure-AimTkRdService
+                Start-Service -Name 'AIMtkRD' -ErrorAction SilentlyContinue
+            }
+            [Console]::Out.WriteLine('[cached-ram-build] STATUS=OK UPDATE_ONLY=1')
+            return 0
+        }
+
+        if ($RequireDriveUnoccupiedBeforeTeardown) {
+            Assert-DriveUnoccupied -DriveLetter $driveUpper -MessagePrefix 'Target drive'
+        }
+        return (Invoke-MountAimVolume `
+            -DriveLetter $driveUpper `
+            -SizeGB $SizeGB `
+            -Dynamic $Dynamic `
+            -BlockSizeExp $BlockSizeExp `
+            -Label $validLabel `
+            -UserSid $validSid `
+            -WaitTimeoutSec $WaitTimeoutSec `
+            -DefenderExclusionFlag $SetDefenderExclusion)
+    }
+    finally {
+        Remove-StagingDirsSafe -StagedPackage $stagedPkg
     }
 }
 
@@ -4234,62 +4316,10 @@ function Invoke-AimActionInstall {
     }
 
     if ($CleanReinstall) {
-        $stagedPkg = Expand-VerifiedAimPackage `
-            -InstallerPath $InstallerPath `
-            -ExpectedSha256 $ExpectedSha256 `
-            -AllowUnpinnedInstaller:$AllowUnpinnedInstaller
-        try {
-            $driveUpper = if ($UpdateOnly) {
-                ''
-            }
-            else {
-                Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
-            }
-            if (-not $UpdateOnly) {
-                $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
-                $validSid = Assert-ValidUserSid -Sid $UserSid
-                Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
-                Assert-DriveUnoccupied -DriveLetter $driveUpper -MessagePrefix 'Target drive'
-            }
-
-            Invoke-StagedCleanAimTeardown `
-                -StagedPackage $stagedPkg `
-                -ScExe $ScExe `
-                -Force:$ForceDismount `
-                -PreserveExternalAimConfig `
-                -CleanupDriveLetter $driveUpper
-
-            Invoke-VerifiedAimInstaller -StagedPackage $stagedPkg
-
-            if (Test-AimRebootRequired -MountSucceeded:$true) {
-                [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
-                return 0
-            }
-
-            if ($UpdateOnly) {
-                $extRegDisks = @(Get-AimRegistryDisks)
-                if ($extRegDisks.Count -gt 0) {
-                    Ensure-AimTkRdService
-                    Start-Service -Name 'AIMtkRD' -ErrorAction SilentlyContinue
-                }
-                [Console]::Out.WriteLine('[cached-ram-build] STATUS=OK UPDATE_ONLY=1')
-                return 0
-            }
-
-            Assert-DriveUnoccupied -DriveLetter $driveUpper -MessagePrefix 'Target drive'
-            return (Invoke-MountAimVolume `
-                -DriveLetter $driveUpper `
-                -SizeGB $SizeGB `
-                -Dynamic $Dynamic `
-                -BlockSizeExp $BlockSizeExp `
-                -Label $validLabel `
-                -UserSid $validSid `
-                -WaitTimeoutSec $WaitTimeoutSec `
-                -DefenderExclusionFlag $SetDefenderExclusion)
-        }
-        finally {
-            Remove-StagingDirsSafe -StagedPackage $stagedPkg
-        }
+        return (Invoke-CleanReinstallAndMount `
+            -ScExe $ScExe `
+            -RequireDriveUnoccupiedBeforeTeardown:(-not $UpdateOnly) `
+            -IsUpdateOnly:$UpdateOnly)
     }
 
     if ($UpdateOnly) {
@@ -4352,38 +4382,7 @@ function Invoke-AimActionMount {
     Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
 
     if ($CleanReinstall) {
-        $stagedPkg = Expand-VerifiedAimPackage `
-            -InstallerPath $InstallerPath `
-            -ExpectedSha256 $ExpectedSha256 `
-            -AllowUnpinnedInstaller:$AllowUnpinnedInstaller
-        try {
-            Invoke-StagedCleanAimTeardown `
-                -StagedPackage $stagedPkg `
-                -ScExe $ScExe `
-                -Force:$ForceDismount `
-                -PreserveExternalAimConfig `
-                -CleanupDriveLetter $driveUpper
-
-            Invoke-VerifiedAimInstaller -StagedPackage $stagedPkg
-
-            if (Test-AimRebootRequired -MountSucceeded:$true) {
-                [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
-                return 0
-            }
-
-            return (Invoke-MountAimVolume `
-                -DriveLetter $driveUpper `
-                -SizeGB $SizeGB `
-                -Dynamic $Dynamic `
-                -BlockSizeExp $BlockSizeExp `
-                -Label $validLabel `
-                -UserSid $validSid `
-                -WaitTimeoutSec $WaitTimeoutSec `
-                -DefenderExclusionFlag $SetDefenderExclusion)
-        }
-        finally {
-            Remove-StagingDirsSafe -StagedPackage $stagedPkg
-        }
+        return (Invoke-CleanReinstallAndMount -ScExe $ScExe)
     }
 
     return (Invoke-MountAimVolume `
@@ -4471,104 +4470,52 @@ function Invoke-DismountAllAimUnitsWithAimLl {
         throw "aim_ll.exe not found at '${AimLlPath}'."
     }
 
-    $mountedLetters = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $unitOnlyIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    Invoke-DismountAllAimUnits `
+        -AimLlPath $AimLlPath `
+        -Force:$Force `
+        -CleanManagedDriveRegistry `
+        -PrimaryOldDriveLetter $PrimaryOldDriveLetter `
+        -VerifyZeroUnitsAfter
+}
 
-    $listText = Get-AimLlFullListOutput -AimLlPath $AimLlPath
-    if (-not [string]::IsNullOrWhiteSpace($listText)) {
-        foreach ($m in [regex]::Matches($listText, '(?im)Mounted at\s+([A-Za-z]):\\?')) {
-            [void]$mountedLetters.Add($m.Groups[1].Value.ToUpperInvariant())
-        }
-        $blocks = $listText -split '(?im)(?=^\s*(?:Device\s+number\s+[0-9a-f]+|Unit\s+\d+))'
-        foreach ($blk in $blocks) {
-            $um = [regex]::Match($blk, '(?im)^\s*(?:Device\s+number\s+([0-9a-f]{1,8})|Unit\s+(\d+))')
-            if ($um.Success -and ($blk -notmatch '(?im)Mounted at\s+[A-Za-z]:\\?')) {
-                $uid = if ($um.Groups[1].Success) { $um.Groups[1].Value } else { $um.Groups[2].Value }
-                [void]$unitOnlyIds.Add($uid)
-            }
-        }
-    }
+function Get-VolumeMigrationExcludeDirs {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OldDriveUpper,
 
-    foreach ($cf in @(Get-CimAimDisks -ExcludeDriveUpper '')) {
-        if (-not [string]::IsNullOrWhiteSpace($cf.DriveLetter)) {
-            [void]$mountedLetters.Add($cf.DriveLetter.ToUpperInvariant())
-        }
-    }
-    foreach ($pf in @(Get-RamDynProcessDisks -ExcludeDriveUpper '')) {
-        if (-not [string]::IsNullOrWhiteSpace($pf.DriveLetter)) {
-            [void]$mountedLetters.Add($pf.DriveLetter.ToUpperInvariant())
-        }
-    }
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = ''
+    )
 
-    $dismountFlag = if ($Force) { '-D' } else { '-d' }
-    foreach ($ltr in @($mountedLetters)) {
-        if ($ltr -eq 'C') { continue }
-        $dismRes = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @('-d', '-m', "${ltr}:") -TimeoutMs 30000
-        if ($dismRes.ExitCode -ne 0) {
-            if ($Force) {
-                Write-Warning "Graceful dismount (-d) failed for ${ltr}: (exit $($dismRes.ExitCode)); retrying with forced dismount (-D)."
-                $forceRes = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @($dismountFlag, '-m', "${ltr}:") -TimeoutMs 30000
-                if ($forceRes.ExitCode -ne 0) {
-                    throw "Forced dismount (-D) failed for ${ltr}: (exit $($forceRes.ExitCode)): $($forceRes.StdOut) $($forceRes.StdErr)"
-                }
-            }
-            else {
-                throw "Failed to dismount ${ltr}: cleanly (exit $($dismRes.ExitCode)); open handles may be locking the volume. $($dismRes.StdErr)"
-            }
-        }
-        if (Test-ManagedAimDriveRegistry -DriveLetter $ltr) {
-            Set-DefenderPathExclusion -DriveLetter $ltr -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
-            Remove-AimDriveRegistryKeys -DriveLetter $ltr | Out-Null
-        }
+    $xdList = New-Object System.Collections.Generic.List[string]
+    $xdList.Add('System Volume Information')
+    $xdList.Add('$RECYCLE.BIN')
+    if (-not [string]::IsNullOrWhiteSpace($TempRelPath)) {
+        $xdList.Add("${OldDriveUpper}:\${TempRelPath}")
     }
+    return @($xdList.ToArray())
+}
 
-    foreach ($unitId in @($unitOnlyIds)) {
-        $dismUnit = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @('-d', '-u', $unitId) -TimeoutMs 30000
-        if ($dismUnit.ExitCode -ne 0) {
-            if ($Force) {
-                Write-Warning "Graceful dismount (-d) failed for unit ${unitId} (exit $($dismUnit.ExitCode)); retrying with forced dismount (-D)."
-                $forceUnit = Invoke-NativeProcess -FilePath $AimLlPath -Arguments @($dismountFlag, '-u', $unitId) -TimeoutMs 30000
-                if ($forceUnit.ExitCode -ne 0) {
-                    throw "Forced dismount (-D) failed for unit ${unitId} (exit $($forceUnit.ExitCode)): $($forceUnit.StdOut) $($forceUnit.StdErr)"
-                }
-            }
-            else {
-                throw "Failed to dismount AIM unit ${unitId} cleanly (exit $($dismUnit.ExitCode))."
-            }
-        }
-    }
+function Assert-ValidRebuildTempRamDiskArgs {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$MigrationModeValue = $MigrationMode,
 
-    if (-not [string]::IsNullOrWhiteSpace($PrimaryOldDriveLetter)) {
-        $oldClean = Assert-ValidDriveLetter -Letter $PrimaryOldDriveLetter -ParameterName 'OldDriveLetter'
-        if (Test-ManagedAimDriveRegistry -DriveLetter $oldClean) {
-            Set-DefenderPathExclusion -DriveLetter $oldClean -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
-            Remove-AimDriveRegistryKeys -DriveLetter $oldClean | Out-Null
-        }
-    }
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$InstallerPathValue = $InstallerPath,
 
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $allCleared = $false
-    while ($sw.Elapsed.TotalSeconds -lt 15) {
-        $stillMounted = $false
-        foreach ($ltr in @($mountedLetters)) {
-            if ($ltr -ne 'C' -and [System.IO.Directory]::Exists("${ltr}:\")) {
-                $stillMounted = $true
-                break
-            }
-        }
-        $remUnits = @(Get-AimLlUnitIdList -AimLlPath $AimLlPath)
-        $remRamDyn = @(Get-RamDynProcessDisks -ExcludeDriveUpper '')
-        if ((-not $stillMounted) -and ($remUnits.Count -eq 0) -and ($remRamDyn.Count -eq 0)) {
-            $allCleared = $true
-            break
-        }
-        Start-Sleep -Milliseconds 200
-    }
-    $sw.Stop()
-    if (-not $allCleared) {
-        $remUnitsAfter = @(Get-AimLlUnitIdList -AimLlPath $AimLlPath)
-        $remRamDynAfter = @(Get-RamDynProcessDisks -ExcludeDriveUpper '')
-        throw "Timed out waiting for 0 AIM units ($($remUnitsAfter -join ',')) and 0 RamDyn.exe processes ($($remRamDynAfter.Count)) before upgrade."
+        [Parameter(Mandatory = $false)]
+        [switch]$IsCleanReinstall = $CleanReinstall
+    )
+
+    if ($MigrationModeValue -eq 'TempRamDisk' -and ((-not [string]::IsNullOrWhiteSpace($InstallerPathValue)) -or $IsCleanReinstall)) {
+        throw '-MigrationMode TempRamDisk cannot be used when -InstallerPath or -CleanReinstall is specified.'
     }
 }
 
@@ -4599,9 +4546,7 @@ function Invoke-AimActionRebuild {
         Assert-DriveUnoccupied -DriveLetter $driveUpper -MessagePrefix 'Target new drive'
     }
 
-    if ($MigrationMode -eq 'TempRamDisk' -and ((-not [string]::IsNullOrWhiteSpace($InstallerPath)) -or $CleanReinstall)) {
-        throw '-MigrationMode TempRamDisk cannot be used when -InstallerPath or -CleanReinstall is specified.'
-    }
+    Assert-ValidRebuildTempRamDiskArgs -MigrationModeValue $MigrationMode -InstallerPathValue $InstallerPath -IsCleanReinstall:$CleanReinstall
 
     $stagingValidation = $null
     if ($MigrationMode -eq 'OnDisk' -and (-not [string]::IsNullOrWhiteSpace($StagingDir))) {
@@ -4656,12 +4601,7 @@ function Invoke-AimActionRebuild {
 
         # Step 1: Stage out user data (skipped automatically when !hasUserData or MigrationMode == 'None')
         if ($hasUserData) {
-            $xdList = New-Object System.Collections.Generic.List[string]
-            $xdList.Add('System Volume Information')
-            $xdList.Add('$RECYCLE.BIN')
-            if (-not [string]::IsNullOrWhiteSpace($relTemp)) {
-                $xdList.Add("${oldUpper}:\${relTemp}")
-            }
+            $xdArray = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $oldUpper -TempRelPath $relTemp)
 
             if ($MigrationMode -eq 'TempRamDisk') {
                 $tempLetter = Get-SpareTempDriveLetter -ExcludeLetters @($oldUpper, $driveUpper)
@@ -4677,7 +4617,8 @@ function Invoke-AimActionRebuild {
                         -Label 'CRB_STAGE' `
                         -UserSid $validSid `
                         -WaitTimeoutSec $WaitTimeoutSec `
-                        -DefenderExclusionFlag 0 | Out-Null
+                        -DefenderExclusionFlag 0 `
+                        -SuppressStatusLine | Out-Null
                 }
                 catch {
                     try { Remove-AimDriveRegistryKeys -DriveLetter $tempLetter | Out-Null } catch {}
@@ -4695,7 +4636,7 @@ function Invoke-AimActionRebuild {
                 }
 
                 try {
-                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${tempLetter}:\" -ExcludeDirs @($xdList.ToArray()) | Out-Null
+                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${tempLetter}:\" -ExcludeDirs $xdArray | Out-Null
                     $stagedDataWritten = $true
                 }
                 catch {
@@ -4707,7 +4648,7 @@ function Invoke-AimActionRebuild {
                 $runStagingDir = New-OnDiskStagingRunDir -StagingBase $stagingValidation.StagingBase -UserSid $validSid
                 $stagedDisplayPath = $runStagingDir
                 try {
-                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir $runStagingDir -ExcludeDirs @($xdList.ToArray()) | Out-Null
+                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir $runStagingDir -ExcludeDirs $xdArray | Out-Null
                     $stagedDataWritten = $true
                 }
                 catch {
@@ -4786,21 +4727,11 @@ function Invoke-AimActionRebuild {
                         -ScExe $ScExe `
                         -Force:$ForceDismount `
                         -PreserveExternalAimConfig `
-                        -CleanupDriveLetter $oldUpper
+                        -CleanupDriveLetter $oldUpper `
+                        -SkipDismount
                 }
                 else {
-                    foreach ($svcName in @('AIMtkRD', 'AIMtk-svc')) {
-                        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-                        if ($null -ne $svc -and $svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-                            Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-                        }
-                    }
-                    $taskkillExe = Get-System32ToolPath -ToolName 'taskkill.exe'
-                    if ([System.IO.File]::Exists($taskkillExe)) {
-                        foreach ($img in @('AIMtk-svc.exe', 'RamDyn.exe')) {
-                            Invoke-NativeProcess -FilePath $taskkillExe -Arguments @('/F', '/IM', $img) -TimeoutMs 10000 | Out-Null
-                        }
-                    }
+                    Stop-AimServicesAndProcesses
                 }
 
                 Invoke-VerifiedAimInstaller -StagedPackage $stagedPkg
@@ -4809,10 +4740,6 @@ function Invoke-AimActionRebuild {
                     if ($MigrationMode -eq 'OnDisk' -and (-not [string]::IsNullOrWhiteSpace($runStagingDir))) {
                         Remove-OnDiskStagingRunDirSafe -RunStagingDir $runStagingDir -BaseStagingDir $stagingValidation.StagingBase
                         $runStagingDir = ''
-                    }
-                    elseif ($stagedDataWritten -and (-not [string]::IsNullOrWhiteSpace($stagedDisplayPath))) {
-                        $preserveStagingOnExit = $true
-                        [Console]::Out.WriteLine("[cached-ram-build] STAGED_DATA_PRESERVED=${stagedDisplayPath}")
                     }
                     [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
                     return 0
@@ -4832,7 +4759,8 @@ function Invoke-AimActionRebuild {
                 -Label $validLabel `
                 -UserSid $validSid `
                 -WaitTimeoutSec $WaitTimeoutSec `
-                -DefenderExclusionFlag $SetDefenderExclusion | Out-Null
+                -DefenderExclusionFlag $SetDefenderExclusion `
+                -SuppressStatusLine | Out-Null
 
             $targetMounted = [System.IO.Directory]::Exists("${driveUpper}:\")
             if ((-not $targetMounted) -or (Test-AimRebootRequired -MountSucceeded:$targetMounted)) {
@@ -4866,6 +4794,7 @@ function Invoke-AimActionRebuild {
                 }
             }
 
+            [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${driveUpper}:")
             return 0
         }
         catch {
@@ -4944,7 +4873,9 @@ function Invoke-AimActionMoveDriveLetter {
         -WaitTimeoutSec $WaitTimeoutSec `
         -DefenderExclusionFlag $SetDefenderExclusion `
         -RefreshTrustedAimHashes:$RefreshTrustedAimHashes `
-        -ExpectedInstalledDigest $ExpectedInstalledDigest | Out-Null
+        -ExpectedInstalledDigest $ExpectedInstalledDigest `
+        -SkipPreMountChecks `
+        -SuppressStatusLine | Out-Null
 
     $newMounted = [System.IO.Directory]::Exists("${newUpper}:\")
     if ((-not $newMounted) -or (Test-AimRebootRequired -MountSucceeded:$newMounted)) {
@@ -4953,14 +4884,9 @@ function Invoke-AimActionMoveDriveLetter {
     }
 
     if ([System.IO.Directory]::Exists("${oldUpper}:\") -and (Test-VolumeHasUserData -DriveLetter $oldUpper -TempRelPath $relTemp)) {
-        $xdList = New-Object System.Collections.Generic.List[string]
-        $xdList.Add('System Volume Information')
-        $xdList.Add('$RECYCLE.BIN')
-        if (-not [string]::IsNullOrWhiteSpace($relTemp)) {
-            $xdList.Add("${oldUpper}:\${relTemp}")
-        }
+        $xdArray = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $oldUpper -TempRelPath $relTemp)
         try {
-            Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${newUpper}:\" -ExcludeDirs @($xdList.ToArray()) | Out-Null
+            Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${newUpper}:\" -ExcludeDirs $xdArray | Out-Null
         }
         catch {
             try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force | Out-Null } catch {}
@@ -5089,7 +5015,7 @@ function Invoke-AimActionUninstallAll {
         # Preserve saved CrbOrigShellHWStart before config.exe /silentuninstall potentially removes HKLM:\SOFTWARE\AIM-tk
         $savedShwStart = Get-ShellHWDetectionOriginalStart
 
-        Stop-AndRemoveAimServices -ScExe $ScExe
+        Stop-AndRemoveNamedService -ScExe $ScExe -ServiceName 'AIMtkRD'
 
         $installedConfigExe = [System.IO.Path]::Combine($script:DefaultAimInstallDir, 'config.exe')
         if ([System.IO.File]::Exists($installedConfigExe)) {
@@ -5192,8 +5118,8 @@ function Invoke-ProvisionerMain {
             throw "-MigrationMode, -StagingDir, -OldSizeGB, and -DismountOtherAimDisks can only be used with -Action Rebuild (got '${Action}')."
         }
     }
-    elseif ($MigrationMode -eq 'TempRamDisk' -and ((-not [string]::IsNullOrWhiteSpace($InstallerPath)) -or $CleanReinstall)) {
-        throw '-MigrationMode TempRamDisk cannot be used when -InstallerPath or -CleanReinstall is specified.'
+    else {
+        Assert-ValidRebuildTempRamDiskArgs -MigrationModeValue $MigrationMode -InstallerPathValue $InstallerPath -IsCleanReinstall:$CleanReinstall
     }
     if ((-not [string]::IsNullOrWhiteSpace($TempRelPath)) -and ($Action -notin @('Rebuild', 'MoveDriveLetter'))) {
         throw "-TempRelPath can only be used with -Action Rebuild or -Action MoveDriveLetter (got '${Action}')."

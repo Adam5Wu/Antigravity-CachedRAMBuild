@@ -18,69 +18,9 @@ $pioAdapterScript = Join-Path $toolsDir "pio_build_cache.py"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-
-$passed = 0
-$failed = 0
-
-function Assert-Test {
-    param(
-        [string]$Name,
-        [scriptblock]$Body
-    )
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    }
-    catch {
-        Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        throw $Message
-    }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "$Message (expected='$Expected', actual='$Actual')"
-    }
-}
-
-function Resolve-AnyPython {
-    $candidates = @(
-        $env:SERIAL_MONITOR_PYTHON,
-        (Join-Path $env:USERPROFILE ".platformio\penv\Scripts\python.exe"),
-        (Join-Path $env:APPDATA "uv\tools\platformio\Scripts\python.exe"),
-        (Join-Path $env:USERPROFILE "scoop\persist\uv\tools\versions\platformio\Scripts\python.exe"),
-        (Join-Path $env:USERPROFILE "scoop\persist\uv\tools\platformio\Scripts\python.exe"),
-        (Join-Path $env:USERPROFILE "pipx\venvs\platformio\Scripts\python.exe")
-    )
-    foreach ($c in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($c) -and [System.IO.File]::Exists($c)) {
-            return $c
-        }
-    }
-    $uvPyRoot = Join-Path $env:USERPROFILE "scoop\persist\uv\python\versions"
-    if ([System.IO.Directory]::Exists($uvPyRoot)) {
-        $pyExe = Get-ChildItem -LiteralPath $uvPyRoot -Filter "python.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -ne $pyExe) {
-            return $pyExe.FullName
-        }
-    }
-    foreach ($cmdName in @("python", "py")) {
-        $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
-        if ($null -ne $cmd -and [System.IO.File]::Exists($cmd.Source)) {
-            return $cmd.Source
-        }
-    }
-    throw "No Python executable found."
-}
+. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-CrbTestCounters
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -834,9 +774,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host ""
-Write-Host ("BuildEnv & Warmup Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-if ($failed -gt 0) {
-    exit 1
-}
-exit 0
+Complete-CrbTestSuite -SuiteName "BuildEnv & Warmup"

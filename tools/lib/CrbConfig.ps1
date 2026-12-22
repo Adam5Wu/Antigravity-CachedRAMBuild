@@ -81,16 +81,46 @@ function ConvertTo-NormalizedCrbConfig {
 
     $rawPostReboot = Get-CrbJsonPropertyValue $RawConfig "pendingPostRebootMount" $null
     if ($null -ne $rawPostReboot) {
-        $prm = [ordered]@{
-            driveLetter       = Get-CrbJsonPropertyValue $rawPostReboot "driveLetter" $null
-            sizeGB            = Get-CrbJsonPropertyValue $rawPostReboot "sizeGB" $defaults.volume.sizeGB
-            dynamic           = [bool](Get-CrbJsonPropertyValue $rawPostReboot "dynamic" $defaults.volume.dynamic)
-            blockSizeExp      = Get-CrbJsonPropertyValue $rawPostReboot "blockSizeExp" $defaults.volume.blockSizeExp
-            label             = [string](Get-CrbJsonPropertyValue $rawPostReboot "label" $defaults.volume.label)
-            defenderExclusion = [bool](Get-CrbJsonPropertyValue $rawPostReboot "defenderExclusion" $defaults.volume.defenderExclusion)
-            createdAt         = Get-CrbJsonPropertyValue $rawPostReboot "createdAt" $null
+        $rawDriveLetter = Get-CrbJsonPropertyValue $rawPostReboot "driveLetter" $null
+        $normDriveLetter = $null
+        if ($null -ne $rawDriveLetter) {
+            $dlTrim = ([string]$rawDriveLetter).Trim()
+            if ($dlTrim -match '^[A-Za-z]$') {
+                $dlUpper = $dlTrim.ToUpperInvariant()
+                if ($dlUpper -ne "C") {
+                    $normDriveLetter = $dlUpper
+                }
+            }
         }
-        $merged["pendingPostRebootMount"] = $prm
+
+        if ($null -eq $normDriveLetter) {
+            $merged["pendingPostRebootMount"] = $null
+        }
+        else {
+            $rawPrevDriveLetter = Get-CrbJsonPropertyValue $rawPostReboot "previousDriveLetter" $null
+            $normPrevDriveLetter = $null
+            if ($null -ne $rawPrevDriveLetter) {
+                $prevTrim = ([string]$rawPrevDriveLetter).Trim()
+                if ($prevTrim -match '^[A-Za-z]$') {
+                    $prevUpper = $prevTrim.ToUpperInvariant()
+                    if ($prevUpper -ne "C") {
+                        $normPrevDriveLetter = $prevUpper
+                    }
+                }
+            }
+
+            $prm = [ordered]@{
+                driveLetter         = $normDriveLetter
+                previousDriveLetter = $normPrevDriveLetter
+                sizeGB              = Get-CrbJsonPropertyValue $rawPostReboot "sizeGB" $defaults.volume.sizeGB
+                dynamic             = [bool](Get-CrbJsonPropertyValue $rawPostReboot "dynamic" $defaults.volume.dynamic)
+                blockSizeExp        = Get-CrbJsonPropertyValue $rawPostReboot "blockSizeExp" $defaults.volume.blockSizeExp
+                label               = [string](Get-CrbJsonPropertyValue $rawPostReboot "label" $defaults.volume.label)
+                defenderExclusion   = [bool](Get-CrbJsonPropertyValue $rawPostReboot "defenderExclusion" $defaults.volume.defenderExclusion)
+                createdAt           = Get-CrbJsonPropertyValue $rawPostReboot "createdAt" $null
+            }
+            $merged["pendingPostRebootMount"] = $prm
+        }
     }
     else {
         $merged["pendingPostRebootMount"] = $null

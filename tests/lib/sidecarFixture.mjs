@@ -8,6 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startManager, deleteDirectorySafe } from '../../sidecars/manager/main.mjs';
 import { readJsonSafe, writeAtomicUtf8 } from '../../sidecars/manager/fsSafe.mjs';
+import { UI_SCRIPTS } from '../../sidecars/manager/uiApi.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -963,7 +964,10 @@ export function parseHtmlDom(html) {
 }
 
 export async function createAppJsHarness({ initialSnap, actionHandler, migrationPlanHandler, browseHandler, fakeTimers = false } = {}) {
-  const appJsCode = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'app.js'), 'utf8');
+  const uiScriptsCode = UI_SCRIPTS.map((rel) => ({
+    rel,
+    code: fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', rel), 'utf8'),
+  }));
   const elements = new Map();
   const fieldRows = new Map();
   const makeClassList = () => {
@@ -1216,7 +1220,9 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     },
   });
   ctx.globalThis = ctx;
-  vm.runInContext(appJsCode, ctx);
+  for (const { rel, code } of uiScriptsCode) {
+    vm.runInContext(code, ctx, { filename: rel });
+  }
   await new Promise((r) => setTimeout(r, 20));
 
   return {

@@ -31,6 +31,7 @@ import { createElevatedClient } from './elevatedClient.mjs';
 import { createIpcServer } from './ipc.mjs';
 import { registerUiApi } from './uiApi.mjs';
 import { createActionDispatcher } from './actions/index.mjs';
+import { createDefaultMigrationPlan } from './actions/helpers.mjs';
 
 export { ensureDirSync, deleteDirectorySafe };
 
@@ -212,7 +213,6 @@ export async function startManager(options = {}) {
 
   const configStore = createConfigStore({
     dataDir: DATA_DIR,
-    toolsDir: TOOLS_DIR,
     psDir: PS_DIR,
     useInProcessMutexOnly: Boolean(options.useInProcessMutexOnly),
   });
@@ -416,32 +416,21 @@ export async function startManager(options = {}) {
       return options.probeMigration({ ...probeArgs, cfg, sys });
     }
     if (process.platform !== 'win32') {
-      return {
-        userDataBytes: 0,
-        hasUserData: false,
-        neededMB: 0,
-        directMoveNeededMB: dynamic ? 0 : sizeGB * 1024 + 512,
-        estimatedWriteMB: 0,
-        freeCommitMB: 8192,
-        totalPhysMB: 8192,
-        vmDynamicMemoryEnabled: false,
-        maxMemoryMB: 0,
-        potentialHeadroomMB: 8192,
-        tempRamDriveLetter: 'Z',
-        fitsInNewSize: true,
-        inRamEligible: !isDriverUpgrade,
-        inRamReason: isDriverUpgrade ? 'Driver upgrades require on-disk staging.' : '',
-        needsVmWarmup: false,
-        directMoveEligible: true,
-        onDisk: {
-          eligible: true,
-          stagingBase: os.tmpdir(),
-          stagingDrive: '/',
-          freeBytes: 100 * 1024 * 1024 * 1024,
-          estimatedWriteMB: 0,
-          reason: '',
-        },
-      };
+      return createDefaultMigrationPlan(
+        isDriverUpgrade ? 'Driver upgrades require on-disk staging.' : '',
+        {
+          directMoveNeededMB: dynamic ? 0 : sizeGB * 1024 + 512,
+          inRamEligible: !isDriverUpgrade,
+          onDisk: {
+            eligible: true,
+            stagingBase: os.tmpdir(),
+            stagingDrive: '/',
+            freeBytes: 100 * 1024 * 1024 * 1024,
+            estimatedWriteMB: 0,
+            reason: '',
+          },
+        }
+      );
     }
     return runPowerShellJson('probe-migration.ps1', probeArgs, {
       psDir: PS_DIR,

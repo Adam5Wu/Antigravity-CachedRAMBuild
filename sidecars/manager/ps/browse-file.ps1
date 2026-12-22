@@ -4,27 +4,13 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
 
-$rawB64 = $env:CRB_PS_ARGS_B64
-$argsObj = if ([string]::IsNullOrWhiteSpace($rawB64)) {
-    [pscustomobject]@{}
-} else {
-    [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($rawB64)) | ConvertFrom-Json
-}
+$argsObj = Get-CrbPsArgs -Optional
 
-function Get-OptionalStringArg {
-    param([object]$Obj, [string]$Name, [string]$DefaultValue = '')
-    if ($null -eq $Obj) { return $DefaultValue }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -eq $prop -or $null -eq $prop.Value) { return $DefaultValue }
-    $str = [string]$prop.Value
-    if ([string]::IsNullOrWhiteSpace($str)) { return $DefaultValue }
-    return $str.Trim()
-}
-
-$title = Get-OptionalStringArg -Obj $argsObj -Name 'title' -DefaultValue 'Select AIM Toolkit Package'
-$filter = Get-OptionalStringArg -Obj $argsObj -Name 'filter' -DefaultValue 'AIM Toolkit Package (*.zip;*.cab)|*.zip;*.cab|All files (*.*)|*.*'
-$rawInitial = Get-OptionalStringArg -Obj $argsObj -Name 'initialDir' -DefaultValue ''
+$title = [string](Get-CrbPsProp -Object $argsObj -Name 'title' -Default 'Select AIM Toolkit Package' -TrimString)
+$filter = [string](Get-CrbPsProp -Object $argsObj -Name 'filter' -Default 'AIM Toolkit Package (*.zip;*.cab)|*.zip;*.cab|All files (*.*)|*.*' -TrimString)
+$rawInitial = [string](Get-CrbPsProp -Object $argsObj -Name 'initialDir' -Default '' -TrimString)
 
 $resolvedInitialDir = ''
 if (-not [string]::IsNullOrWhiteSpace($rawInitial)) {
@@ -34,12 +20,6 @@ if (-not [string]::IsNullOrWhiteSpace($rawInitial)) {
         try {
             if ([System.IO.Directory]::Exists($cand)) {
                 $resolvedInitialDir = $cand
-            }
-            elseif ([System.IO.File]::Exists($cand)) {
-                $parentDir = [System.IO.Path]::GetDirectoryName($cand)
-                if (-not [string]::IsNullOrWhiteSpace($parentDir) -and [System.IO.Directory]::Exists($parentDir)) {
-                    $resolvedInitialDir = $parentDir
-                }
             }
             else {
                 $parentDir = [System.IO.Path]::GetDirectoryName($cand)

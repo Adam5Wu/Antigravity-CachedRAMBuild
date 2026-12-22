@@ -9,10 +9,8 @@ if ((-not (Test-Path -LiteralPath "Variable:\script:CrbRamCommonLoaded")) -or
 
 $_crbLibDir = Join-Path $PSScriptRoot "lib"
 foreach ($_crbMod in @(
-    "CrbCcache.ps1",
     "CrbPioDeps.ps1",
-    "CrbVmWarmup.ps1",
-    "CrbBuildEnv.ps1"
+    "CrbVmWarmup.ps1"
 )) {
     . (Join-Path $_crbLibDir $_crbMod)
 }

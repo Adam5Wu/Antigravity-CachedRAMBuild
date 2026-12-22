@@ -777,7 +777,12 @@ test('7. R4 & R6 security guards: server-side stagingDir authority, migrationMod
     // Execute the exact arg-parsing & UNC-filtering preamble from browse-file.ps1 (before WinForms UI) with CRB_PS_ARGS_B64
     const preambleEnd = browsePsText.indexOf('Add-Type -AssemblyName System.Windows.Forms');
     assert.ok(preambleEnd > 0, 'Expected WinForms Add-Type marker in browse-file.ps1');
-    const preambleSlice = browsePsText.slice(0, preambleEnd).replace(/^#Requires[^\r\n]*\r?\n/i, '');
+    const psCommonPath = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps', '_ps-common.ps1');
+    const psCommonSingleQuoted = `'${psCommonPath.replace(/'/g, "''")}'`;
+    const preambleSlice = browsePsText
+      .slice(0, preambleEnd)
+      .replace(/^#Requires[^\r\n]*\r?\n/i, '')
+      .replace(/^\s*\.\s+[^\r\n]*_ps-common\.ps1[^\r\n]*$/gim, `. ${psCommonSingleQuoted}`);
     const preambleFnBody = `${preambleSlice}\n[ordered]@{ title=$title; filter=$filter; resolvedInitialDir=$resolvedInitialDir }`;
     const b64Payload = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
 

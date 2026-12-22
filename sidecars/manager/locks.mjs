@@ -104,7 +104,7 @@ function normalizeLivenessEntry(val) {
   return { alive: false, unverified: false, startFileTimeUtc: null };
 }
 
-export async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, psDir, dataDir } = {}) {
+async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, psDir, dataDir } = {}) {
   const uniquePids = [...new Set(pids.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p > 0))];
   if (uniquePids.length === 0) return new Map();
 

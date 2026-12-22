@@ -1,14 +1,13 @@
 import fs from 'node:fs';
 import {
-  badRequest,
   computeRamRoot,
   conflictError,
   createDefaultConfig,
   validateBooleanStrict,
 } from '../config.mjs';
-import { isSubPath } from '../fsSafe.mjs';
-import { buildElevatedReason, formatElevatedFailure } from '../elevatedClient.mjs';
-import { buildPinnedUnavailablePlan, preflightInstalledAimTrust } from './trustPreflight.mjs';
+import { assertElevatedOk, buildElevatedReason } from '../elevatedClient.mjs';
+import { withAcquiredAimInstaller } from './helpers.mjs';
+import { preflightInstalledAimTrust } from './trustPreflight.mjs';
 
 export function createUninstallActions({
   downloadsDir,
@@ -133,115 +132,91 @@ export function createUninstallActions({
         emitProgress: true,
       },
       async ({ prevCfg }) => {
-        let installerInfo = null;
-        try {
-          if (isCleanUninstall) {
+        if (isCleanUninstall) {
+          setJobProgress({
+            action: provAction,
+            phase: 'unmounting',
+            message: 'Preparing clean uninstall of AIM Toolkit…',
+          });
+        }
+
+        const psArgs = ['-Action', provAction, '-OldDriveLetter', prevCfg.volume.driveLetter, '-WaitTimeoutSec', '30'];
+        if (forceDismount || trustPre?.forceDismount) psArgs.push('-ForceDismount');
+        if (uninstallDriver) psArgs.push('-UninstallDriver');
+
+        return withAcquiredAimInstaller(
+          { installer, downloadsDir },
+          {
+            acquire: isCleanUninstall,
+            aimSource: trustPre?.aimSource || 'pinned',
+            allowUnpinned: trustPre?.allowUnpinnedInstaller,
+            affectedDisks: trustPre?.affectedDisks || [],
+            alreadyInstalled: true,
+            actionName: 'uninstall',
+          },
+          async (installerInfo) => {
+            if (installerInfo) {
+              psArgs.push(
+                '-InstallerPath',
+                installerInfo.installerPath,
+                '-ExpectedSha256',
+                installerInfo.sha256,
+                '-CleanReinstall'
+              );
+              if (!installerInfo.isPinned) {
+                psArgs.push('-AllowUnpinnedInstaller');
+              }
+            } else if (uninstallDriver && trustPre?.refreshTrustedAimHashes) {
+              psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
+            }
+
+            const baseReason = uninstallDriver
+              ? `Unmount ${prevCfg.volume.driveLetter}:\\ & Uninstall AIM Toolkit`
+              : `Unmount RAMDisk ${prevCfg.volume.driveLetter}:\\`;
+            const reason = uninstallDriver
+              ? buildElevatedReason(baseReason, {
+                  cleanUninstall: isCleanUninstall,
+                  affectedDiskLetters: (trustPre?.affectedDisks || []).map((d) => d.driveLetter),
+                  allowUnpinnedInstaller: Boolean(installerInfo && !installerInfo.isPinned),
+                  installerSha256: installerInfo?.sha256 || '',
+                  refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
+                  expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
+                  changedSummary: trustPre?.changedSummary || [],
+                })
+              : buildElevatedReason(baseReason);
+
+            const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+            assertElevatedOk(elevRes, { onError: setLastErrorBanner });
+
+            await detachAllProjects(ramRoot, provAction);
+
             setJobProgress({
               action: provAction,
-              phase: 'unmounting',
-              message: 'Preparing clean uninstall of AIM Toolkit…',
+              phase: 'refreshing-explorer',
+              elevatedState: null,
+              message: 'Refreshing Explorer drive cache…',
             });
+            await elevatedClient.refreshWindowsExplorerVolumeCache(null, prevCfg.volume.driveLetter);
+
+            setJobProgress({
+              action: provAction,
+              phase: 'saving',
+              elevatedState: null,
+              message: 'Saving configuration…',
+            });
+            await resetToDormant(prevCfg.build);
+
+            setJobProgress({
+              action: provAction,
+              phase: 'finalizing',
+              elevatedState: null,
+              message: 'Refreshing environment state…',
+            });
+            const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+            finalizeUiJobSnapshot(snap);
+            return { ok: true, state: snap };
           }
-
-          const psArgs = ['-Action', provAction, '-OldDriveLetter', prevCfg.volume.driveLetter, '-WaitTimeoutSec', '30'];
-          if (forceDismount || trustPre?.forceDismount) psArgs.push('-ForceDismount');
-          if (uninstallDriver) psArgs.push('-UninstallDriver');
-
-          if (isCleanUninstall) {
-            try {
-              installerInfo = await installer.acquireAimInstaller({ aimSource: trustPre.aimSource || 'pinned' });
-            } catch (dlErr) {
-              if (dlErr?.isPinnedUnavailable) {
-                const aimLatest = await installer.checkAimLatestRelease({ allowNetwork: true }).catch(() => null);
-                const planErr = conflictError(dlErr.message);
-                planErr.code = 'AIM_PINNED_UNAVAILABLE';
-                planErr.resolutionPlan = buildPinnedUnavailablePlan({
-                  error: dlErr,
-                  aimLatest,
-                  affectedDisks: trustPre.affectedDisks || [],
-                  alreadyInstalled: true,
-                  actionName: 'uninstall',
-                });
-                throw planErr;
-              }
-              throw dlErr;
-            }
-            if (installerInfo && !installerInfo.isPinned && trustPre.allowUnpinnedInstaller !== true) {
-              throw badRequest('Unpinned AIM Toolkit installer requires allowUnpinnedInstaller: true.');
-            }
-            psArgs.push(
-              '-InstallerPath',
-              installerInfo.installerPath,
-              '-ExpectedSha256',
-              installerInfo.sha256,
-              '-CleanReinstall'
-            );
-            if (!installerInfo.isPinned) {
-              psArgs.push('-AllowUnpinnedInstaller');
-            }
-          } else if (uninstallDriver && trustPre?.refreshTrustedAimHashes) {
-            psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
-          }
-
-          const baseReason = uninstallDriver
-            ? `Unmount ${prevCfg.volume.driveLetter}:\\ & Uninstall AIM Toolkit`
-            : `Unmount RAMDisk ${prevCfg.volume.driveLetter}:\\`;
-          const reason = uninstallDriver
-            ? buildElevatedReason(baseReason, {
-                cleanUninstall: isCleanUninstall,
-                affectedDiskLetters: (trustPre?.affectedDisks || []).map((d) => d.driveLetter),
-                allowUnpinnedInstaller: Boolean(installerInfo && !installerInfo.isPinned),
-                installerSha256: installerInfo?.sha256 || '',
-                refreshTrustedAimHashes: Boolean(trustPre?.refreshTrustedAimHashes),
-                expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
-                changedSummary: trustPre?.changedSummary || [],
-              })
-            : buildElevatedReason(baseReason);
-
-          const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
-          if (!elevRes.ok) {
-            const err = new Error(formatElevatedFailure(elevRes));
-            err.httpStatus = elevRes.exitCode === 1223 ? 409 : 500;
-            err.exitCode = elevRes.exitCode;
-            err.outcome = elevRes.outcome;
-            setLastErrorBanner(err.message);
-            throw err;
-          }
-
-          await detachAllProjects(ramRoot, provAction);
-
-          setJobProgress({
-            action: provAction,
-            phase: 'refreshing-explorer',
-            elevatedState: null,
-            message: 'Refreshing Explorer drive cache…',
-          });
-          await elevatedClient.refreshWindowsExplorerVolumeCache(null, prevCfg.volume.driveLetter);
-
-          setJobProgress({
-            action: provAction,
-            phase: 'saving',
-            elevatedState: null,
-            message: 'Saving configuration…',
-          });
-          await resetToDormant(prevCfg.build);
-
-          setJobProgress({
-            action: provAction,
-            phase: 'finalizing',
-            elevatedState: null,
-            message: 'Refreshing environment state…',
-          });
-          const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
-          finalizeUiJobSnapshot(snap);
-          return { ok: true, state: snap };
-        } finally {
-          if (installerInfo?.installerPath && isSubPath(downloadsDir, installerInfo.installerPath)) {
-            try {
-              fs.rmSync(installerInfo.installerPath, { force: true });
-            } catch {}
-          }
-        }
+        );
       }
     );
   }

@@ -27,37 +27,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-function Resolve-AgyNodeCommand {
-    if (-not [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH) -and [System.IO.File]::Exists($env:AGY_NODE_PATH)) {
-        return $env:AGY_NODE_PATH
-    }
-    $cmd = Get-Command "agy-node.cmd" -ErrorAction SilentlyContinue
-    if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
-        return $cmd.Source
-    }
-    $fallback = Join-Path $env:APPDATA "Antigravity\bin\agy-node.cmd"
-    if ([System.IO.File]::Exists($fallback)) {
-        return $fallback
-    }
-    throw "agy-node.cmd was not found on PATH or at '$fallback' (set AGY_NODE_PATH to override)."
-}
-
-function Resolve-SidecarLoaderUri {
-    $candidates = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
-        $candidates.Add($env:SIDECAR_SDK_LOADER)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_APP_DATA_DIR)) {
-        $candidates.Add((Join-Path $env:ANTIGRAVITY_APP_DATA_DIR "lib\node_modules\sidecar_sdk\register_loader.js"))
-    }
-    $candidates.Add((Join-Path $env:USERPROFILE ".gemini\antigravity\lib\node_modules\sidecar_sdk\register_loader.js"))
-    foreach ($lp in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($lp) -and [System.IO.File]::Exists($lp)) {
-            return ([System.Uri]$lp).AbsoluteUri
-        }
-    }
-    throw "sidecar_sdk register_loader.js was not found (checked SIDECAR_SDK_LOADER, ANTIGRAVITY_APP_DATA_DIR, and standard user path)."
-}
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
 
 function Write-UnitSummaryLine {
     param(
@@ -116,14 +86,6 @@ $allUnits = @(
         DriveQuota = 1
     },
     [pscustomobject]@{
-        Name       = "SidecarActions"
-        Kind       = "mjs"
-        Group      = "ManagerSidecar"
-        Path       = Join-Path $testsDir "Test-SidecarActions.mjs"
-        Weight     = 70
-        DriveQuota = 2
-    },
-    [pscustomobject]@{
         Name       = "BuildEnvAndWarmup"
         Kind       = "ps1"
         Group      = ""
@@ -140,12 +102,36 @@ $allUnits = @(
         DriveQuota = 2
     },
     [pscustomobject]@{
+        Name       = "SidecarActionsCore"
+        Kind       = "mjs"
+        Group      = "ManagerSidecar"
+        Path       = Join-Path $testsDir "Test-SidecarActionsCore.mjs"
+        Weight     = 45
+        DriveQuota = 2
+    },
+    [pscustomobject]@{
+        Name       = "SidecarMigrationAndTrust"
+        Kind       = "mjs"
+        Group      = "ManagerSidecar"
+        Path       = Join-Path $testsDir "Test-SidecarMigrationAndTrust.mjs"
+        Weight     = 45
+        DriveQuota = 2
+    },
+    [pscustomobject]@{
         Name       = "SidecarStateAndLocks"
         Kind       = "mjs"
         Group      = "ManagerSidecar"
         Path       = Join-Path $testsDir "Test-SidecarStateAndLocks.mjs"
         Weight     = 40
         DriveQuota = 1
+    },
+    [pscustomobject]@{
+        Name       = "SidecarUi"
+        Kind       = "mjs"
+        Group      = "ManagerSidecar"
+        Path       = Join-Path $testsDir "Test-SidecarUi.mjs"
+        Weight     = 40
+        DriveQuota = 0
     },
     [pscustomobject]@{
         Name       = "SidecarSecurity"

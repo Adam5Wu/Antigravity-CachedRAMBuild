@@ -64,7 +64,7 @@ function makeTrustCurrentOption({ label, description, discouraged = false, isDef
   };
 }
 
-function makeCleanReinstallPinnedOption({ isDefault = false }) {
+function makeCleanReinstallPinnedOption() {
   return {
     id: 'clean_reinstall_pinned',
     label: `Clean reinstall v${PINNED_AIM_RELEASE.version} (Recommended)`,
@@ -77,7 +77,7 @@ function makeCleanReinstallPinnedOption({ isDefault = false }) {
   };
 }
 
-function makeCleanReinstallLatestOption({ latestVersion, isDefault = false }) {
+function makeCleanReinstallLatestOption({ latestVersion }) {
   const verLabel = latestVersion ? `v${latestVersion}` : 'latest release';
   return {
     id: 'clean_reinstall_latest',
@@ -91,7 +91,7 @@ function makeCleanReinstallLatestOption({ latestVersion, isDefault = false }) {
   };
 }
 
-function makeCleanUninstallOption({ isDefault = false, useLatest = false, latestVersion = null }) {
+function makeCleanUninstallOption({ useLatest = false, latestVersion = null } = {}) {
   if (useLatest) {
     const verLabel = latestVersion ? `v${latestVersion}` : 'latest release';
     return {
@@ -118,6 +118,33 @@ function makeCleanUninstallOption({ isDefault = false, useLatest = false, latest
   };
 }
 
+function buildTrustResolutionOptions({
+  isUninstall,
+  trustSpec = null,
+  trustFirst = false,
+  includePinned = true,
+  includeLatest = false,
+  cleanUseLatest = false,
+  latestVersion = null,
+}) {
+  const cleanOptions = isUninstall
+    ? [makeCleanUninstallOption({ useLatest: cleanUseLatest, latestVersion })]
+    : [
+        ...(includePinned ? [makeCleanReinstallPinnedOption()] : []),
+        ...(includeLatest ? [makeCleanReinstallLatestOption({ latestVersion })] : []),
+      ];
+  const trustOption = trustSpec ? makeTrustCurrentOption(trustSpec) : null;
+  const options = trustOption
+    ? trustFirst
+      ? [trustOption, ...cleanOptions]
+      : [...cleanOptions, trustOption]
+    : cleanOptions;
+  return {
+    options,
+    defaultOption: options[0]?.id || '',
+  };
+}
+
 export function buildTrustResolutionPlan({
   trust,
   upstreamCheck = null,
@@ -132,13 +159,18 @@ export function buildTrustResolutionPlan({
   const hasDifferentLatest = Boolean(latestVer && latestVer !== pinnedVer);
   const hasMountedDisks = affectedDisks.some((d) => d.mounted);
 
-  const options = [];
   let scenario = 'unrecorded_other';
   let severity = 'warn';
   let headline = '';
   let detail = '';
-  let defaultOption = '';
   let diffFiles = Array.isArray(trust?.changedFiles) ? trust.changedFiles : [];
+  let optionPlan;
+
+  const discouragedTrustSpec = {
+    label: 'Trust current installation (not recommended)',
+    description: 'Only choose this if you intentionally changed these files.',
+    discouraged: true,
+  };
 
   if (trust?.status === 'signature_invalid') {
     scenario = 'signature_invalid';
@@ -150,16 +182,12 @@ export function buildTrustResolutionPlan({
     headline = `AIM Toolkit failed driver signature verification: ${sigErrs}`;
     detail =
       'Official driver signature checks cannot be skipped. Reinstall or uninstall using a fresh download instead.';
-    if (isUninstall) {
-      options.push(makeCleanUninstallOption({ isDefault: true }));
-      defaultOption = 'clean_uninstall';
-    } else {
-      options.push(makeCleanReinstallPinnedOption({ isDefault: true }));
-      if (hasDifferentLatest) {
-        options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer }));
-      }
-      defaultOption = 'clean_reinstall_pinned';
-    }
+    optionPlan = buildTrustResolutionOptions({
+      isUninstall,
+      includePinned: true,
+      includeLatest: hasDifferentLatest,
+      latestVersion: latestVer,
+    });
   } else if (installedVer === pinnedVer) {
     if (upstreamCheck?.pinnedUpstreamChanged === true) {
       scenario = 'pinned_upstream_changed';
@@ -172,52 +200,38 @@ export function buildTrustResolutionPlan({
         if (Array.isArray(upstreamCheck.changedFilesVsUpstream)) {
           diffFiles = upstreamCheck.changedFilesVsUpstream;
         }
-        if (isUninstall) {
-          options.push(
-            makeTrustCurrentOption({
-              label: 'Trust current installation (Recommended)',
-              description: 'Saves checksums for your installed files and continues.',
-              isDefault: true,
-            })
-          );
-          options.push(makeCleanUninstallOption({ useLatest: true, latestVersion: latestVer }));
-          defaultOption = 'trust_current';
-        } else {
-          options.push(
-            makeTrustCurrentOption({
-              label: 'Trust current installation (Recommended)',
-              description: 'Saves checksums for your installed files and continues without reinstalling.',
-              isDefault: true,
-            })
-          );
-          options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer }));
-          defaultOption = 'trust_current';
-        }
+        optionPlan = buildTrustResolutionOptions({
+          isUninstall,
+          trustFirst: true,
+          trustSpec: {
+            label: 'Trust current installation (Recommended)',
+            description: isUninstall
+              ? 'Saves checksums for your installed files and continues.'
+              : 'Saves checksums for your installed files and continues without reinstalling.',
+            isDefault: true,
+          },
+          includePinned: false,
+          includeLatest: true,
+          cleanUseLatest: true,
+          latestVersion: latestVer,
+        });
       } else {
         severity = 'error';
         headline = `Installed AIM Toolkit v${pinnedVer} changed locally, and v${pinnedVer} also changed on SourceForge.`;
         detail = 'Our verified copy is no longer available on SourceForge. Clean reinstalling the latest release is recommended.';
-        if (isUninstall) {
-          options.push(makeCleanUninstallOption({ isDefault: true, useLatest: true, latestVersion: latestVer }));
-          options.push(
-            makeTrustCurrentOption({
-              label: 'Trust current installation (not recommended)',
-              description: 'Updates the saved checksums to match your current files.',
-              discouraged: true,
-            })
-          );
-          defaultOption = 'clean_uninstall';
-        } else {
-          options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer, isDefault: true }));
-          options.push(
-            makeTrustCurrentOption({
-              label: 'Trust current installation (not recommended)',
-              description: 'Updates the saved checksums to match your current files.',
-              discouraged: true,
-            })
-          );
-          defaultOption = 'clean_reinstall_latest';
-        }
+        optionPlan = buildTrustResolutionOptions({
+          isUninstall,
+          trustFirst: false,
+          trustSpec: {
+            label: 'Trust current installation (not recommended)',
+            description: 'Updates the saved checksums to match your current files.',
+            discouraged: true,
+          },
+          includePinned: false,
+          includeLatest: true,
+          cleanUseLatest: true,
+          latestVersion: latestVer,
+        });
       }
     } else {
       scenario = 'pinned_mismatch_upstream_unchanged';
@@ -227,60 +241,34 @@ export function buildTrustResolutionPlan({
         upstreamCheck?.status === 'pinned_unchanged'
           ? `SourceForge still serves the original v${pinnedVer}, so local files were unexpectedly modified or corrupted.`
           : `Local files do not match the official v${pinnedVer} release and may have been modified or corrupted.`;
-      if (isUninstall) {
-        options.push(makeCleanUninstallOption({ isDefault: true }));
-        options.push(
-          makeTrustCurrentOption({
-            label: 'Trust current installation (not recommended)',
-            description: 'Only choose this if you intentionally changed these files.',
-            discouraged: true,
-          })
-        );
-        defaultOption = 'clean_uninstall';
-      } else {
-        options.push(makeCleanReinstallPinnedOption({ isDefault: true }));
-        if (hasDifferentLatest) {
-          options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer }));
-        }
-        options.push(
-          makeTrustCurrentOption({
-            label: 'Trust current installation (not recommended)',
-            description: 'Only choose this if you intentionally changed these files.',
-            discouraged: true,
-          })
-        );
-        defaultOption = 'clean_reinstall_pinned';
-      }
+      optionPlan = buildTrustResolutionOptions({
+        isUninstall,
+        trustFirst: false,
+        trustSpec: discouragedTrustSpec,
+        includePinned: true,
+        includeLatest: hasDifferentLatest,
+        latestVersion: latestVer,
+      });
     }
   } else if (upstreamCheck?.status === 'matched') {
     scenario = 'other_version_upstream_matched';
     severity = 'warn';
     headline = `Installed AIM Toolkit v${installedVer} matches the official SourceForge release.`;
     detail = `v${installedVer} is different from our verified release (v${pinnedVer}), but every file matches SourceForge and has valid driver signatures.`;
-    if (isUninstall) {
-      options.push(
-        makeTrustCurrentOption({
-          label: `Trust v${installedVer} & continue (Recommended)`,
-          description: 'Saves checksums for your installed files and continues with uninstall.',
-          isDefault: true,
-        })
-      );
-      options.push(makeCleanUninstallOption({}));
-      defaultOption = 'trust_current';
-    } else {
-      options.push(
-        makeTrustCurrentOption({
-          label: `Trust v${installedVer} & continue (Recommended)`,
-          description: 'Saves checksums for your installed files and continues without reinstalling.',
-          isDefault: true,
-        })
-      );
-      options.push(makeCleanReinstallPinnedOption({}));
-      if (hasDifferentLatest) {
-        options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer }));
-      }
-      defaultOption = 'trust_current';
-    }
+    optionPlan = buildTrustResolutionOptions({
+      isUninstall,
+      trustFirst: true,
+      trustSpec: {
+        label: `Trust v${installedVer} & continue (Recommended)`,
+        description: isUninstall
+          ? 'Saves checksums for your installed files and continues with uninstall.'
+          : 'Saves checksums for your installed files and continues without reinstalling.',
+        isDefault: true,
+      },
+      includePinned: true,
+      includeLatest: hasDifferentLatest,
+      latestVersion: latestVer,
+    });
   } else if (upstreamCheck?.status === 'mismatched') {
     scenario = 'other_version_upstream_mismatched';
     severity = 'error';
@@ -289,30 +277,14 @@ export function buildTrustResolutionPlan({
     if (Array.isArray(upstreamCheck.changedFiles) && upstreamCheck.changedFiles.length > 0) {
       diffFiles = upstreamCheck.changedFiles;
     }
-    if (isUninstall) {
-      options.push(makeCleanUninstallOption({ isDefault: true }));
-      options.push(
-        makeTrustCurrentOption({
-          label: 'Trust current installation (not recommended)',
-          description: 'Only choose this if you intentionally changed these files.',
-          discouraged: true,
-        })
-      );
-      defaultOption = 'clean_uninstall';
-    } else {
-      options.push(makeCleanReinstallPinnedOption({ isDefault: true }));
-      if (hasDifferentLatest) {
-        options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer }));
-      }
-      options.push(
-        makeTrustCurrentOption({
-          label: 'Trust current installation (not recommended)',
-          description: 'Only choose this if you intentionally changed these files.',
-          discouraged: true,
-        })
-      );
-      defaultOption = 'clean_reinstall_pinned';
-    }
+    optionPlan = buildTrustResolutionOptions({
+      isUninstall,
+      trustFirst: false,
+      trustSpec: discouragedTrustSpec,
+      includePinned: true,
+      includeLatest: hasDifferentLatest,
+      latestVersion: latestVer,
+    });
   } else {
     scenario = 'other_version_unavailable';
     severity = 'warn';
@@ -324,53 +296,23 @@ export function buildTrustResolutionPlan({
     detail = isUnrecorded
       ? `Could not download ${verText} from SourceForge to check it. Trust your installed copy or clean reinstall v${pinnedVer}.`
       : 'Installed files differ from the saved checksums. Review the changed files before continuing.';
-    if (isUninstall) {
-      if (isUnrecorded) {
-        options.push(
-          makeTrustCurrentOption({
+    optionPlan = buildTrustResolutionOptions({
+      isUninstall,
+      trustFirst: isUnrecorded,
+      trustSpec: isUnrecorded
+        ? {
             label: 'Trust current installation (Recommended)',
             description: 'Saves checksums for your installed files and continues.',
             isDefault: true,
-          })
-        );
-        options.push(makeCleanUninstallOption({}));
-        defaultOption = 'trust_current';
-      } else {
-        options.push(makeCleanUninstallOption({ isDefault: true }));
-        options.push(
-          makeTrustCurrentOption({
+          }
+        : {
             label: 'Trust current installation',
             description: 'Updates the saved checksums to match your current files.',
-          })
-        );
-        defaultOption = 'clean_uninstall';
-      }
-    } else if (isUnrecorded) {
-      options.push(
-        makeTrustCurrentOption({
-          label: 'Trust current installation (Recommended)',
-          description: 'Saves checksums for your installed files and continues.',
-          isDefault: true,
-        })
-      );
-      options.push(makeCleanReinstallPinnedOption({}));
-      if (hasDifferentLatest) {
-        options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer }));
-      }
-      defaultOption = 'trust_current';
-    } else {
-      options.push(makeCleanReinstallPinnedOption({ isDefault: true }));
-      if (hasDifferentLatest) {
-        options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer }));
-      }
-      options.push(
-        makeTrustCurrentOption({
-          label: 'Trust current installation',
-          description: 'Updates the saved checksums to match your current files.',
-        })
-      );
-      defaultOption = 'clean_reinstall_pinned';
-    }
+          },
+      includePinned: true,
+      includeLatest: hasDifferentLatest,
+      latestVersion: latestVer,
+    });
   }
 
   return {
@@ -382,8 +324,8 @@ export function buildTrustResolutionPlan({
     pinnedVersion: pinnedVer,
     latestVersion: latestVer,
     upstreamStatus: upstreamCheck?.status || null,
-    defaultOption,
-    options,
+    defaultOption: optionPlan.defaultOption,
+    options: optionPlan.options,
     affectedDisks,
     hasMountedDisks,
     diffFiles,
@@ -391,7 +333,6 @@ export function buildTrustResolutionPlan({
 }
 
 export function buildPinnedUnavailablePlan({
-  error,
   aimLatest = null,
   affectedDisks = [],
   alreadyInstalled = false,
@@ -403,10 +344,10 @@ export function buildPinnedUnavailablePlan({
   const options = [];
   let defaultOption = alreadyInstalled ? 'clean_reinstall_latest' : 'install_latest';
   if (actionName === 'uninstall') {
-    options.push(makeCleanUninstallOption({ isDefault: true, useLatest: true, latestVersion: latestVer }));
+    options.push(makeCleanUninstallOption({ useLatest: true, latestVersion: latestVer }));
     defaultOption = 'clean_uninstall';
   } else if (alreadyInstalled) {
-    options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer, isDefault: true }));
+    options.push(makeCleanReinstallLatestOption({ latestVersion: latestVer }));
   } else {
     options.push({
       id: 'install_latest',
@@ -442,7 +383,6 @@ export async function preflightInstalledAimTrust(scanner, rawPayload = {}, ctx =
     resolution,
     refreshTrustedAimHashes,
     expectedInstalledDigest,
-    confirmCleanReinstall,
     forceDismount,
     allowUnpinnedInstaller,
   } = params;
@@ -501,14 +441,8 @@ export async function preflightInstalledAimTrust(scanner, rawPayload = {}, ctx =
     resolution === 'clean_reinstall_latest' ||
     resolution === 'clean_uninstall'
   ) {
-    if (!confirmCleanReinstall) {
-      throw badRequest(`aimTrustResolution '${resolution}' requires confirmCleanReinstall: true.`);
-    }
     if (resolution === 'clean_uninstall' && actionName !== 'uninstall') {
       throw badRequest("aimTrustResolution 'clean_uninstall' is only valid for uninstall.");
-    }
-    if (resolution === 'clean_reinstall_latest' && !allowUnpinnedInstaller) {
-      throw badRequest("aimTrustResolution 'clean_reinstall_latest' requires allowUnpinnedInstaller: true.");
     }
     return {
       mode: resolution,

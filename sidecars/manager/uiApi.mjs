@@ -3,6 +3,14 @@ import path from 'node:path';
 import { runPowerShellJson } from './fsSafe.mjs';
 
 export const MAX_STREAM_WAIT_MS = 15000;
+export const UI_SCRIPTS = [
+  'ui/state.js',
+  'ui/dock.js',
+  'ui/modals.js',
+  'ui/settings.js',
+  'ui/render.js',
+  'ui/events.js',
+];
 
 function computeSafeInitialDir(rawCurrentPath) {
   if (rawCurrentPath === undefined || rawCurrentPath === null) return '';
@@ -11,20 +19,14 @@ function computeSafeInitialDir(rawCurrentPath) {
     return '';
   }
   try {
-    const st = fs.statSync(trimmed);
-    if (st.isDirectory()) return trimmed;
+    if (fs.statSync(trimmed).isDirectory()) return trimmed;
+  } catch {}
+  try {
     const parent = path.win32.dirname(trimmed);
     if (parent && /^[A-Za-z]:[\\/]/.test(parent) && fs.existsSync(parent)) {
       return parent;
     }
-  } catch {
-    try {
-      const parent = path.win32.dirname(trimmed);
-      if (parent && /^[A-Za-z]:[\\/]/.test(parent) && fs.existsSync(parent)) {
-        return parent;
-      }
-    } catch {}
-  }
+  } catch {}
   return '';
 }
 
@@ -49,6 +51,13 @@ export function registerUiApi(
   }
 ) {
   let browseInFlight = false;
+  function jsonResponse(body, status = 200) {
+    return new Response(JSON.stringify(body), {
+      status,
+      contentType: 'application/json; charset=utf-8',
+    });
+  }
+
   function getAssetVersion(filename) {
     try {
       return Math.trunc(fs.statSync(path.join(webRoot, filename)).mtimeMs).toString(36);
@@ -66,10 +75,18 @@ export function registerUiApi(
           .replace(/\u2028/g, '\\u2028')
           .replace(/\u2029/g, '\\u2029')}</script>\n  `
       : '';
-    const rendered = html
-      .replace('href="/styles.css"', `href="/styles.css?v=${getAssetVersion('styles.css')}"`)
-      .replace('src="/app.js"', `src="/app.js?v=${getAssetVersion('app.js')}"`)
-      .replace('<script src="/app.js', `${initialStateTag}<script src="/app.js`);
+    let rendered = html.replace(
+      'href="/styles.css"',
+      () => `href="/styles.css?v=${getAssetVersion('styles.css')}"`
+    );
+    for (const scriptRel of UI_SCRIPTS) {
+      rendered = rendered.replace(
+        `src="/${scriptRel}"`,
+        () => `src="/${scriptRel}?v=${getAssetVersion(scriptRel)}"`
+      );
+    }
+    const firstTag = `<script src="/${UI_SCRIPTS[0]}`;
+    rendered = rendered.replace(firstTag, () => `${initialStateTag}${firstTag}`);
     return new Response(rendered, {
       contentType: 'text/html; charset=utf-8',
       headers: { 'Cache-Control': 'no-store' },
@@ -86,15 +103,17 @@ export function registerUiApi(
     'GET'
   );
 
-  app.api(
-    '/app.js',
-    () =>
-      new Response(fs.readFileSync(path.join(webRoot, 'app.js'), 'utf8'), {
-        contentType: 'application/javascript; charset=utf-8',
-        headers: { 'Cache-Control': 'no-store' },
-      }),
-    'GET'
-  );
+  for (const scriptRel of UI_SCRIPTS) {
+    app.api(
+      `/${scriptRel}`,
+      () =>
+        new Response(fs.readFileSync(path.join(webRoot, scriptRel), 'utf8'), {
+          contentType: 'application/javascript; charset=utf-8',
+          headers: { 'Cache-Control': 'no-store' },
+        }),
+      'GET'
+    );
+  }
 
   app.api(
     '/assets/logo.svg',
@@ -160,25 +179,19 @@ export function registerUiApi(
     async (data) => {
       try {
         if (data !== undefined && data !== null && (typeof data !== 'object' || Array.isArray(data))) {
-          return new Response(JSON.stringify({ ok: false, error: 'Invalid migration-plan payload.' }), {
-            status: 400,
-            contentType: 'application/json; charset=utf-8',
-          });
+          return jsonResponse({ ok: false, error: 'Invalid migration-plan payload.' }, 400);
         }
         const plan = await probeMigration(data || {});
         return { ok: true, plan };
       } catch (err) {
         const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
-        return new Response(
-          JSON.stringify({
+        return jsonResponse(
+          {
             ok: false,
             error: err?.message || 'Failed to compute migration plan.',
             code: err?.code ?? null,
-          }),
-          {
-            status,
-            contentType: 'application/json; charset=utf-8',
-          }
+          },
+          status
         );
       }
     },
@@ -189,19 +202,10 @@ export function registerUiApi(
     '/api/browse-aim-installer',
     async (data) => {
       if (browseInFlight) {
-        return new Response(
-          JSON.stringify({ ok: false, error: 'A file picker dialog is already open.' }),
-          {
-            status: 409,
-            contentType: 'application/json; charset=utf-8',
-          }
-        );
+        return jsonResponse({ ok: false, error: 'A file picker dialog is already open.' }, 409);
       }
       if (data !== undefined && data !== null && (typeof data !== 'object' || Array.isArray(data))) {
-        return new Response(JSON.stringify({ ok: false, error: 'Invalid browse payload.' }), {
-          status: 400,
-          contentType: 'application/json; charset=utf-8',
-        });
+        return jsonResponse({ ok: false, error: 'Invalid browse payload.' }, 400);
       }
       const rawCurrent = data?.currentPath;
       if (
@@ -209,10 +213,10 @@ export function registerUiApi(
         rawCurrent !== null &&
         (typeof rawCurrent !== 'string' || /[\x00-\x1F]/.test(rawCurrent))
       ) {
-        return new Response(JSON.stringify({ ok: false, error: 'currentPath must be a valid string without control characters.' }), {
-          status: 400,
-          contentType: 'application/json; charset=utf-8',
-        });
+        return jsonResponse(
+          { ok: false, error: 'currentPath must be a valid string without control characters.' },
+          400
+        );
       }
 
       const initialDir = computeSafeInitialDir(rawCurrent);
@@ -241,15 +245,12 @@ export function registerUiApi(
         };
       } catch (err) {
         const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
-        return new Response(
-          JSON.stringify({
+        return jsonResponse(
+          {
             ok: false,
             error: err?.message || 'File picker failed.',
-          }),
-          {
-            status,
-            contentType: 'application/json; charset=utf-8',
-          }
+          },
+          status
         );
       } finally {
         browseInFlight = false;
@@ -266,8 +267,8 @@ export function registerUiApi(
       } catch (err) {
         const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
         const state = buildCachedStateSnapshotSync();
-        return new Response(
-          JSON.stringify({
+        return jsonResponse(
+          {
             ok: false,
             error: err?.message || 'Action failed',
             code: err?.code ?? null,
@@ -277,11 +278,8 @@ export function registerUiApi(
             exitCode: err?.exitCode ?? null,
             outcome: err?.outcome ?? null,
             ...(state ? { state } : {}),
-          }),
-          {
-            status,
-            contentType: 'application/json; charset=utf-8',
-          }
+          },
+          status
         );
       }
     },

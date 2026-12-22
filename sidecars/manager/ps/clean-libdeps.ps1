@@ -3,20 +3,23 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$rawB64 = $env:CRB_PS_ARGS_B64
-if ([string]::IsNullOrWhiteSpace($rawB64)) {
-    throw 'Missing CRB_PS_ARGS_B64.'
-}
-$argsObj = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($rawB64)) | ConvertFrom-Json
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
 
-$commonPs = Join-Path ([string]$argsObj.toolsDir) '_RamBuildCommon.ps1'
+$argsObj = Get-CrbPsArgs
+
+$toolsDir = [string](Get-CrbPsProp -Object $argsObj -Name 'toolsDir' -Default '')
+if ([string]::IsNullOrWhiteSpace($toolsDir)) {
+    [ordered]@{ ok = $true; skipped = $true } | ConvertTo-Json -Compress
+    exit 0
+}
+$commonPs = Join-Path $toolsDir '_RamBuildCommon.ps1'
 if (-not [System.IO.File]::Exists($commonPs)) {
     [ordered]@{ ok = $true; skipped = $true } | ConvertTo-Json -Compress
     exit 0
 }
 . $commonPs
 
-$ramRoot = [string]$argsObj.ramRoot
+$ramRoot = [string](Get-CrbPsProp -Object $argsObj -Name 'ramRoot' -Default '')
 $buildsDir = [System.IO.Path]::Combine($ramRoot, 'builds')
 if ([System.IO.Directory]::Exists($buildsDir)) {
     foreach ($d1 in @(Get-ChildItem -LiteralPath $buildsDir -Directory -ErrorAction SilentlyContinue)) {

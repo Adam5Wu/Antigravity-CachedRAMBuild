@@ -14,34 +14,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $registerScript = Join-Path $repoRoot "Register-Plugin.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-
-$passed = 0
-$failed = 0
-
-function Assert-Test {
-    param([string]$Name, [scriptblock]$Body)
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    }
-    catch {
-        Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw $Message }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "$Message (expected='$Expected', actual='$Actual')"
-    }
-}
+. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+Initialize-CrbTestCounters
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_reg_" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
@@ -96,19 +70,25 @@ try {
         $runtimeJson = Join-Path $mgrDir "runtime.json"
         $logFile = Join-Path $mgrDir "sidecar.log"
         $staleMgrFile = Join-Path $mgrDir "stale_helper.mjs"
+        $staleLegacyAppJs = Join-Path $mgrDir "app.js"
         [System.IO.File]::WriteAllText($runtimeJson, '{"port":1234}', $utf8NoBom)
         [System.IO.File]::WriteAllText($logFile, "log line 1", $utf8NoBom)
         [System.IO.File]::WriteAllText($staleMgrFile, "// stale", $utf8NoBom)
+        [System.IO.File]::WriteAllText($staleLegacyAppJs, "// retired app.js", $utf8NoBom)
 
         & $registerScript -PluginRoot $copyDir | Out-Null
 
         Assert-True (-not [System.IO.File]::Exists($staleTopFile)) "Stale file in tools/ must be pruned"
         Assert-True (-not [System.IO.Directory]::Exists($staleNestedDir)) "Stale subdir in tools/ must be pruned"
         Assert-True (-not [System.IO.File]::Exists($staleMgrFile)) "Stale file in sidecars/manager/ must be pruned"
+        Assert-True (-not [System.IO.File]::Exists($staleLegacyAppJs)) "Retired sidecars/manager/app.js must be pruned"
         Assert-True ([System.IO.File]::Exists($runtimeJson)) "runtime.json must be preserved across mirror sync"
         Assert-True ([System.IO.File]::Exists($logFile)) "*.log must be preserved across mirror sync"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "sidecar.json"))) "sidecar.json must exist"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "main.mjs"))) "Copy mode must mirror sidecar main.mjs"
+        foreach ($uiRel in @("ui\state.js", "ui\dock.js", "ui\modals.js", "ui\settings.js", "ui\render.js", "ui\events.js")) {
+            Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir $uiRel))) "Copy mode must mirror sidecar $uiRel"
+        }
 
         $sidecarCfg = [System.IO.File]::ReadAllText((Join-Path $mgrDir "sidecar.json"), $utf8NoBom) | ConvertFrom-Json
         Assert-Equal ([string]$sidecarCfg.args[0]) "main.mjs" "Copy mode sidecar.json args[0] must be relative main.mjs"
@@ -203,9 +183,4 @@ finally {
     }
 }
 
-Write-Host ""
-Write-Host ("Registration Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-if ($failed -gt 0) {
-    exit 1
-}
-exit 0
+Complete-CrbTestSuite -SuiteName "Registration"

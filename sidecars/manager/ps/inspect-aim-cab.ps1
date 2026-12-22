@@ -3,13 +3,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$rawB64 = $env:CRB_PS_ARGS_B64
-if ([string]::IsNullOrWhiteSpace($rawB64)) {
-    throw 'Missing CRB_PS_ARGS_B64.'
-}
-$argsObj = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($rawB64)) | ConvertFrom-Json
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
 
-$cabPath = [string]$argsObj.cabPath
+$argsObj = Get-CrbPsArgs
+
+$cabPath = [string](Get-CrbPsProp -Object $argsObj -Name 'cabPath' -Default '')
 if ([string]::IsNullOrWhiteSpace($cabPath) -or (-not [System.IO.File]::Exists($cabPath))) {
     [ordered]@{
         ok              = $false
@@ -63,25 +61,6 @@ try {
         }
     }
 
-    $verifySig = {
-        param([string]$FilePath, [string]$ExpectedCn)
-        $sig = Get-AuthenticodeSignature -LiteralPath $FilePath -ErrorAction Stop
-        if ($null -eq $sig -or $sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-            $stStr = if ($null -ne $sig) { [string]$sig.Status } else { 'Null' }
-            $signatureErrors.Add("Authenticode signature invalid for '${FilePath}' (Status=${stStr}).")
-            return
-        }
-        if ($null -eq $sig.SignerCertificate -or [string]::IsNullOrWhiteSpace($sig.SignerCertificate.Subject)) {
-            $signatureErrors.Add("Authenticode signature for '${FilePath}' is missing SignerCertificate Subject.")
-            return
-        }
-        $escapedCn = [regex]::Escape($ExpectedCn)
-        $subj = [string]$sig.SignerCertificate.Subject
-        if ($subj -notmatch "(?i)(?:^|,\s*)CN=`"?${escapedCn}`"?(?:,|$)") {
-            $signatureErrors.Add("Authenticode signer mismatch for '${FilePath}': expected CN='${ExpectedCn}', got '${subj}'.")
-        }
-    }
-
     $driverPath = [System.IO.Path]::Combine($tempExtractDir, 'driver\Win10\x64\phdskmnt.sys')
     foreach ($arsenalName in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll')) {
         $p = [System.IO.Path]::Combine($tempExtractDir, $arsenalName)
@@ -89,39 +68,26 @@ try {
             $signatureErrors.Add("Required signed binary missing in CAB: '${arsenalName}'.")
         }
         else {
-            & $verifySig $p 'Arsenal Consulting, Inc.'
+            $sigErr = Test-CrbAuthenticodeSigner -FilePath $p -ExpectedCn 'Arsenal Consulting, Inc.'
+            if ($null -ne $sigErr) { $signatureErrors.Add($sigErr) }
         }
     }
     if (-not [System.IO.File]::Exists($driverPath)) {
         $signatureErrors.Add("Required signed driver missing in CAB: 'driver\Win10\x64\phdskmnt.sys'.")
     }
     else {
-        & $verifySig $driverPath 'Microsoft Windows Hardware Compatibility Publisher'
-    }
-
-    $computeFileSha256 = {
-        param([string]$FilePath)
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        $fs = $null
-        try {
-            $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-            $hashBytes = $sha.ComputeHash($fs)
-            return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
-        }
-        finally {
-            if ($null -ne $fs) { $fs.Dispose() }
-            $sha.Dispose()
-        }
+        $sigErr = Test-CrbAuthenticodeSigner -FilePath $driverPath -ExpectedCn 'Microsoft Windows Hardware Compatibility Publisher'
+        if ($null -ne $sigErr) { $signatureErrors.Add($sigErr) }
     }
 
     $actualFiles = @{}
     foreach ($fi in $rootInfo.GetFiles('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
         $ext = $fi.Extension.ToLowerInvariant()
         if ($ext -ne '.exe' -and $ext -ne '.dll') { continue }
-        $actualFiles[$fi.Name.ToLowerInvariant()] = & $computeFileSha256 $fi.FullName
+        $actualFiles[$fi.Name.ToLowerInvariant()] = Get-CrbFileSha256Hex -FilePath $fi.FullName
     }
     if ([System.IO.File]::Exists($driverPath)) {
-        $actualFiles['driver:phdskmnt.sys'] = & $computeFileSha256 $driverPath
+        $actualFiles['driver:phdskmnt.sys'] = Get-CrbFileSha256Hex -FilePath $driverPath
     }
 
     if ($actualFiles.Count -gt 0) {
@@ -129,19 +95,10 @@ try {
         foreach ($k in $actualFiles.Keys) { $sortedKeys.Add([string]$k) }
         $sortedKeys.Sort([System.StringComparer]::Ordinal)
 
-        $lines = New-Object 'System.Collections.Generic.List[string]'
         foreach ($k in $sortedKeys) {
             $filesOrdered[$k] = $actualFiles[$k]
-            $lines.Add("${k}=$($actualFiles[$k])")
         }
-        $canonBytes = ([System.Text.UTF8Encoding]::new($false)).GetBytes(($lines.ToArray() -join "`n"))
-        $mSha = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            $manifestSha256 = ([System.BitConverter]::ToString($mSha.ComputeHash($canonBytes)) -replace '-', '').ToUpperInvariant()
-        }
-        finally {
-            $mSha.Dispose()
-        }
+        $manifestSha256 = Get-CrbManifestSha256Hex -FileMap $actualFiles
     }
 
     [ordered]@{

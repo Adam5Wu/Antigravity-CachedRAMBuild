@@ -19,39 +19,9 @@ $enterScript = Join-Path $toolsDir "Enter-BuildEnv.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-
-$passed = 0
-$failed = 0
-
-function Assert-Test {
-    param(
-        [string]$Name,
-        [scriptblock]$Body
-    )
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    }
-    catch {
-        Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        throw $Message
-    }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "$Message (expected='$Expected', actual='$Actual')"
-    }
-}
+. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-CrbTestCounters
 
 function Resolve-EspRemoteSerialRoot {
     $candidates = @(
@@ -102,38 +72,6 @@ function Resolve-PyserialPython {
             }
         }
         catch {}
-    }
-    return $null
-}
-
-function Resolve-AgyNodeCommand {
-    if (-not [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH) -and [System.IO.File]::Exists($env:AGY_NODE_PATH)) {
-        return $env:AGY_NODE_PATH
-    }
-    $cmd = Get-Command "agy-node.cmd" -ErrorAction SilentlyContinue
-    if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
-        return $cmd.Source
-    }
-    $fallback = Join-Path $env:APPDATA "Antigravity\bin\agy-node.cmd"
-    if ([System.IO.File]::Exists($fallback)) {
-        return $fallback
-    }
-    return $null
-}
-
-function Resolve-SidecarLoaderUri {
-    $candidates = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
-        $candidates.Add($env:SIDECAR_SDK_LOADER)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_APP_DATA_DIR)) {
-        $candidates.Add((Join-Path $env:ANTIGRAVITY_APP_DATA_DIR "lib\node_modules\sidecar_sdk\register_loader.js"))
-    }
-    $candidates.Add((Join-Path $env:USERPROFILE ".gemini\antigravity\lib\node_modules\sidecar_sdk\register_loader.js"))
-    foreach ($lp in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($lp) -and [System.IO.File]::Exists($lp)) {
-            return ([System.Uri]$lp).AbsoluteUri
-        }
     }
     return $null
 }
@@ -232,8 +170,8 @@ function Write-SynergyConfig {
 
 $espRoot = Resolve-EspRemoteSerialRoot
 $py = Resolve-PyserialPython
-$agyNode = Resolve-AgyNodeCommand
-$loaderUri = Resolve-SidecarLoaderUri
+$agyNode = Resolve-AgyNodeCommand -Optional
+$loaderUri = Resolve-SidecarLoaderUri -Optional
 
 if ($null -eq $espRoot) {
     Write-Host "[SKIP] Antigravity-ESPRemoteSerial repository/plugin not found (set ESP_REMOTE_SERIAL_ROOT to enable); skipping CrossPluginSynergy." -ForegroundColor Yellow
@@ -780,9 +718,4 @@ finally {
     }
 }
 
-Write-Host ""
-Write-Host ("Cross-Plugin Synergy Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-if ($failed -gt 0) {
-    exit 1
-}
-exit 0
+Complete-CrbTestSuite -SuiteName "Cross-Plugin Synergy"

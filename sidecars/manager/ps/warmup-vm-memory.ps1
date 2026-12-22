@@ -4,32 +4,17 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
 
-$rawB64 = $env:CRB_PS_ARGS_B64
-$argsObj = if ([string]::IsNullOrWhiteSpace($rawB64)) {
-    [pscustomobject]@{}
-} else {
-    [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($rawB64)) | ConvertFrom-Json
-}
+$argsObj = Get-CrbPsArgs -Optional
 
-$toolsDir = ''
-if ($null -ne $argsObj) {
-    $tdProp = $argsObj.PSObject.Properties['toolsDir']
-    if ($null -ne $tdProp -and $null -ne $tdProp.Value -and -not [string]::IsNullOrWhiteSpace([string]$tdProp.Value)) {
-        $toolsDir = [string]$tdProp.Value
-    }
-}
+$toolsDir = [string](Get-CrbPsProp -Object $argsObj -Name 'toolsDir' -Default '' -TrimString)
 if ([string]::IsNullOrWhiteSpace($toolsDir)) {
     $toolsDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\tools'))
 }
 
 $neededMB = 0
-if ($null -ne $argsObj) {
-    $nmProp = $argsObj.PSObject.Properties['neededMB']
-    if ($null -ne $nmProp -and $null -ne $nmProp.Value) {
-        [void][int]::TryParse([string]$nmProp.Value, [ref]$neededMB)
-    }
-}
+[void][int]::TryParse([string](Get-CrbPsProp -Object $argsObj -Name 'neededMB' -Default 0), [ref]$neededMB)
 if ($neededMB -lt 0) { $neededMB = 0 }
 
 $corePs = Join-Path $toolsDir 'lib\CrbCore.ps1'

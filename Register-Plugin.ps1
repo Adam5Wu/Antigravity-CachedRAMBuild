@@ -298,7 +298,7 @@ if (-not $sameLocation) {
         $requiredSourceRelPaths.Add('sidecars\manager\main.mjs') | Out-Null
     }
     else {
-        foreach ($f in @('package.json', 'main.mjs', 'index.html', 'styles.css', 'app.js')) {
+        foreach ($f in @('package.json', 'main.mjs', 'index.html', 'styles.css', 'ui\state.js', 'ui\dock.js', 'ui\modals.js', 'ui\settings.js', 'ui\render.js', 'ui\events.js')) {
             $requiredSourceRelPaths.Add("sidecars\manager\$f") | Out-Null
         }
     }

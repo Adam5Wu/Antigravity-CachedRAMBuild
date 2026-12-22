@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  REPO_ROOT,
   buildStoredZip,
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
@@ -637,4 +638,34 @@ test('3. inspect-aim-cab.ps1 extracts real makecab.exe CAB cleanly under StrictM
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('4. 2-way cross-file pinned-manifest parity (installer.mjs vs Elevated-AimProvisioner.ps1) & zero hardcoded hashes in detect-env.ps1', () => {
+  const provText = fs.readFileSync(path.join(REPO_ROOT, 'tools', 'Elevated-AimProvisioner.ps1'), 'utf8').replace(/^\uFEFF/, '');
+  const detectText = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'ps', 'detect-env.ps1'), 'utf8').replace(/^\uFEFF/, '');
+
+  const verMatch = provText.match(/\$script:PinnedAimVersion\s*=\s*'([^']+)'/);
+  assert.ok(verMatch, 'Expected $script:PinnedAimVersion in Elevated-AimProvisioner.ps1');
+  assert.equal(verMatch[1], PINNED_AIM_RELEASE.version, 'PinnedAimVersion must match PINNED_AIM_RELEASE.version');
+
+  const shaMatch = provText.match(/\$script:PinnedAimInstallerSha256\s*=\s*'([0-9A-Fa-f]{64})'/);
+  assert.ok(shaMatch, 'Expected $script:PinnedAimInstallerSha256 in Elevated-AimProvisioner.ps1');
+  assert.equal(shaMatch[1], PINNED_AIM_RELEASE.sha256.toUpperCase(), 'PinnedAimInstallerSha256 must match PINNED_AIM_RELEASE.sha256 (uppercase)');
+
+  const filesBlockMatch = provText.match(/\$script:PinnedAimInstalledFiles\s*=\s*@\{([\s\S]*?)\r?\n\}/);
+  assert.ok(filesBlockMatch, 'Expected $script:PinnedAimInstalledFiles hashtable in Elevated-AimProvisioner.ps1');
+
+  const provFiles = {};
+  const entryRe = /^\s*'([^']+)'\s*=\s*'([0-9A-Fa-f]{64})'\s*$/gm;
+  let m;
+  while ((m = entryRe.exec(filesBlockMatch[1])) !== null) {
+    provFiles[m[1]] = m[2];
+  }
+  assert.equal(Object.keys(provFiles).length, 10, 'Elevated-AimProvisioner.ps1 must define exactly 10 pinned installed files');
+  assert.equal(Object.keys(PINNED_AIM_INSTALLED_FILES).length, 10, 'installer.mjs must define exactly 10 pinned installed files');
+  assert.deepEqual(provFiles, PINNED_AIM_INSTALLED_FILES, 'Pinned installed file manifest must match verbatim between Elevated-AimProvisioner.ps1 and installer.mjs');
+  assert.equal(computeManifestSha256(provFiles), computeManifestSha256(PINNED_AIM_INSTALLED_FILES));
+
+  assert.equal(/20260420/.test(detectText), false, 'detect-env.ps1 must not hardcode pinned AIM version 20260420');
+  assert.equal(/[0-9A-Fa-f]{64}/.test(detectText), false, 'detect-env.ps1 must not hardcode 64-char SHA-256 hex literals');
 });

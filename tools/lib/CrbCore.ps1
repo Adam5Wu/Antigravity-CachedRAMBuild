@@ -394,7 +394,6 @@ function Invoke-CrbExternalCommand {
         }
         $ErrorActionPreference = "Continue"
         if ($SeparateStreams) {
-            $errStream = $null
             $output = & $FilePath @safeArgs 2>$null
             $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
         }

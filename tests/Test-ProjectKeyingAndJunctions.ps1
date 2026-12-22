@@ -19,39 +19,8 @@ $manageScript = Join-Path $toolsDir "Manage-BuildRamDisk.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-
-$passed = 0
-$failed = 0
-
-function Assert-Test {
-    param(
-        [string]$Name,
-        [scriptblock]$Body
-    )
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    }
-    catch {
-        Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        throw $Message
-    }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "$Message (expected='$Expected', actual='$Actual')"
-    }
-}
+. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+Initialize-CrbTestCounters
 
 function Write-TestConfig {
     param(
@@ -1495,6 +1464,69 @@ public static class CrbBgHold13 {
             Remove-DirectoryTreeSafe -Path $colRoot
         }
     }
+
+    Assert-Test "15. ConvertTo-NormalizedCrbConfig pendingPostRebootMount round-trip & driveLetter validation" {
+        # Valid lowercase driveLetter + previousDriveLetter -> uppercased and preserved across JSON round-trip
+        $rawValid = [ordered]@{
+            schemaVersion          = 1
+            state                  = "dormant"
+            ownershipMode          = "managed"
+            pendingPostRebootMount = [ordered]@{
+                driveLetter         = "r"
+                previousDriveLetter = "q"
+                sizeGB              = 8
+                dynamic             = $true
+                blockSizeExp        = 17
+                label               = "RAMBUILD"
+                defenderExclusion   = $true
+                createdAt           = "2026-12-22T00:00:00.000Z"
+            }
+        }
+        $normValid = ConvertTo-NormalizedCrbConfig -RawConfig $rawValid
+        Assert-True ($null -ne $normValid.pendingPostRebootMount) "Valid pendingPostRebootMount must be preserved"
+        Assert-Equal $normValid.pendingPostRebootMount.driveLetter "R" "driveLetter must be uppercased"
+        Assert-True ($normValid.pendingPostRebootMount.Contains("previousDriveLetter")) "pendingPostRebootMount must include previousDriveLetter"
+        Assert-Equal $normValid.pendingPostRebootMount.previousDriveLetter "Q" "previousDriveLetter must be uppercased"
+
+        $roundTripObj = (($normValid | ConvertTo-Json -Depth 6) | ConvertFrom-Json)
+        $normRoundTrip = ConvertTo-NormalizedCrbConfig -RawConfig $roundTripObj
+        Assert-True ($null -ne $normRoundTrip.pendingPostRebootMount) "Round-trip pendingPostRebootMount must be preserved"
+        Assert-Equal $normRoundTrip.pendingPostRebootMount.driveLetter "R" "Round-trip driveLetter mismatch"
+        Assert-Equal $normRoundTrip.pendingPostRebootMount.previousDriveLetter "Q" "Round-trip previousDriveLetter mismatch"
+
+        # Invalid or 'C' previousDriveLetter -> previousDriveLetter = $null while keeping valid pendingPostRebootMount
+        foreach ($badPrev in @("C", "c", "bad", $null)) {
+            $rawBadPrev = ([ordered]@{
+                schemaVersion          = 1
+                state                  = "dormant"
+                pendingPostRebootMount = [ordered]@{
+                    driveLetter         = " r "
+                    previousDriveLetter = $badPrev
+                    sizeGB              = 4
+                }
+            } | ConvertTo-Json -Depth 6 | ConvertFrom-Json)
+            $normBadPrev = ConvertTo-NormalizedCrbConfig -RawConfig $rawBadPrev
+            Assert-True ($null -ne $normBadPrev.pendingPostRebootMount) "Valid driveLetter with bad previousDriveLetter ('$badPrev') must keep pendingPostRebootMount"
+            Assert-Equal $normBadPrev.pendingPostRebootMount.driveLetter "R" "Trimmed lowercase driveLetter must normalize to 'R'"
+            Assert-True ($normBadPrev.pendingPostRebootMount.Contains("previousDriveLetter")) "Normalized pendingPostRebootMount must retain previousDriveLetter key"
+            Assert-Equal $normBadPrev.pendingPostRebootMount.previousDriveLetter $null "Invalid/C previousDriveLetter ('$badPrev') must normalize to null"
+        }
+
+        # Invalid or 'C' driveLetter -> pendingPostRebootMount = $null
+        foreach ($badDrive in @("C", "c", "12", $null)) {
+            $rawBadDrive = ([ordered]@{
+                schemaVersion          = 1
+                state                  = "dormant"
+                pendingPostRebootMount = [ordered]@{
+                    driveLetter         = $badDrive
+                    previousDriveLetter = "q"
+                    sizeGB              = 4
+                }
+            } | ConvertTo-Json -Depth 6 | ConvertFrom-Json)
+            $normBadDrive = ConvertTo-NormalizedCrbConfig -RawConfig $rawBadDrive
+            Assert-Equal $normBadDrive.pendingPostRebootMount $null "Invalid/C driveLetter ('$badDrive') must clear pendingPostRebootMount to null"
+        }
+    }
 }
 finally {
     foreach ($p in $spawnedProcs) {
@@ -1509,9 +1541,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host ""
-Write-Host ("ProjectKeying & Junctions Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-if ($failed -gt 0) {
-    exit 1
-}
-exit 0
+Complete-CrbTestSuite -SuiteName "ProjectKeying & Junctions"

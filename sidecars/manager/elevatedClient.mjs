@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { readJsonSafe, runPowerShellJson, stripBom } from './fsSafe.mjs';
+import { queryCurrentUserSid, readJsonSafe, runPowerShellJson, stripBom } from './fsSafe.mjs';
 import { DRIVE_LETTER_RE, USER_SID_RE } from './config.mjs';
 import { isPidAliveBasic } from './locks.mjs';
 
@@ -71,6 +70,19 @@ export function formatElevatedFailure(res) {
   if (ec === 1204) return 'Elevated Execution High-IL runner is not installed (1204).';
   if (ec === 1205 || ec === 1206) return `Integrity or argument validation failed (${ec}): ${res?.message || ''}`.trim();
   return res?.message || `Provisioner failed with outcome '${res?.outcome || 'ERROR'}' (exit ${ec}).`;
+}
+
+export function assertElevatedOk(elevRes, { onError } = {}) {
+  if (!elevRes?.ok) {
+    const err = new Error(formatElevatedFailure(elevRes));
+    err.httpStatus = elevRes?.exitCode === 1223 ? 409 : 500;
+    err.exitCode = elevRes?.exitCode;
+    err.outcome = elevRes?.outcome;
+    if (typeof onError === 'function') {
+      onError(err.message);
+    }
+    throw err;
+  }
 }
 
 export function createElevatedClient({
@@ -347,12 +359,7 @@ export function createElevatedClient({
       cachedUserSid = 'S-1-5-21-0-0-0-1000';
       return cachedUserSid;
     }
-    const sid = await new Promise((resolve) => {
-      execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 2000, windowsHide: true }, (err, stdout) => {
-        const match = !err && String(stdout || '').match(/"(S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*)"/);
-        resolve(match ? match[1] : '');
-      });
-    });
+    const sid = await queryCurrentUserSid({ timeoutMs: 2000, strict: true });
     if (sid) cachedUserSid = sid;
     return sid;
   }

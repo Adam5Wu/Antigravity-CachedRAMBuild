@@ -24,6 +24,50 @@ export function createCleanupActions({
     await configStore.updateConfigAtomic((fresh) => ({ ...fresh, pendingJob: null }));
   }
 
+  function rmdirIfEmpty(dirPath) {
+    try {
+      const st = fs.lstatSync(dirPath);
+      if (!st.isSymbolicLink() && st.isDirectory() && fs.readdirSync(dirPath).length === 0) {
+        fs.rmdirSync(dirPath);
+      }
+    } catch {}
+  }
+
+  function emptyDirectoryReparseSafe(dirPath, { excludeNames = [], ensureExists = false, deleteFile = false } = {}) {
+    let st = null;
+    try {
+      st = fs.lstatSync(dirPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (st?.isSymbolicLink()) {
+      deleteDirectorySafe(dirPath);
+    } else if (st && st.isDirectory()) {
+      const excl = new Set(excludeNames.map((n) => n.toLowerCase()));
+      for (const ent of fs.readdirSync(dirPath)) {
+        if (excl.has(ent.toLowerCase())) continue;
+        deleteDirectorySafe(path.join(dirPath, ent));
+      }
+    } else if (st && deleteFile) {
+      deleteDirectorySafe(dirPath);
+    }
+    if (ensureExists) {
+      ensureDirSync(dirPath);
+    }
+  }
+
+  async function finalizeCleanupJob(action, extraResult = {}) {
+    await clearPendingJobFlag();
+    setJobProgress({
+      action,
+      phase: 'finalizing',
+      message: 'Refreshing environment state…',
+    });
+    const snap = await buildStateSnapshot({ refreshScan: true });
+    finalizeUiJobSnapshot(snap);
+    return { ok: true, ...extraResult, state: snap };
+  }
+
   async function deleteBuild(rawPayload = {}) {
     const cfg = configStore.readConfigSync();
     const projectKey = validateProjectKey(rawPayload.projectKey);
@@ -68,13 +112,7 @@ export function createCleanupActions({
           message: 'Deleting build directory…',
         });
         deleteDirectorySafe(ramBuildRoot);
-        const parentDir = path.dirname(ramBuildRoot);
-        try {
-          const pStat = fs.lstatSync(parentDir);
-          if (!pStat.isSymbolicLink() && pStat.isDirectory() && fs.readdirSync(parentDir).length === 0) {
-            fs.rmdirSync(parentDir);
-          }
-        } catch {}
+        rmdirIfEmpty(path.dirname(ramBuildRoot));
 
         if (sourcePath && fs.existsSync(sourcePath)) {
           setJobProgress({
@@ -96,16 +134,7 @@ export function createCleanupActions({
           message: 'Updating project registry…',
         });
         await configStore.removeProjectsKeysSafe([projectKey]);
-        await clearPendingJobFlag();
-
-        setJobProgress({
-          action: 'DeleteBuild',
-          phase: 'finalizing',
-          message: 'Refreshing environment state…',
-        });
-        const snap = await buildStateSnapshot({ refreshScan: true });
-        finalizeUiJobSnapshot(snap);
-        return { ok: true, state: snap };
+        return finalizeCleanupJob('DeleteBuild');
       }
     );
   }
@@ -135,16 +164,7 @@ export function createCleanupActions({
         });
         const pluginDir = path.join(ramRoot, 'plugins', pluginName);
         deleteDirectorySafe(pluginDir);
-        await clearPendingJobFlag();
-
-        setJobProgress({
-          action: 'DeletePluginData',
-          phase: 'finalizing',
-          message: 'Refreshing environment state…',
-        });
-        const snap = await buildStateSnapshot({ refreshScan: true });
-        finalizeUiJobSnapshot(snap);
-        return { ok: true, state: snap };
+        return finalizeCleanupJob('DeletePluginData');
       }
     );
   }
@@ -178,9 +198,7 @@ export function createCleanupActions({
         } catch (err) {
           if (err?.code !== 'ENOENT') throw err;
         }
-        if (ccacheStat?.isSymbolicLink()) {
-          deleteDirectorySafe(ccacheDir);
-        } else if (ccacheInfo.installed && ccacheInfo.path) {
+        if (!ccacheStat?.isSymbolicLink() && ccacheInfo.installed && ccacheInfo.path) {
           try {
             await runExe(ccacheInfo.path, ['-C'], {
               timeoutMs: 10000,
@@ -188,77 +206,21 @@ export function createCleanupActions({
               extraEnv: { CCACHE_DIR: ccacheDir },
             });
           } catch {}
-        } else if (ccacheStat && !ccacheStat.isSymbolicLink() && ccacheStat.isDirectory()) {
-          for (const ent of fs.readdirSync(ccacheDir)) {
-            if (ent.toLowerCase() === 'ccache.conf') continue;
-            deleteDirectorySafe(path.join(ccacheDir, ent));
-          }
+        } else {
+          emptyDirectoryReparseSafe(ccacheDir, { excludeNames: ['ccache.conf'] });
         }
         syncCcacheConf(ramRoot, prevCfg.build.ccacheMaxSizeMB);
 
         for (const sub of ['cache\\sccache', 'cache\\go-build']) {
-          const target = path.join(ramRoot, sub);
-          let tStat = null;
-          try {
-            tStat = fs.lstatSync(target);
-          } catch (err) {
-            if (err?.code !== 'ENOENT') throw err;
-          }
-          if (tStat?.isSymbolicLink()) {
-            deleteDirectorySafe(target);
-          } else if (tStat && !tStat.isSymbolicLink() && tStat.isDirectory()) {
-            for (const ent of fs.readdirSync(target)) {
-              deleteDirectorySafe(path.join(target, ent));
-            }
-          }
+          emptyDirectoryReparseSafe(path.join(ramRoot, sub));
         }
 
         // Empty temp\* children while preserving temp\ and temp\ccache\ (never touch plugins\ or cache\deps\pio-libdeps\)
         const tempDir = path.join(ramRoot, 'temp');
-        let tempStat = null;
-        try {
-          tempStat = fs.lstatSync(tempDir);
-        } catch (err) {
-          if (err?.code !== 'ENOENT') throw err;
-        }
-        if (tempStat?.isSymbolicLink()) {
-          deleteDirectorySafe(tempDir);
-          ensureDirSync(tempDir);
-        } else if (tempStat && !tempStat.isSymbolicLink() && tempStat.isDirectory()) {
-          for (const ent of fs.readdirSync(tempDir)) {
-            const full = path.join(tempDir, ent);
-            if (ent.toLowerCase() === 'ccache') {
-              let cStat = null;
-              try {
-                cStat = fs.lstatSync(full);
-              } catch (err) {
-                if (err?.code !== 'ENOENT') throw err;
-              }
-              if (cStat?.isSymbolicLink()) {
-                deleteDirectorySafe(full);
-              } else if (cStat && !cStat.isSymbolicLink() && cStat.isDirectory()) {
-                for (const cEnt of fs.readdirSync(full)) {
-                  deleteDirectorySafe(path.join(full, cEnt));
-                }
-              } else if (cStat) {
-                deleteDirectorySafe(full);
-              }
-            } else {
-              deleteDirectorySafe(full);
-            }
-          }
-        }
-        ensureDirSync(path.join(tempDir, 'ccache'));
+        emptyDirectoryReparseSafe(tempDir, { excludeNames: ['ccache'], ensureExists: true });
+        emptyDirectoryReparseSafe(path.join(tempDir, 'ccache'), { ensureExists: true, deleteFile: true });
 
-        await clearPendingJobFlag();
-        setJobProgress({
-          action: 'ClearCaches',
-          phase: 'finalizing',
-          message: 'Refreshing environment state…',
-        });
-        const snap = await buildStateSnapshot({ refreshScan: true });
-        finalizeUiJobSnapshot(snap);
-        return { ok: true, state: snap };
+        return finalizeCleanupJob('ClearCaches');
       }
     );
   }
@@ -285,19 +247,7 @@ export function createCleanupActions({
           message: 'Clearing pooled PlatformIO dependencies…',
         });
         const poolDir = path.join(ramRoot, 'cache', 'deps', 'pio-libdeps');
-        let poolStat = null;
-        try {
-          poolStat = fs.lstatSync(poolDir);
-        } catch (err) {
-          if (err?.code !== 'ENOENT') throw err;
-        }
-        if (poolStat?.isSymbolicLink()) {
-          deleteDirectorySafe(poolDir);
-        } else if (poolStat && !poolStat.isSymbolicLink() && poolStat.isDirectory()) {
-          for (const ent of fs.readdirSync(poolDir)) {
-            deleteDirectorySafe(path.join(poolDir, ent));
-          }
-        }
+        emptyDirectoryReparseSafe(poolDir);
         if (fs.existsSync(path.join(ramRoot, 'builds'))) {
           setJobProgress({
             action: 'ClearPooledDeps',
@@ -306,16 +256,7 @@ export function createCleanupActions({
           });
         }
         await runPsProjectJunctionHelper('clean-dangling-libdeps', { ramRoot });
-        await clearPendingJobFlag();
-
-        setJobProgress({
-          action: 'ClearPooledDeps',
-          phase: 'finalizing',
-          message: 'Refreshing environment state…',
-        });
-        const snap = await buildStateSnapshot({ refreshScan: true });
-        finalizeUiJobSnapshot(snap);
-        return { ok: true, state: snap };
+        return finalizeCleanupJob('ClearPooledDeps');
       }
     );
   }
@@ -365,13 +306,7 @@ export function createCleanupActions({
           if (deleteDirectorySafe(b.ramBuildRoot)) {
             pruned++;
           }
-          const parentDir = path.dirname(b.ramBuildRoot);
-          try {
-            const pStat = fs.lstatSync(parentDir);
-            if (!pStat.isSymbolicLink() && pStat.isDirectory() && fs.readdirSync(parentDir).length === 0) {
-              fs.rmdirSync(parentDir);
-            }
-          } catch {}
+          rmdirIfEmpty(path.dirname(b.ramBuildRoot));
           orphanKeys.push(b.projectKey);
         }
         setJobProgress({
@@ -380,16 +315,7 @@ export function createCleanupActions({
           message: 'Updating project registry…',
         });
         await configStore.removeProjectsKeysSafe(orphanKeys, { pruneMissingSources: true });
-        await clearPendingJobFlag();
-
-        setJobProgress({
-          action: 'PruneOrphans',
-          phase: 'finalizing',
-          message: 'Refreshing environment state…',
-        });
-        const snap = await buildStateSnapshot({ refreshScan: true });
-        finalizeUiJobSnapshot(snap);
-        return { ok: true, pruned, state: snap };
+        return finalizeCleanupJob('PruneOrphans', { pruned });
       }
     );
   }

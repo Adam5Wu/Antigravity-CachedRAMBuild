@@ -333,25 +333,34 @@ export function runPowerShellJson(scriptName, argsObj = {}, { psDir, dataDir = n
   });
 }
 
-export function hardenDataDirAcls(dataDir) {
+export function queryCurrentUserSid({ timeoutMs = 2000, strict = false } = {}) {
   return new Promise((resolve) => {
-    if (process.platform !== 'win32') return resolve();
-    execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: 1500, windowsHide: true }, (err, stdout) => {
-      const match = !err && String(stdout || '').match(/"(S-1-[0-9-]+)"/);
-      if (!match) return resolve();
-      execFile(
-        'icacls.exe',
-        [
-          dataDir,
-          '/inheritance:r',
-          '/grant:r',
-          '*S-1-5-18:(OI)(CI)F',
-          '*S-1-5-32-544:(OI)(CI)F',
-          `*${match[1]}:(OI)(CI)F`,
-        ],
-        { timeout: 2500, windowsHide: true },
-        () => resolve()
-      );
+    if (process.platform !== 'win32') return resolve('');
+    const re = strict ? /"(S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*)"/ : /"(S-1-[0-9-]+)"/;
+    execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
+      const match = !err && String(stdout || '').match(re);
+      resolve(match ? match[1] : '');
     });
+  });
+}
+
+export async function hardenDataDirAcls(dataDir) {
+  if (process.platform !== 'win32') return;
+  const sid = await queryCurrentUserSid({ timeoutMs: 1500, strict: false });
+  if (!sid) return;
+  await new Promise((resolve) => {
+    execFile(
+      'icacls.exe',
+      [
+        dataDir,
+        '/inheritance:r',
+        '/grant:r',
+        '*S-1-5-18:(OI)(CI)F',
+        '*S-1-5-32-544:(OI)(CI)F',
+        `*${sid}:(OI)(CI)F`,
+      ],
+      { timeout: 2500, windowsHide: true },
+      () => resolve()
+    );
   });
 }

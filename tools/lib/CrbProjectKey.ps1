@@ -394,73 +394,73 @@ function Get-ProjectRamContext {
                 Resolve-NormalizedPath -Path (Join-CrbPath $resolvedInput $rawCommonDir)
             }
 
-                $isLinkedWt = (-not $gitDirFull.Equals($gitCommonDir, [System.StringComparison]::OrdinalIgnoreCase)) -and
-                              ($gitDirFull -match '(?:^|\\)worktrees\\([^\\]+)$')
+            $isLinkedWt = (-not $gitDirFull.Equals($gitCommonDir, [System.StringComparison]::OrdinalIgnoreCase)) -and
+                          ($gitDirFull -match '(?:^|\\)worktrees\\([^\\]+)$')
 
-                if ($isLinkedWt) {
-                    $wtIdLeaf = $Matches[1]
-                    $porcRes = Invoke-CrbGit -RepoPath $projectRoot -GitArgs @("worktree", "list", "--porcelain") -AllowFailure
-                    $mainWtPath = $null
-                    if ($porcRes.ExitCode -eq 0) {
-                        foreach ($line in $porcRes.Lines) {
-                            if ($line.StartsWith("worktree ")) {
-                                $mainWtPath = Resolve-NormalizedPath -Path ($line.Substring(9).Trim() -replace '/', '\')
-                                break
-                            }
+            if ($isLinkedWt) {
+                $wtIdLeaf = $Matches[1]
+                $porcRes = Invoke-CrbGit -RepoPath $projectRoot -GitArgs @("worktree", "list", "--porcelain") -AllowFailure
+                $mainWtPath = $null
+                if ($porcRes.ExitCode -eq 0) {
+                    foreach ($line in $porcRes.Lines) {
+                        if ($line.StartsWith("worktree ")) {
+                            $mainWtPath = Resolve-NormalizedPath -Path ($line.Substring(9).Trim() -replace '/', '\')
+                            break
                         }
-                    }
-                    if ([string]::IsNullOrWhiteSpace($mainWtPath)) {
-                        $commonLeaf = [System.IO.Path]::GetFileName($gitCommonDir)
-                        if ($commonLeaf -eq ".git") {
-                            $mainWtPath = Resolve-NormalizedPath -Path ([System.IO.Path]::GetDirectoryName($gitCommonDir))
-                        }
-                        else {
-                            $mainWtPath = $gitCommonDir
-                        }
-                    }
-
-                    $kind = "git-worktree"
-                    $isCentral = $false
-                    $centralPath = $mainWtPath
-                    $repoName = [System.IO.Path]::GetFileName($centralPath)
-                    if ([string]::IsNullOrWhiteSpace($repoName)) {
-                        $repoName = "repo"
-                    }
-                    $worktreeId = $wtIdLeaf
-                    $safeRepo = ConvertTo-SafeRamSegment -Name $repoName -Fallback "repo"
-                    $safeWorktreeId = ConvertTo-SafeRamSegment -Name $worktreeId -Fallback "worktree"
-
-                    $wtKeyRes = Resolve-WorktreeProjectKey `
-                        -SafeRepo $safeRepo `
-                        -SafeWorktreeId $safeWorktreeId `
-                        -ProjectRoot $projectRoot `
-                        -GitCommonDir $gitCommonDir `
-                        -RamDiskRoot $RamDiskRoot
-
-                    $projectKey = $wtKeyRes.ProjectKey
-                    $safePoolProject = if ($wtKeyRes.Disambiguated) {
-                        "$safeRepo-" + (Get-Sha256Hex8 -Text ($gitCommonDir.ToLowerInvariant()))
-                    }
-                    else {
-                        $safeRepo
-                    }
-                    $displayId = if ($wtKeyRes.Disambiguated) {
-                        "$safeWorktreeId$($wtKeyRes.DisplaySuffix)"
-                    }
-                    else {
-                        $safeWorktreeId
                     }
                 }
-                else {
-                    $kind = "git-repo"
-                    $isCentral = $true
-                    $centralPath = $projectRoot
-                    $repoName = [System.IO.Path]::GetFileName($projectRoot)
-                    if ([string]::IsNullOrWhiteSpace($repoName)) {
-                        $repoName = "repo"
+                if ([string]::IsNullOrWhiteSpace($mainWtPath)) {
+                    $commonLeaf = [System.IO.Path]::GetFileName($gitCommonDir)
+                    if ($commonLeaf -eq ".git") {
+                        $mainWtPath = Resolve-NormalizedPath -Path ([System.IO.Path]::GetDirectoryName($gitCommonDir))
                     }
-                    $safeRepo = ConvertTo-SafeRamSegment -Name $repoName -Fallback "repo"
-                    $hash8 = Get-Sha256Hex8 -Text ($projectRoot.ToLowerInvariant())
+                    else {
+                        $mainWtPath = $gitCommonDir
+                    }
+                }
+
+                $kind = "git-worktree"
+                $isCentral = $false
+                $centralPath = $mainWtPath
+                $repoName = [System.IO.Path]::GetFileName($centralPath)
+                if ([string]::IsNullOrWhiteSpace($repoName)) {
+                    $repoName = "repo"
+                }
+                $worktreeId = $wtIdLeaf
+                $safeRepo = ConvertTo-SafeRamSegment -Name $repoName -Fallback "repo"
+                $safeWorktreeId = ConvertTo-SafeRamSegment -Name $worktreeId -Fallback "worktree"
+
+                $wtKeyRes = Resolve-WorktreeProjectKey `
+                    -SafeRepo $safeRepo `
+                    -SafeWorktreeId $safeWorktreeId `
+                    -ProjectRoot $projectRoot `
+                    -GitCommonDir $gitCommonDir `
+                    -RamDiskRoot $RamDiskRoot
+
+                $projectKey = $wtKeyRes.ProjectKey
+                $safePoolProject = if ($wtKeyRes.Disambiguated) {
+                    "$safeRepo-" + (Get-Sha256Hex8 -Text ($gitCommonDir.ToLowerInvariant()))
+                }
+                else {
+                    $safeRepo
+                }
+                $displayId = if ($wtKeyRes.Disambiguated) {
+                    "$safeWorktreeId$($wtKeyRes.DisplaySuffix)"
+                }
+                else {
+                    $safeWorktreeId
+                }
+            }
+            else {
+                $kind = "git-repo"
+                $isCentral = $true
+                $centralPath = $projectRoot
+                $repoName = [System.IO.Path]::GetFileName($projectRoot)
+                if ([string]::IsNullOrWhiteSpace($repoName)) {
+                    $repoName = "repo"
+                }
+                $safeRepo = ConvertTo-SafeRamSegment -Name $repoName -Fallback "repo"
+                $hash8 = Get-Sha256Hex8 -Text ($projectRoot.ToLowerInvariant())
                 $projectKey = [System.IO.Path]::Combine("_projects", ("$safeRepo-$hash8"))
                 $safePoolProject = "$safeRepo-$hash8"
                 $displayId = $safeRepo

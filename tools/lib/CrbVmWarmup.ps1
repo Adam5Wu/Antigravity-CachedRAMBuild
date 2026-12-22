@@ -793,7 +793,12 @@ function Invoke-VmMemoryWarmup {
             $emergencyReleases = $loopRes.EmergencyReleases
         }
         catch {
-            Write-Warning "Timed out waiting for VM memory warm-up mutex; checking current free commit."
+            if ($_.Exception.Message -notlike 'Timed out after * waiting for mutex *') {
+                throw
+            }
+            if (-not $Quiet) {
+                Write-Warning "Timed out waiting for VM memory warm-up mutex; checking current free commit."
+            }
             $reSnap = Get-VmMemorySnapshot
             $finalFreeCommitMB = $reSnap.FreeCommitMB
             $finalTotalPhysMB = $reSnap.TotalPhysMB

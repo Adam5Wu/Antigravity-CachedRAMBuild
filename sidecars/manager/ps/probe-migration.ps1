@@ -4,21 +4,9 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
 
-$rawB64 = $env:CRB_PS_ARGS_B64
-$argsObj = if ([string]::IsNullOrWhiteSpace($rawB64)) {
-    [pscustomobject]@{}
-} else {
-    [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($rawB64)) | ConvertFrom-Json
-}
-
-function Get-ArgVal {
-    param([object]$Obj, [string]$Name, [object]$Default = $null)
-    if ($null -eq $Obj) { return $Default }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -eq $prop -or $null -eq $prop.Value) { return $Default }
-    return $prop.Value
-}
+$argsObj = Get-CrbPsArgs -Optional
 
 if (-not ('CrbMigrationProbe' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -111,24 +99,24 @@ public static class CrbMigrationProbe {
 '@
 }
 
-$rawCurr = [string](Get-ArgVal -Obj $argsObj -Name 'currentDriveLetter' -Default '')
+$rawCurr = [string](Get-CrbPsProp -Object $argsObj -Name 'currentDriveLetter' -Default '')
 $currentDriveUpper = if ($rawCurr.Trim() -match '^([A-Za-z])$') { $Matches[1].ToUpperInvariant() } else { '' }
 
-$rawTarget = [string](Get-ArgVal -Obj $argsObj -Name 'targetDriveLetter' -Default '')
+$rawTarget = [string](Get-CrbPsProp -Object $argsObj -Name 'targetDriveLetter' -Default '')
 $targetDriveUpper = if ($rawTarget.Trim() -match '^([A-Za-z])$') { $Matches[1].ToUpperInvariant() } else { $currentDriveUpper }
 
 $newSizeGB = 4
-[void][int]::TryParse([string](Get-ArgVal -Obj $argsObj -Name 'sizeGB' -Default 4), [ref]$newSizeGB)
+[void][int]::TryParse([string](Get-CrbPsProp -Object $argsObj -Name 'sizeGB' -Default 4), [ref]$newSizeGB)
 if ($newSizeGB -lt 1) { $newSizeGB = 1 }
 
-$dynRaw = Get-ArgVal -Obj $argsObj -Name 'dynamic' -Default $true
+$dynRaw = Get-CrbPsProp -Object $argsObj -Name 'dynamic' -Default $true
 $dynamic = [bool]$dynRaw
 
-$isDriverUpgradeRaw = Get-ArgVal -Obj $argsObj -Name 'isDriverUpgrade' -Default $false
+$isDriverUpgradeRaw = Get-CrbPsProp -Object $argsObj -Name 'isDriverUpgrade' -Default $false
 $isDriverUpgrade = [bool]$isDriverUpgradeRaw
 
-$rootSubfolder = ([string](Get-ArgVal -Obj $argsObj -Name 'rootSubfolder' -Default '')).Trim().Replace('/', '\').Trim('\')
-$tempRelArg = ([string](Get-ArgVal -Obj $argsObj -Name 'tempRelPath' -Default '')).Trim().Replace('/', '\').Trim('\')
+$rootSubfolder = ([string](Get-CrbPsProp -Object $argsObj -Name 'rootSubfolder' -Default '')).Trim().Replace('/', '\').Trim('\')
+$tempRelArg = ([string](Get-CrbPsProp -Object $argsObj -Name 'tempRelPath' -Default '')).Trim().Replace('/', '\').Trim('\')
 $tempRelNorm = if (-not [string]::IsNullOrWhiteSpace($tempRelArg)) {
     $tempRelArg
 } elseif (-not [string]::IsNullOrWhiteSpace($rootSubfolder)) {
@@ -277,7 +265,7 @@ foreach ($ch in ([char[]]'ZYXWVUTSRQPONMLKJIHGFEDCBA')) {
 
 # 4. Eligibility calculations
 $maxStaticSizeGB = 0
-[void][int]::TryParse([string](Get-ArgVal -Obj $argsObj -Name 'maxStaticSizeGB' -Default 0), [ref]$maxStaticSizeGB)
+[void][int]::TryParse([string](Get-CrbPsProp -Object $argsObj -Name 'maxStaticSizeGB' -Default 0), [ref]$maxStaticSizeGB)
 if ($maxStaticSizeGB -le 0) {
     try {
         $osCim = Get-CimInstance -ClassName 'Win32_OperatingSystem' -ErrorAction SilentlyContinue

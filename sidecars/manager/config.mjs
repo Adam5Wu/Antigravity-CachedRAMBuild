@@ -6,17 +6,18 @@ import {
   readJsonSafe,
   runPowerShellJson,
   stripBom,
+  writeAtomicUtf8,
   writeAtomicUtf8Async,
 } from './fsSafe.mjs';
 
 export const PLUGIN_NAME_RE = /^[A-Za-z0-9._-]+$/;
-export const PROJECT_KEY_SEG_RE = /^[A-Za-z0-9._-]+$/;
+const PROJECT_KEY_SEG_RE = /^[A-Za-z0-9._-]+$/;
 export const DRIVE_LETTER_RE = /^[A-Za-z]$/;
-export const LABEL_RE = /^[A-Za-z0-9 _-]{1,32}$/;
+const LABEL_RE = /^[A-Za-z0-9 _-]{1,32}$/;
 export const USER_SID_RE = /^S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*$/;
-export const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 export const VALID_AIM_SOURCES = new Set(['pinned', 'latest', 'local']);
-export const VALID_MIGRATION_MODES = new Set(['', 'auto', 'in-ram', 'on-disk', 'wipe', 'none', 'direct']);
+export const VALID_MIGRATION_MODES = new Set(['', 'auto', 'in-ram', 'on-disk', 'wipe', 'none']);
 export const VALID_AIM_TRUST_RESOLUTIONS = new Set([
   '',
   'trust_current',
@@ -24,8 +25,8 @@ export const VALID_AIM_TRUST_RESOLUTIONS = new Set([
   'clean_reinstall_latest',
   'clean_uninstall',
 ]);
-export const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
-export const RESERVED_RAMROOT_DIRS = /^(builds|cache|temp|plugins)$/i;
+const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const RESERVED_RAMROOT_DIRS = /^(builds|cache|temp|plugins)$/i;
 export const VALID_STATES = new Set(['dormant', 'provisioning', 'active', 'unmounted', 'rebuilding', 'reboot_required']);
 
 export function badRequest(message) {
@@ -40,7 +41,7 @@ export function conflictError(message) {
   return err;
 }
 
-export function createSerialQueue() {
+function createSerialQueue() {
   let tail = Promise.resolve();
   return function enqueue(fn) {
     const next = tail.then(fn, fn);
@@ -81,22 +82,13 @@ export function createDefaultConfig() {
   };
 }
 
-function sanitizePositiveInt(val, fallback) {
+function sanitizeBoundedInt(val, min, max, fallback) {
   if (typeof val === 'boolean' || val === null || val === undefined || (typeof val === 'string' && !val.trim())) {
     return fallback;
   }
   const n = Number(val);
-  if (!Number.isInteger(n)) return fallback;
-  return n >= 1 ? n : fallback;
-}
-
-function sanitizeNonNegativeInt(val, fallback) {
-  if (typeof val === 'boolean' || val === null || val === undefined || (typeof val === 'string' && !val.trim())) {
-    return fallback;
-  }
-  const n = Number(val);
-  if (!Number.isInteger(n)) return fallback;
-  return n >= 0 ? n : fallback;
+  if (!Number.isInteger(n) || n < min || n > max) return fallback;
+  return n;
 }
 
 function normalizePendingPostRebootMount(raw, def) {
@@ -173,12 +165,12 @@ export function normalizeConfig(raw) {
     build: {
       rootSubfolder: typeof bld.rootSubfolder === 'string' ? bld.rootSubfolder : def.build.rootSubfolder,
       ccacheEnabled: bld.ccacheEnabled !== undefined ? Boolean(bld.ccacheEnabled) : def.build.ccacheEnabled,
-      ccacheMaxSizeMB: sanitizePositiveInt(bld.ccacheMaxSizeMB, def.build.ccacheMaxSizeMB),
+      ccacheMaxSizeMB: sanitizeBoundedInt(bld.ccacheMaxSizeMB, 1, Number.MAX_SAFE_INTEGER, def.build.ccacheMaxSizeMB),
       ccachePath: typeof bld.ccachePath === 'string' ? bld.ccachePath : def.build.ccachePath,
       vmWarmupEnabled: bld.vmWarmupEnabled !== undefined ? Boolean(bld.vmWarmupEnabled) : def.build.vmWarmupEnabled,
-      vmWarmupTriggerMB: sanitizeNonNegativeInt(bld.vmWarmupTriggerMB, def.build.vmWarmupTriggerMB),
-      vmWarmupTargetMB: sanitizeNonNegativeInt(bld.vmWarmupTargetMB, def.build.vmWarmupTargetMB),
-      lowSpaceWarnMB: sanitizeNonNegativeInt(bld.lowSpaceWarnMB, def.build.lowSpaceWarnMB),
+      vmWarmupTriggerMB: sanitizeBoundedInt(bld.vmWarmupTriggerMB, 0, Number.MAX_SAFE_INTEGER, def.build.vmWarmupTriggerMB),
+      vmWarmupTargetMB: sanitizeBoundedInt(bld.vmWarmupTargetMB, 0, Number.MAX_SAFE_INTEGER, def.build.vmWarmupTargetMB),
+      lowSpaceWarnMB: sanitizeBoundedInt(bld.lowSpaceWarnMB, 0, Number.MAX_SAFE_INTEGER, def.build.lowSpaceWarnMB),
       generateManualReadme:
         bld.generateManualReadme !== undefined ? Boolean(bld.generateManualReadme) : def.build.generateManualReadme,
       extraDefaultBuildDirs: Array.isArray(bld.extraDefaultBuildDirs)
@@ -188,7 +180,7 @@ export function normalizeConfig(raw) {
   };
 }
 
-export function normalizeProjectsStore(raw) {
+function normalizeProjectsStore(raw) {
   const projects = {};
   if (raw && typeof raw === 'object' && raw.projects) {
     if (Array.isArray(raw.projects)) {
@@ -248,7 +240,7 @@ export function validateAimSource(raw, fallback = 'pinned') {
 export function validateMigrationMode(raw, fallback = '') {
   if (raw === undefined || raw === null) return fallback;
   if (typeof raw !== 'string') {
-    throw badRequest("migrationMode must be a string ('auto', 'in-ram', 'on-disk', 'wipe', or 'direct').");
+    throw badRequest("migrationMode must be a string ('auto', 'in-ram', 'on-disk', 'wipe', or 'none').");
   }
   const s = raw.trim().toLowerCase();
   if (!VALID_MIGRATION_MODES.has(s)) {
@@ -642,9 +634,7 @@ export function syncCcacheConf(ramRoot, maxSizeMB) {
   } else {
     nextText = targetLine + '\n';
   }
-  const tmpPath = `${confPath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, nextText, 'utf8');
-  fs.renameSync(tmpPath, confPath);
+  writeAtomicUtf8(confPath, nextText);
   return confPath;
 }
 
@@ -684,7 +674,7 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
   syncCcacheConf(ramRoot, ccacheMaxSizeMB);
 }
 
-export function createConfigStore({ dataDir, toolsDir, psDir, useInProcessMutexOnly = false }) {
+export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = false }) {
   const configPath = path.join(dataDir, 'config.json');
   const projectsPath = path.join(dataDir, 'projects.json');
   const withConfigQueue = createSerialQueue();
@@ -699,11 +689,10 @@ export function createConfigStore({ dataDir, toolsDir, psDir, useInProcessMutexO
   }
 
   async function writeConfigText(content) {
-    const commonPs = path.join(toolsDir, '_RamBuildCommon.ps1');
-    if (!useInProcessMutexOnly && process.platform === 'win32' && fs.existsSync(commonPs)) {
+    if (!useInProcessMutexOnly && process.platform === 'win32') {
       await runPowerShellJson(
         'config-rmw.ps1',
-        { toolsDir, configPath, content },
+        { configPath, content },
         { psDir, dataDir, timeoutMs: 45000 }
       );
       return;
@@ -712,11 +701,10 @@ export function createConfigStore({ dataDir, toolsDir, psDir, useInProcessMutexO
   }
 
   async function writeProjectsText(content) {
-    const commonPs = path.join(toolsDir, '_RamBuildCommon.ps1');
-    if (!useInProcessMutexOnly && process.platform === 'win32' && fs.existsSync(commonPs)) {
+    if (!useInProcessMutexOnly && process.platform === 'win32') {
       await runPowerShellJson(
         'projects-rmw.ps1',
-        { toolsDir, projectsPath, mode: 'write', content },
+        { projectsPath, mode: 'write', content },
         { psDir, dataDir, timeoutMs: 45000 }
       );
       return;
@@ -753,8 +741,7 @@ export function createConfigStore({ dataDir, toolsDir, psDir, useInProcessMutexO
   async function removeProjectsKeysSafe(keysToDelete = [], { pruneMissingSources = false } = {}) {
     const uniqueKeys = [...new Set((keysToDelete || []).filter((k) => typeof k === 'string' && k.length > 0))];
     return withProjectsQueue(async () => {
-      const commonPs = path.join(toolsDir, '_RamBuildCommon.ps1');
-      if (useInProcessMutexOnly || process.platform !== 'win32' || !fs.existsSync(commonPs)) {
+      if (useInProcessMutexOnly || process.platform !== 'win32') {
         const fresh = readProjectsSync();
         let changed = false;
         for (const k of uniqueKeys) {
@@ -780,7 +767,6 @@ export function createConfigStore({ dataDir, toolsDir, psDir, useInProcessMutexO
       await runPowerShellJson(
         'projects-rmw.ps1',
         {
-          toolsDir,
           projectsPath,
           mode: 'remove',
           removeKeys: uniqueKeys,

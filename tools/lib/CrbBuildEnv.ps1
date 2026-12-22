@@ -335,19 +335,19 @@ function Save-CrbEnvSnapshot {
     return $saved
 }
 
-function Apply-CrbEnvOverrides {
+function Set-CrbEnvDictionary {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
         [AllowNull()]
-        [System.Collections.IDictionary]$EnvOverrides = $null
+        [System.Collections.IDictionary]$Values = $null
     )
 
-    if ($null -eq $EnvOverrides) {
+    if ($null -eq $Values) {
         return
     }
 
-    foreach ($kv in $EnvOverrides.GetEnumerator()) {
+    foreach ($kv in $Values.GetEnumerator()) {
         $kStr = [string]$kv.Key
         if ($null -eq $kv.Value) {
             Remove-Item -LiteralPath "Env:\$kStr" -ErrorAction SilentlyContinue
@@ -358,6 +358,17 @@ function Apply-CrbEnvOverrides {
     }
 }
 
+function Apply-CrbEnvOverrides {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [System.Collections.IDictionary]$EnvOverrides = $null
+    )
+
+    Set-CrbEnvDictionary -Values $EnvOverrides
+}
+
 function Restore-CrbEnvSnapshot {
     [CmdletBinding()]
     param(
@@ -366,19 +377,7 @@ function Restore-CrbEnvSnapshot {
         [System.Collections.IDictionary]$SavedEnv = $null
     )
 
-    if ($null -eq $SavedEnv) {
-        return
-    }
-
-    foreach ($kv in $SavedEnv.GetEnumerator()) {
-        $kStr = [string]$kv.Key
-        if ($null -eq $kv.Value) {
-            Remove-Item -LiteralPath "Env:\$kStr" -ErrorAction SilentlyContinue
-        }
-        else {
-            Set-Item -LiteralPath "Env:\$kStr" -Value ([string]$kv.Value)
-        }
-    }
+    Set-CrbEnvDictionary -Values $SavedEnv
 }
 
 function Get-NoCacheEnvOverrides {

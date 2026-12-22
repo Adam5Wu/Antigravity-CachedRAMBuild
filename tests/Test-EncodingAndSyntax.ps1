@@ -11,69 +11,10 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
-$passed = 0
-$failed = 0
 
-function Assert-Check {
-    param(
-        [string]$Name,
-        [scriptblock]$Body
-    )
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    }
-    catch {
-        Write-Host "[FAIL] ${Name}: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
-}
-
-function Resolve-AgyNodeCommand {
-    if (-not [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH) -and [System.IO.File]::Exists($env:AGY_NODE_PATH)) {
-        return $env:AGY_NODE_PATH
-    }
-    $cmd = Get-Command "agy-node.cmd" -ErrorAction SilentlyContinue
-    if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
-        return $cmd.Source
-    }
-    $fallback = Join-Path $env:APPDATA "Antigravity\bin\agy-node.cmd"
-    if ([System.IO.File]::Exists($fallback)) {
-        return $fallback
-    }
-    throw "agy-node.cmd not found."
-}
-
-function Resolve-AnyPython {
-    $candidates = @(
-        $env:SERIAL_MONITOR_PYTHON,
-        (Join-Path $env:USERPROFILE ".platformio\penv\Scripts\python.exe"),
-        (Join-Path $env:APPDATA "uv\tools\platformio\Scripts\python.exe"),
-        (Join-Path $env:USERPROFILE "scoop\persist\uv\tools\versions\platformio\Scripts\python.exe"),
-        (Join-Path $env:USERPROFILE "scoop\persist\uv\tools\platformio\Scripts\python.exe"),
-        (Join-Path $env:USERPROFILE "pipx\venvs\platformio\Scripts\python.exe")
-    )
-    foreach ($c in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($c) -and [System.IO.File]::Exists($c)) {
-            return $c
-        }
-    }
-    $uvPyRoot = Join-Path $env:USERPROFILE "scoop\persist\uv\python\versions"
-    if ([System.IO.Directory]::Exists($uvPyRoot)) {
-        $pyExe = Get-ChildItem -LiteralPath $uvPyRoot -Filter "python.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -ne $pyExe) {
-            return $pyExe.FullName
-        }
-    }
-    foreach ($cmdName in @("python", "py")) {
-        $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
-        if ($null -ne $cmd -and [System.IO.File]::Exists($cmd.Source)) {
-            return $cmd.Source
-        }
-    }
-    throw "No Python executable found for py_compile check."
-}
+. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-CrbTestCounters
 
 # Enumerate all files excluding .git, node_modules, __pycache__, .pytest_cache
 $allFiles = @(
@@ -91,7 +32,7 @@ $ps1Files = @($allFiles | Where-Object { $_.Extension.Equals('.ps1', [System.Str
 $noBomExtensions = @('.json', '.mjs', '.js', '.html', '.css', '.py', '.md', '.svg')
 $noBomFiles = @($allFiles | Where-Object { $noBomExtensions -contains $_.Extension.ToLowerInvariant() })
 
-Assert-Check "PS1 UTF-8 BOM + strict UTF-8 + PowerShell 5.1 AST parse ($($ps1Files.Count) files)" {
+Assert-Test "PS1 UTF-8 BOM + strict UTF-8 + PowerShell 5.1 AST parse ($($ps1Files.Count) files)" {
     if ($ps1Files.Count -lt 10) {
         throw "Expected at least 10 .ps1 files, found $($ps1Files.Count)."
     }
@@ -114,7 +55,7 @@ Assert-Check "PS1 UTF-8 BOM + strict UTF-8 + PowerShell 5.1 AST parse ($($ps1Fil
     }
 }
 
-Assert-Check "Non-PS1 UTF-8 without BOM + strict UTF-8 ($($noBomFiles.Count) files)" {
+Assert-Test "Non-PS1 UTF-8 without BOM + strict UTF-8 ($($noBomFiles.Count) files)" {
     if ($noBomFiles.Count -lt 10) {
         throw "Expected at least 10 non-PS1 text files, found $($noBomFiles.Count)."
     }
@@ -127,7 +68,7 @@ Assert-Check "Non-PS1 UTF-8 without BOM + strict UTF-8 ($($noBomFiles.Count) fil
     }
 }
 
-Assert-Check "JSON schema & manifest validation" {
+Assert-Test "JSON schema & manifest validation" {
     $jsonFiles = @($allFiles | Where-Object { $_.Extension.Equals('.json', [System.StringComparison]::OrdinalIgnoreCase) })
     if ($jsonFiles.Count -lt 3) {
         throw "Expected at least 3 JSON files, found $($jsonFiles.Count)."
@@ -150,9 +91,17 @@ Assert-Check "JSON schema & manifest validation" {
     if ($entrypoint -ne "SIDECAR_UI_ENTRYPOINT_AUX_PANE") {
         throw "sidecar.json entrypoint expected 'SIDECAR_UI_ENTRYPOINT_AUX_PANE', got '$entrypoint'."
     }
+
+    $pkgJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "sidecars\manager\package.json"), $strictUtf8)) | ConvertFrom-Json
+    if ([string]::IsNullOrWhiteSpace([string]$pkgJson.version)) {
+        throw "sidecars/manager/package.json.version must be non-empty."
+    }
+    if ([string]$pluginJson.version -ne [string]$pkgJson.version) {
+        throw "Version mismatch: plugin.json.version ('$($pluginJson.version)') != sidecars/manager/package.json.version ('$($pkgJson.version)')."
+    }
 }
 
-Assert-Check "Node.js syntax check (--check) on all .mjs/.js files" {
+Assert-Test "Node.js syntax check (--check) on all .mjs/.js files" {
     $agyNode = Resolve-AgyNodeCommand
     $jsFiles = @($allFiles | Where-Object { $_.Extension.ToLowerInvariant() -in @('.mjs', '.js') })
     if ($jsFiles.Count -lt 3) {
@@ -191,7 +140,7 @@ Assert-Check "Node.js syntax check (--check) on all .mjs/.js files" {
     }
 }
 
-Assert-Check "Python py_compile check (zero __pycache__ left in repo)" {
+Assert-Test "Python py_compile check (zero __pycache__ left in repo)" {
     $py = Resolve-AnyPython
     $pyFiles = @($allFiles | Where-Object { $_.Extension.Equals('.py', [System.StringComparison]::OrdinalIgnoreCase) })
     if ($pyFiles.Count -lt 1) {
@@ -221,9 +170,4 @@ Assert-Check "Python py_compile check (zero __pycache__ left in repo)" {
     }
 }
 
-Write-Host ""
-Write-Host ("Encoding & Syntax Summary: {0} passed, {1} failed." -f $passed, $failed) -ForegroundColor Cyan
-if ($failed -gt 0) {
-    exit 1
-}
-exit 0
+Complete-CrbTestSuite -SuiteName "Encoding & Syntax"
