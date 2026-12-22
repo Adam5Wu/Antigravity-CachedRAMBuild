@@ -17,6 +17,9 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $provPath = Join-Path $repoRoot "tools\Elevated-AimProvisioner.ps1"
 $psExe = Join-Path $PSHOME "powershell.exe"
 
+. (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
+. (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
+
 $passed = 0
 $failed = 0
 
@@ -69,57 +72,6 @@ function Assert-Throws {
     }
 }
 
-function Get-FreeTestDriveLetter {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CrbProvDosDevice {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
-}
-'@ -ErrorAction SilentlyContinue
-
-    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
-        if ($d.Name -match '^([A-Za-z]):') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-    }
-    try {
-        if (Test-Path -LiteralPath "HKCU:\Network") {
-            foreach ($nk in Get-ChildItem -LiteralPath "HKCU:\Network" -ErrorAction SilentlyContinue) {
-                if ($nk.PSChildName -match '^[A-Za-z]$') { [void]$used.Add($nk.PSChildName.ToUpperInvariant()) }
-            }
-        }
-    }
-    catch {}
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.OpenSubKey("SOFTWARE\AIM-tk", $false)
-        if ($null -ne $aimKey) {
-            foreach ($vn in @($aimKey.GetValueNames())) {
-                if ($vn -match '^([A-Za-z])_WantedDrive$') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-                elseif ($vn -eq 'WantedDrive') {
-                    $code = 0
-                    if ([int]::TryParse([string]$aimKey.GetValue($vn, ''), [ref]$code) -and $code -ge 65 -and $code -le 90) {
-                        [void]$used.Add(([char]$code).ToString().ToUpperInvariant())
-                    }
-                }
-            }
-            $aimKey.Close()
-        }
-        $baseKey.Close()
-    }
-    catch {}
-
-    $buf = New-Object char[] 512
-    foreach ($ltr in @('Q','P','O','N','M','Z','Y','X','W','V','U','T','S','R')) {
-        if ($used.Contains($ltr)) { continue }
-        if ([CrbProvDosDevice]::QueryDosDeviceW("${ltr}:", $buf, [uint32]$buf.Length) -eq 0) {
-            return $ltr
-        }
-    }
-    throw "No free drive letter in Z..M."
-}
-
 function Invoke-ProvisionerCli {
     param([string[]]$CliArgs)
     $prevEap = $ErrorActionPreference
@@ -139,27 +91,17 @@ function Invoke-ProvisionerDotSourcedChild {
     $fullScript = @"
 `$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-. '$provPath'
+. '$($provPath.Replace("'", "''"))'
 $BodyScript
 "@
-    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($fullScript))
-    $prevEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = "Continue"
-        $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded 2>&1 | Out-String)
-        $ec = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $prevEap
-    }
-    return [pscustomobject]@{ ExitCode = $ec; Output = $out }
+    return Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText $fullScript
 }
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_" + [Guid]::NewGuid().ToString("N"))
 $testStageBase = Join-Path $testRoot "test_stage_base"
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
 [System.IO.Directory]::CreateDirectory($testStageBase) | Out-Null
-$script:substDrive = Get-FreeTestDriveLetter
+$script:substDrive = ''
 $script:substMapped = $false
 
 try {
@@ -218,7 +160,7 @@ try {
         foreach ($badSid in @("", "   ", "S-1-5-18", "bad", "S-1-5-21-abc", "S-1-12-1-abc", "S-1-12-2-123")) {
             Assert-Throws { Assert-ValidUserSid -Sid $badSid } "" "SID '$badSid' must throw"
         }
-        $rEmptySid = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", "W")
+        $rEmptySid = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Install", "-DriveLetter", "W")
         Assert-Equal $rEmptySid.ExitCode 1 "Empty -UserSid CLI must exit 1"
         Assert-True ($rEmptySid.Output -match 'Invalid -UserSid') "Empty -UserSid CLI must report Invalid -UserSid: $($rEmptySid.Output)"
 
@@ -418,31 +360,25 @@ Write-Output 'TWO_STEP_AIMLL_OK'
     Assert-Test "6. M5 reconciled provisioner guards (-UpdateOnly, Rebuild pre-dismount, UninstallAll)" {
         $backing = Join-Path $testRoot "subst_occ"
         [System.IO.Directory]::CreateDirectory($backing) | Out-Null
-        for ($attempt = 0; $attempt -lt 8; $attempt++) {
-            $script:substDrive = Get-FreeTestDriveLetter
-            $null = & subst "$($script:substDrive):" $backing 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                $script:substMapped = $true
-                break
-            }
-        }
-        if (-not $script:substMapped) { throw "subst failed on all candidate drive letters." }
+        $script:substDrive = New-TestSubstDrive -BackingPath $backing
+        $script:substMapped = $true
         $substDrive = $script:substDrive
 
         $dummyZip = Join-Path $testRoot "dummy_aim.zip"
         [System.IO.File]::WriteAllText($dummyZip, "not-a-real-aim-zip")
 
-        # 6a. -UpdateOnly parameter validation & optional -DriveLetter
-        $rNonInstall = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", $substDrive, "-UpdateOnly")
-        Assert-Equal $rNonInstall.ExitCode 1 "-UpdateOnly with -Action Mount must fail"
-        Assert-True ($rNonInstall.Output -match '-UpdateOnly can only be used with -Action Install') "Unexpected -UpdateOnly non-Install msg: $($rNonInstall.Output)"
+        Invoke-WithProvisionerMutexTestLock {
+            # 6a. -UpdateOnly parameter validation & optional -DriveLetter
+            $rNonInstall = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", $substDrive, "-UpdateOnly")
+            Assert-Equal $rNonInstall.ExitCode 1 "-UpdateOnly with -Action Mount must fail"
+            Assert-True ($rNonInstall.Output -match '-UpdateOnly can only be used with -Action Install') "Unexpected -UpdateOnly non-Install msg: $($rNonInstall.Output)"
 
-        $rNoInstaller = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", $substDrive, "-UpdateOnly")
-        Assert-Equal $rNoInstaller.ExitCode 1 "-UpdateOnly without -InstallerPath must fail"
-        Assert-True ($rNoInstaller.Output -match '-InstallerPath and -ExpectedSha256 are required when -UpdateOnly') "Unexpected -UpdateOnly missing installer msg: $($rNoInstaller.Output)"
+            $rNoInstaller = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UpdateOnly")
+            Assert-Equal $rNoInstaller.ExitCode 1 "-UpdateOnly without -InstallerPath must fail"
+            Assert-True ($rNoInstaller.Output -match '-InstallerPath and -ExpectedSha256 are required when -UpdateOnly') "Unexpected -UpdateOnly missing installer msg: $($rNoInstaller.Output)"
 
-        # -UpdateOnly without -DriveLetter reaches Expand-VerifiedAimPackage cleanly (no Invalid -DriveLetter)
-        $rUpdateNoDrive = Invoke-ProvisionerDotSourcedChild @"
+            # -UpdateOnly without -DriveLetter reaches Expand-VerifiedAimPackage cleanly (no Invalid -DriveLetter)
+            $rUpdateNoDrive = Invoke-ProvisionerDotSourcedChild @"
 function Assert-AdminOnlyStagingBase { return '$testStageBase' }
 `$Action = 'Install'
 `$DriveLetter = ''
@@ -457,15 +393,15 @@ try {
 }
 Write-Output 'UPDATE_NO_DRIVE_OK'
 "@
-        Assert-Equal $rUpdateNoDrive.ExitCode 0 "UpdateOnly without -DriveLetter failed: $($rUpdateNoDrive.Output)"
-        Assert-True ($rUpdateNoDrive.Output -match 'UPDATE_NO_DRIVE_OK') "Expected UPDATE_NO_DRIVE_OK"
+            Assert-Equal $rUpdateNoDrive.ExitCode 0 "UpdateOnly without -DriveLetter failed: $($rUpdateNoDrive.Output)"
+            Assert-True ($rUpdateNoDrive.Output -match 'UPDATE_NO_DRIVE_OK') "Expected UPDATE_NO_DRIVE_OK"
 
-        # 6b. Fresh Install fails on occupied subst drive, whereas Install -UpdateOnly bypasses occupied-drive check
-        $rFreshOcc = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
-        Assert-Equal $rFreshOcc.ExitCode 1 "Fresh Install on occupied drive must fail"
-        Assert-True ($rFreshOcc.Output -match 'already occupied') "Fresh Install must report already occupied: $($rFreshOcc.Output)"
+            # 6b. Fresh Install fails on occupied subst drive, whereas Install -UpdateOnly bypasses occupied-drive check
+            $rFreshOcc = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
+            Assert-Equal $rFreshOcc.ExitCode 1 "Fresh Install on occupied drive must fail"
+            Assert-True ($rFreshOcc.Output -match 'already occupied') "Fresh Install must report already occupied: $($rFreshOcc.Output)"
 
-        $rUpdateOcc = Invoke-ProvisionerDotSourcedChild @"
+            $rUpdateOcc = Invoke-ProvisionerDotSourcedChild @"
 function Assert-AdminOnlyStagingBase { return '$testStageBase' }
 `$Action = 'Install'
 `$DriveLetter = '$substDrive'
@@ -480,15 +416,15 @@ try {
 }
 Write-Output 'UPDATE_OCC_OK'
 "@
-        Assert-Equal $rUpdateOcc.ExitCode 0 "Install -UpdateOnly on occupied drive failed: $($rUpdateOcc.Output)"
-        Assert-True ($rUpdateOcc.Output -match 'UPDATE_OCC_OK') "Expected UPDATE_OCC_OK"
+            Assert-Equal $rUpdateOcc.ExitCode 0 "Install -UpdateOnly on occupied drive failed: $($rUpdateOcc.Output)"
+            Assert-True ($rUpdateOcc.Output -match 'UPDATE_OCC_OK') "Expected UPDATE_OCC_OK"
 
-        # 6c. Rebuild validates inputs and package BEFORE calling Invoke-DismountAimVolume
-        $rRebuildCli = Invoke-ProvisionerCli @("-Action", "Rebuild", "-DriveLetter", $substDrive, "-OldDriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
-        Assert-Equal $rRebuildCli.ExitCode 1 "Rebuild non-elevated CLI must exit 1"
-        Assert-True ($rRebuildCli.Output -notmatch 'STATUS=UNMOUNTED') "Rebuild must abort BEFORE dismounting old drive"
+            # 6c. Rebuild validates inputs and package BEFORE calling Invoke-DismountAimVolume
+            $rRebuildCli = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Rebuild", "-DriveLetter", $substDrive, "-OldDriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
+            Assert-Equal $rRebuildCli.ExitCode 1 "Rebuild non-elevated CLI must exit 1"
+            Assert-True ($rRebuildCli.Output -notmatch 'STATUS=UNMOUNTED') "Rebuild must abort BEFORE dismounting old drive"
 
-        $rbRes = Invoke-ProvisionerDotSourcedChild @"
+            $rbRes = Invoke-ProvisionerDotSourcedChild @"
 function Assert-AdminOnlyStagingBase { return '$testStageBase' }
 function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) throw 'DISMOUNT_SHOULD_NOT_BE_CALLED' }
 `$Action = 'Rebuild'
@@ -511,15 +447,15 @@ catch {
 }
 Write-Output 'REBUILD_ORDER_OK'
 "@
-        Assert-Equal $rbRes.ExitCode 0 "Rebuild order child failed: $($rbRes.Output)"
-        Assert-True ($rbRes.Output -match 'REBUILD_ORDER_OK') "Expected REBUILD_ORDER_OK"
+            Assert-Equal $rbRes.ExitCode 0 "Rebuild order child failed: $($rbRes.Output)"
+            Assert-True ($rbRes.Output -match 'REBUILD_ORDER_OK') "Expected REBUILD_ORDER_OK"
 
-        # 6d. UninstallAll validates mismatched -DriveLetter/-OldDriveLetter and cleans up AIMtkRD on -UninstallDriver:$false with 0 disks
-        $rUninstMismatch = Invoke-ProvisionerCli @("-Action", "UninstallAll", "-DriveLetter", "W", "-OldDriveLetter", "Z")
-        Assert-Equal $rUninstMismatch.ExitCode 1 "UninstallAll mismatch must fail"
-        Assert-True ($rUninstMismatch.Output -match 'Ambiguous UninstallAll target') "Expected Ambiguous UninstallAll target: $($rUninstMismatch.Output)"
+            # 6d. UninstallAll validates mismatched -DriveLetter/-OldDriveLetter and cleans up AIMtkRD on -UninstallDriver:$false with 0 disks
+            $rUninstMismatch = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "UninstallAll", "-DriveLetter", "W", "-OldDriveLetter", "Z")
+            Assert-Equal $rUninstMismatch.ExitCode 1 "UninstallAll mismatch must fail"
+            Assert-True ($rUninstMismatch.Output -match 'Ambiguous UninstallAll target') "Expected Ambiguous UninstallAll target: $($rUninstMismatch.Output)"
 
-        $unRes = Invoke-ProvisionerDotSourcedChild @"
+            $unRes = Invoke-ProvisionerDotSourcedChild @"
 `$script:cleanedUp = `$false
 function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) }
 function Get-OtherAimDisks { param([string]`$ExcludeDriveLetter) return @() }
@@ -544,8 +480,9 @@ catch {
 if (-not `$refused) { throw 'UninstallAll did not refuse when Get-OtherAimDisks non-empty' }
 Write-Output 'UNINSTALL_GUARD_OK'
 "@
-        Assert-Equal $unRes.ExitCode 0 "UninstallAll guard child failed: $($unRes.Output)"
-        Assert-True ($unRes.Output -match 'UNINSTALL_GUARD_OK') "Expected UNINSTALL_GUARD_OK"
+            Assert-Equal $unRes.ExitCode 0 "UninstallAll guard child failed: $($unRes.Output)"
+            Assert-True ($unRes.Output -match 'UNINSTALL_GUARD_OK') "Expected UNINSTALL_GUARD_OK"
+        }
     }
 
     Assert-Test "7. Pinned 20260420 archive contract, v1.3.0 parameter validation matrix & removal of v1.2.0 symbols" {
@@ -564,26 +501,26 @@ Write-Output 'UNINSTALL_GUARD_OK'
         $otherDigest = ("a" * 64)
 
         # -AllowUnpinnedInstaller requires -InstallerPath
-        $rUnpinNoPath = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-AllowUnpinnedInstaller")
+        $rUnpinNoPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-AllowUnpinnedInstaller")
         Assert-Equal $rUnpinNoPath.ExitCode 1 "-AllowUnpinnedInstaller without -InstallerPath must fail"
         Assert-True ($rUnpinNoPath.Output -match '-AllowUnpinnedInstaller can only be used when -InstallerPath is provided') "Unexpected error: $($rUnpinNoPath.Output)"
 
         # -RefreshTrustedAimHashes cannot be used with -InstallerPath
-        $rRefWithPath = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
+        $rRefWithPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Install", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
         Assert-Equal $rRefWithPath.ExitCode 1 "-RefreshTrustedAimHashes with -InstallerPath must fail"
         Assert-True ($rRefWithPath.Output -match '-RefreshTrustedAimHashes cannot be used together with -InstallerPath') "Unexpected error: $($rRefWithPath.Output)"
 
         # -RefreshTrustedAimHashes requires 64-hex -ExpectedInstalledDigest
-        $rRefNoDig = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes")
+        $rRefNoDig = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes")
         Assert-Equal $rRefNoDig.ExitCode 1 "-RefreshTrustedAimHashes without -ExpectedInstalledDigest must fail"
         Assert-True ($rRefNoDig.Output -match '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest') "Unexpected error: $($rRefNoDig.Output)"
 
-        $rRefBadDig = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", "not-64-hex")
+        $rRefBadDig = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", "not-64-hex")
         Assert-Equal $rRefBadDig.ExitCode 1 "-RefreshTrustedAimHashes with malformed -ExpectedInstalledDigest must fail"
         Assert-True ($rRefBadDig.Output -match '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest') "Unexpected error: $($rRefBadDig.Output)"
 
         # -ExpectedInstalledDigest without -RefreshTrustedAimHashes must fail
-        $rDigOnly = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-ExpectedInstalledDigest", $otherDigest)
+        $rDigOnly = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-ExpectedInstalledDigest", $otherDigest)
         Assert-Equal $rDigOnly.ExitCode 1 "-ExpectedInstalledDigest without -RefreshTrustedAimHashes must fail"
         Assert-True ($rDigOnly.Output -match '-ExpectedInstalledDigest was provided without -RefreshTrustedAimHashes') "Unexpected error: $($rDigOnly.Output)"
 
@@ -592,7 +529,7 @@ Write-Output 'UNINSTALL_GUARD_OK'
             @("-Action", "Unmount", "-DriveLetter", "W", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest),
             @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
         )) {
-            $rSignedOnly = Invoke-ProvisionerCli $badActArgs
+            $rSignedOnly = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs $badActArgs
             Assert-Equal $rSignedOnly.ExitCode 1 "Signed-only action with -RefreshTrustedAimHashes must fail ($($badActArgs -join ' '))"
             Assert-True ($rSignedOnly.Output -match '-RefreshTrustedAimHashes cannot be used with action') "Unexpected signed-only error: $($rSignedOnly.Output)"
         }
@@ -851,18 +788,21 @@ Write-Output 'DEFENDER_GUARD_OK'
         # 9d. Provisioner active mutex prevents concurrent execution, reports held via probe-provisioner-mutex.ps1, and releases cleanly
         $curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $probeMutexScript = Join-Path $repoRoot "sidecars\manager\ps\probe-provisioner-mutex.ps1"
-        $mHandle = Enter-ProvisionerActiveMutex -UserSid $curSid
-        $localFallbackMutex = $null
-        try {
-            if ($mHandle.Name -like 'Global\*') {
-                # Non-elevated child cannot reopen Global\ ACL created with Synchronize-only UserSid and falls back to Local\
-                $localCreated = $false
-                $localFallbackMutex = New-Object System.Threading.Mutex($true, "Local\$($script:ProvisionerActiveMutexName)", [ref]$localCreated)
-            }
-            $probeHeld = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $probeMutexScript | Out-String) | ConvertFrom-Json
-            Assert-Equal ([bool]$probeHeld.held) $true "probe-provisioner-mutex.ps1 must see held=true while provisioner mutex is held"
+        Invoke-WithProvisionerMutexTestLock {
+            $mHandle = Enter-ProvisionerActiveMutex -UserSid $curSid
+            $localFallbackMutex = $null
+            try {
+                if ($mHandle.Name -like 'Global\*') {
+                    # Non-elevated child cannot reopen Global\ ACL created with Synchronize-only UserSid and falls back to Local\
+                    $localCreated = $false
+                    $localFallbackMutex = New-Object System.Threading.Mutex($true, "Local\$($script:ProvisionerActiveMutexName)", [ref]$localCreated)
+                }
+                $probeHeldRes = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText "& '$($probeMutexScript.Replace("'", "''"))'"
+                Assert-Equal $probeHeldRes.ExitCode 0 "probe-provisioner-mutex.ps1 failed while held: $($probeHeldRes.Output)"
+                $probeHeld = $probeHeldRes.Output | ConvertFrom-Json
+                Assert-Equal ([bool]$probeHeld.held) $true "probe-provisioner-mutex.ps1 must see held=true while provisioner mutex is held"
 
-            $secondRes = Invoke-ProvisionerDotSourcedChild @"
+                $secondRes = Invoke-ProvisionerDotSourcedChild @"
 try {
     Enter-ProvisionerActiveMutex -UserSid '$curSid' | Out-Null
     throw 'SECOND_MUTEX_SHOULD_FAIL'
@@ -871,23 +811,26 @@ try {
 }
 Write-Output 'MUTEX_BUSY_OK'
 "@
-            Assert-Equal $secondRes.ExitCode 0 "Concurrent provisioner mutex probe failed: $($secondRes.Output)"
-            Assert-True ($secondRes.Output -match 'MUTEX_BUSY_OK') "Expected MUTEX_BUSY_OK"
-        }
-        finally {
-            if ($null -ne $localFallbackMutex) {
-                try { $localFallbackMutex.ReleaseMutex() } catch {}
-                try { $localFallbackMutex.Dispose() } catch {}
+                Assert-Equal $secondRes.ExitCode 0 "Concurrent provisioner mutex probe failed: $($secondRes.Output)"
+                Assert-True ($secondRes.Output -match 'MUTEX_BUSY_OK') "Expected MUTEX_BUSY_OK"
             }
-            Exit-ProvisionerActiveMutex -Handle $mHandle
+            finally {
+                if ($null -ne $localFallbackMutex) {
+                    try { $localFallbackMutex.ReleaseMutex() } catch {}
+                    try { $localFallbackMutex.Dispose() } catch {}
+                }
+                Exit-ProvisionerActiveMutex -Handle $mHandle
+            }
+
+            $probeFreeRes = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText "& '$($probeMutexScript.Replace("'", "''"))'"
+            Assert-Equal $probeFreeRes.ExitCode 0 "probe-provisioner-mutex.ps1 failed after release: $($probeFreeRes.Output)"
+            $probeFree = $probeFreeRes.Output | ConvertFrom-Json
+            Assert-Equal ([bool]$probeFree.held) $false "probe-provisioner-mutex.ps1 must report held=false after release"
+
+            # After release, re-acquire succeeds
+            $mHandle2 = Enter-ProvisionerActiveMutex -UserSid $curSid
+            Exit-ProvisionerActiveMutex -Handle $mHandle2
         }
-
-        $probeFree = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $probeMutexScript | Out-String) | ConvertFrom-Json
-        Assert-Equal ([bool]$probeFree.held) $false "probe-provisioner-mutex.ps1 must report held=false after release"
-
-        # After release, re-acquire succeeds
-        $mHandle2 = Enter-ProvisionerActiveMutex -UserSid $curSid
-        Exit-ProvisionerActiveMutex -Handle $mHandle2
     }
 
     Assert-Test "10. Canonical manifest digest & HKCU TrustedAimDigests CRUD (TrustSource enum, Files subkey, Remove)" {
@@ -1089,7 +1032,9 @@ Write-Output 'ASSERT_TRUST_MATRIX_OK'
         }
         [System.IO.File]::WriteAllText($drvEscFile, "orig-driver")
 
-        $escChild = Invoke-ProvisionerDotSourcedChild @"
+        $testEscDrive = @(Get-FreeTestDriveLetters -Count 1 -ExcludeLetters @($script:substDrive))[0]
+        $escChild = Invoke-WithProvisionerMutexTestLock {
+            Invoke-ProvisionerDotSourcedChild @"
 `$script:failSigFor = ''
 function Test-AimAuthenticodeSubject {
     param([string]`$FilePath, [string]`$ExpectedCommonName)
@@ -1118,7 +1063,7 @@ function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter) return `$fa
 function Remove-AimDriveRegistryKeys { param([string]`$DriveLetter) return @() }
 
 `$Action = 'SetDefenderExclusion'
-`$DriveLetter = 'W'
+`$DriveLetter = '$testEscDrive'
 `$SetDefenderExclusion = 1
 if ((Invoke-ProvisionerMain -BoundParams @{}) -ne 0) { throw 'SetDefenderExclusion failed under unsigned drift' }
 
@@ -1128,7 +1073,7 @@ if ((Invoke-ProvisionerMain -BoundParams @{}) -ne 0) { throw 'Unmount failed und
 
 `$Action = 'UninstallAll'
 `$DriveLetter = ''
-`$OldDriveLetter = 'W'
+`$OldDriveLetter = '$testEscDrive'
 `$UninstallDriver = `$false
 if ((Invoke-ProvisionerMain -BoundParams @{ UninstallDriver = `$false }) -ne 0) { throw 'UninstallAll -UninstallDriver:false failed under unsigned drift' }
 if (`$script:signedCalls -lt 3) { throw "Expected Test-AimLlSigned to run on all 3 signed-only actions (got `$script:signedCalls)" }
@@ -1144,6 +1089,7 @@ if (-not `$threwAimLl) { throw 'Test-AimLlSigned must fail closed when aim_ll.ex
 
 Write-Output 'SIGNED_ONLY_ESCAPE_OK'
 "@
+        }
         Assert-Equal $escChild.ExitCode 0 "Signed-only escape hatch child failed: $($escChild.Output)"
         Assert-True ($escChild.Output -match 'SIGNED_ONLY_ESCAPE_OK') "Expected SIGNED_ONLY_ESCAPE_OK"
     }
@@ -1158,22 +1104,22 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
 
         # -CleanReinstall parameter validation matrix
-        $rCrNoPath = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-CleanReinstall")
+        $rCrNoPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-CleanReinstall")
         Assert-Equal $rCrNoPath.ExitCode 1 "-CleanReinstall without -InstallerPath must fail"
         Assert-True ($rCrNoPath.Output -match '-InstallerPath and -ExpectedSha256 are required when -CleanReinstall') "Unexpected msg: $($rCrNoPath.Output)"
 
-        $rCrUnmount = Invoke-ProvisionerCli @("-Action", "Unmount", "-DriveLetter", "W", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        $rCrUnmount = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Unmount", "-DriveLetter", "W", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
         Assert-Equal $rCrUnmount.ExitCode 1 "-CleanReinstall on Unmount must fail"
         Assert-True ($rCrUnmount.Output -match '-CleanReinstall cannot be used with action') "Unexpected msg: $($rCrUnmount.Output)"
 
-        $rCrDef = Invoke-ProvisionerCli @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        $rCrDef = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
         Assert-Equal $rCrDef.ExitCode 1 "-CleanReinstall on SetDefenderExclusion must fail"
 
-        $rMountInstNoClean = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        $rMountInstNoClean = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
         Assert-Equal $rMountInstNoClean.ExitCode 1 "-InstallerPath on Mount without -CleanReinstall must fail"
         Assert-True ($rMountInstNoClean.Output -match 'Mount/UninstallAll with -CleanReinstall') "Unexpected msg: $($rMountInstNoClean.Output)"
 
-        $rCrWithRef = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", ("a" * 64))
+        $rCrWithRef = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", ("a" * 64))
         Assert-Equal $rCrWithRef.ExitCode 1 "-CleanReinstall combined with -RefreshTrustedAimHashes must fail"
 
         # Clear-DirectoryContentsReparseSafe preserves junction target and refuses reparse-point root
@@ -1220,6 +1166,7 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
             $uninstSeed.SetValue('DisplayVersion', '20260420', [Microsoft.Win32.RegistryValueKind]::String)
             $uninstSeed.Close()
 
+            $testFreeLtr = @(Get-FreeTestDriveLetters -Count 1 -ExcludeLetters @($script:substDrive))[0]
             $seedChild = Invoke-ProvisionerDotSourcedChild @"
 function Test-AimAuthenticodeSubject { param([string]`$FilePath, [string]`$ExpectedCommonName) }
 `$aimDir = '$aimSeedDir'
@@ -1297,8 +1244,7 @@ Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInsta
 if (`$null -ne `$ak2) { `$ak2.Close(); throw 'Full clean teardown must remove AIM-tk key' }
 
 # Verify staged teardown dismounts both drive-lettered (000000 -> -d -m <free>:) and drive-letterless (000001 -> -d -u 000001) units
-`$testFreeLtr = @('Y','X','W','V','U','T','S','M','N') | Where-Object { -not [System.IO.Directory]::Exists(`$_ + ':\') } | Select-Object -First 1
-if (-not `$testFreeLtr) { throw 'No free drive letter available for staged teardown mock test' }
+`$testFreeLtr = '$testFreeLtr'
 function Get-CimInstance { param([string]`$ClassName='', [string]`$Filter='', [string]`$ErrorAction='') return @() }
 `$script:dismountArgs = New-Object System.Collections.Generic.List[string]
 function Invoke-NativeProcess {
@@ -1559,13 +1505,13 @@ Write-Output 'R2_CLEAN_UNINSTALL_OK'
         $dig64 = ("a" * 64)
 
         # 15a. CLI parameter rejections for SetVolumeLabel & MoveDriveLetter
-        $rLblRef = Invoke-ProvisionerCli @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $dig64)
+        $rLblRef = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $dig64)
         Assert-Equal $rLblRef.ExitCode 1 "SetVolumeLabel must reject -RefreshTrustedAimHashes"
-        $rLblInst = Invoke-ProvisionerCli @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        $rLblInst = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
         Assert-Equal $rLblInst.ExitCode 1 "SetVolumeLabel must reject -InstallerPath"
-        $rMoveSame = Invoke-ProvisionerCli @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
+        $rMoveSame = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
         Assert-Equal $rMoveSame.ExitCode 1 "MoveDriveLetter with same Old/New drive letter must fail"
-        $rMoveBadTmp = Invoke-ProvisionerCli @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "Y", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "..\escape")
+        $rMoveBadTmp = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "Y", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "..\escape")
         Assert-Equal $rMoveBadTmp.ExitCode 1 "MoveDriveLetter must reject unsafe -TempRelPath"
 
         # 15b. SetVolumeLabel signed-only, unmanaged rejection, mounted Set-Volume & HKCU label sync + MoveDriveLetter guards
@@ -1573,20 +1519,10 @@ Write-Output 'R2_CLEAN_UNINSTALL_OK'
         [System.IO.Directory]::CreateDirectory($r3SecondBacking) | Out-Null
         $r3SecondDrive = ''
         $r3SecondMapped = $false
-        for ($attempt = 0; $attempt -lt 8; $attempt++) {
-            $cand = Get-FreeTestDriveLetter
-            if ($cand -eq $script:substDrive) { continue }
-            $null = & subst "${cand}:" $r3SecondBacking 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                $r3SecondDrive = $cand
-                $r3SecondMapped = $true
-                break
-            }
-        }
-        if (-not $r3SecondMapped) { throw "Failed to map second subst drive for R3 MoveDriveLetter test." }
-
         $r3Hkcu = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
         try {
+            $r3SecondDrive = New-TestSubstDrive -BackingPath $r3SecondBacking -ExcludeLetters @($script:substDrive)
+            $r3SecondMapped = $true
             $r3Child = Invoke-ProvisionerDotSourcedChild @"
 `$hive = [Microsoft.Win32.RegistryHive]::CurrentUser
 `$aimTkSub = '$r3Hkcu\AIM-tk'
@@ -1691,7 +1627,7 @@ Write-Output 'R3_PROVISIONER_OK'
             Assert-True ($r3Child.Output -match 'R3_PROVISIONER_OK') "Expected R3_PROVISIONER_OK"
         }
         finally {
-            if ($r3SecondMapped) { & subst "${r3SecondDrive}:" /d 2>$null | Out-Null }
+            if ($r3SecondMapped) { Remove-TestSubstDrive -DriveLetter $r3SecondDrive }
             try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($r3Hkcu, $false) } catch {}
         }
     }
@@ -1733,17 +1669,17 @@ Write-Output 'R3_PROVISIONER_OK'
         $dummyPkg = Join-Path $testRoot "r4_dummy.zip"
         [System.IO.File]::WriteAllText($dummyPkg, "zip")
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
-        $rTmpWithInst = Invoke-ProvisionerCli @("-Action", "Rebuild", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "TempRamDisk", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        $rTmpWithInst = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Rebuild", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "TempRamDisk", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
         Assert-Equal $rTmpWithInst.ExitCode 1 "TempRamDisk with -InstallerPath must fail"
         Assert-True ($rTmpWithInst.Output -match 'TempRamDisk cannot be used when -InstallerPath') "Unexpected TempRamDisk error: $($rTmpWithInst.Output)"
 
-        $rNonRebMode = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "OnDisk")
+        $rNonRebMode = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "OnDisk")
         Assert-Equal $rNonRebMode.ExitCode 1 "-MigrationMode on Mount must fail"
-        $rNonRebTmp = Invoke-ProvisionerCli @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "temp")
+        $rNonRebTmp = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "temp")
         Assert-Equal $rNonRebTmp.ExitCode 1 "-TempRelPath on Mount must fail"
 
         # 16e. Invoke-AimActionRebuild TempRamDisk flow + Step 4 REBOOT_REQUIRED guard (skips Step 5 robocopy, emits STAGED_DATA_PRESERVED) + Step 1 TempRamDisk guards
-        $r4SpareDrive = Get-FreeTestDriveLetter
+        $r4SpareDrive = @(Get-FreeTestDriveLetters -Count 1 -ExcludeLetters @($script:substDrive))[0]
         $r4Child = Invoke-ProvisionerDotSourcedChild @"
 `$oldDrv = '$($script:substDrive)'
 [System.IO.File]::WriteAllText("`${oldDrv}:\keep.txt", 'keep-me')
@@ -1989,7 +1925,7 @@ Write-Output 'R5_UPGRADE_OK'
 }
 finally {
     if ($script:substMapped) {
-        & subst "$($script:substDrive):" /d | Out-Null
+        Remove-TestSubstDrive -DriveLetter $script:substDrive
     }
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

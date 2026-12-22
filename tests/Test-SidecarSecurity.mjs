@@ -302,6 +302,7 @@ test('4. Elevated token stripping, Entra/empty SID & fsSafe helpers', async () =
       uiToken: 'entra-tok',
       skipAclHardening: true,
       useInProcessMutexOnly: true,
+      skipExplorerRefresh: true,
       registerSignalHandlers: false,
       disableAutoScan: true,
       userSid: entraSid,
@@ -776,38 +777,31 @@ test('7. R4 & R6 security guards: server-side stagingDir authority, migrationMod
     // Execute the exact arg-parsing & UNC-filtering preamble from browse-file.ps1 (before WinForms UI) with CRB_PS_ARGS_B64
     const preambleEnd = browsePsText.indexOf('Add-Type -AssemblyName System.Windows.Forms');
     assert.ok(preambleEnd > 0, 'Expected WinForms Add-Type marker in browse-file.ps1');
-    const preambleCode = browsePsText.slice(0, preambleEnd) + '\n[ordered]@{ title=$title; filter=$filter; resolvedInitialDir=$resolvedInitialDir } | ConvertTo-Json -Compress\n';
+    const preambleSlice = browsePsText.slice(0, preambleEnd).replace(/^#Requires[^\r\n]*\r?\n/i, '');
+    const preambleFnBody = `${preambleSlice}\n[ordered]@{ title=$title; filter=$filter; resolvedInitialDir=$resolvedInitialDir }`;
     const b64Payload = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
 
-    const uncCheckOut = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', preambleCode],
-      {
+    const batchedBrowseCmd = `
+      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      function Invoke-BrowsePreamble([string]$b64) {
+        $env:CRB_PS_ARGS_B64 = $b64
+        ${preambleFnBody}
+      }
+      @((Invoke-BrowsePreamble $env:CRB_TEST_BROWSE_1), (Invoke-BrowsePreamble $env:CRB_TEST_BROWSE_2)) | ConvertTo-Json -Compress
+    `;
+    const [uncParsed, unicodeParsed] = JSON.parse(
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', batchedBrowseCmd], {
         encoding: 'utf8',
         env: {
           ...process.env,
-          CRB_PS_ARGS_B64: b64Payload({ title: 'Pick \u2019 \u6d4b\u8bd5', initialDir: '\\\\unc-host\\share\\dir' }),
+          CRB_TEST_BROWSE_1: b64Payload({ title: 'Pick \u2019 \u6d4b\u8bd5', initialDir: '\\\\unc-host\\share\\dir' }),
+          CRB_TEST_BROWSE_2: b64Payload({ title: 'Select', initialDir: localSubDir }),
         },
         windowsHide: true,
-      }
-    ).trim();
-    const uncParsed = JSON.parse(uncCheckOut);
+      }).trim()
+    );
     assert.equal(uncParsed.title, 'Pick \u2019 \u6d4b\u8bd5');
     assert.equal(uncParsed.resolvedInitialDir.startsWith('\\\\'), false, 'browse-file.ps1 must never resolve initialDir to a UNC path');
-
-    const unicodeOut = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', preambleCode],
-      {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          CRB_PS_ARGS_B64: b64Payload({ title: 'Select', initialDir: localSubDir }),
-        },
-        windowsHide: true,
-      }
-    ).trim();
-    const unicodeParsed = JSON.parse(unicodeOut);
     assert.equal(unicodeParsed.resolvedInitialDir, localSubDir, 'browse-file.ps1 must preserve UTF-8/Unicode local initialDir via CRB_PS_ARGS_B64');
   } finally {
     await fx.cleanup();

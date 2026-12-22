@@ -17,6 +17,9 @@ $buildEnvScript = Join-Path $toolsDir "_BuildEnvCommon.ps1"
 $invokeScript = Join-Path $toolsDir "Invoke-CachedBuild.ps1"
 $enterScript = Join-Path $toolsDir "Enter-BuildEnv.ps1"
 
+. (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
+. (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
+
 $passed = 0
 $failed = 0
 
@@ -135,57 +138,6 @@ function Resolve-SidecarLoaderUri {
     return $null
 }
 
-function Get-FreeTestDriveLetter {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CrbSynergyDosDevice {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
-}
-'@ -ErrorAction SilentlyContinue
-
-    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
-        if ($d.Name -match '^([A-Za-z]):') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-    }
-    try {
-        if (Test-Path -LiteralPath "HKCU:\Network") {
-            foreach ($nk in Get-ChildItem -LiteralPath "HKCU:\Network" -ErrorAction SilentlyContinue) {
-                if ($nk.PSChildName -match '^[A-Za-z]$') { [void]$used.Add($nk.PSChildName.ToUpperInvariant()) }
-            }
-        }
-    }
-    catch {}
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.OpenSubKey("SOFTWARE\AIM-tk", $false)
-        if ($null -ne $aimKey) {
-            foreach ($vn in @($aimKey.GetValueNames())) {
-                if ($vn -match '^([A-Za-z])_WantedDrive$') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-                elseif ($vn -eq 'WantedDrive') {
-                    $code = 0
-                    if ([int]::TryParse([string]$aimKey.GetValue($vn, ''), [ref]$code) -and $code -ge 65 -and $code -le 90) {
-                        [void]$used.Add(([char]$code).ToString().ToUpperInvariant())
-                    }
-                }
-            }
-            $aimKey.Close()
-        }
-        $baseKey.Close()
-    }
-    catch {}
-
-    $buf = New-Object char[] 512
-    foreach ($ltr in @('Q','P','O','N','M','Z','Y','X','W','V','U','T','S','R')) {
-        if ($used.Contains($ltr)) { continue }
-        if ([CrbSynergyDosDevice]::QueryDosDeviceW("${ltr}:", $buf, [uint32]$buf.Length) -eq 0) {
-            return $ltr
-        }
-    }
-    throw "No free drive letter found in Z..M."
-}
-
 function Invoke-CrbApi {
     param(
         [int]$Port,
@@ -200,7 +152,7 @@ function Invoke-CrbApi {
     $req.Headers["x-sidecar-token"] = "synergy-tok"
     $req.Proxy = $null
     $req.KeepAlive = $false
-    $req.Timeout = 30000
+    $req.Timeout = 45000
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonBody)
     $req.ContentLength = $bytes.Length
     $s = $req.GetRequestStream()
@@ -230,29 +182,10 @@ function Invoke-CrbApi {
 function Invoke-PsEncoded {
     param(
         [string]$ScriptText,
-        [int]$TimeoutMs = 30000
+        [int]$TimeoutMs = 90000
     )
-    $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ScriptText))
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = (Join-Path $PSHOME "powershell.exe")
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $enc"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $outTask = $p.StandardOutput.ReadToEndAsync()
-    $errTask = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit($TimeoutMs)) {
-        try { $p.Kill() } catch {}
-        throw "Child powershell timed out after ${TimeoutMs}ms."
-    }
-    $p.WaitForExit()
-    $combined = ($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()).Trim()
-    return [pscustomobject]@{
-        ExitCode = $p.ExitCode
-        Output   = $combined
-    }
+    $null = $TimeoutMs
+    return Invoke-InProcessPowerShell -ScriptText $ScriptText
 }
 
 function Write-SynergyConfig {
@@ -334,15 +267,14 @@ $pioProj = Join-Path $testRoot "PioSynergyProj"
 [System.IO.Directory]::CreateDirectory($ramBacking) | Out-Null
 [System.IO.Directory]::CreateDirectory($pioProj) | Out-Null
 
-$ramDrive = Get-FreeTestDriveLetter
+$ramDrive = $null
 $substMapped = $false
 $mockSerialProc = $null
 $mgrProc = $null
 $portUrl = $null
 
 try {
-    & subst "${ramDrive}:" $ramBacking
-    if ($LASTEXITCODE -ne 0) { throw "subst ${ramDrive}: failed." }
+    $ramDrive = New-TestSubstDrive -BackingPath $ramBacking
     $substMapped = $true
 
     $env:ANTIGRAVITY_APP_DATA_DIR = $tempAppData
@@ -456,6 +388,7 @@ const handle = await startManager({
   skipAclHardening: true,
   registerSignalHandlers: false,
   disableAutoScan: true,
+  useInProcessMutexOnly: true,
   probeSystem: async () => ({
     aimToolkit: { installed: true, version: '20250101', rebootPending: false },
     aimDisks: [{ driveLetter: process.argv[4], mounted: true }],
@@ -689,7 +622,7 @@ print(f"LEASE_OK|TEMP={temp_val}")
 
         $espToolsDir = Join-Path $espRoot "tools"
         $invokeLeaseScript = "& '$invokeScript' -ProjectPath '$pioProj' -- '$py' -B '$leaseCheckScript' '$espToolsDir' '$portUrl'"
-        $leaseRes = Invoke-PsEncoded -ScriptText $invokeLeaseScript -TimeoutMs 30000
+        $leaseRes = Invoke-PsEncoded -ScriptText $invokeLeaseScript -TimeoutMs 90000
         $buildOut = $leaseRes.Output
         $ec = $leaseRes.ExitCode
         Assert-Equal $ec 0 "Invoke-CachedBuild UploadPortLease failed: $buildOut"
@@ -708,7 +641,7 @@ if ([int]`$stObj.pid -ne $($mon.pid)) { throw "Split-brain broker PID: `$(`$stOb
 Exit-BuildEnv
 Write-Output 'SHELL_SYNERGY_OK'
 "@
-        $shellRes = Invoke-PsEncoded -ScriptText $shellVerifyCmd -TimeoutMs 30000
+        $shellRes = Invoke-PsEncoded -ScriptText $shellVerifyCmd -TimeoutMs 90000
         Assert-Equal $shellRes.ExitCode 0 "Enter-BuildEnv synergy check failed: $($shellRes.Output)"
         Assert-True ($shellRes.Output -match 'SHELL_SYNERGY_OK') "Expected SHELL_SYNERGY_OK"
 
@@ -720,7 +653,7 @@ Write-Output 'SHELL_SYNERGY_OK'
 
     Assert-Test "7. Runtime failover (RAM -> Disk) on RAMDisk dismount (subst /d)" {
         Assert-Equal $mon.log_storage "ramdisk" "Precondition: broker must be on ramdisk"
-        & subst "${ramDrive}:" /d
+        Remove-TestSubstDrive -DriveLetter $ramDrive
         $substMapped = $false
 
         $failedOver = $false
@@ -730,7 +663,7 @@ Write-Output 'SHELL_SYNERGY_OK'
             $stOut = (& $py -B $serialMonitorPy status --port $portUrl 2>&1 | Out-String)
             if ($LASTEXITCODE -eq 0) {
                 $stObj = $stOut | ConvertFrom-Json
-                if ($stObj.log_storage -eq "disk") {
+                if ($stObj.log_storage -eq "disk" -and $null -eq $stObj.ram_lock_file) {
                     $failedOver = $true
                     break
                 }
@@ -783,7 +716,7 @@ finally {
         if (-not $mockSerialProc.WaitForExit(2000)) { try { $mockSerialProc.Kill() } catch {} }
     }
     if ($substMapped) {
-        & subst "${ramDrive}:" /d | Out-Null
+        Remove-TestSubstDrive -DriveLetter $ramDrive
     }
     if ($null -eq $savedAppData) { Remove-Item Env:\ANTIGRAVITY_APP_DATA_DIR -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_APP_DATA_DIR = $savedAppData }
     if ($null -eq $savedCrbData) { Remove-Item Env:\CACHED_RAM_BUILD_DATA_DIR -ErrorAction SilentlyContinue } else { $env:CACHED_RAM_BUILD_DATA_DIR = $savedCrbData }

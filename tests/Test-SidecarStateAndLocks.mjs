@@ -7,7 +7,10 @@ import { execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   REPO_ROOT,
-  getProcessStartFileTimeUtc,
+  withProvisionerMutexTestLock,
+  spawnTestSleeper,
+  seedProjectJunctionFixture,
+  nodeProjectJunctionHelper,
   createIsolatedFixture,
   createAppJsHarness,
   parseHtmlDom,
@@ -24,11 +27,10 @@ const execFileAsync = promisify(execFileSync);
 
 test('1. locks.mjs pure read-only scanLocks, pruneDeadLocks, new/legacy lock names & fail-closed AccessDenied', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-locks-unit-'));
-  const childProcs = [];
+  let sleeper = null;
   try {
-    const sleeper = spawn('powershell.exe', ['-NoProfile', '-Command', 'Start-Sleep -Seconds 60'], { windowsHide: true });
-    childProcs.push(sleeper);
-    const liveFt = getProcessStartFileTimeUtc(sleeper.pid);
+    sleeper = await spawnTestSleeper(60);
+    const liveFt = sleeper.startFileTimeUtc;
 
     const buildLocksDir = path.join(tmpRoot, 'builds', 'Repo', 'wt', '.build-locks');
     const pluginLocksDir = path.join(tmpRoot, 'plugins', 'serial-monitor', '.locks');
@@ -82,45 +84,46 @@ test('1. locks.mjs pure read-only scanLocks, pruneDeadLocks, new/legacy lock nam
     assert.equal(fs.existsSync(buildLockNew), true);
     assert.equal(fs.existsSync(unparseableLock), true);
   } finally {
-    for (const p of childProcs) { try { p.kill(); } catch {} }
+    sleeper?.kill();
     deleteDirectorySafe(tmpRoot);
   }
 });
 
 test('2. Active dashboard usage bar, pure scanLocks on /api/state, prune on mutating action & AccessDenied 409', async () => {
   let injectAccessDenied = false;
-  const childProcs = [];
-  const sleeper = spawn('powershell.exe', ['-NoProfile', '-Command', 'Start-Sleep -Seconds 60'], { windowsHide: true });
-  childProcs.push(sleeper);
-  const liveFt = getProcessStartFileTimeUtc(sleeper.pid);
-
-  const fx = await createIsolatedFixture({
-    resolveProcessStartTimes: async (pids) => {
-      const m = new Map();
-      for (const p of pids) {
-        if (p === sleeper.pid) {
-          m.set(p, injectAccessDenied ? { alive: true, unverified: true, startFileTimeUtc: null } : liveFt);
-        }
-      }
-      return m;
-    },
-  });
+  let sleeper = null;
+  let fx = null;
 
   try {
+    sleeper = await spawnTestSleeper(60);
+    const liveFt = sleeper.startFileTimeUtc;
+
+    fx = await createIsolatedFixture({
+      runPsProjectJunctionHelper: nodeProjectJunctionHelper,
+      resolveProcessStartTimes: async (pids) => {
+        const m = new Map();
+        for (const p of pids) {
+          if (p === sleeper.pid) {
+            m.set(p, injectAccessDenied ? { alive: true, unverified: true, startFileTimeUtc: null } : liveFt);
+          }
+        }
+        return m;
+      },
+    });
     const projDir = path.join(fx.workRoot, 'ProjScan');
     fs.mkdirSync(projDir, { recursive: true });
     execFileSync('git', ['-C', projDir, 'init'], { windowsHide: true });
     fs.writeFileSync(path.join(projDir, 'platformio.ini'), '[env:esp01]\n');
     fs.writeFileSync(path.join(projDir, '.gitignore'), '.pio/\n');
 
-    const projKey = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile', '-Command',
-        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${fx.ramDrive}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${fx.ramDrive}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${fx.ramDrive}:\\' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null; Write-Output $c.ProjectKey`,
-      ],
-      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
-    ).trim();
+    const projKey = seedProjectJunctionFixture({
+      projDir,
+      ramDrive: fx.ramDrive,
+      appDataDir: fx.appDataDir,
+      dirs: ['.pio'],
+      stack: 'PlatformIO',
+      isGit: true,
+    });
 
     fs.writeFileSync(
       path.join(fx.handle.dataDir, 'config.json'),
@@ -141,7 +144,7 @@ test('2. Active dashboard usage bar, pure scanLocks on /api/state, prune on muta
     fs.writeFileSync(path.join(poolLib, 'big.bin'), Buffer.alloc(1024 * 1024));
     const wtLibEnv = path.join(ramBuildDir, '.pio', 'libdeps', 'esp01');
     fs.mkdirSync(wtLibEnv, { recursive: true });
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(wtLibEnv, 'BigLib'), poolLib], { windowsHide: true });
+    fs.symlinkSync(path.resolve(poolLib), path.join(wtLibEnv, 'BigLib'), 'junction');
     fs.writeFileSync(path.join(`${fx.ramDrive}:\\`, 'external.bin'), Buffer.alloc(4096));
 
     const s1 = await fx.apiPost('/api/state');
@@ -196,8 +199,8 @@ test('2. Active dashboard usage bar, pure scanLocks on /api/state, prune on muta
     assert.equal(fs.existsSync(path.join(projDir, '.pio')), false);
     assert.equal(fs.existsSync(path.join(poolLib, 'big.bin')), true);
   } finally {
-    for (const p of childProcs) { try { p.kill(); } catch {} }
-    await fx.cleanup();
+    sleeper?.kill();
+    if (fx) await fx.cleanup();
   }
 });
 
@@ -205,32 +208,31 @@ test('3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/no
   let injectRaceOnScan = false;
   let observedPendingDuringScan = false;
   let racePluginLocksDir = null;
-  const childProcs = [];
-
-  const sleeper = spawn('powershell.exe', ['-NoProfile', '-Command', 'Start-Sleep -Seconds 60'], { windowsHide: true });
-  childProcs.push(sleeper);
-  const liveFt = getProcessStartFileTimeUtc(sleeper.pid);
-
-  let fx;
-  fx = await createIsolatedFixture({
-    resolveProcessStartTimes: async (pids) => {
-      if (injectRaceOnScan) {
-        injectRaceOnScan = false;
-        const cfg = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
-        observedPendingDuringScan = Boolean(cfg.pendingJob && cfg.pendingJob.action);
-        fs.mkdirSync(racePluginLocksDir, { recursive: true });
-        fs.writeFileSync(
-          path.join(racePluginLocksDir, `${sleeper.pid}-${liveFt}.json`),
-          JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'monitor', reason: 'rfc2217://127.0.0.1:3030' })
-        );
-      }
-      const m = new Map();
-      for (const p of pids) { if (p === sleeper.pid) m.set(p, liveFt); }
-      return m;
-    },
-  });
+  let sleeper = null;
+  let fx = null;
 
   try {
+    sleeper = await spawnTestSleeper(60);
+    const liveFt = sleeper.startFileTimeUtc;
+
+    fx = await createIsolatedFixture({
+      runPsProjectJunctionHelper: nodeProjectJunctionHelper,
+      resolveProcessStartTimes: async (pids) => {
+        if (injectRaceOnScan) {
+          injectRaceOnScan = false;
+          const cfg = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
+          observedPendingDuringScan = Boolean(cfg.pendingJob && cfg.pendingJob.action);
+          fs.mkdirSync(racePluginLocksDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(racePluginLocksDir, `${sleeper.pid}-${liveFt}.json`),
+            JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'monitor', reason: 'rfc2217://127.0.0.1:3030' })
+          );
+        }
+        const m = new Map();
+        for (const p of pids) { if (p === sleeper.pid) m.set(p, liveFt); }
+        return m;
+      },
+    });
     fs.writeFileSync(
       path.join(fx.handle.dataDir, 'config.json'),
       JSON.stringify({
@@ -268,7 +270,7 @@ test('3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/no
     fs.mkdirSync(poolItem, { recursive: true });
     fs.writeFileSync(path.join(poolItem, 'x.h'), '//x');
     fs.mkdirSync(buildLibEnv, { recursive: true });
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(buildLibEnv, 'LibX'), poolItem], { windowsHide: true });
+    fs.symlinkSync(path.resolve(poolItem), path.join(buildLibEnv, 'LibX'), 'junction');
 
     // Check-after-publish TOCTOU
     fs.writeFileSync(
@@ -341,8 +343,8 @@ test('3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/no
     assert.equal(rDelPlugOk.status, 200);
     assert.equal(fs.existsSync(smDir), false);
   } finally {
-    for (const p of childProcs) { try { p.kill(); } catch {} }
-    await fx.cleanup();
+    sleeper?.kill();
+    if (fx) await fx.cleanup();
   }
 });
 
@@ -370,6 +372,7 @@ test('4. Startup reconcilePendingJobOnStartup & live provisioner mutex resumptio
       webPort: 0,
       uiToken: 't2',
       skipAclHardening: true,
+      useInProcessMutexOnly: true,
       registerSignalHandlers: false,
       disableAutoScan: true,
       probeProvisionerMutex: async () => false,
@@ -410,6 +413,7 @@ test('4. Startup reconcilePendingJobOnStartup & live provisioner mutex resumptio
       webPort: 0,
       uiToken: 't3',
       skipAclHardening: true,
+      useInProcessMutexOnly: true,
       registerSignalHandlers: false,
       disableAutoScan: true,
       probeProvisionerMutex: async () => mutexHeld,
@@ -731,107 +735,114 @@ test('6. /ipc/notify 150ms burst coalescing, concurrent refresh/settings & real 
     assert.equal(savedCfg.build.lowSpaceWarnMB, 256);
 
     // 6b. Real cold-PS probe-provisioner-mutex.ps1 in reconcilePendingJobOnStartup (NO mock!)
-    const realAppData = path.join(fx.root, 'realMutexAppData');
-    const realDataDir = path.join(realAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
-    fs.mkdirSync(realDataDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(realDataDir, 'config.json'),
-      JSON.stringify({
-        schemaVersion: 1,
-        state: 'rebuilding',
-        ownershipMode: 'managed',
-        pendingJob: { requestId: 'real-1', action: 'Rebuild', startedAt: new Date().toISOString(), targetDriveLetter: fx.ramDrive },
-        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
-        build: { rootSubfolder: '' },
-      })
-    );
+    await withProvisionerMutexTestLock(async () => {
+      const realAppData = path.join(fx.root, 'realMutexAppData');
+      const realDataDir = path.join(realAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+      fs.mkdirSync(realDataDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(realDataDir, 'config.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          state: 'rebuilding',
+          ownershipMode: 'managed',
+          pendingJob: { requestId: 'real-1', action: 'Rebuild', startedAt: new Date().toISOString(), targetDriveLetter: fx.ramDrive },
+          volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+          build: { rootSubfolder: '' },
+        })
+      );
 
-    const holdFlag = path.join(fx.root, 'real_mutex_hold.flag');
-    fs.writeFileSync(holdFlag, 'hold');
-    const holdScript = [
-      `$m = New-Object System.Threading.Mutex($false, 'Local\\Antigravity-CRB-Provisioner-Active')`,
-      `$acq = $false`,
-      `try { $acq = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acq = $true }`,
-      `if (-not $acq) { throw 'Failed to acquire test Local mutex' }`,
-      `[Console]::Out.WriteLine('MUTEX_ACQUIRED')`,
-      `[Console]::Out.Flush()`,
-      `$dl = [DateTime]::UtcNow.AddSeconds(45)`,
-      `while ([System.IO.File]::Exists('${holdFlag.replace(/'/g, "''")}') -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 100 }`,
-      `if ($acq) { try { $m.ReleaseMutex() } catch {} }`,
-      `$m.Dispose()`,
-    ].join('; ');
-    const encHold = Buffer.from(holdScript, 'utf16le').toString('base64');
-    const holder = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encHold], {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    childProcs.push(holder);
-
-    await new Promise((resolve, reject) => {
-      let buf = '';
-      let errBuf = '';
-      const timer = setTimeout(() => reject(new Error(`Timed out waiting for mutex holder (${errBuf})`)), 15000);
-      holder.stdout.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
-        if (buf.includes('MUTEX_ACQUIRED')) {
-          clearTimeout(timer);
-          resolve();
-        }
+      const holdFlag = path.join(fx.root, 'real_mutex_hold.flag');
+      fs.writeFileSync(holdFlag, 'hold');
+      const holdScript = [
+        `$m = New-Object System.Threading.Mutex($false, 'Local\\Antigravity-CRB-Provisioner-Active')`,
+        `$acq = $false`,
+        `try { $acq = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acq = $true }`,
+        `if (-not $acq) { throw 'Failed to acquire test Local mutex' }`,
+        `[Console]::Out.WriteLine('MUTEX_ACQUIRED')`,
+        `[Console]::Out.Flush()`,
+        `$dl = [DateTime]::UtcNow.AddSeconds(45)`,
+        `while ([System.IO.File]::Exists('${holdFlag.replace(/'/g, "''")}') -and [DateTime]::UtcNow -lt $dl) { Start-Sleep -Milliseconds 100 }`,
+        `if ($acq) { try { $m.ReleaseMutex() } catch {} }`,
+        `$m.Dispose()`,
+      ].join('; ');
+      const encHold = Buffer.from(holdScript, 'utf16le').toString('base64');
+      const holder = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encHold], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
-      holder.stderr.on('data', (c) => { errBuf += c.toString('utf8'); });
-      holder.once('exit', (code) => {
-        clearTimeout(timer);
-        if (!buf.includes('MUTEX_ACQUIRED')) reject(new Error(`Holder exited early (${code}): ${errBuf}`));
-      });
-    });
+      childProcs.push(holder);
 
-    const mgrReal = await startManager({
-      appDataDir: realAppData,
-      elevatedDataDir: fx.elevatedDataDir,
-      webPort: 0,
-      uiToken: 't-real',
-      skipAclHardening: true,
-      registerSignalHandlers: false,
-      disableAutoScan: true,
-      probeSystem: async () => ({
-        aimToolkit: { installed: true, version: '20250101', rebootPending: false },
-        aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
-        defenderAvailable: false,
-        freeDriveLetters: [],
-      }),
-    });
-    try {
-      // Wait >1s to verify cold-PS probe-provisioner-mutex.ps1 keeps pendingJob intact (no premature fail-open)
-      await new Promise((r) => setTimeout(r, 1200));
-      const duringSnap = await fetch(`http://127.0.0.1:${mgrReal.webPort}/api/state`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 't-real' },
-        body: JSON.stringify({ cached: true }),
-      }).then((r) => r.json());
-      assert.equal(duringSnap.state.activeJob?.action, 'Rebuild');
-      const midCfg = JSON.parse(fs.readFileSync(path.join(realDataDir, 'config.json'), 'utf8'));
-      assert.ok(midCfg.pendingJob, 'pendingJob must remain preserved while real Local provisioner mutex is held');
+      try {
+        await new Promise((resolve, reject) => {
+          let buf = '';
+          let errBuf = '';
+          const timer = setTimeout(() => reject(new Error(`Timed out waiting for mutex holder (${errBuf})`)), 15000);
+          holder.stdout.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('MUTEX_ACQUIRED')) {
+              clearTimeout(timer);
+              resolve();
+            }
+          });
+          holder.stderr.on('data', (c) => { errBuf += c.toString('utf8'); });
+          holder.once('exit', (code) => {
+            clearTimeout(timer);
+            if (!buf.includes('MUTEX_ACQUIRED')) reject(new Error(`Holder exited early (${code}): ${errBuf}`));
+          });
+        });
 
-      // Release holder and wait for real cold-PS reconcile poll to finalize
-      fs.rmSync(holdFlag, { force: true });
-      let finalized = false;
-      for (let i = 0; i < 120; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        const afterSnap = await fetch(`http://127.0.0.1:${mgrReal.webPort}/api/state`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 't-real' },
-          body: JSON.stringify({ cached: true }),
-        }).then((r) => r.json());
-        if (!afterSnap.state.activeJob && afterSnap.state.config.state === 'active') {
-          finalized = true;
-          break;
+        const mgrReal = await startManager({
+          appDataDir: realAppData,
+          elevatedDataDir: fx.elevatedDataDir,
+          webPort: 0,
+          uiToken: 't-real',
+          skipAclHardening: true,
+          useInProcessMutexOnly: true,
+          registerSignalHandlers: false,
+          disableAutoScan: true,
+          probeSystem: async () => ({
+            aimToolkit: { installed: true, version: '20250101', rebootPending: false },
+            aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+            defenderAvailable: false,
+            freeDriveLetters: [],
+          }),
+        });
+        try {
+          // Wait >1s to verify cold-PS probe-provisioner-mutex.ps1 keeps pendingJob intact (no premature fail-open)
+          await new Promise((r) => setTimeout(r, 1200));
+          const duringSnap = await fetch(`http://127.0.0.1:${mgrReal.webPort}/api/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 't-real' },
+            body: JSON.stringify({ cached: true }),
+          }).then((r) => r.json());
+          assert.equal(duringSnap.state.activeJob?.action, 'Rebuild');
+          const midCfg = JSON.parse(fs.readFileSync(path.join(realDataDir, 'config.json'), 'utf8'));
+          assert.ok(midCfg.pendingJob, 'pendingJob must remain preserved while real Local provisioner mutex is held');
+
+          // Release holder and wait for real cold-PS reconcile poll to finalize
+          fs.rmSync(holdFlag, { force: true });
+          let finalized = false;
+          for (let i = 0; i < 120; i++) {
+            await new Promise((r) => setTimeout(r, 250));
+            const afterSnap = await fetch(`http://127.0.0.1:${mgrReal.webPort}/api/state`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 't-real' },
+              body: JSON.stringify({ cached: true }),
+            }).then((r) => r.json());
+            if (!afterSnap.state.activeJob && afterSnap.state.config.state === 'active') {
+              finalized = true;
+              break;
+            }
+          }
+          assert.equal(finalized, true, 'Real provisioner mutex release must finalize pendingJob to active');
+        } finally {
+          await mgrReal.close();
         }
+      } finally {
+        fs.rmSync(holdFlag, { force: true });
+        try { holder.kill(); } catch {}
       }
-      assert.equal(finalized, true, 'Real provisioner mutex release must finalize pendingJob to active');
-    } finally {
-      fs.rmSync(holdFlag, { force: true });
-      await mgrReal.close();
-    }
+    });
   } finally {
     for (const p of childProcs) { try { p.kill(); } catch {} }
     await fx.cleanup();

@@ -60,6 +60,7 @@ export function createScanner({
   binDir,
   configStore,
   probeSystemOpt = null,
+  detectCcacheInfoOpt = null,
   resolveProcessStartTimesOpt = null,
 }) {
   let cachedSystemProbe = null;
@@ -84,6 +85,13 @@ export function createScanner({
   }
 
   async function detectCcacheInfo(config) {
+    if (typeof detectCcacheInfoOpt === 'function') {
+      const res = await detectCcacheInfoOpt(config);
+      cachedCcacheInfo = res;
+      cachedCcachePathKey = String(config?.build?.ccachePath || '');
+      return res;
+    }
+
     const candidates = [];
     if (config?.build?.ccachePath && String(config.build.ccachePath).trim()) {
       candidates.push({ path: String(config.build.ccachePath).trim(), source: 'config' });
@@ -511,6 +519,10 @@ export function createScanner({
     getCachedSystemProbe: () => cachedSystemProbe,
     getCachedCcacheInfo: () => cachedCcacheInfo,
     getCachedCcachePathKey: () => cachedCcachePathKey,
+    invalidateCcacheCache: () => {
+      cachedCcacheInfo = null;
+      cachedCcachePathKey = null;
+    },
     getCachedScan: () => cachedScan,
     getRebootRequiredWhileMounted: () => rebootRequiredWhileMounted,
     setRebootRequiredWhileMounted: (v) => {

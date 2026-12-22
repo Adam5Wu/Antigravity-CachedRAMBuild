@@ -13,6 +13,8 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $registerScript = Join-Path $repoRoot "Register-Plugin.ps1"
 
+. (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
+
 $passed = 0
 $failed = 0
 
@@ -181,25 +183,12 @@ try {
         $fakeProj = Join-Path $testRoot "fake_proj"
         [System.IO.Directory]::CreateDirectory($fakeProj) | Out-Null
 
-        # Verify in child PS with overridden USERPROFILE (which sets $HOME) that stale $LASTEXITCODE=9 does not leak as failure
-        $psExe = Join-Path $PSHOME "powershell.exe"
+        # Verify in runspace with overridden USERPROFILE (which sets $HOME) that stale $LASTEXITCODE=9 does not leak as failure
         $shimPath = Join-Path $shimDir "Invoke-ProjectBuild.ps1"
         $childCmd = "cmd /c 'exit 9'; & '$shimPath' -WorktreePath '$fakeProj' -- noop; exit `$LASTEXITCODE"
-        $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childCmd))
-        $savedUp = $env:USERPROFILE
-        try {
-            $env:USERPROFILE = $fakeHome
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc 2>&1 | Out-String)
-            $ec = $LASTEXITCODE
-            $ErrorActionPreference = $prevEap
-        }
-        finally {
-            $env:USERPROFILE = $savedUp
-        }
-        Assert-Equal $ec 0 "Generated shim must not leak prior LASTEXITCODE=9 ($out)"
-        Assert-True ($out -match 'MOCK_OK') "Expected MOCK_OK from mocked target ($out)"
+        $res = Invoke-InProcessPowerShell -ScriptText $childCmd -EnvOverrides @{ USERPROFILE = $fakeHome }
+        Assert-Equal $res.ExitCode 0 "Generated shim must not leak prior LASTEXITCODE=9 ($($res.Output))"
+        Assert-True ($res.Output -match 'MOCK_OK') "Expected MOCK_OK from mocked target ($($res.Output))"
     }
 }
 finally {

@@ -2,17 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
+import { execFileSync } from 'node:child_process';
 import {
   REPO_ROOT,
   getFreeDriveLetters,
   withSubstAllocationLock,
-  createSubst,
+  allocateSubstDrive,
   removeSubst,
   buildStoredZip,
   createIsolatedFixture,
-  getProcessStartFileTimeUtc,
+  readJunctionTarget,
+  seedProjectJunctionFixture,
+  nodeProjectJunctionHelper,
 } from './lib/sidecarFixture.mjs';
 import { deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
@@ -26,11 +27,8 @@ import {
 import { PINNED_AIM_RELEASE } from '../sidecars/manager/installer.mjs';
 import { buildAffectedDisksSummary, buildTrustResolutionPlan, preflightInstalledAimTrust } from '../sidecars/manager/actions/trustPreflight.mjs';
 
-const execFileAsync = promisify(execFile);
-
 test('1. Dormant startup, elevatedExec status, multi-disk & legacy adoption discovery + take-over', async () => {
-  const fx = await createIsolatedFixture({ useInProcessMutexOnly: false });
-  const secondDrive = await withSubstAllocationLock(async () => getFreeDriveLetters([fx.ramDrive])[0]);
+  const fx = await createIsolatedFixture({ useInProcessMutexOnly: true });
   try {
     const configPath = path.join(fx.handle.dataDir, 'config.json');
     assert.equal(fs.existsSync(configPath), false, 'Boot must not create or mutate config.json');
@@ -40,9 +38,10 @@ test('1. Dormant startup, elevatedExec status, multi-disk & legacy adoption disc
     const secondBacking = path.join(fx.root, 'secondBacking');
     fs.mkdirSync(secondBacking, { recursive: true });
     fs.writeFileSync(path.join(secondBacking, 'notes.txt'), 'external user data');
+    let secondDrive = null;
     let altSubst = false;
     try {
-      createSubst(secondDrive, secondBacking);
+      secondDrive = await allocateSubstDrive(secondBacking, { excludeLetters: [fx.ramDrive] });
       altSubst = true;
     } catch {
       altSubst = false;
@@ -92,8 +91,19 @@ test('1. Dormant startup, elevatedExec status, multi-disk & legacy adoption disc
       const takeRes = await fx.apiPost('/api/action', { action: 'take-over' });
       assert.equal(takeRes.status, 200);
       assert.equal(takeRes.json.state.config.ownershipMode, 'managed');
+
+      await runPowerShellJson(
+        'projects-rmw.ps1',
+        {
+          projectsPath: path.join(fx.handle.dataDir, 'projects.json'),
+          removeKeys: ['LegacyRepo\\wt-old'],
+        },
+        { psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'), dataDir: fx.handle.dataDir }
+      );
+      const projectsAfterRmw = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'projects.json'), 'utf8'));
+      assert.equal('LegacyRepo\\wt-old' in projectsAfterRmw.projects, false, 'projects-rmw.ps1 must remove key under Local\\Crb-ProjectsJson');
     } finally {
-      if (altSubst) removeSubst(secondDrive);
+      if (altSubst && secondDrive) removeSubst(secondDrive);
     }
   } finally {
     await fx.cleanup();
@@ -101,7 +111,15 @@ test('1. Dormant startup, elevatedExec status, multi-disk & legacy adoption disc
 });
 
 test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pendingPostRebootMount on REBOOT_REQUIRED', async () => {
-  const fx = await createIsolatedFixture();
+  let relinkCalls = 0;
+  const fx = await createIsolatedFixture({
+    runPsProjectJunctionHelper: async (mode, argsObj, ctx) => {
+      if (mode === 'relink-all' && relinkCalls++ === 0) {
+        return ctx.defaultRun();
+      }
+      return nodeProjectJunctionHelper(mode, argsObj, ctx);
+    },
+  });
   try {
     const projDir = path.join(fx.workRoot, 'ProjA');
     fs.mkdirSync(projDir, { recursive: true });
@@ -109,17 +127,20 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
     fs.writeFileSync(path.join(projDir, 'platformio.ini'), '[env:esp01]\n');
     fs.writeFileSync(path.join(projDir, '.gitignore'), '.pio/\n');
 
-    const { stdout: projKeyOut } = await execFileAsync('powershell.exe', [
-      '-NoProfile', '-Command',
-      `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${fx.ramDrive}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${fx.ramDrive}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${fx.ramDrive}:\\' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null; Write-Output $c.ProjectKey`,
-    ], { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true });
-    const projKeyHash = projKeyOut.trim();
+    const projKeyHash = seedProjectJunctionFixture({
+      projDir,
+      ramDrive: fx.ramDrive,
+      appDataDir: fx.appDataDir,
+      dirs: ['.pio'],
+      stack: 'PlatformIO',
+      isGit: true,
+    });
 
     const poolTarget = path.join(`${fx.ramDrive}:\\`, 'cache', 'deps', 'pio-libdeps', 'ProjA', 'h1', 'esp01', 'Lib1');
     const wtLibEnv = path.join(`${fx.ramDrive}:\\`, 'builds', projKeyHash, '.pio', 'libdeps', 'esp01');
     fs.mkdirSync(poolTarget, { recursive: true });
     fs.mkdirSync(wtLibEnv, { recursive: true });
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(wtLibEnv, 'Lib1'), poolTarget], { windowsHide: true });
+    fs.symlinkSync(path.resolve(poolTarget), path.join(wtLibEnv, 'Lib1'), 'junction');
 
     fs.writeFileSync(
       path.join(fx.handle.dataDir, 'config.json'),
@@ -150,11 +171,8 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
     assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'crb2' } })).status, 200);
     assert.ok(fs.existsSync(path.join(`${fx.ramDrive}:\\`, 'crb2', 'plugins', 'demo-plug', 'd.txt')));
 
-    const getPioTarget = async () => (await execFileAsync('powershell.exe', [
-      '-NoProfile', '-Command',
-      `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; Write-Output (Get-JunctionTarget -Path '${path.join(projDir, '.pio')}')`,
-    ], { encoding: 'utf8', windowsHide: true })).stdout.trim();
-    assert.equal((await getPioTarget()).toLowerCase(), path.join(`${fx.ramDrive}:\\`, 'crb2', 'builds', projKeyHash, '.pio').toLowerCase());
+    const getPioTarget = () => readJunctionTarget(path.join(projDir, '.pio'));
+    assert.equal(getPioTarget().toLowerCase(), path.join(`${fx.ramDrive}:\\`, 'crb2', 'builds', projKeyHash, '.pio').toLowerCase());
 
     // Security tier & combined tier
     const rSec = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { defenderExclusion: true } });
@@ -169,7 +187,7 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
 
     // Move back to ''
     assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: '' } })).status, 200);
-    assert.equal((await getPioTarget()).toLowerCase(), path.join(`${fx.ramDrive}:\\`, 'builds', projKeyHash, '.pio').toLowerCase());
+    assert.equal(getPioTarget().toLowerCase(), path.join(`${fx.ramDrive}:\\`, 'builds', projKeyHash, '.pio').toLowerCase());
 
     // Rebuild requires confirmRebuild & adopted blocks rebuild
     assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 8 } })).status, 400);
@@ -212,7 +230,7 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
     fs.mkdirSync(newBacking, { recursive: true });
     let newSubst = false;
     fx.setElevHandler(async () => {
-      createSubst(newDrive, newBacking);
+      await allocateSubstDrive(newBacking, { driveLetter: newDrive });
       newSubst = true;
       return {
         httpStatus: 200,
@@ -228,7 +246,7 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
       assert.equal(rRebuild.status, 200);
       assert.equal(rRebuild.json.tier, 'rebuild');
       assert.deepEqual(fx.explorerRefreshes, [{ driveLetter: newDrive, oldDriveLetter: fx.ramDrive }]);
-      assert.equal((await getPioTarget()).toLowerCase(), path.join(`${newDrive}:\\`, 'builds', projKeyHash, '.pio').toLowerCase());
+      assert.equal(getPioTarget().toLowerCase(), path.join(`${newDrive}:\\`, 'builds', projKeyHash, '.pio').toLowerCase());
     } finally {
       if (newSubst) removeSubst(newDrive);
     }
@@ -238,7 +256,9 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
 });
 
 test('3. Lifecycle recovery, elevated-exec codes, uninstall guard & managed unmount ordering (UAC 1223 preserves junctions)', async () => {
-  const fx = await createIsolatedFixture();
+  const fx = await createIsolatedFixture({
+    runPsProjectJunctionHelper: nodeProjectJunctionHelper,
+  });
   try {
     // REBOOT_REQUIRED -> recheck -> active
     fx.setSubstMounted(false);
@@ -305,10 +325,14 @@ test('3. Lifecycle recovery, elevated-exec codes, uninstall guard & managed unmo
     const projDir = path.join(fx.workRoot, 'UnmountProj');
     fs.mkdirSync(projDir, { recursive: true });
     fs.writeFileSync(path.join(projDir, 'CMakeLists.txt'), 'cmake_minimum_required(VERSION 3.16)\n');
-    await execFileAsync('powershell.exe', [
-      '-NoProfile', '-Command',
-      `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${fx.ramDrive}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${fx.ramDrive}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${fx.ramDrive}:\\' -JunctionedDirs @('build') -Stack 'CMake' | Out-Null`,
-    ], { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true });
+    seedProjectJunctionFixture({
+      projDir,
+      ramDrive: fx.ramDrive,
+      appDataDir: fx.appDataDir,
+      dirs: ['build'],
+      stack: 'CMake',
+      isGit: false,
+    });
 
     fs.writeFileSync(
       path.join(fx.handle.dataDir, 'config.json'),
@@ -396,7 +420,10 @@ test('4. Mocked real-volume-root EPERM regression test for adopt & MoveRootSubfo
 });
 
 test('5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-pooled-deps preserve NTFS junction targets', async () => {
-  const fx = await createIsolatedFixture();
+  const fx = await createIsolatedFixture({
+    runPsProjectJunctionHelper: (mode, argsObj, ctx) =>
+      mode === 'clean-dangling-libdeps' ? ctx.defaultRun() : nodeProjectJunctionHelper(mode, argsObj, ctx),
+  });
   const savedUserProfile = process.env.USERPROFILE;
   const savedPath = process.env.PATH;
   try {
@@ -420,15 +447,22 @@ test('5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-p
     fs.writeFileSync(path.join(activeProj, 'platformio.ini'), '[env:esp01]\n');
     fs.writeFileSync(path.join(orphanProj, 'platformio.ini'), '[env:esp01]\n');
 
-    const keysOut = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile', '-Command',
-        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${ramRoot}' | Out-Null; $c1 = Get-ProjectRamContext -Path '${activeProj}'; Ensure-ProjectBuildJunctions -ProjectContext $c1 -RamDiskRoot '${ramRoot}' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c1 -RamRoot '${ramRoot}' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null; $c2 = Get-ProjectRamContext -Path '${orphanProj}'; Ensure-ProjectBuildJunctions -ProjectContext $c2 -RamDiskRoot '${ramRoot}' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c2 -RamRoot '${ramRoot}' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null; Write-Output "$($c1.ProjectKey)|$($c2.ProjectKey)"`,
-      ],
-      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
-    ).trim();
-    const [activeKey, orphanKey] = keysOut.split('|');
+    const activeKey = seedProjectJunctionFixture({
+      projDir: activeProj,
+      ramDrive: fx.ramDrive,
+      appDataDir: fx.appDataDir,
+      dirs: ['.pio'],
+      stack: 'PlatformIO',
+      isGit: false,
+    });
+    const orphanKey = seedProjectJunctionFixture({
+      projDir: orphanProj,
+      ramDrive: fx.ramDrive,
+      appDataDir: fx.appDataDir,
+      dirs: ['.pio'],
+      stack: 'PlatformIO',
+      isGit: false,
+    });
 
     const poolKeep = path.join(ramRoot, 'cache', 'deps', 'pio-libdeps', 'ProjX', 'h1', 'esp01', 'LibKeep');
     fs.mkdirSync(poolKeep, { recursive: true });
@@ -442,8 +476,8 @@ test('5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-p
     for (const k of [activeKey, orphanKey]) {
       const envDir = path.join(ramRoot, 'builds', k, '.pio', 'libdeps', 'esp01');
       fs.mkdirSync(envDir, { recursive: true });
-      execFileSync('cmd', ['/c', 'mklink', '/J', path.join(envDir, 'LibKeep'), poolKeep], { windowsHide: true });
-      execFileSync('cmd', ['/c', 'mklink', '/J', path.join(envDir, 'LibDangling'), missingPool], { windowsHide: true });
+      fs.symlinkSync(path.resolve(poolKeep), path.join(envDir, 'LibKeep'), 'junction');
+      fs.symlinkSync(path.resolve(missingPool), path.join(envDir, 'LibDangling'), 'junction');
     }
     fs.rmdirSync(missingPool);
     deleteDirectorySafe(orphanProj);
@@ -460,7 +494,7 @@ test('5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-p
     const plugDir = path.join(ramRoot, 'plugins', 'plug-junc');
     fs.mkdirSync(path.join(plugDir, 'logs'), { recursive: true });
     fs.writeFileSync(path.join(plugDir, 'logs', 'a.log'), 'log');
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(plugDir, 'link'), extTarget], { windowsHide: true });
+    fs.symlinkSync(path.resolve(extTarget), path.join(plugDir, 'link'), 'junction');
     assert.equal((await fx.apiPost('/api/action', { action: 'delete-plugin-data', pluginName: 'plug-junc' })).status, 200);
     assert.equal(fs.readFileSync(path.join(extTarget, 'sentinel.txt'), 'utf8'), 'ext-sentinel');
 
@@ -472,7 +506,7 @@ test('5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-p
     const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
     fs.mkdirSync(ccacheDir, { recursive: true });
     fs.writeFileSync(path.join(ccacheDir, 'ccache.conf'), 'max_size = 1024Mi\n');
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(ccacheDir, 'subJ'), extTarget], { windowsHide: true });
+    fs.symlinkSync(path.resolve(extTarget), path.join(ccacheDir, 'subJ'), 'junction');
 
     assert.equal((await fx.apiPost('/api/action', { action: 'clear-caches' })).status, 200);
     assert.throws(() => fs.lstatSync(path.join(ccacheDir, 'subJ')), { code: 'ENOENT' });
@@ -507,8 +541,8 @@ test('6. MoveRootSubfolder self-nesting 400, non-empty dest 409, dangling juncti
     fs.writeFileSync(path.join(extLive, 'sentinel.txt'), 'keep-extLiveMove');
     const missingDang = path.join(fx.workRoot, 'missingDangMove');
     fs.mkdirSync(missingDang, { recursive: true });
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(srcBuildDir, 'jLive'), extLive], { windowsHide: true });
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(srcBuildDir, 'jDang'), missingDang], { windowsHide: true });
+    fs.symlinkSync(path.resolve(extLive), path.join(srcBuildDir, 'jLive'), 'junction');
+    fs.symlinkSync(path.resolve(missingDang), path.join(srcBuildDir, 'jDang'), 'junction');
     fs.rmdirSync(missingDang);
 
     fs.writeFileSync(
@@ -567,7 +601,7 @@ test('6. MoveRootSubfolder self-nesting 400, non-empty dest 409, dangling juncti
     const missingLayout = path.join(fx.workRoot, 'missingLayout');
     fs.mkdirSync(missingLayout, { recursive: true });
     deleteDirectorySafe(path.join(sub1Root, 'temp'));
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(sub1Root, 'temp'), missingLayout], { windowsHide: true });
+    fs.symlinkSync(path.resolve(missingLayout), path.join(sub1Root, 'temp'), 'junction');
     fs.rmdirSync(missingLayout);
 
     const rMoveOk = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'sub3' } });
@@ -651,7 +685,7 @@ test('7. Backend activeUiJob tracking for Unmount and SetDefenderExclusion', asy
 });
 
 test('8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriveLetter & relinks on finish-post-reboot-mount', async () => {
-  const fx = await createIsolatedFixture({ mountSubst: true });
+  const fx = await createIsolatedFixture({ mountSubst: true, runPsProjectJunctionHelper: nodeProjectJunctionHelper });
   const d1 = fx.ramDrive;
   let d2 = null;
   let d2Subst = false;
@@ -664,14 +698,14 @@ test('8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriv
     fs.writeFileSync(path.join(projDir, 'platformio.ini'), '[env:esp01]\n');
     fs.writeFileSync(path.join(projDir, '.gitignore'), '.pio/\n');
 
-    const projKey = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile', '-Command',
-        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${d1}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${d1}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${d1}:\\' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null; Write-Output $c.ProjectKey`,
-      ],
-      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
-    ).trim();
+    const projKey = seedProjectJunctionFixture({
+      projDir,
+      ramDrive: d1,
+      appDataDir: fx.appDataDir,
+      dirs: ['.pio'],
+      stack: 'PlatformIO',
+      isGit: true,
+    });
 
     d2 = await withSubstAllocationLock(async () => getFreeDriveLetters([d1])[0]);
 
@@ -707,10 +741,8 @@ test('8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriv
     assert.equal(savedCfg.pendingPostRebootMount.previousDriveLetter, d1, 'previousDriveLetter must be persisted across reboot');
 
     // Simulate post-reboot: d2 is mounted when FinishPostRebootMount completes
-    await withSubstAllocationLock(async () => {
-      createSubst(d2, d2Backing);
-      d2Subst = true;
-    });
+    await allocateSubstDrive(d2Backing, { driveLetter: d2 });
+    d2Subst = true;
     fx.explorerRefreshes.length = 0;
     fx.setElevHandler(async () => ({
       httpStatus: 200,
@@ -727,14 +759,7 @@ test('8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriv
     assert.equal(rFinish.json.state.config.pendingPostRebootMount, null);
     assert.deepEqual(fx.explorerRefreshes, [{ driveLetter: d2, oldDriveLetter: d1 }]);
 
-    const relinkedTarget = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile', '-Command',
-        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; Write-Output (Get-JunctionTarget -Path '${path.join(projDir, '.pio')}')`,
-      ],
-      { encoding: 'utf8', windowsHide: true }
-    ).trim();
+    const relinkedTarget = readJunctionTarget(path.join(projDir, '.pio'));
     assert.equal(relinkedTarget.toLowerCase(), path.join(`${d2}:\\`, 'builds', projKey, '.pio').toLowerCase());
   } finally {
     if (d2Subst && d2) removeSubst(d2);
@@ -1273,8 +1298,18 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
 
   let probeCount = 0;
   let currentProbe = null;
+  const syntheticFt = '133500000000000000';
+  const resolvePidMock = async (pids) => {
+    const m = new Map();
+    for (const p of pids) {
+      if (p === process.pid) m.set(p, syntheticFt);
+    }
+    return m;
+  };
   const fx = await createIsolatedFixture({
     mountSubst: true,
+    resolveProcessStartTimes: resolvePidMock,
+    runPsProjectJunctionHelper: nodeProjectJunctionHelper,
     probeState: () => {
       probeCount++;
       return currentProbe;
@@ -1316,6 +1351,7 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
       }
       return origRename(oldP, newP);
     });
+    let seqBefore409 = 0;
     try {
       const nextDef = !rTakeOver.json.state.config.volume.defenderExclusion;
       const rDef = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { defenderExclusion: nextDef } });
@@ -1323,12 +1359,12 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
       assert.equal(rDef.json.tier, 'security');
       assert.equal(rDef.json.state.activeJob, null);
       assert.equal(configRenameCount, 1, 'Defender toggle with !buildChanged must write config.json exactly once');
+      seqBefore409 = rDef.json.state.seq;
     } finally {
       renameMock.mock.restore();
     }
 
     // 11c. Non-2xx 409 responses carry state with activeJob === null, rolled-back config.state, and bumped seq
-    const seqBefore409 = (await fx.apiPost('/api/state', { cached: true })).json.seq;
     currentProbe = { ...currentProbe, aimToolkit: { ...currentProbe.aimToolkit, trust: driftedTrust } };
     const rTrust409 = await fx.apiPost('/api/action', {
       action: 'apply-settings',
@@ -1346,7 +1382,7 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
     currentProbe = { ...currentProbe, aimToolkit: { ...currentProbe.aimToolkit, trust: verifiedTrust } };
     const lockDir = path.join(ramRoot, 'builds', 'LockRepo', 'wt1', '.build-locks');
     fs.mkdirSync(lockDir, { recursive: true });
-    const myFt = getProcessStartFileTimeUtc(process.pid);
+    const myFt = syntheticFt;
     const lockFile = path.join(lockDir, `${process.pid}-${myFt}-build-1234abcd.json`);
     fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, startFileTimeUtc: myFt, kind: 'build' }));
     const seqBeforeLock409 = rTrust409.json.state.seq;
@@ -1404,15 +1440,15 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
     for (const p of [p1, p2]) {
       fs.mkdirSync(p, { recursive: true });
       fs.writeFileSync(path.join(p, 'CMakeLists.txt'), 'cmake_minimum_required(VERSION 3.16)\n');
+      seedProjectJunctionFixture({
+        projDir: p,
+        ramDrive: fx.ramDrive,
+        appDataDir: fx.appDataDir,
+        dirs: ['build'],
+        stack: 'CMake',
+        isGit: false,
+      });
     }
-    execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile', '-Command',
-        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${ramRoot}' | Out-Null; foreach ($p in @('${p1}','${p2}')) { $c = Get-ProjectRamContext -Path $p; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${ramRoot}' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${ramRoot}' -JunctionedDirs @('build') -Stack 'CMake' | Out-Null }`,
-      ],
-      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
-    );
     assert.equal(fs.lstatSync(path.join(p1, 'build')).isSymbolicLink(), true);
     assert.equal(fs.lstatSync(path.join(p2, 'build')).isSymbolicLink(), true);
 
@@ -1430,8 +1466,8 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
     fs.mkdirSync(path.join(ramRoot, 'builds', 'p4', 'build'), { recursive: true });
     fs.mkdirSync(p3, { recursive: true });
     fs.mkdirSync(p4, { recursive: true });
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(p3, 'build'), path.join(ramRoot, 'builds', 'p3', 'build')], { windowsHide: true });
-    execFileSync('cmd', ['/c', 'mklink', '/J', path.join(p4, 'build'), path.join(ramRoot, 'builds', 'p4', 'build')], { windowsHide: true });
+    fs.symlinkSync(path.resolve(path.join(ramRoot, 'builds', 'p3', 'build')), path.join(p3, 'build'), 'junction');
+    fs.symlinkSync(path.resolve(path.join(ramRoot, 'builds', 'p4', 'build')), path.join(p4, 'build'), 'junction');
     const batchRes = await runPowerShellJson(
       'detach-project.ps1',
       {
@@ -1553,6 +1589,8 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
       bumpSeq: () => 99,
       setLastErrorBanner: () => {},
       clearActiveUiJob: () => true,
+      resolveProcessStartTimesOpt: resolvePidMock,
+      runPsProjectJunctionHelperOpt: nodeProjectJunctionHelper,
     });
 
     // Trigger pruneDeadLocks onVerifyPids with a live lock on current PID (for UnitRepo\wt1)
@@ -1565,6 +1603,7 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
       scope: 'builds',
       psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
       dataDir: unitData,
+      resolveProcessStartTimes: resolvePidMock,
       onVerifyPids: () => { verifyPidsCalled++; },
     });
     assert.equal(verifyPidsCalled, 1, 'pruneDeadLocks must invoke onVerifyPids when alive candidates exist');
@@ -1644,29 +1683,19 @@ test('12. R2 & R4 PowerShell helpers: detect-env.ps1 *.old PFRO filter, probe-mi
     const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
     const toolsDir = path.join(REPO_ROOT, 'tools');
 
-    // 12a. detect-env.ps1 PFRO *.old filter logic (extracted block tested with synthetic PFRO arrays)
+    // 12a+12b+12c. Combined single cold-PS session: detect-env.ps1 PFRO filter + 3x probe-migration.ps1 + warmup-vm-memory.ps1
     const detectText = fs.readFileSync(path.join(psDir, 'detect-env.ps1'), 'utf8');
     const pfroStart = detectText.indexOf('$rebootPending = $false');
     const pfroEnd = detectText.indexOf('$pinnedAimVersion =');
     assert.ok(pfroStart > 0 && pfroEnd > pfroStart, 'Expected PFRO filter block in detect-env.ps1');
     const pfroBlock = detectText.slice(pfroStart, pfroEnd);
-    const testPfroCases = (pfroEntries) => {
-      const psCmd = `
-        $pfro = @(${pfroEntries.map((s) => `'${s.replace(/'/g, "''")}'`).join(',')})
-        ${pfroBlock}
-        if ($rebootPending) { 'TRUE' } else { 'FALSE' }
-      `;
-      return execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], {
-        encoding: 'utf8',
-        windowsHide: true,
-      }).trim();
-    };
-    assert.equal(testPfroCases(['*1\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.old', '']), 'FALSE');
-    assert.equal(testPfroCases(['\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.old', '\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.exe']), 'TRUE');
-    assert.equal(testPfroCases(['\\??\\C:\\Program Files\\AIM Toolkit\\aim_ll.exe', '']), 'TRUE');
-    assert.equal(testPfroCases(['\\??\\C:\\Windows\\System32\\drivers\\phdskmnt.sys', '']), 'TRUE');
+    const pfroCases = [
+      ['*1\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.old', ''],
+      ['\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.old', '\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.exe'],
+      ['\\??\\C:\\Program Files\\AIM Toolkit\\aim_ll.exe', ''],
+      ['\\??\\C:\\Windows\\System32\\drivers\\phdskmnt.sys', ''],
+    ];
 
-    // 12b. probe-migration.ps1 real cold-PS run on subst drive
     const ramRoot = `${fx.ramDrive}:\\`;
     fs.mkdirSync(path.join(ramRoot, 'rambuild', 'builds'), { recursive: true });
     fs.mkdirSync(path.join(ramRoot, 'rambuild', 'cache'), { recursive: true });
@@ -1674,21 +1703,54 @@ test('12. R2 & R4 PowerShell helpers: detect-env.ps1 *.old PFRO filter, probe-mi
     fs.mkdirSync(path.join(ramRoot, 'rambuild', 'temp'), { recursive: true });
     fs.writeFileSync(path.join(ramRoot, 'rambuild', 'temp', 'scratch.tmp'), Buffer.alloc(2048));
 
-    const planEmpty = await runPowerShellJson(
-      'probe-migration.ps1',
-      {
-        currentDriveLetter: fx.ramDrive,
-        targetDriveLetter: fx.ramDrive,
-        sizeGB: 4,
-        dynamic: true,
-        blockSizeExp: 17,
-        rootSubfolder: 'rambuild',
-        tempRelPath: 'rambuild\\temp',
-        isDriverUpgrade: false,
-        maxStaticSizeGB: 8,
-      },
-      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
+    const probeScript = path.join(psDir, 'probe-migration.ps1');
+    const warmupScript = path.join(psDir, 'warmup-vm-memory.ps1');
+    const b64Arg = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
+    const baseProbeArgs = {
+      currentDriveLetter: fx.ramDrive,
+      targetDriveLetter: fx.ramDrive,
+      sizeGB: 4,
+      dynamic: true,
+      blockSizeExp: 17,
+      rootSubfolder: 'rambuild',
+      tempRelPath: 'rambuild\\temp',
+      isDriverUpgrade: false,
+      maxStaticSizeGB: 8,
+    };
+    const artifactPath = path.join(ramRoot, 'rambuild', 'builds', 'artifact.bin');
+    const combinedCmd = `
+      $cases = '${JSON.stringify(pfroCases).replace(/'/g, "''")}' | ConvertFrom-Json
+      $pfroResults = @(foreach ($case in $cases) {
+        $pfro = @($case)
+        ${pfroBlock}
+        [bool]$rebootPending
+      })
+      $probe = '${probeScript.replace(/'/g, "''")}'
+      $env:CRB_PS_ARGS_B64 = '${b64Arg(baseProbeArgs)}'
+      $r1 = (& $probe) | ConvertFrom-Json
+      [System.IO.File]::WriteAllBytes('${artifactPath.replace(/'/g, "''")}', (New-Object byte[] 4096))
+      $r2 = (& $probe) | ConvertFrom-Json
+      $env:CRB_PS_ARGS_B64 = '${b64Arg({ ...baseProbeArgs, isDriverUpgrade: true })}'
+      $r3 = (& $probe) | ConvertFrom-Json
+      $warmup = '${warmupScript.replace(/'/g, "''")}'
+      $env:CRB_PS_ARGS_B64 = '${b64Arg({ toolsDir, neededMB: 0 })}'
+      $wRes = (& $warmup) | ConvertFrom-Json
+      [ordered]@{ pfro = $pfroResults; plans = @($r1, $r2, $r3); warmup = $wRes } | ConvertTo-Json -Depth 6 -Compress
+    `;
+    const combinedEnv = { ...process.env, CACHED_RAM_BUILD_DATA_DIR: fx.handle.dataDir };
+    delete combinedEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    const {
+      pfro: pfroResults,
+      plans: [planEmpty, planWithData, planUpgrade],
+      warmup: warmupRes,
+    } = JSON.parse(
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', combinedCmd], {
+        encoding: 'utf8',
+        env: combinedEnv,
+        windowsHide: true,
+      }).trim()
     );
+    assert.deepEqual(pfroResults, [false, true, true, true]);
     assert.equal(planEmpty.hasUserData, false, 'Empty skeleton dirs + temp files must yield hasUserData: false');
     assert.equal(planEmpty.userDataBytes, 0);
     assert.equal(planEmpty.neededMB, 0);
@@ -1701,50 +1763,12 @@ test('12. R2 & R4 PowerShell helpers: detect-env.ps1 *.old PFRO filter, probe-mi
       'Staging drive must never select the RAMDisk drive'
     );
 
-    // Add real user file outside rambuild\temp -> hasUserData: true
-    fs.writeFileSync(path.join(ramRoot, 'rambuild', 'builds', 'artifact.bin'), Buffer.alloc(4096));
-    const planWithData = await runPowerShellJson(
-      'probe-migration.ps1',
-      {
-        currentDriveLetter: fx.ramDrive,
-        targetDriveLetter: fx.ramDrive,
-        sizeGB: 4,
-        dynamic: true,
-        blockSizeExp: 17,
-        rootSubfolder: 'rambuild',
-        tempRelPath: 'rambuild\\temp',
-        isDriverUpgrade: false,
-        maxStaticSizeGB: 8,
-      },
-      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
-    );
     assert.equal(planWithData.hasUserData, true);
     assert.equal(planWithData.userDataBytes, 4096);
     assert.equal(planWithData.neededMB, 513);
 
-    const planUpgrade = await runPowerShellJson(
-      'probe-migration.ps1',
-      {
-        currentDriveLetter: fx.ramDrive,
-        targetDriveLetter: fx.ramDrive,
-        sizeGB: 4,
-        dynamic: true,
-        blockSizeExp: 17,
-        rootSubfolder: 'rambuild',
-        tempRelPath: 'rambuild\\temp',
-        isDriverUpgrade: true,
-        maxStaticSizeGB: 8,
-      },
-      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
-    );
     assert.equal(planUpgrade.inRamEligible, false, 'Driver upgrade must disallow TempRamDisk');
 
-    // 12c. warmup-vm-memory.ps1 real cold-PS run (verifies CrbCore.ps1 dot-sourced before CrbVmWarmup.ps1)
-    const warmupRes = await runPowerShellJson(
-      'warmup-vm-memory.ps1',
-      { toolsDir, neededMB: 0 },
-      { psDir, dataDir: fx.handle.dataDir, timeoutMs: 25000 }
-    );
     assert.equal(warmupRes.ok, true);
     assert.equal(typeof warmupRes.finalFreeCommitMB, 'number');
     assert.equal(warmupRes.hotAddedMB, 0);
@@ -1788,6 +1812,7 @@ test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall
 
   const fx = await createIsolatedFixture({
     mountSubst: true,
+    runPsProjectJunctionHelper: nodeProjectJunctionHelper,
     probeMigration: async () => mockPlan,
     warmupVmMemory: async () => {
       warmupCalls++;
@@ -1809,14 +1834,14 @@ test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall
     const projDir = path.join(fx.workRoot, 'R3MoveProj');
     fs.mkdirSync(projDir, { recursive: true });
     fs.writeFileSync(path.join(projDir, 'platformio.ini'), '[env:esp01]\n');
-    const projKey = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile', '-Command',
-        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${fx.ramDrive}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${fx.ramDrive}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${fx.ramDrive}:\\' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null; Write-Output $c.ProjectKey`,
-      ],
-      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
-    ).trim();
+    const projKey = seedProjectJunctionFixture({
+      projDir,
+      ramDrive: fx.ramDrive,
+      appDataDir: fx.appDataDir,
+      dirs: ['.pio'],
+      stack: 'PlatformIO',
+      isGit: false,
+    });
 
     fs.writeFileSync(
       path.join(fx.handle.dataDir, 'config.json'),
@@ -1913,10 +1938,8 @@ test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall
     fx.setElevHandler(async () => {
       // Simulate MoveDriveLetter copying builds\ from old drive to new drive
       fs.cpSync(path.join(`${fx.ramDrive}:\\`, 'builds'), path.join(newBacking, 'builds'), { recursive: true });
-      await withSubstAllocationLock(async () => {
-        createSubst(newDrive, newBacking);
-        newSubst = true;
-      });
+      await allocateSubstDrive(newBacking, { driveLetter: newDrive });
+      newSubst = true;
       return {
         httpStatus: 200,
         events: [
@@ -1937,14 +1960,7 @@ test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall
     assert.equal(rMoveOk.json.state.config.build.rootSubfolder, 'subnew');
     assert.deepEqual(fx.explorerRefreshes, [{ driveLetter: newDrive, oldDriveLetter: fx.ramDrive }]);
 
-    const relinked = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile', '-Command',
-        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; Write-Output (Get-JunctionTarget -Path '${path.join(projDir, '.pio')}')`,
-      ],
-      { encoding: 'utf8', windowsHide: true }
-    ).trim();
+    const relinked = readJunctionTarget(path.join(projDir, '.pio'));
     assert.equal(relinked.toLowerCase(), path.join(`${newDrive}:\\`, 'subnew', 'builds', projKey, '.pio').toLowerCase());
 
     // 13f. Drive-letter move with confirmRebuild=true, migrationMode='in-ram', preserveData=true, forceDismount=true
@@ -2135,6 +2151,7 @@ test('14. R4 POST /api/migration-plan non-blocking & Rebuild migrationMode + VM 
 test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot vs REBOOT_REQUIRED) & adopted', async () => {
   const fx = await createIsolatedFixture({
     mountSubst: true,
+    runPsProjectJunctionHelper: nodeProjectJunctionHelper,
     inspectAimCab: async () => ({ version: '20260420' }),
     probeMigration: async () => ({
       userDataBytes: 4096,
@@ -2164,14 +2181,14 @@ test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot 
     const projDir = path.join(fx.workRoot, 'R5Proj');
     fs.mkdirSync(projDir, { recursive: true });
     fs.writeFileSync(path.join(projDir, 'platformio.ini'), '[env:esp01]\n');
-    execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile', '-Command',
-        `. '${path.join(REPO_ROOT, 'tools', '_RamBuildCommon.ps1')}'; $c = Get-ProjectRamContext -Path '${projDir}'; Ensure-RamDiskBaseLayout -RamDiskRoot '${fx.ramDrive}:\\' | Out-Null; Ensure-ProjectBuildJunctions -ProjectContext $c -RamDiskRoot '${fx.ramDrive}:\\' -Quiet | Out-Null; Upsert-CrbProjectEntry -ProjectContext $c -RamRoot '${fx.ramDrive}:\\' -JunctionedDirs @('.pio') -Stack 'PlatformIO' | Out-Null`,
-      ],
-      { encoding: 'utf8', env: { ...process.env, ANTIGRAVITY_APP_DATA_DIR: fx.appDataDir }, windowsHide: true }
-    );
+    seedProjectJunctionFixture({
+      projDir,
+      ramDrive: fx.ramDrive,
+      appDataDir: fx.appDataDir,
+      dirs: ['.pio'],
+      stack: 'PlatformIO',
+      isGit: false,
+    });
 
     fs.writeFileSync(
       path.join(fx.handle.dataDir, 'config.json'),

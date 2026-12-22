@@ -25,6 +25,7 @@ export function createActionDispatcher(deps) {
     setLastErrorBanner,
     clearActiveUiJob,
     resolveProcessStartTimesOpt,
+    runPsProjectJunctionHelperOpt,
   } = deps;
 
   let actionInFlight = null;
@@ -40,7 +41,7 @@ export function createActionDispatcher(deps) {
     return snap;
   }
 
-  async function runPsProjectJunctionHelper(mode, argsObj) {
+  async function defaultRunPsProjectJunctionHelper(mode, argsObj) {
     const commonPs = path.join(toolsDir, '_RamBuildCommon.ps1');
     if (!fs.existsSync(commonPs)) return;
 
@@ -106,6 +107,19 @@ export function createActionDispatcher(deps) {
       if (!fs.existsSync(buildsDir)) return;
       await runPowerShellJson('clean-libdeps.ps1', { toolsDir, ramRoot }, { psDir, dataDir, timeoutMs: 45000 });
     }
+  }
+
+  async function runPsProjectJunctionHelper(mode, argsObj) {
+    if (typeof runPsProjectJunctionHelperOpt === 'function') {
+      return runPsProjectJunctionHelperOpt(mode, argsObj, {
+        defaultRun: () => defaultRunPsProjectJunctionHelper(mode, argsObj),
+        configStore,
+        toolsDir,
+        psDir,
+        dataDir,
+      });
+    }
+    return defaultRunPsProjectJunctionHelper(mode, argsObj);
   }
 
   async function withPendingJob(

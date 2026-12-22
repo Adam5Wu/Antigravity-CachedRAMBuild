@@ -746,6 +746,7 @@ export function createInstallActions({
             const ccacheNow = await scanner.detectCcacheInfo(prevCfg);
             if (!ccacheNow.installed) {
               await installer.installCcacheNonElevated();
+              scanner.invalidateCcacheCache?.();
             }
           }
 

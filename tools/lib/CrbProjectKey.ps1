@@ -372,34 +372,27 @@ function Get-ProjectRamContext {
 
     $gitExe = Get-GitCommandPath
     if (-not [string]::IsNullOrWhiteSpace($gitExe)) {
-        $insideRes = Invoke-CrbGit -RepoPath $resolvedInput -GitArgs @("rev-parse", "--is-inside-work-tree") -AllowFailure
-        if ($insideRes.ExitCode -eq 0 -and $insideRes.Text -eq "true") {
-            $topRes = Invoke-CrbGit -RepoPath $resolvedInput -GitArgs @("rev-parse", "--show-toplevel") -AllowFailure
-            $gitDirRes = Invoke-CrbGit -RepoPath $resolvedInput -GitArgs @("rev-parse", "--git-dir") -AllowFailure
-            $commonRes = Invoke-CrbGit -RepoPath $resolvedInput -GitArgs @("rev-parse", "--git-common-dir") -AllowFailure
+        $rpRes = Invoke-CrbGit -RepoPath $resolvedInput -GitArgs @("rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-dir", "--git-common-dir") -AllowFailure
+        $rpLines = @($rpRes.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+        if ($rpRes.ExitCode -eq 0 -and $rpLines.Count -eq 4 -and $rpLines[0] -eq "true") {
+            $isGit = $true
+            $projectRoot = Resolve-NormalizedPath -Path ($rpLines[1] -replace '/', '\')
 
-            if (($topRes.ExitCode -eq 0) -and (-not [string]::IsNullOrWhiteSpace($topRes.Text)) -and
-                ($gitDirRes.ExitCode -eq 0) -and (-not [string]::IsNullOrWhiteSpace($gitDirRes.Text)) -and
-                ($commonRes.ExitCode -eq 0) -and (-not [string]::IsNullOrWhiteSpace($commonRes.Text))) {
+            $rawGitDir = $rpLines[2] -replace '/', '\'
+            $gitDirFull = if ([System.IO.Path]::IsPathRooted($rawGitDir)) {
+                Resolve-NormalizedPath -Path $rawGitDir
+            }
+            else {
+                Resolve-NormalizedPath -Path (Join-CrbPath $resolvedInput $rawGitDir)
+            }
 
-                $isGit = $true
-                $projectRoot = Resolve-NormalizedPath -Path ($topRes.Text -replace '/', '\')
-
-                $rawGitDir = $gitDirRes.Text -replace '/', '\'
-                $gitDirFull = if ([System.IO.Path]::IsPathRooted($rawGitDir)) {
-                    Resolve-NormalizedPath -Path $rawGitDir
-                }
-                else {
-                    Resolve-NormalizedPath -Path (Join-CrbPath $resolvedInput $rawGitDir)
-                }
-
-                $rawCommonDir = $commonRes.Text -replace '/', '\'
-                $gitCommonDir = if ([System.IO.Path]::IsPathRooted($rawCommonDir)) {
-                    Resolve-NormalizedPath -Path $rawCommonDir
-                }
-                else {
-                    Resolve-NormalizedPath -Path (Join-CrbPath $resolvedInput $rawCommonDir)
-                }
+            $rawCommonDir = $rpLines[3] -replace '/', '\'
+            $gitCommonDir = if ([System.IO.Path]::IsPathRooted($rawCommonDir)) {
+                Resolve-NormalizedPath -Path $rawCommonDir
+            }
+            else {
+                Resolve-NormalizedPath -Path (Join-CrbPath $resolvedInput $rawCommonDir)
+            }
 
                 $isLinkedWt = (-not $gitDirFull.Equals($gitCommonDir, [System.StringComparison]::OrdinalIgnoreCase)) -and
                               ($gitDirFull -match '(?:^|\\)worktrees\\([^\\]+)$')
@@ -468,10 +461,9 @@ function Get-ProjectRamContext {
                     }
                     $safeRepo = ConvertTo-SafeRamSegment -Name $repoName -Fallback "repo"
                     $hash8 = Get-Sha256Hex8 -Text ($projectRoot.ToLowerInvariant())
-                    $projectKey = [System.IO.Path]::Combine("_projects", ("$safeRepo-$hash8"))
-                    $safePoolProject = "$safeRepo-$hash8"
-                    $displayId = $safeRepo
-                }
+                $projectKey = [System.IO.Path]::Combine("_projects", ("$safeRepo-$hash8"))
+                $safePoolProject = "$safeRepo-$hash8"
+                $displayId = $safeRepo
             }
         }
     }
@@ -611,16 +603,28 @@ function Get-ProjectGitConfigBuildDirs {
         $configPathsToCheck.Add($ProjectContext.CentralPath)
     }
 
+    $hasWorktreeConfig = $false
     foreach ($cfgRepo in $configPathsToCheck) {
-        foreach ($cfgKey in @("rambuild.buildDir", "worktree.buildDir")) {
-            $cfgRes = Invoke-CrbGit -RepoPath $cfgRepo -GitArgs @("config", "--get-all", $cfgKey) -AllowFailure
-            if ($cfgRes.ExitCode -eq 0) {
-                foreach ($line in $cfgRes.Lines) {
-                    if (-not [string]::IsNullOrWhiteSpace($line)) {
-                        $rawDirs.Add($line.Trim())
+        $cfgRes = Invoke-CrbGit -RepoPath $cfgRepo -GitArgs @("config", "--get-regexp", "^(rambuild\.builddir|worktree\.builddir|extensions\.worktreeconfig)$") -AllowFailure
+        if ($cfgRes.ExitCode -eq 0) {
+            foreach ($line in $cfgRes.Lines) {
+                if ($line -match '^(\S+)\s+(.+)$') {
+                    $key = $Matches[1].ToLowerInvariant()
+                    $val = $Matches[2].Trim()
+                    if ($key -eq 'extensions.worktreeconfig') {
+                        if ($val -ieq 'true') { $hasWorktreeConfig = $true }
+                    }
+                    elseif (-not [string]::IsNullOrWhiteSpace($val)) {
+                        $rawDirs.Add($val)
                     }
                 }
             }
+        }
+        if ($cfgRepo.Equals($normRoot, [System.StringComparison]::OrdinalIgnoreCase) -and
+            ([string]$ProjectContext.Kind -eq 'git-worktree') -and
+            (-not $hasWorktreeConfig) -and
+            (-not [string]::IsNullOrWhiteSpace([string]$ProjectContext.GitCommonDir))) {
+            break
         }
     }
 

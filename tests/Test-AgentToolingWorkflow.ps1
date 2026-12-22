@@ -30,6 +30,9 @@ $newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
 $removeScript = Join-Path $agentToolingDir "Remove-RepoProject.ps1"
 $protectScript = Join-Path $agentToolingDir "Set-GitHubRepoProtection.ps1"
 
+. (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
+. (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
+
 $passed = 0
 $failed = 0
 
@@ -112,49 +115,6 @@ function Resolve-AnyPython {
     throw "No Python executable found."
 }
 
-function Get-FreeTestDriveLetter {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class CrbAtwDosDevice {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
-}
-'@ -ErrorAction SilentlyContinue
-
-    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
-        if ($d.Name -match '^([A-Za-z]):') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-    }
-    try {
-        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-        $aimKey = $baseKey.OpenSubKey("SOFTWARE\AIM-tk", $false)
-        if ($null -ne $aimKey) {
-            foreach ($vn in @($aimKey.GetValueNames())) {
-                if ($vn -match '^([A-Za-z])_WantedDrive$') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-                elseif ($vn -eq 'WantedDrive') {
-                    $code = 0
-                    if ([int]::TryParse([string]$aimKey.GetValue($vn, ''), [ref]$code) -and $code -ge 65 -and $code -le 90) {
-                        [void]$used.Add(([char]$code).ToString().ToUpperInvariant())
-                    }
-                }
-            }
-            $aimKey.Close()
-        }
-        $baseKey.Close()
-    }
-    catch {}
-
-    $buf = New-Object char[] 512
-    foreach ($ltr in @('Q','P','O','N','M','Z','Y','X','W','V','U','T','S','R')) {
-        if ($used.Contains($ltr)) { continue }
-        if ([CrbAtwDosDevice]::QueryDosDeviceW("${ltr}:", $buf, [uint32]$buf.Length) -eq 0) {
-            return $ltr
-        }
-    }
-    throw "No free drive letter found in Q..M, Z..R."
-}
-
 function Invoke-GitStrict {
     param([string[]]$GitArgs)
     $prevEap = $ErrorActionPreference
@@ -200,28 +160,22 @@ try {
 
         Invoke-GitStrict @("init", "--bare", $originBare) | Out-Null
         Invoke-GitStrict @("clone", $originBare, $seedClone) | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "config", "user.name", "Test") | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "config", "user.email", "test@example.com") | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "config", "commit.gpgsign", "false") | Out-Null
         Invoke-GitStrict @("-C", $seedClone, "checkout", "-b", "dev") | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $seedClone "base.txt"), "v1`n", $utf8NoBom)
         Invoke-GitStrict @("-C", $seedClone, "add", "base.txt") | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "commit", "-m", "init dev") | Out-Null
+        Invoke-GitStrict @("-C", $seedClone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "init dev") | Out-Null
         Invoke-GitStrict @("-C", $seedClone, "push", "-u", "origin", "dev") | Out-Null
 
         $wtPath = Join-Path $wsRoot "wt-sync"
         & $newScript -Repo $originBare -Project "wt-sync" -ProjectPath $wtPath -CentralRoot $centralRoot -NoRamDisk | Out-Null
-        Invoke-GitStrict @("-C", $wtPath, "config", "user.name", "Test") | Out-Null
-        Invoke-GitStrict @("-C", $wtPath, "config", "user.email", "test@example.com") | Out-Null
-        Invoke-GitStrict @("-C", $wtPath, "config", "commit.gpgsign", "false") | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $wtPath "feature.txt"), "feat`n", $utf8NoBom)
         Invoke-GitStrict @("-C", $wtPath, "add", "feature.txt") | Out-Null
-        Invoke-GitStrict @("-C", $wtPath, "commit", "-m", "feat commit") | Out-Null
+        Invoke-GitStrict @("-C", $wtPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "feat commit") | Out-Null
 
         # Advance origin/dev on a non-conflicting file
         [System.IO.File]::WriteAllText((Join-Path $seedClone "upstream.txt"), "upstream`n", $utf8NoBom)
         Invoke-GitStrict @("-C", $seedClone, "add", "upstream.txt") | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "commit", "-m", "upstream commit") | Out-Null
+        Invoke-GitStrict @("-C", $seedClone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "upstream commit") | Out-Null
         Invoke-GitStrict @("-C", $seedClone, "push", "origin", "dev") | Out-Null
 
         $syncOut = & $syncScript -WorktreePath $wtPath
@@ -242,11 +196,11 @@ try {
         # Rebase conflict pause
         [System.IO.File]::WriteAllText((Join-Path $wtPath "base.txt"), "feature-change`n", $utf8NoBom)
         Invoke-GitStrict @("-C", $wtPath, "add", "base.txt") | Out-Null
-        Invoke-GitStrict @("-C", $wtPath, "commit", "-m", "feature edits base") | Out-Null
+        Invoke-GitStrict @("-C", $wtPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "feature edits base") | Out-Null
 
         [System.IO.File]::WriteAllText((Join-Path $seedClone "base.txt"), "upstream-change`n", $utf8NoBom)
         Invoke-GitStrict @("-C", $seedClone, "add", "base.txt") | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "commit", "-m", "upstream edits base") | Out-Null
+        Invoke-GitStrict @("-C", $seedClone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "upstream edits base") | Out-Null
         Invoke-GitStrict @("-C", $seedClone, "push", "origin", "dev") | Out-Null
 
         Assert-Throws { & $syncScript -WorktreePath $wtPath } "Rebase paused due to conflicts" "Conflicting rebase must pause and throw"
@@ -268,13 +222,10 @@ try {
         # Seed bare origin with ONLY 'main' (no 'dev')
         Invoke-GitStrict @("init", "--bare", $originBare) | Out-Null
         Invoke-GitStrict @("clone", $originBare, $seedClone) | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "config", "user.name", "Test") | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "config", "user.email", "test@example.com") | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "config", "commit.gpgsign", "false") | Out-Null
         Invoke-GitStrict @("-C", $seedClone, "checkout", "-b", "main") | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $seedClone "README.md"), "main`n", $utf8NoBom)
         Invoke-GitStrict @("-C", $seedClone, "add", "README.md") | Out-Null
-        Invoke-GitStrict @("-C", $seedClone, "commit", "-m", "init main") | Out-Null
+        Invoke-GitStrict @("-C", $seedClone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "init main") | Out-Null
         Invoke-GitStrict @("-C", $seedClone, "push", "-u", "origin", "main") | Out-Null
         Invoke-GitStrict @("-C", $originBare, "symbolic-ref", "HEAD", "refs/heads/main") | Out-Null
 
@@ -294,12 +245,9 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $wt2 ".env.local"))) "-CopyEnv must copy .env.local into standard worktree"
 
         # Test -UseExistingBranch after Remove-RepoProject -KeepBranch
-        Invoke-GitStrict @("-C", $wt1, "config", "user.name", "Test") | Out-Null
-        Invoke-GitStrict @("-C", $wt1, "config", "user.email", "test@example.com") | Out-Null
-        Invoke-GitStrict @("-C", $wt1, "config", "commit.gpgsign", "false") | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $wt1 "kept.txt"), "keep`n", $utf8NoBom)
         Invoke-GitStrict @("-C", $wt1, "add", "kept.txt") | Out-Null
-        Invoke-GitStrict @("-C", $wt1, "commit", "-m", "kept commit") | Out-Null
+        Invoke-GitStrict @("-C", $wt1, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "kept commit") | Out-Null
         & $removeScript -WorktreePath $wt1 -KeepBranch | Out-Null
         Assert-True (-not [System.IO.Directory]::Exists($wt1)) "Worktree directory should be removed"
 
@@ -315,16 +263,8 @@ try {
         $crbDataDir = Join-Path $isoAppData "sidecar_data\cached-ram-build\manager\data"
         [System.IO.Directory]::CreateDirectory($crbDataDir) | Out-Null
 
-        for ($attempt = 0; $attempt -lt 8; $attempt++) {
-            $cand = Get-FreeTestDriveLetter
-            $null = & subst "${cand}:" $ramBacking 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                $script:substDrive = $cand
-                $script:substMapped = $true
-                break
-            }
-        }
-        if (-not $script:substMapped) { throw "subst failed for ephemeral test" }
+        $script:substDrive = New-TestSubstDrive -BackingPath $ramBacking
+        $script:substMapped = $true
 
         $cfgObj = [ordered]@{
             schemaVersion = 1
@@ -355,118 +295,12 @@ try {
     Assert-Test "3. Set-GitHubRepoProtection.ps1: non-GitHub rejection, mocked-gh -CheckOnly, -WhatIf & UTF-8 no-BOM Apply" {
         $pRoot = Join-Path $testRoot "protect_suite"
         $localBare = Join-Path $pRoot "local.git"
-        $mockBin = Join-Path $pRoot "mockbin"
-        $stateJson = Join-Path $pRoot "gh_state.json"
-        $bodiesDir = Join-Path $pRoot "bodies"
-        [System.IO.Directory]::CreateDirectory($mockBin) | Out-Null
-        [System.IO.Directory]::CreateDirectory($bodiesDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($pRoot) | Out-Null
 
         Invoke-GitStrict @("init", "--bare", $localBare) | Out-Null
         Assert-Throws { & $protectScript -Repo $localBare -CentralRoot $pRoot -CheckOnly } "does not resolve to a GitHub" "Non-GitHub repo must fail fast"
 
-        $py = Resolve-AnyPython
-        $mockPy = Join-Path $mockBin "mock_gh.py"
-        $mockCmd = Join-Path $mockBin "gh.cmd"
-
-        $mockPyCode = @'
-import json, os, sys
-
-state_path = os.environ["CRB_MOCK_GH_STATE"]
-bodies_dir = os.environ["CRB_MOCK_GH_BODIES"]
-with open(state_path, "r", encoding="utf-8") as fh:
-    state = json.load(fh)
-
-args = sys.argv[1:]
-if not args or args[0] != "api":
-    sys.stderr.write(f"Unsupported gh args: {args}\n")
-    sys.exit(2)
-
-method = "GET"
-input_path = None
-endpoint = None
-i = 1
-while i < len(args):
-    a = args[i]
-    if a == "-X" and i + 1 < len(args):
-        method = args[i + 1].upper()
-        i += 2
-    elif a == "--input" and i + 1 < len(args):
-        input_path = args[i + 1]
-        i += 2
-    elif not a.startswith("-"):
-        endpoint = a
-        i += 1
-    else:
-        i += 1
-
-state["calls"].append({"method": method, "endpoint": endpoint})
-
-if input_path:
-    with open(input_path, "rb") as bf:
-        raw_bytes = bf.read()
-    idx = len(state["bodies"])
-    out_file = os.path.join(bodies_dir, f"body_{idx}.json")
-    with open(out_file, "wb") as of:
-        of.write(raw_bytes)
-    state["bodies"].append(out_file)
-    payload = json.loads(raw_bytes.decode("utf-8"))
-else:
-    payload = None
-
-if method == "GET" and endpoint == "repos/Adam5Wu/mock-repo":
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    print(json.dumps(state["repo"]))
-    sys.exit(0)
-
-if method == "GET" and endpoint in ("repos/Adam5Wu/mock-repo/branches/main", "repos/Adam5Wu/mock-repo/branches/dev"):
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    print(json.dumps({"name": endpoint.rsplit("/", 1)[-1]}))
-    sys.exit(0)
-
-if method == "GET" and endpoint == "repos/Adam5Wu/mock-repo/rulesets":
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    print(json.dumps(state["rulesets"]))
-    sys.exit(0)
-
-if method == "GET" and endpoint == "repos/Adam5Wu/mock-repo/rules/branches/dev":
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    print("[]")
-    sys.exit(0)
-
-if method == "PATCH" and endpoint == "repos/Adam5Wu/mock-repo":
-    state["repo"].update(payload)
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    print(json.dumps(state["repo"]))
-    sys.exit(0)
-
-if method == "POST" and endpoint == "repos/Adam5Wu/mock-repo/rulesets":
-    rs = dict(payload)
-    rs["id"] = 42
-    state["rulesets"].append({"id": 42, "name": rs["name"]})
-    state["ruleset_detail"] = rs
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    print(json.dumps(rs))
-    sys.exit(0)
-
-if method == "GET" and endpoint == "repos/Adam5Wu/mock-repo/rulesets/42":
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    print(json.dumps(state["ruleset_detail"]))
-    sys.exit(0)
-
-sys.stderr.write(f"Unhandled mock endpoint: {method} {endpoint}\n")
-sys.exit(1)
-'@
-        [System.IO.File]::WriteAllText($mockPy, $mockPyCode, $utf8NoBom)
-        [System.IO.File]::WriteAllText($mockCmd, "@echo off`r`n`"$py`" -B `"$mockPy`" %*`r`n", $utf8NoBom)
-
-        $initState = [ordered]@{
+        $mockState = @{
             repo = [ordered]@{
                 default_branch              = "main"
                 allow_squash_merge          = $false
@@ -475,72 +309,136 @@ sys.exit(1)
                 squash_merge_commit_title   = "COMMIT_OR_PR_TITLE"
                 squash_merge_commit_message = "COMMIT_MESSAGES"
             }
-            rulesets       = @()
+            rulesets       = (New-Object System.Collections.Generic.List[object])
             ruleset_detail = $null
-            calls          = @()
-            bodies         = @()
+            calls          = (New-Object System.Collections.Generic.List[object])
+            bodiesBytes    = (New-Object System.Collections.Generic.List[byte[]])
         }
-        [System.IO.File]::WriteAllText($stateJson, ($initState | ConvertTo-Json -Depth 8), $utf8NoBom)
 
-        $psExe = Join-Path $PSHOME "powershell.exe"
-        $childScript = @"
+        $ghMockDef = @'
+function global:gh {
+    $ghArgs = @($args)
+    if ($ghArgs.Count -eq 0 -or [string]$ghArgs[0] -ne 'api') {
+        [Console]::Error.WriteLine("Unsupported gh args: $($ghArgs -join ' ')")
+        $global:LASTEXITCODE = 2
+        return
+    }
+    $method = 'GET'
+    $inputPath = $null
+    $endpoint = $null
+    for ($i = 1; $i -lt $ghArgs.Count; $i++) {
+        $a = [string]$ghArgs[$i]
+        if ($a -eq '-X' -and ($i + 1) -lt $ghArgs.Count) {
+            $method = ([string]$ghArgs[$i + 1]).ToUpperInvariant()
+            $i++
+        }
+        elseif ($a -eq '--input' -and ($i + 1) -lt $ghArgs.Count) {
+            $inputPath = [string]$ghArgs[$i + 1]
+            $i++
+        }
+        elseif (-not $a.StartsWith('-')) {
+            $endpoint = $a
+        }
+    }
+    $CRB_MockGh.calls.Add([pscustomobject]@{ method = $method; endpoint = $endpoint })
+    $payload = $null
+    if ($null -ne $inputPath) {
+        $rawBytes = [System.IO.File]::ReadAllBytes($inputPath)
+        $CRB_MockGh.bodiesBytes.Add([byte[]]$rawBytes)
+        $payload = ([System.Text.Encoding]::UTF8.GetString($rawBytes)) | ConvertFrom-Json
+    }
+    if ($method -eq 'GET' -and $endpoint -eq 'repos/Adam5Wu/mock-repo') {
+        $global:LASTEXITCODE = 0
+        Write-Output (ConvertTo-Json -InputObject $CRB_MockGh.repo -Depth 10 -Compress)
+        return
+    }
+    if ($method -eq 'GET' -and ($endpoint -eq 'repos/Adam5Wu/mock-repo/branches/main' -or $endpoint -eq 'repos/Adam5Wu/mock-repo/branches/dev')) {
+        $bName = $endpoint.Substring($endpoint.LastIndexOf('/') + 1)
+        $global:LASTEXITCODE = 0
+        Write-Output (ConvertTo-Json -InputObject ([ordered]@{ name = $bName }) -Depth 10 -Compress)
+        return
+    }
+    if ($method -eq 'GET' -and $endpoint -eq 'repos/Adam5Wu/mock-repo/rulesets') {
+        $global:LASTEXITCODE = 0
+        Write-Output (ConvertTo-Json -InputObject ([object[]]$CRB_MockGh.rulesets.ToArray()) -Depth 10 -Compress)
+        return
+    }
+    if ($method -eq 'GET' -and $endpoint -eq 'repos/Adam5Wu/mock-repo/rules/branches/dev') {
+        $global:LASTEXITCODE = 0
+        Write-Output '[]'
+        return
+    }
+    if ($method -eq 'PATCH' -and $endpoint -eq 'repos/Adam5Wu/mock-repo') {
+        foreach ($prop in $payload.PSObject.Properties) {
+            $CRB_MockGh.repo[$prop.Name] = $prop.Value
+        }
+        $global:LASTEXITCODE = 0
+        Write-Output (ConvertTo-Json -InputObject $CRB_MockGh.repo -Depth 10 -Compress)
+        return
+    }
+    if ($method -eq 'POST' -and $endpoint -eq 'repos/Adam5Wu/mock-repo/rulesets') {
+        $payload | Add-Member -NotePropertyName 'id' -NotePropertyValue 42 -Force
+        $CRB_MockGh.rulesets.Add([ordered]@{ id = 42; name = $payload.name })
+        $CRB_MockGh.ruleset_detail = $payload
+        $global:LASTEXITCODE = 0
+        Write-Output (ConvertTo-Json -InputObject $payload -Depth 10 -Compress)
+        return
+    }
+    if ($method -eq 'GET' -and $endpoint -eq 'repos/Adam5Wu/mock-repo/rulesets/42') {
+        $global:LASTEXITCODE = 0
+        Write-Output (ConvertTo-Json -InputObject $CRB_MockGh.ruleset_detail -Depth 10 -Compress)
+        return
+    }
+    [Console]::Error.WriteLine("Unhandled mock endpoint: $method $endpoint")
+    $global:LASTEXITCODE = 1
+}
+'@
+
+        $escapedProtect = $protectScript.Replace("'", "''")
+        $escapedPRoot = $pRoot.Replace("'", "''")
+
+        # 1. -CheckOnly on non-compliant repo must exit 1 with zero writes
+        $res1 = Invoke-InProcessPowerShell -Variables @{ CRB_MockGh = $mockState } -ScriptText @"
 `$ErrorActionPreference = 'Stop'
-`$env:PATH = '$mockBin;' + `$env:PATH
-`$env:CRB_MOCK_GH_STATE = '$stateJson'
-`$env:CRB_MOCK_GH_BODIES = '$bodiesDir'
+$ghMockDef
+& '$escapedProtect' -Repo 'Adam5Wu/mock-repo' -CentralRoot '$escapedPRoot' -CheckOnly | Out-Null
+"@
+        Assert-Equal $res1.ExitCode 1 "Expected -CheckOnly exit 1 on non-compliant repo, got $($res1.ExitCode): $($res1.Output)"
+        Assert-Equal @($mockState.calls | Where-Object { $_.method -in @('PATCH', 'POST', 'PUT') }).Count 0 "CheckOnly must perform zero writes!"
 
-# 1. -CheckOnly on non-compliant repo must exit 1 with zero writes
-`$ErrorActionPreference = 'Continue'
-& '$psExe' -NoProfile -ExecutionPolicy Bypass -File '$protectScript' -Repo 'Adam5Wu/mock-repo' -CentralRoot '$pRoot' -CheckOnly | Out-Null
-if (`$LASTEXITCODE -ne 1) { throw "Expected -CheckOnly exit 1 on non-compliant repo, got `$LASTEXITCODE" }
+        # 2. -WhatIf (0 writes), Apply (-Confirm:$false), and post-Apply -CheckOnly (exit 0)
+        $res2 = Invoke-InProcessPowerShell -Variables @{ CRB_MockGh = $mockState } -ScriptText @"
 `$ErrorActionPreference = 'Stop'
+$ghMockDef
 
-# 2. -WhatIf on non-compliant repo reports Compliant=false with zero writes
-`$whatRes = & '$protectScript' -Repo 'Adam5Wu/mock-repo' -CentralRoot '$pRoot' -WhatIf
+`$whatRes = & '$escapedProtect' -Repo 'Adam5Wu/mock-repo' -CentralRoot '$escapedPRoot' -WhatIf
 if (`$whatRes.Compliant -ne `$false -or `$whatRes.Mode -ne 'WhatIf') { throw 'Unexpected -WhatIf result' }
-
-`$stMid = Get-Content -LiteralPath '$stateJson' -Raw | ConvertFrom-Json
-if (@(`$stMid.calls | Where-Object { `$_.method -in @('PATCH','POST','PUT') }).Count -ne 0) {
+if (@(`$CRB_MockGh.calls | Where-Object { `$_.method -in @('PATCH','POST','PUT') }).Count -ne 0) {
     throw 'CheckOnly/WhatIf must perform zero writes!'
 }
 
-# 3. Apply protection settings & ruleset
-`$applyRes = & '$protectScript' -Repo 'Adam5Wu/mock-repo' -CentralRoot '$pRoot' -Confirm:`$false
+`$applyRes = & '$escapedProtect' -Repo 'Adam5Wu/mock-repo' -CentralRoot '$escapedPRoot' -Confirm:`$false
 if (`$applyRes.Mode -ne 'Apply') { throw 'Expected Mode=Apply' }
 
-# 4. -CheckOnly after Apply must succeed (exit 0)
-`$ErrorActionPreference = 'Continue'
-& '$psExe' -NoProfile -ExecutionPolicy Bypass -File '$protectScript' -Repo 'Adam5Wu/mock-repo' -CentralRoot '$pRoot' -CheckOnly | Out-Null
+& '$escapedProtect' -Repo 'Adam5Wu/mock-repo' -CentralRoot '$escapedPRoot' -CheckOnly | Out-Null
 if (`$LASTEXITCODE -ne 0) { throw "Expected -CheckOnly exit 0 after Apply, got `$LASTEXITCODE" }
 Write-Output 'PROTECT_MOCK_OK'
 "@
-        $encodedChild = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childScript))
-        $prevEap = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = "Continue"
-            $pOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedChild 2>&1 | Out-String)
-            $ec = $LASTEXITCODE
-        }
-        finally {
-            $ErrorActionPreference = $prevEap
-        }
-        Assert-Equal $ec 0 "Set-GitHubRepoProtection child failed: $pOut"
-        Assert-True ($pOut -match 'PROTECT_MOCK_OK') "Expected PROTECT_MOCK_OK: $pOut"
+        Assert-Equal $res2.ExitCode 0 "Set-GitHubRepoProtection failed: $($res2.Output)"
+        Assert-True ($res2.Output -match 'PROTECT_MOCK_OK') "Expected PROTECT_MOCK_OK: $($res2.Output)"
 
-        $finalState = [System.IO.File]::ReadAllText($stateJson, $utf8NoBom) | ConvertFrom-Json
-        Assert-Equal @($finalState.bodies).Count 2 "Expected 2 JSON request bodies (PATCH repo + POST ruleset)"
-        foreach ($bf in @($finalState.bodies)) {
-            $bytes = [System.IO.File]::ReadAllBytes($bf)
-            Assert-True (-not ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)) "gh --input body '$bf' must NOT have UTF-8 BOM"
+        Assert-Equal $mockState.bodiesBytes.Count 2 "Expected 2 JSON request bodies (PATCH repo + POST ruleset)"
+        foreach ($bytes in $mockState.bodiesBytes) {
+            Assert-True (-not ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)) "gh --input body must NOT have UTF-8 BOM"
         }
-        $rulesetJson = ([System.IO.File]::ReadAllText($finalState.bodies[1], $utf8NoBom)) | ConvertFrom-Json
+        $rulesetJson = ($utf8NoBom.GetString($mockState.bodiesBytes[1])) | ConvertFrom-Json
         Assert-Equal $rulesetJson.name "Protected Default Branch" "Ruleset name mismatch"
         Assert-True (@($rulesetJson.rules | ForEach-Object { $_.type }) -contains "required_signatures") "Missing required_signatures rule"
     }
 }
 finally {
     if ($substMapped) {
-        & subst "${substDrive}:" /d | Out-Null
+        Remove-TestSubstDrive -DriveLetter $substDrive
     }
     if ($null -eq $savedAppData) {
         Remove-Item Env:\ANTIGRAVITY_APP_DATA_DIR -ErrorAction SilentlyContinue

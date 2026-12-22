@@ -158,19 +158,36 @@ Assert-Check "Node.js syntax check (--check) on all .mjs/.js files" {
     if ($jsFiles.Count -lt 3) {
         throw "Expected at least 3 .mjs/.js files, found $($jsFiles.Count)."
     }
-    foreach ($jf in $jsFiles) {
-        $prevEap = $ErrorActionPreference
+    $jsDriver = "const {execFile}=require('node:child_process');const files=JSON.parse(process.env.CRB_SYNTAX_FILES||'[]');let idx=0,errs=[];async function worker(){while(idx<files.length){const f=files[idx++];await new Promise((res)=>{execFile(process.execPath,['--check',f],{windowsHide:true},(err,so,se)=>{if(err){const code=(typeof err.code==='number')?err.code:1;errs.push({file:f,code,stderr:String(se||err.message||'')});}res();});});}}Promise.all(Array.from({length:Math.min(8,Math.max(1,files.length))},worker)).then(()=>{if(errs.length>0){process.stdout.write(JSON.stringify(errs));process.exit(1);}});"
+    $prevSyntaxFiles = $env:CRB_SYNTAX_FILES
+    $prevEap = $ErrorActionPreference
+    try {
+        $env:CRB_SYNTAX_FILES = ConvertTo-Json -InputObject ([string[]]@($jsFiles | ForEach-Object { $_.FullName })) -Compress
+        $ErrorActionPreference = "Continue"
+        $out = & $agyNode -e $jsDriver 2>&1
+        $ec = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+        if ($null -eq $prevSyntaxFiles) {
+            Remove-Item Env:\CRB_SYNTAX_FILES -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:CRB_SYNTAX_FILES = $prevSyntaxFiles
+        }
+    }
+    if ($ec -ne 0) {
+        $outText = ($out | Out-String).Trim()
+        $parsedErrs = $null
         try {
-            $ErrorActionPreference = "Continue"
-            $out = & $agyNode --check $jf.FullName 2>&1
-            $ec = $LASTEXITCODE
+            $parsedErrs = $outText | ConvertFrom-Json
         }
-        finally {
-            $ErrorActionPreference = $prevEap
+        catch {}
+        if ($null -ne $parsedErrs) {
+            $msgs = @($parsedErrs | ForEach-Object { "agy-node --check failed for '$($_.file)' (exit $($_.code)): $($_.stderr)" })
+            throw ($msgs -join "`n")
         }
-        if ($ec -ne 0) {
-            throw "agy-node --check failed for '$($jf.FullName)' (exit $ec): $($out | Out-String)"
-        }
+        throw "agy-node --check batch failed (exit $ec): $outText"
     }
 }
 

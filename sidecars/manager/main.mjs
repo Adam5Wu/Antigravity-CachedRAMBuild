@@ -223,6 +223,7 @@ export async function startManager(options = {}) {
     binDir: BIN_DIR,
     configStore,
     probeSystemOpt: options.probeSystem,
+    detectCcacheInfoOpt: options.detectCcacheInfo,
     resolveProcessStartTimesOpt: options.resolveProcessStartTimes,
   });
 
@@ -344,7 +345,6 @@ export async function startManager(options = {}) {
     const elevatedExec = elevatedClient.getPublicElevatedExecPrereq();
     const ccachePathKey = String(config?.build?.ccachePath || '');
     const ccacheInfo =
-      !refreshScan &&
       !refreshProbe &&
       scanner.getCachedCcacheInfo() &&
       scanner.getCachedCcachePathKey() === ccachePathKey
@@ -482,6 +482,7 @@ export async function startManager(options = {}) {
     },
     bumpSeq,
     resolveProcessStartTimesOpt: options.resolveProcessStartTimes,
+    runPsProjectJunctionHelperOpt: options.runPsProjectJunctionHelper,
     probeMigration,
     warmupVmMemory,
   });
@@ -556,8 +557,11 @@ export async function startManager(options = {}) {
     } catch {}
 
     await ipc.close();
+    try { webServer?.closeIdleConnections?.(); } catch {}
     try {
-      await app.close();
+      const p = app.close();
+      try { webServer?.closeAllConnections?.(); } catch {}
+      await p;
     } catch {}
   }
 

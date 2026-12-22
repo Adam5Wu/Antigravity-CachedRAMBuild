@@ -3,49 +3,138 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import vm from 'node:vm';
-import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startManager, deleteDirectorySafe } from '../../sidecars/manager/main.mjs';
+import { readJsonSafe, writeAtomicUtf8 } from '../../sidecars/manager/fsSafe.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
-export function getFreeDriveLetters(excludeLetters = []) {
-  const excl = new Set(excludeLetters.map((s) => String(s).toUpperCase()));
-  const psScript = `
-    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($d in [System.IO.DriveInfo]::GetDrives()) { if ($d.Name -match '^([A-Za-z]):') { [void]$used.Add($Matches[1].ToUpperInvariant()) } }
+const FALLBACK_DRIVE_LETTERS = ['Q', 'P', 'O', 'N', 'M', 'Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S', 'R'];
+let cachedStaticReservedLetters = null;
+
+function normalizeDriveLetterList(letters = []) {
+  const out = new Set();
+  for (const item of letters || []) {
+    const m = String(item ?? '').trim().match(/^([A-Za-z])(?::\\?)?$/);
+    if (m) out.add(m[1].toUpperCase());
+  }
+  return out;
+}
+
+function getStaticReservedDriveLetters() {
+  if (cachedStaticReservedLetters !== null) {
+    return cachedStaticReservedLetters;
+  }
+
+  const parseSubstDrives = () => {
+    const out = new Set();
     try {
-      $b = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [System.Win32.RegistryView]::Registry64)
-      $k = $b.OpenSubKey('SOFTWARE\\AIM-tk', $false)
-      if ($k) {
-        foreach ($vn in @($k.GetValueNames())) {
-          if ($vn -match '^([A-Za-z])_WantedDrive$') { [void]$used.Add($Matches[1].ToUpperInvariant()) }
-          elseif ($vn -eq 'WantedDrive') {
-            $c = 0; if ([int]::TryParse([string]$k.GetValue($vn,''),[ref]$c) -and $c -ge 65 -and $c -le 90) { [void]$used.Add(([char]$c).ToString().ToUpperInvariant()) }
+      const stdout = execFileSync('subst', [], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      for (const line of String(stdout || '').split(/\r?\n/)) {
+        const m = line.trim().match(/^([A-Za-z]):\\/);
+        if (m) out.add(m[1].toUpperCase());
+      }
+    } catch {}
+    return out;
+  };
+
+  const reserved = new Set();
+  const subst1 = parseSubstDrives();
+  let fsutilOut = '';
+  try {
+    fsutilOut = execFileSync('fsutil', ['fsinfo', 'drives'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch {}
+  const subst2 = parseSubstDrives();
+  const substUnion = new Set([...subst1, ...subst2]);
+
+  for (const m of String(fsutilOut || '').matchAll(/\b([A-Za-z]):\\/g)) {
+    const ltr = m[1].toUpperCase();
+    if (!substUnion.has(ltr)) {
+      reserved.add(ltr);
+    }
+  }
+
+  try {
+    const netOut = execFileSync('reg.exe', ['query', 'HKCU\\Network'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    for (const line of String(netOut || '').split(/\r?\n/)) {
+      const m = line.trim().match(/\\([A-Za-z])$/);
+      if (m) reserved.add(m[1].toUpperCase());
+    }
+  } catch {}
+
+  for (const regPath of ['HKLM\\SOFTWARE\\AIM-tk', 'HKLM\\SOFTWARE\\WOW6432Node\\AIM-tk']) {
+    try {
+      const aimOut = execFileSync('reg.exe', ['query', regPath], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      for (const line of String(aimOut || '').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        const m1 = trimmed.match(/^([A-Za-z])_(?:WantedDrive|DriveSize)\b/);
+        if (m1) {
+          reserved.add(m1[1].toUpperCase());
+          continue;
+        }
+        const m2 = trimmed.match(/^WantedDrive\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
+        if (m2) {
+          const code = parseInt(m2[1], 16);
+          if (code >= 65 && code <= 90) {
+            reserved.add(String.fromCharCode(code));
           }
         }
-        $k.Close()
       }
-      $b.Close()
     } catch {}
-    foreach ($l in @('Q','P','O','N','M','Z','Y','X','W','V','U','T','S','R')) {
-      if (-not $used.Contains($l)) { Write-Output $l }
+  }
+
+  cachedStaticReservedLetters = reserved;
+  return cachedStaticReservedLetters;
+}
+
+export function getFreeDriveLetters(excludeLetters = []) {
+  const excl = normalizeDriveLetterList(excludeLetters);
+  const poolRaw = process.env.CRB_TEST_DRIVE_POOL || '';
+  if (poolRaw.trim().length > 0) {
+    const seenPool = new Set();
+    const poolMatches = poolRaw.toUpperCase().match(/[A-Z]/g) || [];
+    const poolAvailable = [];
+    for (const l of poolMatches) {
+      if (seenPool.has(l)) continue;
+      seenPool.add(l);
+      if (excl.has(l)) continue;
+      if (!fs.existsSync(`${l}:\\`)) {
+        poolAvailable.push(l);
+      }
     }
-  `;
-  const lines = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript], {
-    encoding: 'utf8',
-    windowsHide: true,
-  })
-    .trim()
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => /^[A-Z]$/.test(s) && !excl.has(s));
-  if (lines.length === 0) {
+    if (poolAvailable.length > 0) {
+      return poolAvailable;
+    }
+  }
+
+  const staticReserved = getStaticReservedDriveLetters();
+  const available = FALLBACK_DRIVE_LETTERS.filter(
+    (l) => !staticReserved.has(l) && !excl.has(l) && !fs.existsSync(`${l}:\\`)
+  );
+  if (available.length === 0) {
     throw new Error('Failed to find free drive letter');
   }
-  return lines;
+  return available;
 }
 
 export function getFreeDriveLetter(excludeLetters = []) {
@@ -123,14 +212,13 @@ export function getProcessStartFileTimeUtc(pid) {
   ).trim();
 }
 
-const SUBST_ALLOC_LOCK_PATH = path.join(os.tmpdir(), 'crb_test_subst_alloc.lock');
-
-export async function withSubstAllocationLock(fn, { timeoutMs = 30000, staleMs = 60000 } = {}) {
+export async function withTestFileLock(lockName, fn, { timeoutMs = 30000, staleMs = 60000 } = {}) {
+  const lockPath = path.join(os.tmpdir(), `${lockName}.lock`);
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
-  while (Date.now() < deadline) {
+  while (true) {
     try {
-      const fd = fs.openSync(SUBST_ALLOC_LOCK_PATH, 'wx');
+      const fd = fs.openSync(lockPath, 'wx');
       try {
         fs.writeFileSync(fd, `${process.pid}:${Date.now()}`, 'utf8');
       } finally {
@@ -140,24 +228,35 @@ export async function withSubstAllocationLock(fn, { timeoutMs = 30000, staleMs =
       break;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
+      let reclaimed = false;
       try {
-        const st = fs.statSync(SUBST_ALLOC_LOCK_PATH);
+        const st = fs.statSync(lockPath);
         if (Date.now() - st.mtimeMs > staleMs) {
-          fs.rmSync(SUBST_ALLOC_LOCK_PATH, { force: true });
-          continue;
+          fs.rmSync(lockPath, { force: true });
+          reclaimed = true;
         }
       } catch {}
+      if (reclaimed) continue;
+      if (Date.now() >= deadline) break;
       await new Promise((r) => setTimeout(r, 25));
     }
   }
   if (!acquired) {
-    throw new Error(`Timed out after ${timeoutMs}ms waiting for subst allocation lock`);
+    throw new Error(`Timed out after ${timeoutMs}ms waiting for test file lock '${lockName}' (${lockPath})`);
   }
   try {
     return await fn();
   } finally {
-    try { fs.rmSync(SUBST_ALLOC_LOCK_PATH, { force: true }); } catch {}
+    try { fs.rmSync(lockPath, { force: true }); } catch {}
   }
+}
+
+export async function withSubstAllocationLock(fn, opts) {
+  return withTestFileLock('crb_test_subst_alloc', fn, opts);
+}
+
+export async function withProvisionerMutexTestLock(fn, opts = {}) {
+  return withTestFileLock('crb_test_prov_mutex', fn, { timeoutMs: 60000, staleMs: 90000, ...opts });
 }
 
 export function createSubst(driveLetter, backingDir) {
@@ -168,6 +267,399 @@ export function removeSubst(driveLetter) {
   try {
     execFileSync('subst', [`${driveLetter}:`, '/d'], { windowsHide: true });
   } catch {}
+}
+
+export async function allocateSubstDrive(backingDir, { driveLetter = null, excludeLetters = [] } = {}) {
+  return withSubstAllocationLock(async () => {
+    if (driveLetter) {
+      const m = String(driveLetter).trim().match(/^([A-Za-z])(?::\\?)?$/);
+      if (!m) {
+        throw new Error(`Invalid drive letter '${driveLetter}' for subst allocation`);
+      }
+      const ltr = m[1].toUpperCase();
+      createSubst(ltr, backingDir);
+      return ltr;
+    }
+    const candidates = getFreeDriveLetters(excludeLetters);
+    let lastSubstErr = null;
+    for (const cand of candidates) {
+      try {
+        createSubst(cand, backingDir);
+        return cand;
+      } catch (err) {
+        lastSubstErr = err;
+      }
+    }
+    throw lastSubstErr || new Error('Failed to map subst drive on any free candidate letter');
+  });
+}
+
+export function readJunctionTarget(linkPath) {
+  return fs.readlinkSync(linkPath).replace(/^\\\\\?\\/, '').replace(/[\\\/]+$/, '');
+}
+
+function convertToSafeRamSegment(name, maxLength = 64, fallback = 'project') {
+  let s = String(name ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '');
+  if (s.length > maxLength) {
+    s = s.slice(0, maxLength).replace(/[.-]+$/g, '');
+  }
+  if (!s || !s.trim() || s === '.' || s === '..') {
+    s = fallback;
+  }
+  const dotIdx = s.indexOf('.');
+  const base = dotIdx === -1 ? s : s.slice(0, dotIdx);
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(base)) {
+    s = `${s}-dir`;
+  }
+  return s;
+}
+
+export function seedProjectJunctionFixture({
+  projDir,
+  ramDrive,
+  rootSubfolder = '',
+  appDataDir,
+  dirs = ['.pio'],
+  stack = 'PlatformIO',
+  isGit = null,
+}) {
+  const fullProj = path.win32.resolve(String(projDir));
+  const resolvedProj = /^[A-Za-z]:\\?$/.test(fullProj)
+    ? `${fullProj[0].toUpperCase()}:\\`
+    : fullProj.replace(/[\\\/]+$/, '');
+
+  const detectedGit = isGit === null ? fs.existsSync(path.join(resolvedProj, '.git')) : Boolean(isGit);
+  const kind = detectedGit ? 'git-repo' : 'folder';
+  const gitCommonDir = kind === 'git-repo' ? path.join(resolvedProj, '.git') : null;
+
+  const projName = path.win32.basename(resolvedProj) || `${resolvedProj.replace(/[:\\/]+$/, '')}-root`;
+  const fallback = kind === 'git-repo' ? 'repo' : 'project';
+  const safeName = convertToSafeRamSegment(projName, 64, fallback);
+  const hash8 = crypto.createHash('sha256').update(resolvedProj.toLowerCase(), 'utf8').digest('hex').slice(0, 8);
+  const projectKey = `_projects\\${safeName}-${hash8}`;
+
+  const driveUpper = String(ramDrive).trim().replace(/[:\\/]+$/, '').toUpperCase();
+  const subTrim = String(rootSubfolder ?? '').trim().replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
+  const ramRoot = subTrim ? `${driveUpper}:\\${subTrim}` : `${driveUpper}:\\`;
+
+  for (const sub of ['builds', 'cache', 'temp', 'plugins']) {
+    fs.mkdirSync(path.join(ramRoot, sub), { recursive: true });
+  }
+  const ramBuildRoot = path.join(ramRoot, 'builds', projectKey);
+  fs.mkdirSync(ramBuildRoot, { recursive: true });
+
+  const cleanDirs = [];
+  for (const d of dirs || []) {
+    const relDir = String(d ?? '').trim().replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
+    if (!relDir) continue;
+    cleanDirs.push(relDir);
+    const targetDir = path.join(ramBuildRoot, relDir);
+    fs.mkdirSync(targetDir, { recursive: true });
+    const linkDir = path.join(resolvedProj, relDir);
+    fs.mkdirSync(path.dirname(linkDir), { recursive: true });
+    deleteDirectorySafe(linkDir);
+    fs.symlinkSync(path.resolve(targetDir), linkDir, 'junction');
+  }
+
+  const nowIso = new Date().toISOString();
+  const resolvedStack = String(stack ?? '').trim() || 'Generic';
+  const meta = {
+    projectKey,
+    kind,
+    name: projName,
+    worktreeId: null,
+    sourcePath: resolvedProj,
+    gitCommonDir,
+    stack: resolvedStack,
+    lastBuildAt: nowIso,
+  };
+  writeAtomicUtf8(path.join(ramBuildRoot, '.rambuild-meta.json'), JSON.stringify(meta, null, 2) + '\n');
+
+  const projectsPath = path.join(appDataDir, 'sidecar_data', 'cached-ram-build', 'manager', 'data', 'projects.json');
+  const existingStore = readJsonSafe(projectsPath, null);
+  const projects =
+    existingStore && typeof existingStore.projects === 'object' && existingStore.projects !== null
+      ? { ...existingStore.projects }
+      : {};
+
+  const prev = projects[projectKey];
+  const histRoots = [];
+  const seenRoots = new Set([ramRoot.toLowerCase()]);
+  if (prev && typeof prev === 'object') {
+    if (typeof prev.ramRoot === 'string' && prev.ramRoot.trim()) {
+      const prevNorm = prev.ramRoot.trim();
+      if (!seenRoots.has(prevNorm.toLowerCase())) {
+        seenRoots.add(prevNorm.toLowerCase());
+        histRoots.push(prevNorm);
+      }
+    }
+    if (Array.isArray(prev.historicalRamRoots)) {
+      for (const hr of prev.historicalRamRoots) {
+        if (typeof hr === 'string' && hr.trim() && !seenRoots.has(hr.trim().toLowerCase())) {
+          seenRoots.add(hr.trim().toLowerCase());
+          histRoots.push(hr.trim());
+        }
+      }
+    }
+  }
+
+  projects[projectKey] = {
+    projectKey,
+    kind,
+    name: projName,
+    worktreeId: null,
+    sourcePath: resolvedProj,
+    gitCommonDir,
+    ramRoot,
+    historicalRamRoots: histRoots,
+    junctionedDirs: cleanDirs,
+    stack: resolvedStack,
+    lastSeenAt: nowIso,
+  };
+  writeAtomicUtf8(projectsPath, JSON.stringify({ schemaVersion: 1, projects }, null, 2) + '\n');
+
+  return projectKey;
+}
+
+export async function nodeProjectJunctionHelper(mode, argsObj, { configStore } = {}) {
+  if (mode === 'remove-project-junctions') {
+    const entries = Array.isArray(argsObj?.entries)
+      ? argsObj.entries
+      : argsObj?.sourcePath
+        ? [argsObj]
+        : [];
+    for (const ent of entries) {
+      if (!ent?.sourcePath || !fs.existsSync(ent.sourcePath)) continue;
+      for (const d of ent.junctionedDirs || []) {
+        const linkDir = path.join(ent.sourcePath, d);
+        try {
+          if (fs.lstatSync(linkDir).isSymbolicLink()) {
+            deleteDirectorySafe(linkDir);
+          }
+        } catch {}
+      }
+    }
+    return;
+  }
+
+  if (mode === 'relink-all') {
+    const { oldRamRoot = '', newRamRoot } = argsObj || {};
+    if (!newRamRoot || !configStore) return;
+    await configStore.updateProjectsAtomic((store) => {
+      for (const [key, ent] of Object.entries(store.projects || {})) {
+        if (!ent?.sourcePath || !fs.existsSync(ent.sourcePath)) continue;
+        const projKey = ent.projectKey || key;
+        const dirs = Array.isArray(ent.junctionedDirs) ? ent.junctionedDirs : [];
+        for (const d of dirs) {
+          const linkDir = path.join(ent.sourcePath, d);
+          const targetDir = path.join(newRamRoot, 'builds', projKey, d);
+          fs.mkdirSync(targetDir, { recursive: true });
+          fs.mkdirSync(path.dirname(linkDir), { recursive: true });
+          deleteDirectorySafe(linkDir);
+          fs.symlinkSync(path.resolve(targetDir), linkDir, 'junction');
+        }
+        const prevRam = ent.ramRoot || oldRamRoot;
+        const hist = Array.isArray(ent.historicalRamRoots) ? [...ent.historicalRamRoots] : [];
+        if (prevRam && prevRam.toLowerCase() !== newRamRoot.toLowerCase()) {
+          if (!hist.some((h) => String(h).toLowerCase() === prevRam.toLowerCase())) {
+            hist.push(prevRam);
+          }
+        }
+        store.projects[key] = {
+          ...ent,
+          ramRoot: newRamRoot,
+          historicalRamRoots: hist,
+          lastSeenAt: new Date().toISOString(),
+        };
+      }
+      return store;
+    });
+    return;
+  }
+
+  if (mode === 'clean-dangling-libdeps') {
+    const buildsDir = path.join(argsObj?.ramRoot || '', 'builds');
+    if (!buildsDir || !fs.existsSync(buildsDir)) return;
+    for (const d1 of fs.readdirSync(buildsDir, { withFileTypes: true })) {
+      if (!d1.isDirectory() || d1.isSymbolicLink()) continue;
+      const p1 = path.join(buildsDir, d1.name);
+      for (const d2 of fs.readdirSync(p1, { withFileTypes: true })) {
+        if (!d2.isDirectory() || d2.isSymbolicLink()) continue;
+        const buildRoot = path.join(p1, d2.name);
+        for (const relLib of [path.join('.pio', 'libdeps'), 'libdeps']) {
+          const libBase = path.join(buildRoot, relLib);
+          if (!fs.existsSync(libBase)) continue;
+          for (const envEnt of fs.readdirSync(libBase, { withFileTypes: true })) {
+            if (!envEnt.isDirectory() || envEnt.isSymbolicLink()) continue;
+            const envDir = path.join(libBase, envEnt.name);
+            for (const pkgEnt of fs.readdirSync(envDir, { withFileTypes: true })) {
+              const pkgPath = path.join(envDir, pkgEnt.name);
+              try {
+                if (fs.lstatSync(pkgPath).isSymbolicLink()) {
+                  try {
+                    fs.statSync(pkgPath);
+                  } catch (stErr) {
+                    if (stErr?.code === 'ENOENT') {
+                      deleteDirectorySafe(pkgPath);
+                    }
+                  }
+                }
+              } catch {}
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+export async function spawnTestSleeper(seconds = 60, { needStartFileTime = false } = {}) {
+  const secs = Math.max(1, Math.floor(Number(seconds) || 60));
+  if (!needStartFileTime) {
+    const proc = spawn(
+      process.execPath,
+      ['-e', 'console.log(process.pid);setTimeout(()=>{},Number(process.argv[1]))', String(secs * 1000)],
+      {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }
+    );
+
+    const kill = () => {
+      try { proc.kill(); } catch {}
+    };
+
+    await new Promise((resolve, reject) => {
+      let stdoutBuf = '';
+      let settled = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        proc.stdout?.removeListener('data', onStdout);
+        proc.removeListener('error', onError);
+        proc.removeListener('exit', onExit);
+      };
+
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        kill();
+        reject(err);
+      };
+
+      const onStdout = (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        const nlIdx = stdoutBuf.indexOf('\n');
+        if (nlIdx !== -1) {
+          const line = stdoutBuf.slice(0, nlIdx).trim();
+          if (!/^\d+$/.test(line)) {
+            fail(new Error(`Unexpected Node sleeper stdout line: '${line}'`));
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolve(line);
+        }
+      };
+
+      const onError = (err) => {
+        fail(err);
+      };
+
+      const onExit = (code, signal) => {
+        fail(new Error(`Node test sleeper exited before emitting pid (code=${code}, signal=${signal})`));
+      };
+
+      const timer = setTimeout(() => {
+        fail(new Error(`Timed out after 15000ms waiting for Node test sleeper pid (stdout=${stdoutBuf.trim()})`));
+      }, 15000);
+
+      proc.stdout.on('data', onStdout);
+      proc.on('error', onError);
+      proc.on('exit', onExit);
+    });
+
+    return { proc, pid: proc.pid, startFileTimeUtc: '133500000000000000', kill };
+  }
+
+  const cmd = [
+    '$ft = (Get-Process -Id $PID).StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture);',
+    '[Console]::Out.WriteLine($ft);',
+    '[Console]::Out.Flush();',
+    `Start-Sleep -Seconds ${secs}`,
+  ].join(' ');
+  const proc = spawn('powershell.exe', ['-NoProfile', '-Command', cmd], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const kill = () => {
+    try { proc.kill(); } catch {}
+  };
+
+  const startFileTimeUtc = await new Promise((resolve, reject) => {
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      proc.stdout?.removeListener('data', onStdout);
+      proc.stderr?.removeListener('data', onStderr);
+      proc.removeListener('error', onError);
+      proc.removeListener('exit', onExit);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      kill();
+      reject(err);
+    };
+
+    const onStdout = (chunk) => {
+      stdoutBuf += chunk.toString('utf8');
+      const nlIdx = stdoutBuf.indexOf('\n');
+      if (nlIdx !== -1) {
+        const line = stdoutBuf.slice(0, nlIdx).trim();
+        if (!/^\d+$/.test(line)) {
+          fail(new Error(`Unexpected sleeper stdout line: '${line}'`));
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(line);
+      }
+    };
+
+    const onStderr = (chunk) => {
+      stderrBuf += chunk.toString('utf8');
+    };
+
+    const onError = (err) => {
+      fail(err);
+    };
+
+    const onExit = (code, signal) => {
+      fail(new Error(`Test sleeper exited before emitting startFileTimeUtc (code=${code}, signal=${signal}, stderr=${stderrBuf.trim()})`));
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`Timed out after 15000ms waiting for test sleeper startFileTimeUtc (stdout=${stdoutBuf.trim()}, stderr=${stderrBuf.trim()})`));
+    }, 15000);
+
+    proc.stdout.on('data', onStdout);
+    proc.stderr.on('data', onStderr);
+    proc.on('error', onError);
+    proc.on('exit', onExit);
+  });
+
+  return { proc, pid: proc.pid, startFileTimeUtc, kill };
 }
 
 export async function createIsolatedFixture(opts = {}) {
@@ -184,23 +676,11 @@ export async function createIsolatedFixture(opts = {}) {
   let ramDrive = opts.driveLetter || null;
   let substActive = false;
   if (opts.mountSubst !== false) {
-    await withSubstAllocationLock(async () => {
-      const candidates = opts.driveLetter ? [opts.driveLetter] : getFreeDriveLetters(opts.excludeLetters || []);
-      let lastSubstErr = null;
-      for (const cand of candidates) {
-        try {
-          createSubst(cand, ramBacking);
-          ramDrive = cand;
-          substActive = true;
-          break;
-        } catch (err) {
-          lastSubstErr = err;
-        }
-      }
-      if (!substActive) {
-        throw lastSubstErr || new Error('Failed to map subst drive on any free candidate letter');
-      }
+    ramDrive = await allocateSubstDrive(ramBacking, {
+      driveLetter: opts.driveLetter || null,
+      excludeLetters: opts.excludeLetters || [],
     });
+    substActive = true;
   } else if (!ramDrive) {
     ramDrive = await withSubstAllocationLock(async () => getFreeDriveLetter(opts.excludeLetters || []));
   }
@@ -230,11 +710,11 @@ export async function createIsolatedFixture(opts = {}) {
         elevRequests.push(body);
         const plan = await elevHandler(body);
         if (plan.httpStatus && plan.httpStatus !== 200) {
-          res.writeHead(plan.httpStatus, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.writeHead(plan.httpStatus, { 'Content-Type': 'application/json; charset=utf-8', 'Connection': 'close' });
           res.end(JSON.stringify(plan.json || { ok: false, outcome: 'ERROR', exitCode: 1204, message: 'Mock error' }));
           return;
         }
-        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'close' });
         for (const ev of plan.events || []) {
           res.write(`event: ${ev.event}\n`);
           res.write(`data: ${JSON.stringify(ev.data)}\n\n`);
@@ -243,7 +723,7 @@ export async function createIsolatedFixture(opts = {}) {
       });
       return;
     }
-    res.writeHead(404);
+    res.writeHead(404, { 'Connection': 'close' });
     res.end();
   });
 
@@ -291,9 +771,41 @@ export async function createIsolatedFixture(opts = {}) {
     resolveProcessStartTimes: opts.resolveProcessStartTimes,
     probeProvisionerMutex: opts.probeProvisionerMutex,
     inspectAimCab: opts.inspectAimCab,
-    probeMigration: opts.probeMigration,
-    warmupVmMemory: opts.warmupVmMemory,
+    probeMigration:
+      opts.probeMigration !== undefined
+        ? opts.probeMigration
+        : async () => ({
+            hasUserData: false,
+            userDataBytes: 0,
+            neededMB: 0,
+            directMoveNeededMB: 0,
+            estimatedWriteMB: 0,
+            freeCommitMB: 8192,
+            totalPhysMB: 8192,
+            vmDynamicMemoryEnabled: false,
+            maxMemoryMB: 0,
+            potentialHeadroomMB: 8192,
+            tempRamDriveLetter: null,
+            fitsInNewSize: true,
+            inRamEligible: true,
+            inRamReason: '',
+            directMoveEligible: true,
+            needsVmWarmup: false,
+            onDisk: {
+              eligible: true,
+              stagingBase: '',
+              stagingDrive: '',
+              freeBytes: 50 * 1024 * 1024 * 1024,
+              estimatedWriteMB: 0,
+              reason: '',
+            },
+          }),
+    warmupVmMemory:
+      opts.warmupVmMemory !== undefined
+        ? opts.warmupVmMemory
+        : async () => ({ ok: true, finalFreeCommitMB: 8192, hotAddedMB: 0, reason: '' }),
     browseAimInstaller: opts.browseAimInstaller,
+    runPsProjectJunctionHelper: opts.runPsProjectJunctionHelper,
   });
 
   const apiPost = (reqPath, body = {}) =>
@@ -346,7 +858,14 @@ export async function createIsolatedFixture(opts = {}) {
 
   const cleanup = async () => {
     await handle.close();
-    await new Promise((resolve) => mockElevServer.close(resolve));
+    await new Promise((resolve) => {
+      try {
+        mockElevServer.close(() => resolve());
+        mockElevServer.closeAllConnections?.();
+      } catch {
+        resolve();
+      }
+    });
     if (substActive) {
       removeSubst(ramDrive);
       substActive = false;

@@ -126,9 +126,11 @@ export function createIpcServer({ bumpSeq, onNotifyBurst, isClosed }) {
     if (burstInFlight) {
       await burstInFlight.catch(() => {});
     }
+    try { server.closeIdleConnections?.(); } catch {}
     await new Promise((resolve) => {
       try {
         server.close(() => resolve());
+        server.closeAllConnections?.();
       } catch {
         resolve();
       }
