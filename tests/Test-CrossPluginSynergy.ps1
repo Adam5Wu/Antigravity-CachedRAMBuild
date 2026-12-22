@@ -275,6 +275,8 @@ $ramDrive = $null
 $substMapped = $false
 $mockSerialProc = $null
 $mgrProc = $null
+$mgrInfo = $null
+$streamProc = $null
 $portUrl = $null
 
 try {
@@ -725,19 +727,38 @@ finally {
     if ($portUrl) {
         try { & $py -B $serialMonitorPy stop --port $portUrl 2>$null | Out-Null } catch {}
     }
+    if ($null -ne $streamProc -and (-not $streamProc.HasExited)) {
+        try {
+            $streamProc.Kill()
+            [void]$streamProc.WaitForExit(2000)
+        } catch {}
+    }
     if ($null -ne $mgrProc -and (-not $mgrProc.HasExited)) {
         try { $mgrProc.StandardInput.Close() } catch {}
-        if (-not $mgrProc.WaitForExit(3000)) { try { $mgrProc.Kill() } catch {} }
+        if (-not $mgrProc.WaitForExit(3000)) {
+            try {
+                $mgrProc.Kill()
+                [void]$mgrProc.WaitForExit(2000)
+            } catch {}
+        }
     }
     if ($null -ne $mgrInfo -and $null -ne $mgrInfo.PSObject.Properties["pid"] -and $mgrInfo.pid) {
         try {
             $mp = Get-Process -Id ([int]$mgrInfo.pid) -ErrorAction SilentlyContinue
-            if ($null -ne $mp -and (-not $mp.HasExited)) { $mp.Kill() }
+            if ($null -ne $mp -and (-not $mp.HasExited)) {
+                $mp.Kill()
+                [void]$mp.WaitForExit(2000)
+            }
         } catch {}
     }
     if ($null -ne $mockSerialProc -and (-not $mockSerialProc.HasExited)) {
         try { $mockSerialProc.StandardInput.Close() } catch {}
-        if (-not $mockSerialProc.WaitForExit(2000)) { try { $mockSerialProc.Kill() } catch {} }
+        if (-not $mockSerialProc.WaitForExit(2000)) {
+            try {
+                $mockSerialProc.Kill()
+                [void]$mockSerialProc.WaitForExit(2000)
+            } catch {}
+        }
     }
     if ($substMapped) {
         Remove-TestSubstDrive -DriveLetter $ramDrive
@@ -747,7 +768,16 @@ finally {
     if ($null -eq $savedExecData) { Remove-Item Env:\ANTIGRAVITY_EXECUTABLE_DATA_DIR -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_EXECUTABLE_DATA_DIR = $savedExecData }
     if ($null -eq $savedHttpProxy) { Remove-Item Env:\HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $savedHttpProxy }
     if ($null -eq $savedHttpsProxy) { Remove-Item Env:\HTTPS_PROXY -ErrorAction SilentlyContinue } else { $env:HTTPS_PROXY = $savedHttpsProxy }
-    Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+    for ($rmAttempt = 0; $rmAttempt -lt 5; $rmAttempt++) {
+        if (-not [System.IO.Directory]::Exists($testRoot)) { break }
+        Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+        if ([System.IO.Directory]::Exists($testRoot)) {
+            & cmd.exe /c rmdir /s /q "$testRoot" 2>$null | Out-Null
+        }
+        if ([System.IO.Directory]::Exists($testRoot) -and $rmAttempt -lt 4) {
+            Start-Sleep -Milliseconds 150
+        }
+    }
 }
 
 Write-Host ""
