@@ -3,12 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import {
   REPO_ROOT,
   getFreeDriveLetters,
   withSubstAllocationLock,
-  getProcessStartFileTimeUtc,
   buildStoredZip,
   createIsolatedFixture,
   seedSyntheticProvisionerInstall,

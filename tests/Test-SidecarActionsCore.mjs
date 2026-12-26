@@ -1029,7 +1029,7 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
       volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
       build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, generateManualReadme: false },
     };
-    let unitProjects = { schemaVersion: 1, projects: {} };
+    const unitProjects = { schemaVersion: 1, projects: {} };
     const emittedProgress = [];
     const mockConfigStore = {
       readConfigSync: () => JSON.parse(JSON.stringify(unitCfg)),

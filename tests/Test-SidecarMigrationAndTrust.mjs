@@ -887,7 +887,7 @@ test('14. R4 POST /api/migration-plan non-blocking & Rebuild migrationMode + VM 
     changedFiles: [],
   };
 
-  let mockPlan = {
+  const mockPlan = {
     userDataBytes: 2048,
     hasUserData: true,
     neededMB: 1024,

@@ -18,7 +18,6 @@ export function createActionDispatcher(deps) {
     toolsDir,
     psDir,
     configStore,
-    scanner,
     buildStateSnapshot,
     setJobProgress,
     bumpSeq,

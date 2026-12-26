@@ -7,10 +7,19 @@ export default [
     ignores: ['**/node_modules/**', '**/dist/**', '**/shared/**'],
   }),
   {
+    files: ['eslint.config.mjs', 'sidecars/**/*.mjs', 'tests/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        structuredClone: 'readonly',
+      },
+    },
+  },
+  {
     files: ['sidecars/manager/ui/*.js'],
     languageOptions: {
       globals: {
         ResizeObserver: 'readonly',
+        getComputedStyle: 'readonly',
       },
     },
   },

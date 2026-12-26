@@ -877,8 +877,7 @@ test('9. Item 1 & Item 4 UI harness: 409 awaiting/cancel/retry continuity, failJ
   let holdFirst409 = true;
   let resolveRetry;
   let retryAttempt = 0;
-  let h1;
-  h1 = await createAppJsHarness({
+  const h1 = await createAppJsHarness({
     fakeTimers: true,
     initialSnap: {
       seq: 1,
@@ -1134,8 +1133,7 @@ test('9. Item 1 & Item 4 UI harness: 409 awaiting/cancel/retry continuity, failJ
 
   // 9e. Escape precedence (aimTrustModal > rebuildConfirmOpen > completed/error jobProgress) & 9f. 4 quick cleanup delayed progress + compact success notice
   let releaseCleanup = null;
-  let hAct;
-  hAct = await createAppJsHarness({
+  const hAct = await createAppJsHarness({
     fakeTimers: true,
     initialSnap: {
       seq: 1,
