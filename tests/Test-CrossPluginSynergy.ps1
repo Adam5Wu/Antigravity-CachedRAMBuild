@@ -210,7 +210,7 @@ $pioProj = Join-Path $testRoot "PioSynergyProj"
 [System.IO.Directory]::CreateDirectory($pioProj) | Out-Null
 
 $ramDrive = $null
-$substMapped = $false
+$script:substMapped = $false
 $mockSerialProc = $null
 $mgrProc = $null
 $mgrInfo = $null
@@ -219,7 +219,7 @@ $portUrl = $null
 
 try {
     $ramDrive = New-TestSubstDrive -BackingPath $ramBacking
-    $substMapped = $true
+    $script:substMapped = $true
 
     $env:ANTIGRAVITY_APP_DATA_DIR = $tempAppData
     Remove-Item Env:\CACHED_RAM_BUILD_DATA_DIR -ErrorAction SilentlyContinue
@@ -614,7 +614,7 @@ Write-Output 'SHELL_SYNERGY_OK'
     Assert-Test "7. Runtime failover (RAM -> Disk) on RAMDisk dismount (subst /d)" {
         Assert-Equal $mon.log_storage "ramdisk" "Precondition: broker must be on ramdisk"
         Remove-TestSubstDrive -DriveLetter $ramDrive
-        $substMapped = $false
+        $script:substMapped = $false
 
         $failedOver = $false
         $stObj = $null
@@ -704,7 +704,7 @@ finally {
             } catch {}
         }
     }
-    if ($substMapped) {
+    if ($script:substMapped) {
         Remove-TestSubstDrive -DriveLetter $ramDrive
     }
     if ($null -eq $savedAppData) { Remove-Item Env:\ANTIGRAVITY_APP_DATA_DIR -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_APP_DATA_DIR = $savedAppData }

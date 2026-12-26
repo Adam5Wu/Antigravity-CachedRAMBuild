@@ -413,7 +413,7 @@ try {
         foreach ($ps1Path in $allProvPs1) {
             $tokens = $null
             $parseErrs = $null
-            $ast = [System.Management.Automation.Language.Parser]::ParseFile($ps1Path, [ref]$tokens, [ref]$parseErrs)
+            [void][System.Management.Automation.Language.Parser]::ParseFile($ps1Path, [ref]$tokens, [ref]$parseErrs)
             Assert-Equal $parseErrs.Count 0 "AST parse errors in '$ps1Path'"
             $text = [System.IO.File]::ReadAllText($ps1Path)
             [void]$combinedSrc.AppendLine($text)

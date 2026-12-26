@@ -81,14 +81,12 @@ $workRoot = Join-Path $testRoot "workRoot"
 [System.IO.Directory]::CreateDirectory($workRoot) | Out-Null
 
 $ramDrive = $null
-$unmountedDrive = $null
 $substMapped = $false
 $spawnedProcs = New-Object System.Collections.Generic.List[System.Diagnostics.Process]
 
 try {
     $ramDrive = New-TestSubstDrive -BackingPath $ramBacking
     $substMapped = $true
-    $unmountedDrive = @(Get-FreeTestDriveLetters -Count 1 -ExcludeLetters @($ramDrive))[0]
 
     $env:ANTIGRAVITY_APP_DATA_DIR = $appData
     Remove-Item Env:\CACHED_RAM_BUILD_DATA_DIR -ErrorAction SilentlyContinue

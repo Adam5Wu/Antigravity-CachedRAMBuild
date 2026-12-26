@@ -330,16 +330,15 @@ try {
 
                 $sw = [System.Diagnostics.Stopwatch]::StartNew()
                 $exitCode = 1
-                $sawSkip = $false
-                $sawPassOrFail = $false
+                $scanState = @{ Skip = $false; PassOrFail = $false }
                 $prevEap = $ErrorActionPreference
                 try {
                     $ErrorActionPreference = "Continue"
                     if ($unit.Kind -eq "ps1") {
                         & $psExe -NoProfile -ExecutionPolicy Bypass -File $unit.Path 2>&1 | ForEach-Object {
                             $line = $_.ToString()
-                            if ($line -match '^\[SKIP\]') { $sawSkip = $true }
-                            if ($line -match '^\[(PASS|FAIL)\]') { $sawPassOrFail = $true }
+                            if ($line -match '^\[SKIP\]') { $scanState.Skip = $true }
+                            if ($line -match '^\[(PASS|FAIL)\]') { $scanState.PassOrFail = $true }
                             Write-Host $line
                         }
                         $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
@@ -363,7 +362,7 @@ try {
                 $status = if ($exitCode -ne 0) {
                     "FAIL"
                 }
-                elseif ($unit.Kind -eq "ps1" -and $sawSkip -and (-not $sawPassOrFail)) {
+                elseif ($unit.Kind -eq "ps1" -and $scanState.Skip -and (-not $scanState.PassOrFail)) {
                     "SKIP"
                 }
                 else {

@@ -12,7 +12,6 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $toolsDir = Join-Path $repoRoot "tools"
-$commonScript = Join-Path $toolsDir "_RamBuildCommon.ps1"
 $buildEnvScript = Join-Path $toolsDir "_BuildEnvCommon.ps1"
 $pioAdapterScript = Join-Path $toolsDir "pio_build_cache.py"
 

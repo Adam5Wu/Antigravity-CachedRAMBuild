@@ -148,7 +148,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 $null
             }
 
-            $global:__CrbBuildEnvSnapshot = [pscustomobject]@{
+            $snapObj = [pscustomobject]@{
                 SavedEnv       = $savedEnv
                 OriginalPrompt = $originalPrompt
                 ProjectRoot    = $ctx.ProjectRoot
@@ -158,6 +158,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 RamDiskRoot    = $prep.RamDiskRoot
                 LockHandle     = $lockHandle
             }
+            Set-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -Value $snapObj
 
             Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
 
@@ -229,7 +230,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                     } | Out-Null
                 }
 
-                $global:__CrbBuildEnvSnapshot = $null
+                Remove-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath "Function:\Invoke-VmMemoryWarmup" -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath "Function:\Exit-BuildEnv" -ErrorAction SilentlyContinue
                 Write-Host "==> Exited build environment (env vars and prompt restored)." -ForegroundColor Green
