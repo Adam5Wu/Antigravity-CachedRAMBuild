@@ -629,14 +629,18 @@ function Sync-PioLibDepsPool {
     if ($needsPopulate) {
         $safeMutexSeg = $safeProject -replace '[^A-Za-z0-9._-]', '_'
         $mutexName = "Local\Crb-PioDeps-$safeMutexSeg-$depsHash"
-        $popRes = Invoke-WithCrbMutex -MutexName $mutexName -TimeoutMs 300000 -ScriptBlock {
+        $popState = [ordered]@{
+            PoolRoot        = $null
+            PopulatedNow    = $false
+            PopulateSeconds = 0.0
+        }
+        Invoke-WithCrbMutex -MutexName $mutexName -TimeoutMs 300000 -ScriptBlock {
             $currentActive = Resolve-ActivePioPoolGenerationDir -ProjectPoolBase $projectPoolBase -DepsHash $depsHash
             if ((-not $RefreshDeps) -and ($null -ne $currentActive)) {
-                return [pscustomobject]@{
-                    PoolRoot        = $currentActive
-                    PopulatedNow    = $false
-                    PopulateSeconds = 0.0
-                }
+                $popState["PoolRoot"] = $currentActive
+                $popState["PopulatedNow"] = $false
+                $popState["PopulateSeconds"] = 0.0
+                return
             }
 
             $popSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -665,7 +669,11 @@ function Sync-PioLibDepsPool {
                 $prevEap = $ErrorActionPreference
                 $ErrorActionPreference = "Continue"
                 try {
-                    & pio pkg install --project-dir $normProject
+                    # Stream stdout via Write-Host so it never pollutes the mutex return pipeline
+                    # (and remains safe under custom PSHost implementations where PSHost.UI is null).
+                    & pio pkg install --project-dir $normProject | ForEach-Object {
+                        Write-Host ($_.ToString())
+                    }
                     $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
                 }
                 finally {
@@ -689,22 +697,20 @@ function Sync-PioLibDepsPool {
 
                 $popSw.Stop()
                 Write-Host "==> PlatformIO lib_deps pool ready: $newPoolRoot" -ForegroundColor Green
-                return [pscustomobject]@{
-                    PoolRoot        = (Resolve-NormalizedPath -Path $newPoolRoot)
-                    PopulatedNow    = $true
-                    PopulateSeconds = $popSw.Elapsed.TotalSeconds
-                }
+                $popState["PoolRoot"] = (Resolve-NormalizedPath -Path $newPoolRoot)
+                $popState["PopulatedNow"] = $true
+                $popState["PopulateSeconds"] = $popSw.Elapsed.TotalSeconds
             }
             finally {
                 if ($null -eq $savedLibDepsDir) { Remove-Item Env:\PLATFORMIO_LIBDEPS_DIR -ErrorAction SilentlyContinue } else { $env:PLATFORMIO_LIBDEPS_DIR = $savedLibDepsDir }
                 if ($null -eq $savedTemp) { Remove-Item Env:\TEMP -ErrorAction SilentlyContinue } else { $env:TEMP = $savedTemp }
                 if ($null -eq $savedTmp) { Remove-Item Env:\TMP -ErrorAction SilentlyContinue } else { $env:TMP = $savedTmp }
             }
-        }
+        } | Out-Null
 
-        $poolRoot = $popRes.PoolRoot
-        $populatedNow = [bool]$popRes.PopulatedNow
-        $populateSeconds = [double]$popRes.PopulateSeconds
+        $poolRoot = $popState["PoolRoot"]
+        $populatedNow = [bool]$popState["PopulatedNow"]
+        $populateSeconds = [double]$popState["PopulateSeconds"]
     }
 
     # Link per-library junctions into the project's real .pio\libdeps\<env> directory

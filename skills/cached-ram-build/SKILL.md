@@ -75,7 +75,7 @@ Exit-BuildEnv
 
 ## 5. RAMDisk-Resident Checkouts Safety Note
 
-- `Invoke-CachedBuild.ps1` and `Enter-BuildEnv.ps1` support `-ProjectPath` on the RAMDisk itself (e.g., throwaway checkouts under `<ActiveRamDrive>:\worktrees\...`).
+- `Invoke-CachedBuild.ps1` and `Enter-BuildEnv.ps1` support `-ProjectPath` on the RAMDisk itself (e.g., single-session ephemeral or throwaway checkouts under `<ActiveRamDrive>:\worktrees\...`).
 - **Safety rules**:
   1. **Never** place source checkouts inside managed folders (`<RamRoot>\builds\`, `<RamRoot>\cache\`, `<RamRoot>\plugins\`, `<RamRoot>\temp\`): `Clear Caches`, `Delete`, and `Prune Orphans` wipe them; `Rebuild` preserves managed trees only when data-preserving migration (`TempRamDisk` / `OnDisk`) is enabled, **while `<RamRoot>\temp\` is always wiped** even during data-preserving `Rebuild` or `MoveDriveLetter`.
   2. **Never** keep unpushed work on a volatile RAMDisk (lost on reboot or power loss).

@@ -27,6 +27,7 @@ if ([string]::IsNullOrWhiteSpace($agentToolingDir)) {
 }
 $syncScript = Join-Path $agentToolingDir "Sync-RepoProject.ps1"
 $newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
+$completeScript = Join-Path $agentToolingDir "Complete-RepoProject.ps1"
 $removeScript = Join-Path $agentToolingDir "Remove-RepoProject.ps1"
 $protectScript = Join-Path $agentToolingDir "Set-GitHubRepoProtection.ps1"
 
@@ -62,7 +63,7 @@ $substDrive = $null
 $substMapped = $false
 
 try {
-    foreach ($req in @($syncScript, $newScript, $removeScript, $protectScript)) {
+    foreach ($req in @($syncScript, $newScript, $completeScript, $removeScript, $protectScript)) {
         if (-not [System.IO.File]::Exists($req)) {
             Write-Host "[SKIP] Optional AgentTooling script not found ('$req'; set AGENT_TOOLING_DIR to enable); skipping AgentToolingWorkflow." -ForegroundColor Yellow
             exit 0
@@ -206,9 +207,37 @@ try {
         $wtEph = Join-Path $wsRoot "wt-eph"
         $resEph = & $newScript -Repo $originBare -Project "wt-eph" -ProjectPath $wtEph -CentralRoot $centralRoot -Ephemeral -CopyEnv
         Assert-True ([bool]$resEph.Ephemeral) "Expected Ephemeral = true"
+        Assert-Equal ([bool]$resEph.Detached) $false "Expected branched -Ephemeral to have Detached = false"
+        Assert-Equal $resEph.Branch "proj/wt-eph" "Expected branched -Ephemeral on proj/wt-eph"
         Assert-True ([System.IO.File]::Exists((Join-Path $wtEph ".env.local"))) "-Ephemeral -CopyEnv must copy .env.local into ephemeral worktree"
+        Remove-Item -LiteralPath (Join-Path $wtEph ".env.local") -Force
+        Remove-Item -LiteralPath (Join-Path $centralPath ".env.local") -Force
 
-        & $removeScript -WorktreePath $wtEph | Out-Null
+        # Single-conversation edit -> sync -> complete lifecycle on branched -Ephemeral
+        [System.IO.File]::WriteAllText((Join-Path $wtEph "ephem_fix.txt"), "fix`n", $utf8NoBom)
+        Invoke-GitStrict @("-C", $wtEph, "add", "ephem_fix.txt") | Out-Null
+        Invoke-GitStrict @("-C", $wtEph, "commit", "-m", "ephem fix") | Out-Null
+        & $syncScript -WorktreePath $wtEph | Out-Null
+        $completeOut = & $completeScript -WorktreePath $wtEph -Message "feat: ephemeral branch fix"
+        Assert-True ([bool]$completeOut.Pushed) "Expected branched -Ephemeral completion to push"
+        Assert-True ([bool]$completeOut.CleanedUp) "Expected branched -Ephemeral completion to clean up"
+        Assert-True ($null -eq (Get-Item -LiteralPath $wtEph -Force -ErrorAction SilentlyContinue)) "Workspace junction must be removed after completing -Ephemeral worktree"
+        Assert-True (-not [System.IO.Directory]::Exists($resEph.RamWorktreePath)) "RAMDisk worktree must be removed after completing -Ephemeral worktree"
+        & git -C $centralPath show-ref --verify --quiet "refs/heads/proj/wt-eph"
+        $hasProjRef = ($LASTEXITCODE -eq 0)
+        Assert-True (-not $hasProjRef) "Local proj/wt-eph branch must be deleted after completion"
+        Assert-True ([System.IO.File]::Exists((Join-Path $centralPath "ephem_fix.txt"))) "ephem_fix.txt must be present on central dev after completion"
+
+        # Detached -Ephemeral must be refused by Complete-RepoProject.ps1 and cleaned up via Remove-RepoProject.ps1
+        $wtDet = Join-Path $wsRoot "wt-det"
+        $resDet = & $newScript -Repo $originBare -Project "wt-det" -ProjectPath $wtDet -CentralRoot $centralRoot -Ephemeral -Detached
+        Assert-True ([bool]$resDet.Ephemeral) "Expected Ephemeral = true for -Ephemeral -Detached"
+        Assert-True ([bool]$resDet.Detached) "Expected Detached = true for -Ephemeral -Detached"
+        Assert-Equal $resDet.Branch "(detached)" "Expected Branch = (detached) for -Ephemeral -Detached"
+        Assert-Throws { & $completeScript -WorktreePath $wtDet -Message "nope" } "Refusing to complete detached-HEAD worktree" "Complete-RepoProject must refuse detached-HEAD worktree"
+
+        & $removeScript -WorktreePath $wtDet | Out-Null
+        Assert-True ($null -eq (Get-Item -LiteralPath $wtDet -Force -ErrorAction SilentlyContinue)) "Detached -Ephemeral workspace junction must be removed"
         & $removeScript -WorktreePath $wt2 | Out-Null
         & $removeScript -WorktreePath $wt1 | Out-Null
     }

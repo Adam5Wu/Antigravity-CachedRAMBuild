@@ -503,6 +503,8 @@ print("PY_ADAPTER_OK")
 @echo off
 if "%1"=="pkg" (
   if "%2"=="install" (
+    echo Resolving esp01 dependencies...
+    echo Library Manager: Installing LibOne
     mkdir "%PLATFORMIO_LIBDEPS_DIR%\esp01\LibOne" 2>nul
     type "$markerFile">"%PLATFORMIO_LIBDEPS_DIR%\esp01\LibOne\ver.txt"
     echo int-ok>"%PLATFORMIO_LIBDEPS_DIR%\esp01\integrity.dat"
@@ -520,6 +522,7 @@ exit /b 1
 
             # Initial sync populates gen1 via .active.json + <depsHash>-g*
             $res1 = Sync-PioLibDepsPool -ProjectRoot $wt1Root -PoolProject $poolProj -RamBuildRoot $rb1 -RamDiskRoot $ramRoot
+            Assert-True (-not ($res1 -is [System.Array])) "Sync-PioLibDepsPool must return a single object, not an array (stdout leaked into mutex return pipeline)"
             Assert-True ([bool]$res1.Pooled) "Initial pool sync must succeed"
             Assert-True ([bool]$res1.PopulatedNow) "Initial pool sync must populate gen1"
             $gen1Root = $res1.PoolRoot
@@ -540,6 +543,7 @@ exit /b 1
             # RefreshDeps creates gen2 and swaps .active.json atomically WITHOUT breaking sibling wt2's live gen1 junctions
             [System.IO.File]::WriteAllText($markerFile, "v2", $utf8NoBom)
             $resRef = Sync-PioLibDepsPool -ProjectRoot $wt1Root -PoolProject $poolProj -RamBuildRoot $rb1 -RamDiskRoot $ramRoot -RefreshDeps
+            Assert-True (-not ($resRef -is [System.Array])) "Sync-PioLibDepsPool -RefreshDeps must return a single object, not an array"
             Assert-True ([bool]$resRef.PopulatedNow) "RefreshDeps must populate gen2"
             $gen2Root = $resRef.PoolRoot
             Assert-True ($gen2Root -ne $gen1Root) "RefreshDeps must create a new generation directory"
