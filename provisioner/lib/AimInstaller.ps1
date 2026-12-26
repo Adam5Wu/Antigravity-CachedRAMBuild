@@ -164,43 +164,6 @@ function Assert-SafeExtractedTree {
     }
 }
 
-function Clear-DirectoryContentsReparseSafe {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path
-    )
-
-    Assert-PathNotReparsePoint -Path $Path -ExpectDirectory -Context 'Directory to clear'
-
-    $dirInfo = New-Object System.IO.DirectoryInfo($Path)
-    foreach ($entry in @($dirInfo.GetFileSystemInfos())) {
-        if ($null -eq $entry) { continue }
-        $isReparse = (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-        if ($entry -is [System.IO.DirectoryInfo]) {
-            if ($isReparse) {
-                [System.IO.Directory]::Delete($entry.FullName, $false)
-            }
-            else {
-                Clear-DirectoryContentsReparseSafe -Path $entry.FullName
-                [System.IO.Directory]::Delete($entry.FullName, $false)
-            }
-        }
-        else {
-            if ($isReparse) {
-                [System.IO.File]::Delete($entry.FullName)
-            }
-            else {
-                $attrs = [System.IO.File]::GetAttributes($entry.FullName)
-                if (($attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-                    [System.IO.File]::SetAttributes($entry.FullName, ($attrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
-                }
-                [System.IO.File]::Delete($entry.FullName)
-            }
-        }
-    }
-}
-
 function Remove-StagingDirsSafe {
     [CmdletBinding()]
     param(
@@ -231,14 +194,7 @@ function Remove-StagingDirsSafe {
         if ([string]::IsNullOrWhiteSpace($dirToRemove)) { continue }
         if (-not [System.IO.Directory]::Exists($dirToRemove)) { continue }
         try {
-            $attrs = [System.IO.File]::GetAttributes($dirToRemove)
-            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                [System.IO.Directory]::Delete($dirToRemove, $false)
-            }
-            else {
-                Clear-DirectoryContentsReparseSafe -Path $dirToRemove
-                [System.IO.Directory]::Delete($dirToRemove, $false)
-            }
+            Remove-DirectoryReparseSafe -Path $dirToRemove
         }
         catch {
             Remove-Item -LiteralPath $dirToRemove -Recurse -Force -ErrorAction SilentlyContinue
@@ -491,7 +447,7 @@ function Invoke-VerifiedAimInstaller {
             -RegistryHive $RegistryHive `
             -RegistrySubKey $TrustedRegistrySubKey
 
-        Ensure-AimTkRdService
+        Initialize-AimTkRdService
     }
     finally {
         Remove-StagingDirsSafe -StageDir $stageDir -ExtractDir $extractDir
@@ -1012,7 +968,7 @@ function Invoke-CleanReinstallAndMount {
         if ($IsUpdateOnly) {
             $extRegDisks = @(Get-AimRegistryDisks)
             if ($extRegDisks.Count -gt 0) {
-                Ensure-AimTkRdService
+                Initialize-AimTkRdService
                 Start-Service -Name 'AIMtkRD' -ErrorAction SilentlyContinue
             }
             [Console]::Out.WriteLine('[cached-ram-build] STATUS=OK UPDATE_ONLY=1')

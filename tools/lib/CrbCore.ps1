@@ -3,6 +3,9 @@ Set-StrictMode -Version Latest
 
 $script:CrbProjectsMutexName = "Local\Crb-ProjectsJson"
 $script:CrbConfigMutexName = "Local\Crb-ConfigJson"
+$script:CrbBuildMutexPrefix = "Local\Antigravity-CRB-Build-"
+$script:CrbPioDepsMutexPrefix = "Local\Crb-PioDeps-"
+$script:CrbVmWarmupMutexName = "Local\Crb-VmWarmup"
 $script:ManualBuildReadmeName = "!! Manual Build Readme !!.md"
 $script:ManualBuildReadmeExcludePattern = "/!! Manual Build Readme !!.md"
 
@@ -13,31 +16,51 @@ $script:ManualBuildReadmeExcludePattern = "/!! Manual Build Readme !!.md"
 function Get-CrbJsonPropertyValue {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $false)]
+        [Parameter(Mandatory = $false, Position = 0)]
         [object]$Object,
 
-        [Parameter(Mandatory = $true)]
+        [Parameter(Mandatory = $true, Position = 1)]
         [string]$Name,
 
+        [Parameter(Mandatory = $false, Position = 2)]
+        [object]$Default = $null,
+
         [Parameter(Mandatory = $false)]
-        [object]$Default = $null
+        [switch]$TrimString
     )
 
-    if ($null -eq $Object) {
-        return $Default
-    }
-    if ($Object -is [System.Collections.IDictionary]) {
-        if ($Object.Contains($Name)) {
-            return $Object[$Name]
+    $val = $Default
+    if ($null -ne $Object) {
+        if ($Object -is [System.Collections.IDictionary]) {
+            if ($Object.Contains($Name)) {
+                $raw = $Object[$Name]
+                if ($null -ne $raw) {
+                    $val = $raw
+                }
+            }
         }
-        return $Default
+        else {
+            $prop = $Object.PSObject.Properties[$Name]
+            if ($null -ne $prop -and $null -ne $prop.Value) {
+                $val = $prop.Value
+            }
+        }
     }
-    $prop = $Object.PSObject.Properties[$Name]
-    if ($null -ne $prop) {
-        return $prop.Value
+
+    if ($TrimString) {
+        if ($null -eq $val) {
+            return $Default
+        }
+        $str = [string]$val
+        if ([string]::IsNullOrWhiteSpace($str)) {
+            return $Default
+        }
+        return $str.Trim()
     }
-    return $Default
+
+    return $val
 }
+New-Alias -Name Get-CrbPsProp -Value Get-CrbJsonPropertyValue -Scope Global -Force
 
 function Format-CrbNativeArgument {
     [CmdletBinding()]
@@ -873,4 +896,72 @@ function Get-GitCommandPath {
     }
 
     return $null
+}
+
+function Get-SanitizedCrbUserKey {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$Username = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$UserSid = ''
+    )
+
+    $effectiveUser = $Username
+    if ([string]::IsNullOrWhiteSpace($effectiveUser)) {
+        $effectiveUser = [Environment]::UserName
+    }
+    if ($effectiveUser -match '\\([^\\]+)$') {
+        $effectiveUser = $Matches[1]
+    }
+    $rawUser = if ($null -eq $effectiveUser) { '' } else { $effectiveUser.Trim().ToLowerInvariant() }
+    $safeUser = [regex]::Replace($rawUser, '[^a-z0-9._-]+', '_')
+    $safeUser = [regex]::Replace($safeUser, '^[._]+|[._]+$', '')
+    if ([string]::IsNullOrWhiteSpace($safeUser) -or ($safeUser -match '^\.+$')) {
+        $safeUser = 'user'
+    }
+    if ($safeUser -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
+        $safeUser = "u_$safeUser"
+    }
+
+    $effectiveSid = $UserSid
+    if ([string]::IsNullOrWhiteSpace($effectiveSid)) {
+        try {
+            $effectiveSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        }
+        catch {
+            $effectiveSid = ''
+        }
+    }
+    $sidStr = if ($null -eq $effectiveSid) { '' } else { $effectiveSid.Trim() }
+    $rid = if ($sidStr -match '-(\d+)$') { $Matches[1] } else { '0' }
+
+    return "${safeUser}_${rid}"
+}
+
+function Get-CrbUserTempDir {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RamDiskRoot,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$Username = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$UserSid = ''
+    )
+
+    $normRam = Resolve-NormalizedPath -Path $RamDiskRoot
+    $userKey = Get-SanitizedCrbUserKey -Username $Username -UserSid $UserSid
+    return (Join-CrbPath (Join-CrbPath $normRam "temp") $userKey)
 }

@@ -24,11 +24,19 @@ export function createActionDispatcher(deps) {
     bumpSeq,
     setLastErrorBanner,
     clearActiveUiJob,
-    resolveProcessStartTimesOpt,
-    runPsProjectJunctionHelperOpt,
+    resolveProcessStartTimes = null,
+    runPsProjectJunctionHelper: runPsProjectJunctionHelperOverride = null,
   } = deps;
 
   let actionInFlight = null;
+
+  function emitWarnings(res) {
+    if (Array.isArray(res?.warnings)) {
+      for (const w of res.warnings) {
+        console.warn(w);
+      }
+    }
+  }
 
   function finalizeUiJobSnapshot(snap) {
     clearActiveUiJob();
@@ -54,11 +62,7 @@ export function createActionDispatcher(deps) {
           { toolsDir, entries: validEntries },
           { psDir, dataDir, timeoutMs: 45000 }
         );
-        if (Array.isArray(res?.warnings)) {
-          for (const w of res.warnings) {
-            console.warn(w);
-          }
-        }
+        emitWarnings(res);
         return;
       }
       const { sourcePath, ramRoot = '', historicalRamRoots = [], junctionedDirs = [] } = argsObj || {};
@@ -68,11 +72,7 @@ export function createActionDispatcher(deps) {
         { toolsDir, sourcePath, ramRoot, historicalRamRoots, junctionedDirs },
         { psDir, dataDir, timeoutMs: 45000 }
       );
-      if (Array.isArray(res?.warnings)) {
-        for (const w of res.warnings) {
-          console.warn(w);
-        }
-      }
+      emitWarnings(res);
       return;
     }
 
@@ -93,11 +93,7 @@ export function createActionDispatcher(deps) {
         },
         { psDir, dataDir, timeoutMs: 45000 }
       );
-      if (Array.isArray(res?.warnings)) {
-        for (const w of res.warnings) {
-          console.warn(w);
-        }
-      }
+      emitWarnings(res);
       return;
     }
 
@@ -110,8 +106,8 @@ export function createActionDispatcher(deps) {
   }
 
   async function runPsProjectJunctionHelper(mode, argsObj) {
-    if (typeof runPsProjectJunctionHelperOpt === 'function') {
-      return runPsProjectJunctionHelperOpt(mode, argsObj, {
+    if (typeof runPsProjectJunctionHelperOverride === 'function') {
+      return runPsProjectJunctionHelperOverride(mode, argsObj, {
         defaultRun: () => defaultRunPsProjectJunctionHelper(mode, argsObj),
         configStore,
         toolsDir,
@@ -186,7 +182,7 @@ export function createActionDispatcher(deps) {
         psDir,
         dataDir,
         readProjectsSync: configStore.readProjectsSync,
-        resolveProcessStartTimes: resolveProcessStartTimesOpt,
+        resolveProcessStartTimes,
         ...(emitProgress && typeof setJobProgress === 'function'
           ? {
               onVerifyPids: () =>

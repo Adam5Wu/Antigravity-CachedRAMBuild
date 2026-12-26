@@ -57,7 +57,7 @@ function Sync-CcacheConfig {
         $CcacheMaxSizeMB = 2048
     }
 
-    $normRoot = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+    $normRoot = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
     $cacheDir = Join-CrbPath $normRoot "cache"
     $ccacheDir = Join-CrbPath $cacheDir "ccache"
     if (-not [System.IO.Directory]::Exists($ccacheDir)) {

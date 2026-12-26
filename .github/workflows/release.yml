@@ -1,0 +1,20 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: Adam5Wu/Antigravity-PluginCommon/.github/workflows/plugin-release.yml@dev
+    with:
+      plugin_id: cached-ram-build
+      extra_assets_script: scripts/Build-ProvisionerRelease.ps1
+      has_python: true
+      python_paths: 'tools'
+      test_runner: tests/Run-ProgrammaticChecks.ps1
+      eslint_targets: '.'

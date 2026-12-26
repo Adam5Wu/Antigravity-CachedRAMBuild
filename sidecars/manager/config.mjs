@@ -1,8 +1,11 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { sanitizeCrbUserKey } from '../../shared/js/dataDir.mjs';
 import {
   deleteDirectorySafe,
   ensureDirSync,
+  queryCurrentUserSidSync,
   readJsonSafe,
   runPowerShellJson,
   stripBom,
@@ -638,7 +641,16 @@ export function syncCcacheConf(ramRoot, maxSizeMB) {
   return confPath;
 }
 
+export function getCurrentCrbUserKey() {
+  return sanitizeCrbUserKey(os.userInfo().username, queryCurrentUserSidSync());
+}
+
+export function getCrbUserTempDir(ramRoot) {
+  return path.join(ramRoot, 'temp', getCurrentCrbUserKey());
+}
+
 export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
+  const userTempDir = getCrbUserTempDir(ramRoot);
   const dirs = [
     ramRoot,
     path.join(ramRoot, 'builds'),
@@ -650,8 +662,10 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
     path.join(ramRoot, 'cache', 'deps', 'pio-libdeps'),
     path.join(ramRoot, 'plugins'),
     path.join(ramRoot, 'temp'),
-    path.join(ramRoot, 'temp', 'ccache'),
+    userTempDir,
+    path.join(userTempDir, 'ccache'),
   ];
+  const sharedTempDir = path.join(ramRoot, 'temp');
   for (const d of dirs) {
     try {
       const st = fs.lstatSync(d);
@@ -667,9 +681,19 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
         }
       }
     } catch (lstatErr) {
+      if (d === sharedTempDir && (lstatErr?.code === 'EACCES' || lstatErr?.code === 'EPERM')) {
+        continue;
+      }
       if (lstatErr?.code !== 'ENOENT') throw lstatErr;
     }
-    ensureDirSync(d);
+    try {
+      ensureDirSync(d);
+    } catch (mkdirErr) {
+      if (d === sharedTempDir && (mkdirErr?.code === 'EACCES' || mkdirErr?.code === 'EPERM')) {
+        continue;
+      }
+      throw mkdirErr;
+    }
   }
   syncCcacheConf(ramRoot, ccacheMaxSizeMB);
 }
@@ -689,7 +713,7 @@ export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = fals
   }
 
   async function writeConfigText(content) {
-    if (!useInProcessMutexOnly && process.platform === 'win32') {
+    if (!useInProcessMutexOnly) {
       await runPowerShellJson(
         'config-rmw.ps1',
         { configPath, content },
@@ -701,7 +725,7 @@ export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = fals
   }
 
   async function writeProjectsText(content) {
-    if (!useInProcessMutexOnly && process.platform === 'win32') {
+    if (!useInProcessMutexOnly) {
       await runPowerShellJson(
         'projects-rmw.ps1',
         { projectsPath, mode: 'write', content },
@@ -741,7 +765,7 @@ export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = fals
   async function removeProjectsKeysSafe(keysToDelete = [], { pruneMissingSources = false } = {}) {
     const uniqueKeys = [...new Set((keysToDelete || []).filter((k) => typeof k === 'string' && k.length > 0))];
     return withProjectsQueue(async () => {
-      if (useInProcessMutexOnly || process.platform !== 'win32') {
+      if (useInProcessMutexOnly) {
         const fresh = readProjectsSync();
         let changed = false;
         for (const k of uniqueKeys) {

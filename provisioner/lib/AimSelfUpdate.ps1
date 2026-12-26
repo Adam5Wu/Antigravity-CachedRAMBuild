@@ -1047,6 +1047,25 @@ function Assert-ProvisionerSourceTreeSafe {
 
     foreach ($req in $script:ProvisionerExpectedFiles) {
         if (-not $actualFilesSet.Contains($req)) {
+            if ($TestOnlyTrustSource -and (-not $AllowProvisionerJson) -and $req -eq 'lib/SafeDelete.ps1') {
+                $repoParent = [System.IO.Path]::GetDirectoryName($sourceFull)
+                $candSharedDir = if (-not [string]::IsNullOrWhiteSpace($repoParent)) { [System.IO.Path]::Combine($repoParent, 'shared') } else { '' }
+                $candSharedPs = if (-not [string]::IsNullOrWhiteSpace($candSharedDir)) { [System.IO.Path]::Combine($candSharedDir, 'ps') } else { '' }
+                $candSharedSd = if (-not [string]::IsNullOrWhiteSpace($candSharedPs)) { [System.IO.Path]::Combine($candSharedPs, 'SafeDelete.ps1') } else { '' }
+                if ((-not [string]::IsNullOrWhiteSpace($candSharedSd)) -and [System.IO.File]::Exists($candSharedSd)) {
+                    foreach ($sp in @($candSharedDir, $candSharedPs, $candSharedSd)) {
+                        if (([System.IO.File]::GetAttributes($sp) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                            throw "Unsafe shared SafeDelete path in source '${sp}': ReparsePoint detected."
+                        }
+                    }
+                    $sdStreams = @(Get-Item -LiteralPath $candSharedSd -Stream * -ErrorAction Stop | Where-Object { $_.Stream -notin @(':$DATA', 'Zone.Identifier') })
+                    if ($sdStreams.Count -gt 0) {
+                        $sdNames = ($sdStreams | ForEach-Object { $_.Stream }) -join ', '
+                        throw "Unexpected alternate data stream(s) on 'shared/ps/SafeDelete.ps1': ${sdNames}."
+                    }
+                    continue
+                }
+            }
             throw "Required provisioner file missing from source '${sourceFull}': '${req}'."
         }
     }
@@ -1212,6 +1231,15 @@ function Invoke-AimActionInstallSelf {
         # Copy ONLY $DATA stream bytes (strips :Zone.Identifier and any ADS)
         foreach ($rel in $script:ProvisionerExpectedFiles) {
             $srcFile = [System.IO.Path]::Combine($effectiveSourceDir, ($rel -replace '/', '\'))
+            if ($TestOnlyTrustSource -and $rel -eq 'lib/SafeDelete.ps1' -and (-not [System.IO.File]::Exists($srcFile))) {
+                $repoParent = [System.IO.Path]::GetDirectoryName($effectiveSourceDir)
+                if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
+                    $candSharedSd = [System.IO.Path]::Combine($repoParent, 'shared', 'ps', 'SafeDelete.ps1')
+                    if ([System.IO.File]::Exists($candSharedSd)) {
+                        $srcFile = $candSharedSd
+                    }
+                }
+            }
             $dstFile = [System.IO.Path]::Combine($newStageDir, ($rel -replace '/', '\'))
             $bytes = [System.IO.File]::ReadAllBytes($srcFile)
             [System.IO.File]::WriteAllBytes($dstFile, $bytes)

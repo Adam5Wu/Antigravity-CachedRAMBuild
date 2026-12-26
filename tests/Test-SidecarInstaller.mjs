@@ -296,7 +296,7 @@ test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTar
       if (url.includes('/20251022/AIMtk.zip')) return { ok: true, status: 200, arrayBuffer: async () => fakeCabZip };
       return { ok: false, status: 404 };
     },
-    inspectCabOpt: async () => ({
+    inspectCab: async () => ({
       ok: true,
       signatureValid: true,
       signatureErrors: [],

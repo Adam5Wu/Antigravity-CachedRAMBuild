@@ -34,10 +34,10 @@ foreach ($ent in @($entriesRaw)) {
         if ([string]::IsNullOrWhiteSpace($entryOldRam)) { continue }
         $ctx = Get-ProjectRamContext -Path $src
         $known = @(Get-CrbPsProp -Object $ent -Name 'junctionedDirs' -Default @())
-        $res = Relink-ProjectJunctions -ProjectContext $ctx -OldRamRoot $entryOldRam -NewRamRoot $newRam -KnownDirs $known
+        $res = Reset-ProjectJunctions -ProjectContext $ctx -OldRamRoot $entryOldRam -NewRamRoot $newRam -KnownDirs $known
         $dirs = if (@($res.RelinkedDirs).Count -gt 0) { @($res.RelinkedDirs) } else { $known }
         $stackVal = [string](Get-CrbPsProp -Object $ent -Name 'stack' -Default '')
-        Upsert-CrbProjectEntry -ProjectContext $ctx -RamRoot $newRam -JunctionedDirs $dirs -Stack $stackVal | Out-Null
+        Set-CrbProjectEntry -ProjectContext $ctx -RamRoot $newRam -JunctionedDirs $dirs -Stack $stackVal | Out-Null
         if ($genReadme -and $ctx.IsGit -and @($dirs).Count -gt 0) {
             Write-ProjectManualBuildReadme -ProjectContext $ctx -RedirectedDirs $dirs -RamDiskRoot $newRam -RamDiskAvailable $true -PluginToolsDir $toolsDir | Out-Null
         }

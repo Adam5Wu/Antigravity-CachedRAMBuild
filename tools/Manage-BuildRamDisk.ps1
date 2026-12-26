@@ -113,6 +113,73 @@ $extraDefaultDirs = @($ramCfg.ExtraDefaultBuildDirs)
 Assert-SafeBuildDirs -BuildDirs $BuildDirs -ExtraDefaultBuildDirs $extraDefaultDirs
 $candidateDirs = @($BuildDirs) + $extraDefaultDirs
 
+function Add-GitWorktreeDiscoveryTargets {
+    [CmdletBinding()]
+    param(
+        [string]$RepoPath,
+        [string]$GitExe,
+        [string]$TargetRamRoot,
+        [scriptblock]$AddResolvedProject
+    )
+
+    if ([string]::IsNullOrWhiteSpace($GitExe) -or [string]::IsNullOrWhiteSpace($RepoPath) -or (-not [System.IO.Directory]::Exists($RepoPath))) {
+        return
+    }
+    $porc = Invoke-CrbGit -RepoPath $RepoPath -GitArgs @("worktree", "list", "--porcelain") -AllowFailure
+    if ($porc.ExitCode -ne 0) {
+        return
+    }
+    $ramArg = if (-not [string]::IsNullOrWhiteSpace($TargetRamRoot)) { $TargetRamRoot } else { "" }
+    foreach ($line in @($porc.Lines)) {
+        if ($line.StartsWith("worktree ")) {
+            $wtPathRaw = ($line.Substring(9).Trim()) -replace '/', '\'
+            if (-not [string]::IsNullOrWhiteSpace($wtPathRaw) -and [System.IO.Directory]::Exists($wtPathRaw)) {
+                try {
+                    $wtCtx = Get-ProjectRamContext -Path $wtPathRaw -RamDiskRoot $ramArg
+                    if ($wtCtx.Kind -eq "git-worktree") {
+                        & $AddResolvedProject $wtCtx.ProjectRoot $true
+                    }
+                }
+                catch {}
+            }
+        }
+    }
+}
+
+function Add-SearchRootProjectTargets {
+    [CmdletBinding()]
+    param(
+        [string[]]$SearchRootPaths,
+        [scriptblock]$AddResolvedProject
+    )
+
+    foreach ($sRoot in @($SearchRootPaths)) {
+        if ([string]::IsNullOrWhiteSpace([string]$sRoot)) { continue }
+        $normSearch = $null
+        try { $normSearch = Resolve-NormalizedPath -Path ([string]$sRoot) } catch { continue }
+        if (-not [System.IO.Directory]::Exists($normSearch)) { continue }
+
+        foreach ($child in (New-Object System.IO.DirectoryInfo($normSearch)).GetDirectories()) {
+            $wtMetaRoot = Join-CrbPath $child.FullName ".git\worktrees"
+            if ([System.IO.Directory]::Exists($wtMetaRoot)) {
+                foreach ($wtEntry in (New-Object System.IO.DirectoryInfo($wtMetaRoot)).GetDirectories()) {
+                    $gitdirFile = Join-CrbPath $wtEntry.FullName "gitdir"
+                    if (-not [System.IO.File]::Exists($gitdirFile)) { continue }
+                    $rawGitFile = ([System.IO.File]::ReadAllText($gitdirFile)).Trim() -replace '/', '\'
+                    if ([string]::IsNullOrWhiteSpace($rawGitFile)) { continue }
+                    $wtDir = [System.IO.Path]::GetDirectoryName($rawGitFile)
+                    if (-not [string]::IsNullOrWhiteSpace($wtDir) -and [System.IO.Directory]::Exists($wtDir)) {
+                        & $AddResolvedProject $wtDir $true
+                    }
+                }
+            }
+            if ([System.IO.File]::Exists((Join-CrbPath $child.FullName ".git"))) {
+                & $AddResolvedProject $child.FullName $true
+            }
+        }
+    }
+}
+
 function Get-ManagedProjectTargets {
     [CmdletBinding()]
     param(
@@ -139,19 +206,12 @@ function Get-ManagedProjectTargets {
     $byKey = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $addResolvedProject = {
-        param(
-            [string]$PathToResolve,
-            [bool]$FromSearchOrMount = $false
-        )
-        if ([string]::IsNullOrWhiteSpace($PathToResolve) -or (-not [System.IO.Directory]::Exists($PathToResolve))) {
-            return
-        }
+        param([string]$PathToResolve, [bool]$FromSearchOrMount = $false)
+        if ([string]::IsNullOrWhiteSpace($PathToResolve) -or (-not [System.IO.Directory]::Exists($PathToResolve))) { return }
         try {
             $ramArg = if (-not [string]::IsNullOrWhiteSpace($TargetRamRoot)) { $TargetRamRoot } else { "" }
             $ctx = Get-ProjectRamContext -Path $PathToResolve -RamDiskRoot $ramArg
-            if ($byKey.ContainsKey($ctx.ProjectKey)) {
-                return
-            }
+            if ($byKey.ContainsKey($ctx.ProjectKey)) { return }
             $stackInfo = Get-ProjectPrimaryBuildStack -ProjectRoot $ctx.ProjectRoot
             $inJson = $ProjectsMap.Contains($ctx.ProjectKey)
             $entryRam = $null
@@ -159,25 +219,12 @@ function Get-ManagedProjectTargets {
             if ($inJson) {
                 $je = $ProjectsMap[$ctx.ProjectKey]
                 $entryRam = Get-CrbJsonPropertyValue $je "ramRoot" $null
-                $entryHist = [string[]]@(
-                    foreach ($hr in @(Get-CrbJsonPropertyValue $je "historicalRamRoots" @())) {
-                        if (-not [string]::IsNullOrWhiteSpace([string]$hr)) { [string]$hr }
-                    }
-                )
+                $entryHist = [string[]]@(foreach ($hr in @(Get-CrbJsonPropertyValue $je "historicalRamRoots" @())) { if (-not [string]::IsNullOrWhiteSpace([string]$hr)) { [string]$hr } })
             }
-
             $byKey[$ctx.ProjectKey] = [pscustomobject]@{
-                ProjectKey         = $ctx.ProjectKey
-                ProjectRoot        = $ctx.ProjectRoot
-                Kind               = $ctx.Kind
-                Name               = $ctx.Name
-                WorktreeId         = $ctx.WorktreeId
-                Exists             = $true
-                Context            = $ctx
-                Stack              = $stackInfo.Stack
-                InProjectsJson     = $inJson
-                RamRoot            = if ($null -ne $entryRam) { [string]$entryRam } else { $null }
-                HistoricalRamRoots = $entryHist
+                ProjectKey = $ctx.ProjectKey; ProjectRoot = $ctx.ProjectRoot; Kind = $ctx.Kind; Name = $ctx.Name
+                WorktreeId = $ctx.WorktreeId; Exists = $true; Context = $ctx; Stack = $stackInfo.Stack
+                InProjectsJson = $inJson; RamRoot = if ($null -ne $entryRam) { [string]$entryRam } else { $null }; HistoricalRamRoots = $entryHist
             }
         }
         catch {}
@@ -189,101 +236,30 @@ function Get-ManagedProjectTargets {
     }
 
     $gitExe = Get-GitCommandPath
-    $discoverWorktreesFromGit = {
-        param([string]$RepoPath)
-        if ([string]::IsNullOrWhiteSpace($gitExe) -or [string]::IsNullOrWhiteSpace($RepoPath) -or (-not [System.IO.Directory]::Exists($RepoPath))) {
-            return
-        }
-        $porc = Invoke-CrbGit -RepoPath $RepoPath -GitArgs @("worktree", "list", "--porcelain") -AllowFailure
-        if ($porc.ExitCode -ne 0) {
-            return
-        }
-        foreach ($line in @($porc.Lines)) {
-            if ($line.StartsWith("worktree ")) {
-                $wtPathRaw = ($line.Substring(9).Trim()) -replace '/', '\'
-                if (-not [string]::IsNullOrWhiteSpace($wtPathRaw) -and [System.IO.Directory]::Exists($wtPathRaw)) {
-                    try {
-                        $wtCtx = Get-ProjectRamContext -Path $wtPathRaw -RamDiskRoot ($(if (-not [string]::IsNullOrWhiteSpace($TargetRamRoot)) { $TargetRamRoot } else { "" }))
-                        if ($wtCtx.Kind -eq "git-worktree") {
-                            & $addResolvedProject $wtCtx.ProjectRoot $true
-                        }
-                    }
-                    catch {}
-                }
-            }
-        }
-    }
-
-    # 1. All entries from projects.json
     foreach ($pk in $ProjectsMap.Keys) {
         $je = $ProjectsMap[$pk]
         $src = [string](Get-CrbJsonPropertyValue $je "sourcePath" "")
         $kind = [string](Get-CrbJsonPropertyValue $je "kind" "folder")
         $entryRam = Get-CrbJsonPropertyValue $je "ramRoot" $null
-        $entryHist = [string[]]@(
-            foreach ($hr in @(Get-CrbJsonPropertyValue $je "historicalRamRoots" @())) {
-                if (-not [string]::IsNullOrWhiteSpace([string]$hr)) { [string]$hr }
-            }
-        )
-
+        $entryHist = [string[]]@(foreach ($hr in @(Get-CrbJsonPropertyValue $je "historicalRamRoots" @())) { if (-not [string]::IsNullOrWhiteSpace([string]$hr)) { [string]$hr } })
         if ((-not [string]::IsNullOrWhiteSpace($src)) -and [System.IO.Directory]::Exists($src)) {
             & $addResolvedProject $src $false
             if ($kind -in @("git-worktree", "git-repo")) {
-                & $discoverWorktreesFromGit $src
+                Add-GitWorktreeDiscoveryTargets -RepoPath $src -GitExe $gitExe -TargetRamRoot $TargetRamRoot -AddResolvedProject $addResolvedProject
             }
         }
-        else {
-            if (-not $byKey.ContainsKey([string]$pk)) {
-                $byKey[[string]$pk] = [pscustomobject]@{
-                    ProjectKey         = [string]$pk
-                    ProjectRoot        = $src
-                    Kind               = $kind
-                    Name               = [string](Get-CrbJsonPropertyValue $je "name" "")
-                    WorktreeId         = Get-CrbJsonPropertyValue $je "worktreeId" $null
-                    Exists             = $false
-                    Context            = $null
-                    Stack              = [string](Get-CrbJsonPropertyValue $je "stack" "Generic")
-                    InProjectsJson     = $true
-                    RamRoot            = if ($null -ne $entryRam) { [string]$entryRam } else { $null }
-                    HistoricalRamRoots = $entryHist
-                }
+        elseif (-not $byKey.ContainsKey([string]$pk)) {
+            $byKey[[string]$pk] = [pscustomobject]@{
+                ProjectKey = [string]$pk; ProjectRoot = $src; Kind = $kind; Name = [string](Get-CrbJsonPropertyValue $je "name" "")
+                WorktreeId = Get-CrbJsonPropertyValue $je "worktreeId" $null; Exists = $false; Context = $null
+                Stack = [string](Get-CrbJsonPropertyValue $je "stack" "Generic"); InProjectsJson = $true
+                RamRoot = if ($null -ne $entryRam) { [string]$entryRam } else { $null }; HistoricalRamRoots = $entryHist
             }
         }
     }
 
-    # 2. Optional -SearchRoots / -CentralRoot
-    foreach ($sRoot in @($SearchRootPaths)) {
-        if ([string]::IsNullOrWhiteSpace([string]$sRoot)) { continue }
-        $normSearch = $null
-        try { $normSearch = Resolve-NormalizedPath -Path ([string]$sRoot) } catch { continue }
-        if (-not [System.IO.Directory]::Exists($normSearch)) { continue }
+    Add-SearchRootProjectTargets -SearchRootPaths $SearchRootPaths -AddResolvedProject $addResolvedProject
 
-        $rootInfo = New-Object System.IO.DirectoryInfo($normSearch)
-        foreach ($child in $rootInfo.GetDirectories()) {
-            # Linked worktrees registered inside central repos
-            $wtMetaRoot = Join-CrbPath $child.FullName ".git\worktrees"
-            if ([System.IO.Directory]::Exists($wtMetaRoot)) {
-                $wtMetaInfo = New-Object System.IO.DirectoryInfo($wtMetaRoot)
-                foreach ($wtEntry in $wtMetaInfo.GetDirectories()) {
-                    $gitdirFile = Join-CrbPath $wtEntry.FullName "gitdir"
-                    if (-not [System.IO.File]::Exists($gitdirFile)) { continue }
-                    $rawGitFile = ([System.IO.File]::ReadAllText($gitdirFile)).Trim() -replace '/', '\'
-                    if ([string]::IsNullOrWhiteSpace($rawGitFile)) { continue }
-                    $wtDir = [System.IO.Path]::GetDirectoryName($rawGitFile)
-                    if (-not [string]::IsNullOrWhiteSpace($wtDir) -and [System.IO.Directory]::Exists($wtDir)) {
-                        & $addResolvedProject $wtDir $true
-                    }
-                }
-            }
-            # Linked worktree directly inside a workspace search root (has a .git file)
-            $dotGitPath = Join-CrbPath $child.FullName ".git"
-            if ([System.IO.File]::Exists($dotGitPath)) {
-                & $addResolvedProject $child.FullName $true
-            }
-        }
-    }
-
-    # 3. Current PWD if inside a Git repo (discover linked worktrees; also include current repo if it's a git repo)
     if (-not [string]::IsNullOrWhiteSpace($gitExe)) {
         $loc = Get-Location
         if (($null -ne $loc) -and ($null -ne $loc.Provider) -and ($loc.Provider.Name -eq "FileSystem")) {
@@ -291,37 +267,30 @@ function Get-ManagedProjectTargets {
             if ((-not [string]::IsNullOrWhiteSpace($pwdPath)) -and [System.IO.Directory]::Exists($pwdPath)) {
                 $insideRes = Invoke-CrbGit -RepoPath $pwdPath -GitArgs @("rev-parse", "--is-inside-work-tree") -AllowFailure
                 if ($insideRes.ExitCode -eq 0 -and $insideRes.Text -eq "true") {
-                    & $discoverWorktreesFromGit $pwdPath
+                    Add-GitWorktreeDiscoveryTargets -RepoPath $pwdPath -GitExe $gitExe -TargetRamRoot $TargetRamRoot -AddResolvedProject $addResolvedProject
                     $topRes = Invoke-CrbGit -RepoPath $pwdPath -GitArgs @("rev-parse", "--show-toplevel") -AllowFailure
                     if ($topRes.ExitCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($topRes.Text))) {
                         $topWin = ($topRes.Text -replace '/', '\')
-                        if ([System.IO.Directory]::Exists($topWin)) {
-                            & $addResolvedProject $topWin $true
-                        }
+                        if ([System.IO.Directory]::Exists($topWin)) { & $addResolvedProject $topWin $true }
                     }
                 }
             }
         }
     }
 
-    # 4. Mounted <RamRoot>\builds\ scan (.rambuild-meta.json)
     if ((-not [string]::IsNullOrWhiteSpace($TargetRamRoot)) -and (Test-RamDiskAvailable -RamDiskRoot $TargetRamRoot -CheckWritable $false)) {
         $buildsRoot = Join-CrbPath $TargetRamRoot "builds"
         if ([System.IO.Directory]::Exists($buildsRoot)) {
-            $buildsInfo = New-Object System.IO.DirectoryInfo($buildsRoot)
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            foreach ($lvl1 in $buildsInfo.GetDirectories()) {
+            foreach ($lvl1 in (New-Object System.IO.DirectoryInfo($buildsRoot)).GetDirectories()) {
                 if ($lvl1.Name -match '\.tmp\.') { continue }
                 foreach ($lvl2 in $lvl1.GetDirectories()) {
                     if ($lvl2.Name -match '\.tmp\.') { continue }
                     $metaFile = Join-CrbPath $lvl2.FullName ".rambuild-meta.json"
                     if ([System.IO.File]::Exists($metaFile)) {
                         try {
-                            $metaObj = [System.IO.File]::ReadAllText($metaFile, $utf8NoBom) | ConvertFrom-Json
-                            $src = [string](Get-CrbJsonPropertyValue $metaObj "sourcePath" "")
-                            if ((-not [string]::IsNullOrWhiteSpace($src)) -and [System.IO.Directory]::Exists($src)) {
-                                & $addResolvedProject $src $true
-                            }
+                            $src = [string](Get-CrbJsonPropertyValue ([System.IO.File]::ReadAllText($metaFile, $utf8NoBom) | ConvertFrom-Json) "sourcePath" "")
+                            if ((-not [string]::IsNullOrWhiteSpace($src)) -and [System.IO.Directory]::Exists($src)) { & $addResolvedProject $src $true }
                         }
                         catch {}
                     }
@@ -425,7 +394,8 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
         $buildsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "builds")) / 1MB, 1)
         $cacheMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "cache")) / 1MB, 1)
         $pluginsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "plugins")) / 1MB, 1)
-        $tempMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "temp")) / 1MB, 1)
+        $tempUserPath = Get-CrbUserTempDir -RamDiskRoot $targetRamRoot
+        $tempMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path $tempUserPath) / 1MB, 1)
     }
 
     $liveJunctions = 0
@@ -545,7 +515,7 @@ if ($Detach) {
         foreach ($r in (@($targetRamRoot) + @($proj.RamRoot) + @($proj.HistoricalRamRoots))) {
             if (-not [string]::IsNullOrWhiteSpace([string]$r)) {
                 try {
-                    $nr = Normalize-RamDiskRoot -RamDiskRoot ([string]$r)
+                    $nr = Resolve-RamDiskRoot -RamDiskRoot ([string]$r)
                     if ($seenRoots.Add($nr)) {
                         $candRootsList.Add($nr)
                     }
@@ -601,7 +571,7 @@ if ($Detach) {
         Remove-ProjectManualBuildReadme -ProjectRoot $proj.ProjectRoot | Out-Null
 
         if ($proj.InProjectsJson -and ($projDetached -gt 0) -and (-not [string]::IsNullOrWhiteSpace([string]$proj.RamRoot))) {
-            Upsert-CrbProjectEntry -ProjectContext $proj.Context -RamRoot ([string]$proj.RamRoot) -JunctionedDirs @() -Stack $proj.Stack | Out-Null
+            Set-CrbProjectEntry -ProjectContext $proj.Context -RamRoot ([string]$proj.RamRoot) -JunctionedDirs @() -Stack $proj.Stack | Out-Null
         }
     }
 
@@ -651,7 +621,7 @@ if (-not $ramCfg.IsActive) {
     return
 }
 
-Ensure-RamDiskBaseLayout -RamDiskRoot $targetRamRoot -CcacheMaxSizeMB $ramCfg.CcacheMaxSizeMB | Out-Null
+Initialize-RamDiskBaseLayout -RamDiskRoot $targetRamRoot -CcacheMaxSizeMB $ramCfg.CcacheMaxSizeMB | Out-Null
 
 $attachedCount = 0
 $prunedCount = 0
@@ -660,7 +630,7 @@ $skippedLockedCount = 0
 
 if ($Attach) {
     foreach ($proj in $existingProjects) {
-        $res = Ensure-ProjectBuildJunctions `
+        $res = Initialize-ProjectBuildJunctions `
             -ProjectContext $proj.Context `
             -RamDiskRoot $targetRamRoot `
             -BuildDirs $BuildDirs `
@@ -672,7 +642,7 @@ if ($Attach) {
         if ($jDirs.Count -gt 0) {
             Write-Host ("    Attached [$($proj.ProjectKey)]: {0}" -f ($jDirs -join ", ")) -ForegroundColor Cyan
             Write-ProjectRamMeta -ProjectContext $proj.Context -RamBuildRoot $res.RamBuildRoot -Stack $proj.Stack | Out-Null
-            Upsert-CrbProjectEntry -ProjectContext $proj.Context -RamRoot $targetRamRoot -JunctionedDirs $jDirs -Stack $proj.Stack | Out-Null
+            Set-CrbProjectEntry -ProjectContext $proj.Context -RamRoot $targetRamRoot -JunctionedDirs $jDirs -Stack $proj.Stack | Out-Null
             if ($ramCfg.GenerateManualReadme) {
                 Write-ProjectManualBuildReadme `
                     -ProjectContext $proj.Context `
@@ -726,7 +696,7 @@ if ($Prune) {
             $ramMatches = $false
             if (-not [string]::IsNullOrWhiteSpace($peRam)) {
                 try {
-                    $peRamNorm = Normalize-RamDiskRoot -RamDiskRoot $peRam
+                    $peRamNorm = Resolve-RamDiskRoot -RamDiskRoot $peRam
                     $ramMatches = $peRamNorm.Equals($targetRamRoot, [System.StringComparison]::OrdinalIgnoreCase)
                 }
                 catch {}

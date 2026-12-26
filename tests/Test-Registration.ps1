@@ -1,8 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Tests Register-Plugin.ps1 safety guards, copy-mode mirroring/pruning, -LinkSource cleanup,
-    and AgentTooling shim marker protection / LASTEXITCODE isolation.
+    Tests Register-Plugin.ps1 safety guards, copy-mode mirroring/pruning, shared/ bundling,
+    PNG exclusion, -LinkSource cleanup, and -TestOnlyTrustSource wiring.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param()
@@ -98,6 +98,13 @@ try {
         $expectedRoFiles = @("AimDiscovery.ps1", "AimReadOnlyCommon.ps1", "AimTrust.ps1", "trusted-aim-releases.json")
         $actualRoFiles = @(Get-ChildItem -LiteralPath $roDir -File -Force | Sort-Object Name | ForEach-Object { $_.Name })
         Assert-Equal ($actualRoFiles -join ",") ($expectedRoFiles -join ",") "tools/lib-readonly/ must survive tools/ pruning with exact 4 files"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "LICENSE"))) "Copy mode must copy LICENSE"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\SafeDelete.ps1"))) "Copy mode must mirror shared/ps/SafeDelete.ps1"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\Mirror-PluginFiles.ps1"))) "Copy mode must mirror shared/ps/Mirror-PluginFiles.ps1"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\sidecarBootstrap.mjs"))) "Copy mode must mirror shared/js runtime"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ui\twoClickArm.js"))) "Copy mode must mirror shared/ui runtime"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir "shared\lint"))) "Copy mode must exclude dev-only shared/lint"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir "shared\.github"))) "Copy mode must exclude dev-only shared/.github"
         foreach ($excludedRel in @(
             "tools\Elevated-AimProvisioner.ps1",
             "tools\lib-readonly\Elevated-AimProvisioner.ps1",
@@ -140,56 +147,44 @@ try {
 
         $toolsItem = Get-Item -LiteralPath (Join-Path $linkDir "tools") -Force
         Assert-True (($toolsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) "-LinkSource must turn tools into a junction"
+        $sharedItem = Get-Item -LiteralPath (Join-Path $linkDir "shared") -Force
+        Assert-True (($sharedItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) "-LinkSource must turn shared into a junction"
+
+        # Switching back to copy mode must replace junctions with physical copies
+        & $registerScript -PluginRoot $linkDir | Out-Null
+        $toolsCopyItem = Get-Item -LiteralPath (Join-Path $linkDir "tools") -Force
+        $sharedCopyItem = Get-Item -LiteralPath (Join-Path $linkDir "shared") -Force
+        Assert-Equal ($toolsCopyItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) 0 "Copy mode must replace tools junction"
+        Assert-Equal ($sharedCopyItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) 0 "Copy mode must replace shared junction"
+        Assert-True ([System.IO.File]::Exists((Join-Path $linkDir "shared\ps\SafeDelete.ps1"))) "Copy mode after -LinkSource must materialize shared/ps/SafeDelete.ps1"
     }
 
-    Assert-Test "4. AgentTooling shims enforce Resolve-CrbShimPluginToolsDir marker & zero LASTEXITCODE leak" {
-        $plugDir = Join-Path $testRoot "shim_plugin"
-        $shimDir = Join-Path $testRoot "agent_tooling_shims"
-        [System.IO.Directory]::CreateDirectory($shimDir) | Out-Null
+    Assert-Test "4. -PluginDir alias, PNG exclusion, LICENSE copy & shim-free Register-Plugin.ps1" {
+        $regSrcText = [System.IO.File]::ReadAllText($registerScript)
+        Assert-True ($regSrcText -notmatch 'InstallAgentToolingShims|AgentToolingDir') "Register-Plugin.ps1 must no longer expose AgentTooling shim generator"
+        Assert-True ($regSrcText -notmatch 'WIN11DEV') "Register-Plugin.ps1 must not contain WIN11DEV references"
+        Assert-True ($regSrcText -match 'Mirror-PluginFiles\.ps1') "Register-Plugin.ps1 must adopt shared/ps/Mirror-PluginFiles.ps1"
 
-        # Non-CRB script must block shim installation without -Force
-        $foreignShim = Join-Path $shimDir "Invoke-ProjectBuild.ps1"
-        [System.IO.File]::WriteAllText($foreignShim, "# custom user script`nWrite-Output 'custom'`n", $utf8NoBom)
-
-        $threwShim = $false
-        try {
-            & $registerScript -PluginRoot $plugDir -InstallAgentToolingShims -AgentToolingDir $shimDir 2>$null | Out-Null
+        $pngSrcRoot = Join-Path $testRoot "png_exclude_src"
+        $pngDestRoot = Join-Path $testRoot "png_exclude_dest"
+        [System.IO.Directory]::CreateDirectory((Join-Path $pngSrcRoot "assets")) | Out-Null
+        [System.IO.Directory]::CreateDirectory((Join-Path $pngSrcRoot "skills\cached-ram-build")) | Out-Null
+        foreach ($topFile in @("Register-Plugin.ps1", "plugin.json", "LICENSE")) {
+            [System.IO.File]::Copy((Join-Path $repoRoot $topFile), (Join-Path $pngSrcRoot $topFile), $true)
         }
-        catch {
-            $threwShim = $true
+        [System.IO.File]::Copy((Join-Path $repoRoot "assets\logo.svg"), (Join-Path $pngSrcRoot "assets\logo.svg"), $true)
+        [System.IO.File]::WriteAllBytes((Join-Path $pngSrcRoot "assets\screenshot.png"), [byte[]]@(0x89, 0x50, 0x4E, 0x47))
+        [System.IO.File]::Copy((Join-Path $repoRoot "skills\cached-ram-build\SKILL.md"), (Join-Path $pngSrcRoot "skills\cached-ram-build\SKILL.md"), $true)
+        foreach ($mirrorDir in @("tools", "sidecars\manager", "provisioner")) {
+            & robocopy (Join-Path $repoRoot $mirrorDir) (Join-Path $pngSrcRoot $mirrorDir) /E /XD node_modules __pycache__ .git /NFL /NDL /NJH /NJS /NP | Out-Null
         }
-        Assert-True $threwShim "Register-Plugin must refuse overwriting non-CRB shim without -Force"
-        Assert-True (([System.IO.File]::ReadAllText($foreignShim)) -match 'custom user script') "Refused shim must not be modified"
+        & robocopy (Join-Path $repoRoot "shared") (Join-Path $pngSrcRoot "shared") /E /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
 
-        # Seed a legacy generated Manage-BuildRamDisk.ps1 shim with marker -> should be cleaned up on -Force
-        $legacyShim = Join-Path $shimDir "Manage-BuildRamDisk.ps1"
-        [System.IO.File]::WriteAllText($legacyShim, "# Resolve-CrbShimPluginToolsDir legacy stub`n", $utf8NoBom)
-
-        & $registerScript -PluginRoot $plugDir -InstallAgentToolingShims -AgentToolingDir $shimDir -Force | Out-Null
-
-        Assert-True (-not [System.IO.File]::Exists($legacyShim)) "Legacy CRB-marked Manage-BuildRamDisk.ps1 shim must be removed"
-        $invokeShimText = [System.IO.File]::ReadAllText((Join-Path $shimDir "Invoke-ProjectBuild.ps1"))
-        $enterShimText = [System.IO.File]::ReadAllText((Join-Path $shimDir "Enter-BuildEnv.ps1"))
-        Assert-True ($invokeShimText -match 'Resolve-CrbShimPluginToolsDir') "Invoke-ProjectBuild.ps1 must contain marker"
-        Assert-True ($enterShimText -match 'Resolve-CrbShimPluginToolsDir') "Enter-BuildEnv.ps1 must contain marker"
-        Assert-True ($invokeShimText -match '\$global:LASTEXITCODE = 0') "Invoke-ProjectBuild.ps1 must clear LASTEXITCODE before dispatch"
-        Assert-True ($enterShimText -match '\$global:LASTEXITCODE = 0') "Enter-BuildEnv.ps1 must clear LASTEXITCODE before dot-sourcing"
-
-        # Runtime check in isolated child powershell: prior non-zero LASTEXITCODE (from cmd /c exit 9)
-        # must NOT leak when generated shim invokes a mocked target script that omits LASTEXITCODE updates.
-        $fakeHome = Join-Path $testRoot "fake_home"
-        $fakeTools = Join-Path $fakeHome ".gemini\config\plugins\cached-ram-build\tools"
-        [System.IO.Directory]::CreateDirectory($fakeTools) | Out-Null
-        [System.IO.File]::WriteAllText((Join-Path $fakeTools "Invoke-CachedBuild.ps1"), "param([string]`$ProjectPath)`nWrite-Output 'MOCK_OK'`n", $utf8NoBom)
-        $fakeProj = Join-Path $testRoot "fake_proj"
-        [System.IO.Directory]::CreateDirectory($fakeProj) | Out-Null
-
-        # Verify in runspace with overridden USERPROFILE (which sets $HOME) that stale $LASTEXITCODE=9 does not leak as failure
-        $shimPath = Join-Path $shimDir "Invoke-ProjectBuild.ps1"
-        $childCmd = "cmd /c 'exit 9'; & '$shimPath' -WorktreePath '$fakeProj' -- noop; exit `$LASTEXITCODE"
-        $res = Invoke-InProcessPowerShell -ScriptText $childCmd -EnvOverrides @{ USERPROFILE = $fakeHome }
-        Assert-Equal $res.ExitCode 0 "Generated shim must not leak prior LASTEXITCODE=9 ($($res.Output))"
-        Assert-True ($res.Output -match 'MOCK_OK') "Expected MOCK_OK from mocked target ($($res.Output))"
+        & (Join-Path $pngSrcRoot "Register-Plugin.ps1") -PluginDir $pngDestRoot | Out-Null
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "assets\logo.svg"))) "assets/logo.svg must be mirrored"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $pngDestRoot "assets\screenshot.png"))) "PNG assets must be excluded from registered bundle"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "LICENSE"))) "LICENSE must be copied"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\SafeDelete.ps1"))) "shared/ps/SafeDelete.ps1 must be copied via -PluginDir alias"
     }
 
     Assert-Test "5. -TestOnlyTrustSource guards, sidecar.json args wiring & cleanup on re-register" {

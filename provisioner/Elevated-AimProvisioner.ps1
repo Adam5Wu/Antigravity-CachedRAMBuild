@@ -268,13 +268,33 @@ function Invoke-ProvisionerSelfCheckPrelude {
         'lib/AimCommon.ps1',
         'lib/AimInstaller.ps1',
         'lib/AimVolume.ps1',
-        'lib/AimSelfUpdate.ps1'
+        'lib/AimSelfUpdate.ps1',
+        'lib/SafeDelete.ps1'
     )
+
+    $sharedSafeDeletePath = ''
+    $libSafeDeletePath = [System.IO.Path]::Combine($libDir, 'SafeDelete.ps1')
+    $provJsonPath = [System.IO.Path]::Combine($rootFull, 'provisioner.json')
+    $provJsonExists = [System.IO.File]::Exists($provJsonPath)
+    if ($IsTestOnly -and (-not $provJsonExists) -and (-not [System.IO.File]::Exists($libSafeDeletePath))) {
+        $repoParent = [System.IO.Path]::GetDirectoryName($rootFull)
+        if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
+            $candSharedDir = [System.IO.Path]::Combine($repoParent, 'shared')
+            $candSharedPs = [System.IO.Path]::Combine($candSharedDir, 'ps')
+            $candSharedSd = [System.IO.Path]::Combine($candSharedPs, 'SafeDelete.ps1')
+            if ([System.IO.File]::Exists($candSharedSd)) {
+                foreach ($sp in @($candSharedDir, $candSharedPs, $candSharedSd)) {
+                    if (([System.IO.File]::GetAttributes($sp) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        throw "Unsafe shared SafeDelete path '${sp}': ReparsePoint detected."
+                    }
+                }
+                $sharedSafeDeletePath = $candSharedSd
+            }
+        }
+    }
 
     $allowedRelSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($ef in $expectedCoreFiles) { [void]$allowedRelSet.Add($ef) }
-    $provJsonPath = [System.IO.Path]::Combine($rootFull, 'provisioner.json')
-    $provJsonExists = [System.IO.File]::Exists($provJsonPath)
     if ((-not $isInstallSelf) -and ($provJsonExists -or (-not $IsTestOnly))) {
         [void]$allowedRelSet.Add('provisioner.json')
     }
@@ -352,6 +372,11 @@ function Invoke-ProvisionerSelfCheckPrelude {
         if ($requireProdAcl) {
             & $assertAdminAcl $fi.FullName $false $false
         }
+    }
+
+    if (-not [string]::IsNullOrEmpty($sharedSafeDeletePath)) {
+        [void]$seenRel.Add('lib/SafeDelete.ps1')
+        & $assertStreams $sharedSafeDeletePath 'shared/ps/SafeDelete.ps1'
     }
 
     foreach ($ef in $expectedCoreFiles) {
@@ -432,6 +457,17 @@ $script:ProvisionerLibDir = [System.IO.Path]::Combine($PSScriptRoot, 'lib')
 . ([System.IO.Path]::Combine($script:ProvisionerLibDir, 'AimTrust.ps1'))
 
 if ($script:IsDotSourcedInvocation -or ($Action -notin @('InspectAimTrust', 'InspectAimCab'))) {
+    $safeDeleteModulePath = [System.IO.Path]::Combine($script:ProvisionerLibDir, 'SafeDelete.ps1')
+    if ((-not [System.IO.File]::Exists($safeDeleteModulePath)) -and $TestOnlyTrustSource) {
+        $repoParent = [System.IO.Path]::GetDirectoryName($PSScriptRoot)
+        if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
+            $candSharedSd = [System.IO.Path]::Combine($repoParent, 'shared', 'ps', 'SafeDelete.ps1')
+            if ([System.IO.File]::Exists($candSharedSd)) {
+                $safeDeleteModulePath = $candSharedSd
+            }
+        }
+    }
+    . $safeDeleteModulePath
     . ([System.IO.Path]::Combine($script:ProvisionerLibDir, 'AimCommon.ps1'))
     . ([System.IO.Path]::Combine($script:ProvisionerLibDir, 'AimInstaller.ps1'))
     . ([System.IO.Path]::Combine($script:ProvisionerLibDir, 'AimVolume.ps1'))

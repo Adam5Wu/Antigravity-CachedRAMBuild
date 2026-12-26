@@ -32,7 +32,7 @@ def _extract_first_token(cmd_str):
 
 
 def _resolve_ccache_exe():
-    for env_var in ("CRB_CCACHE_EXE", "WIN11DEV_CCACHE_EXE"):
+    for env_var in ("CRB_CCACHE_EXE",):
         candidate = (os.environ.get(env_var) or "").strip().strip('"')
         if candidate and os.path.isfile(candidate):
             return os.path.normpath(candidate)
@@ -57,7 +57,7 @@ def _enable_ccache():
 
     # Escape '$' for SCons variable expansion safety
     scons_ccache = ccache_exe.replace("$", "$$")
-    prefix = '"{}" '.format(scons_ccache)
+    prefix = f'"{scons_ccache}" '
     for var_name in ("CCCOM", "CXXCOM", "ASPPCOM"):
         current = env.get(var_name)  # noqa: F821
         if not current or not isinstance(current, str):

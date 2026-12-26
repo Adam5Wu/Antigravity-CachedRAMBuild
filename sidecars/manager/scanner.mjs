@@ -10,7 +10,7 @@ import {
   runPowerShellJson,
   stripBom,
 } from './fsSafe.mjs';
-import { computeRamRoot, PLUGIN_NAME_RE } from './config.mjs';
+import { computeRamRoot, getCrbUserTempDir, PLUGIN_NAME_RE } from './config.mjs';
 import { scanLocks } from './locks.mjs';
 
 function createEmptyScan() {
@@ -59,9 +59,9 @@ export function createScanner({
   psDir,
   binDir,
   configStore,
-  probeSystemOpt = null,
-  detectCcacheInfoOpt = null,
-  resolveProcessStartTimesOpt = null,
+  probeSystem = null,
+  detectCcacheInfo: detectCcacheInfoOverride = null,
+  resolveProcessStartTimes = null,
   provisionerCatalog = null,
 }) {
   let cachedSystemProbe = null;
@@ -72,10 +72,8 @@ export function createScanner({
 
   async function detectSystemEnvironment() {
     let res;
-    if (typeof probeSystemOpt === 'function') {
-      res = await probeSystemOpt();
-    } else if (process.platform !== 'win32') {
-      res = createDefaultSystemProbe();
+    if (typeof probeSystem === 'function') {
+      res = await probeSystem();
     } else {
       const modPaths = provisionerCatalog?.resolveReadOnlyModulePaths?.();
       res = await runPowerShellJson(
@@ -96,8 +94,8 @@ export function createScanner({
   }
 
   async function detectCcacheInfo(config) {
-    if (typeof detectCcacheInfoOpt === 'function') {
-      const res = await detectCcacheInfoOpt(config);
+    if (typeof detectCcacheInfoOverride === 'function') {
+      const res = await detectCcacheInfoOverride(config);
       cachedCcacheInfo = res;
       cachedCcachePathKey = String(config?.build?.ccachePath || '');
       return res;
@@ -118,7 +116,7 @@ export function createScanner({
         break;
       }
     }
-    if (!resolved && process.platform === 'win32') {
+    if (!resolved) {
       try {
         const { stdout } = await runExe('where.exe', ['ccache.exe'], { timeoutMs: 3000, dataDir });
         const firstLine = stdout
@@ -303,7 +301,7 @@ export function createScanner({
     const { buildLocksByKey, pluginLocksByName } = await scanLocks(ramRoot, {
       psDir,
       dataDir,
-      resolveProcessStartTimes: resolveProcessStartTimesOpt,
+      resolveProcessStartTimes,
     });
     const projectsStore = configStore.readProjectsSync();
 
@@ -375,7 +373,7 @@ export function createScanner({
     const sccacheBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'sccache'));
     const goBuildBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'go-build'));
     const pioLibdepsBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'deps', 'pio-libdeps'));
-    const tempBytes = getDirBytesNoFollow(path.join(ramRoot, 'temp'));
+    const tempBytes = getDirBytesNoFollow(getCrbUserTempDir(ramRoot));
     const compilerCacheBytes = ccacheBytes + sccacheBytes + goBuildBytes;
     const cachesBytes = compilerCacheBytes + pioLibdepsBytes + tempBytes;
 

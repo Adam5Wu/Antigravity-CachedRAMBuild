@@ -83,7 +83,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $lockHandle = $null
 
         if ($ramCfg.IsDormant -or (-not $ramCfg.IsActive)) {
-            $prep = Prepare-ProjectBuildEnv `
+            $prep = Initialize-ProjectBuildEnv `
                 -ProjectPath $ctx.ProjectRoot `
                 -BuildDirs $P.BuildDirs `
                 -AllowSsdFallback:$P.AllowSsdFallback `
@@ -99,7 +99,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             $expectedRam = if ($ramCfg.IsOverride) { "" } else { [string]$ramCfg.RamRoot }
 
             $setupRes = Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.DisplayId -TimeoutSec $P.BuildLockTimeoutSec -ScriptBlock {
-                $lh = Acquire-RamBuildLock `
+                $lh = Lock-RamBuildState `
                     -RamBuildRoot $ramBuildRoot `
                     -Kind "shell" `
                     -Command "Enter-BuildEnv" `
@@ -107,7 +107,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                     -ExpectedRamRoot $expectedRam
 
                 try {
-                    $prepRes = Prepare-ProjectBuildEnv `
+                    $prepRes = Initialize-ProjectBuildEnv `
                         -ProjectPath $ctx.ProjectRoot `
                         -BuildDirs $P.BuildDirs `
                         -AllowSsdFallback:$P.AllowSsdFallback `
@@ -121,7 +121,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                         -StackInfo $stackInfo
 
                     Write-ProjectRamMeta -ProjectContext $ctx -RamBuildRoot $ramBuildRoot -Stack $stackInfo.Stack | Out-Null
-                    Upsert-CrbProjectEntry -ProjectContext $ctx -RamRoot $ramCfg.RamRoot -JunctionedDirs @($prepRes.JunctionedDirs) -Stack $stackInfo.Stack | Out-Null
+                    Set-CrbProjectEntry -ProjectContext $ctx -RamRoot $ramCfg.RamRoot -JunctionedDirs @($prepRes.JunctionedDirs) -Stack $stackInfo.Stack | Out-Null
 
                     return [pscustomobject]@{
                         Prep       = $prepRes
@@ -129,7 +129,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                     }
                 }
                 catch {
-                    Release-RamBuildLock -LockHandle $lh | Out-Null
+                    Unlock-RamBuildState -LockHandle $lh | Out-Null
                     throw
                 }
             }
@@ -159,7 +159,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 LockHandle     = $lockHandle
             }
 
-            Apply-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+            Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
 
             # Export Invoke-VmMemoryWarmup globally (bound to this private module's SessionState)
             # and remove the module-local copy so Exit-BuildEnv removes the global function cleanly.
@@ -222,7 +222,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 }
 
                 if ($null -ne $snap.LockHandle) {
-                    Release-RamBuildLock -LockHandle $snap.LockHandle | Out-Null
+                    Unlock-RamBuildState -LockHandle $snap.LockHandle | Out-Null
                     Send-CrbIpcNotify -EventName "shell-end" -Payload @{
                         projectKey = $snap.ProjectKey
                         pid        = $PID
@@ -251,7 +251,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
         catch {
             if ($null -ne $lockHandle) {
-                Release-RamBuildLock -LockHandle $lockHandle | Out-Null
+                Unlock-RamBuildState -LockHandle $lockHandle | Out-Null
             }
             throw
         }

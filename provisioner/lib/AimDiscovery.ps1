@@ -690,6 +690,227 @@ function Get-CimMountedAimDiskMap {
     }
 }
 
+function Test-CrbSingleSteadyStateAclTarget {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TargetPath,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$IsTempDir,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipOwnerCheck
+    )
+
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if (-not [System.IO.Directory]::Exists($TargetPath)) {
+        $reasons.Add("Directory missing: '${TargetPath}'.")
+        return @($reasons.ToArray())
+    }
+
+    try {
+        $attrs = [System.IO.File]::GetAttributes($TargetPath)
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $reasons.Add("Unsafe reparse point at '${TargetPath}'.")
+            return @($reasons.ToArray())
+        }
+        $sec = [System.IO.Directory]::GetAccessControl(
+            $TargetPath,
+            ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access)
+        )
+    }
+    catch {
+        $reasons.Add("Failed reading ACL on '${TargetPath}': $($_.Exception.Message)")
+        return @($reasons.ToArray())
+    }
+
+    if (-not $sec.AreAccessRulesProtected) {
+        $reasons.Add("ACL inheritance is not protected on '${TargetPath}'.")
+    }
+
+    $adminSids = @('S-1-5-18', 'S-1-5-32-544')
+    if (-not $SkipOwnerCheck) {
+        $owner = $sec.GetOwner([System.Security.Principal.SecurityIdentifier])
+        if ($null -eq $owner -or ($adminSids -notcontains $owner.Value)) {
+            $ownerStr = if ($null -ne $owner) { $owner.Value } else { '<null>' }
+            $reasons.Add("Non-admin owner '${ownerStr}' on '${TargetPath}'.")
+        }
+    }
+
+    $allowedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-5-11')
+    $inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $propIo = [System.Security.AccessControl.PropagationFlags]::InheritOnly
+    $fullMask = [int64]0x1F01FFL
+    $rxMask = [int64]0x200A9L
+    $createDirsBit = [int64]0x4L
+    $readBits = [int64]0x20089L
+    $forbiddenUserWriteBits = [int64]0xD0152L
+
+    $hasSystem = $false
+    $hasAdmins = $false
+    $hasCreatorOwner = $false
+    $hasAuthRx = $false
+    $hasAuthAd = $false
+
+    foreach ($rule in $sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($null -eq $rule) { continue }
+        if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny) {
+            $reasons.Add("Unexpected Deny ACE for '$($rule.IdentityReference.Value)' on '${TargetPath}'.")
+            continue
+        }
+        $sid = $rule.IdentityReference.Value
+        if ($allowedSids -notcontains $sid) {
+            $reasons.Add("Unexpected principal '${sid}' granted access on '${TargetPath}'.")
+            continue
+        }
+        $rights = ([int64][int]$rule.FileSystemRights) -band 0xFFFFFFFFL
+        $inh = $rule.InheritanceFlags
+        $prop = $rule.PropagationFlags
+
+        if ($sid -eq 'S-1-5-18') {
+            if ((($rights -band $fullMask) -eq $fullMask) -and ($inh -eq $inhOiCi) -and ($prop -eq [System.Security.AccessControl.PropagationFlags]::None)) {
+                $hasSystem = $true
+            }
+        }
+        elseif ($sid -eq 'S-1-5-32-544') {
+            if ((($rights -band $fullMask) -eq $fullMask) -and ($inh -eq $inhOiCi) -and ($prop -eq [System.Security.AccessControl.PropagationFlags]::None)) {
+                $hasAdmins = $true
+            }
+        }
+        elseif ($sid -eq 'S-1-3-0') {
+            if ((($rights -band $fullMask) -eq $fullMask) -and ($inh -eq $inhOiCi) -and (($prop -band $propIo) -eq $propIo)) {
+                $hasCreatorOwner = $true
+            }
+        }
+        elseif ($sid -eq 'S-1-5-11') {
+            if (($rights -band $forbiddenUserWriteBits) -ne 0) {
+                $reasons.Add("Authenticated Users grants disallowed write/delete rights on '${TargetPath}'.")
+            }
+            if ($IsTempDir) {
+                if (($rights -band $readBits) -ne 0) {
+                    $reasons.Add("Authenticated Users must not have read/execute rights on '${TargetPath}'.")
+                }
+                if ($inh -ne [System.Security.AccessControl.InheritanceFlags]::None) {
+                    $reasons.Add("Authenticated Users ACE must be non-inheritable (this folder only) on '${TargetPath}'.")
+                }
+                if (($rights -band $createDirsBit) -eq $createDirsBit) {
+                    $hasAuthAd = $true
+                }
+            }
+            else {
+                if ((($rights -band $createDirsBit) -eq $createDirsBit)) {
+                    if ($inh -ne [System.Security.AccessControl.InheritanceFlags]::None) {
+                        $reasons.Add("Authenticated Users (AD) right must not inherit on '${TargetPath}'.")
+                    }
+                    else {
+                        $hasAuthAd = $true
+                    }
+                }
+                if ((($rights -band $rxMask) -eq $rxMask) -and ($inh -eq $inhOiCi) -and ($prop -eq [System.Security.AccessControl.PropagationFlags]::None)) {
+                    if (($rights -band $createDirsBit) -ne 0) {
+                        $reasons.Add("Authenticated Users inheritable RX ACE must not include CreateDirectories on '${TargetPath}'.")
+                    }
+                    else {
+                        $hasAuthRx = $true
+                    }
+                }
+            }
+        }
+    }
+
+    if (-not $hasSystem) { $reasons.Add("Missing SYSTEM:(OI)(CI)F on '${TargetPath}'.") }
+    if (-not $hasAdmins) { $reasons.Add("Missing Administrators:(OI)(CI)F on '${TargetPath}'.") }
+    if (-not $hasCreatorOwner) { $reasons.Add("Missing CREATOR OWNER:(OI)(CI)(IO)F on '${TargetPath}'.") }
+    if ($IsTempDir) {
+        if (-not $hasAuthAd) { $reasons.Add("Missing Authenticated Users:(AD) on '${TargetPath}'.") }
+    }
+    else {
+        if (-not $hasAuthRx) { $reasons.Add("Missing Authenticated Users:(OI)(CI)RX on '${TargetPath}'.") }
+        if (-not $hasAuthAd) { $reasons.Add("Missing Authenticated Users:(AD) on '${TargetPath}'.") }
+    }
+
+    return @($reasons.ToArray())
+}
+
+function Test-RamDiskSteadyStateAcl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootPath,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$RequireLayoutDirs,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipOwnerCheck
+    )
+
+    $rootFull = [System.IO.Path]::GetFullPath($RootPath)
+    if ($rootFull.Length -gt 3) {
+        $rootFull = $rootFull.TrimEnd('\')
+    }
+    if (-not $rootFull.EndsWith('\')) {
+        $rootFull = $rootFull + '\'
+    }
+
+    $checked = New-Object System.Collections.Generic.List[string]
+    $reasons = New-Object System.Collections.Generic.List[string]
+
+    $checked.Add($rootFull)
+    foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $rootFull -SkipOwnerCheck:$SkipOwnerCheck)) {
+        $reasons.Add($r)
+    }
+
+    $baseLayoutRoot = $rootFull
+    $tempTarget = [System.IO.Path]::Combine($rootFull, 'temp')
+    if (-not [string]::IsNullOrWhiteSpace($TempRelPath)) {
+        $cleanRel = $TempRelPath.Trim().Replace('/', '\').Trim('\')
+        if (-not [string]::IsNullOrEmpty($cleanRel)) {
+            $tempTarget = [System.IO.Path]::Combine($rootFull, $cleanRel)
+            $parentSeg = [System.IO.Path]::GetDirectoryName($cleanRel)
+            if (-not [string]::IsNullOrWhiteSpace($parentSeg)) {
+                $baseLayoutRoot = [System.IO.Path]::Combine($rootFull, $parentSeg)
+                if ($RequireLayoutDirs -or [System.IO.Directory]::Exists($baseLayoutRoot)) {
+                    $checked.Add($baseLayoutRoot)
+                    foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $baseLayoutRoot -SkipOwnerCheck:$SkipOwnerCheck)) {
+                        $reasons.Add($r)
+                    }
+                }
+            }
+        }
+    }
+
+    foreach ($sub in @('builds', 'cache', 'plugins')) {
+        $subPath = [System.IO.Path]::Combine($baseLayoutRoot, $sub)
+        if ($RequireLayoutDirs -or [System.IO.Directory]::Exists($subPath)) {
+            $checked.Add($subPath)
+            foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $subPath -SkipOwnerCheck:$SkipOwnerCheck)) {
+                $reasons.Add($r)
+            }
+        }
+    }
+
+    if ($RequireLayoutDirs -or [System.IO.Directory]::Exists($tempTarget)) {
+        $checked.Add($tempTarget)
+        foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $tempTarget -IsTempDir -SkipOwnerCheck:$SkipOwnerCheck)) {
+            $reasons.Add($r)
+        }
+    }
+
+    $reasonArr = @($reasons.ToArray())
+    return [ordered]@{
+        compliant    = ($reasonArr.Count -eq 0)
+        reasons      = $reasonArr
+        checkedPaths = @($checked.ToArray())
+    }
+}
+
 function Get-CrbAimDiskInventory {
     [CmdletBinding()]
     param(
@@ -717,6 +938,12 @@ function Get-CrbAimDiskInventory {
         $totalBytes = if ($mntInfo) { [int64]$mntInfo.totalBytes } elseif ($regInfo) { [int64]$regInfo.sizeGB * 1GB } else { 0 }
         $freeBytes = if ($mntInfo) { [int64]$mntInfo.freeBytes } else { 0 }
         $label = if ($mntInfo -and $mntInfo.volumeName) { $mntInfo.volumeName } elseif ($regInfo) { $regInfo.label } else { 'RAMBUILD' }
+        $aclCheck = if ($null -ne $mntInfo) {
+            Test-RamDiskSteadyStateAcl -RootPath "${ltr}:\"
+        }
+        else {
+            $null
+        }
         $aimDisks.Add([ordered]@{
             driveLetter    = $ltr
             mounted        = ($null -ne $mntInfo)
@@ -728,6 +955,7 @@ function Get-CrbAimDiskInventory {
             label          = $label
             fileSystem     = if ($mntInfo -and $mntInfo.fileSystem) { $mntInfo.fileSystem } else { 'NTFS' }
             registrySource = if ($regInfo) { $regInfo.source } else { 'cim-only' }
+            steadyStateAcl = $aclCheck
         })
     }
 

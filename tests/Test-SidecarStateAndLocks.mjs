@@ -12,6 +12,7 @@ import {
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
 import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { getCrbUserTempDir } from '../sidecars/manager/config.mjs';
 import {
   extractLockMetadataFromFile,
   scanLocks,
@@ -255,9 +256,13 @@ test('3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/no
     fs.writeFileSync(path.join(ramRoot, 'cache', 'sccache', 's.bin'), 's');
     fs.mkdirSync(path.join(ramRoot, 'cache', 'go-build'), { recursive: true });
     fs.writeFileSync(path.join(ramRoot, 'cache', 'go-build', 'g.bin'), 'g');
-    fs.mkdirSync(path.join(ramRoot, 'temp', 'ccache'), { recursive: true });
-    fs.writeFileSync(path.join(ramRoot, 'temp', 'junk.tmp'), 'j');
-    fs.writeFileSync(path.join(ramRoot, 'temp', 'ccache', 'tmp.o'), 't');
+    const userTempDir = getCrbUserTempDir(ramRoot);
+    const otherUserTempFile = path.join(ramRoot, 'temp', 'other_user_9999', 'keep.tmp');
+    fs.mkdirSync(path.join(userTempDir, 'ccache'), { recursive: true });
+    fs.mkdirSync(path.dirname(otherUserTempFile), { recursive: true });
+    fs.writeFileSync(path.join(userTempDir, 'junk.tmp'), 'j');
+    fs.writeFileSync(path.join(userTempDir, 'ccache', 'tmp.o'), 't');
+    fs.writeFileSync(otherUserTempFile, 'other-user');
 
     const poolItem = path.join(ramRoot, 'cache', 'deps', 'pio-libdeps', 'P1', 'h1', 'esp01', 'LibX');
     const buildLibEnv = path.join(ramRoot, 'builds', 'P1', 'wt1', '.pio', 'libdeps', 'esp01');
@@ -295,7 +300,10 @@ test('3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/no
     assert.equal(fs.existsSync(path.join(ramRoot, 'cache', 'ccache', '0', '0', 'obj.o')), false);
     assert.equal(fs.existsSync(path.join(ramRoot, 'cache', 'sccache', 's.bin')), false);
     assert.equal(fs.existsSync(path.join(ramRoot, 'cache', 'go-build', 'g.bin')), false);
-    assert.equal(fs.existsSync(path.join(ramRoot, 'temp', 'junk.tmp')), false);
+    assert.equal(fs.existsSync(path.join(userTempDir, 'junk.tmp')), false);
+    assert.equal(fs.existsSync(path.join(userTempDir, 'ccache', 'tmp.o')), false);
+    assert.equal(fs.existsSync(path.join(userTempDir, 'ccache')), true);
+    assert.equal(fs.existsSync(otherUserTempFile), true, 'Clear Caches must only clear current user temp subdir');
     assert.equal(fs.existsSync(path.join(smLogs, 'uart.log')), true);
     assert.equal(fs.existsSync(path.join(poolItem, 'x.h')), true);
 

@@ -272,7 +272,7 @@ function Get-CrbProjectEntry {
     }
 }
 
-function Upsert-CrbProjectEntry {
+function Set-CrbProjectEntry {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -288,7 +288,7 @@ function Upsert-CrbProjectEntry {
         [string]$Stack = ""
     )
 
-    $normRam = Normalize-RamDiskRoot -RamDiskRoot $RamRoot
+    $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamRoot
     $cleanDirs = [string[]]@(
         foreach ($d in @($JunctionedDirs)) {
             if (-not [string]::IsNullOrWhiteSpace([string]$d)) {
@@ -319,7 +319,7 @@ function Upsert-CrbProjectEntry {
             $prevRam = Get-CrbJsonPropertyValue $existing "ramRoot" $null
             if (-not [string]::IsNullOrWhiteSpace([string]$prevRam)) {
                 try {
-                    $prevNorm = Normalize-RamDiskRoot -RamDiskRoot ([string]$prevRam)
+                    $prevNorm = Resolve-RamDiskRoot -RamDiskRoot ([string]$prevRam)
                     if ($seenRoots.Add($prevNorm)) {
                         $histRoots.Add($prevNorm)
                     }
@@ -330,7 +330,7 @@ function Upsert-CrbProjectEntry {
             foreach ($hr in @($prevHist)) {
                 if (-not [string]::IsNullOrWhiteSpace([string]$hr)) {
                     try {
-                        $hrNorm = Normalize-RamDiskRoot -RamDiskRoot ([string]$hr)
+                        $hrNorm = Resolve-RamDiskRoot -RamDiskRoot ([string]$hr)
                         if ($seenRoots.Add($hrNorm)) {
                             $histRoots.Add($hrNorm)
                         }
@@ -446,7 +446,7 @@ function Resolve-SafeRootSubfolder {
     return ($segments -join '\')
 }
 
-function Normalize-RamDiskRoot {
+function Resolve-RamDiskRoot {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -459,6 +459,8 @@ function Normalize-RamDiskRoot {
 
     return (Resolve-NormalizedPath -Path $RamDiskRoot)
 }
+New-Alias -Name Normalize-RamDiskRoot -Value Resolve-RamDiskRoot -Scope Global -Force
+New-Alias -Name Upsert-CrbProjectEntry -Value Set-CrbProjectEntry -Scope Global -Force
 
 function Resolve-ActiveRamConfig {
     [CmdletBinding()]
@@ -472,7 +474,7 @@ function Resolve-ActiveRamConfig {
     $vol = $cfg.volume
 
     if (-not [string]::IsNullOrWhiteSpace($RamDiskRoot)) {
-        $normRam = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+        $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
         $driveRoot = [System.IO.Path]::GetPathRoot($normRam)
         $isMounted = [System.IO.Directory]::Exists($normRam)
         $isWritable = if ($isMounted) { Test-RamDiskAvailable -RamDiskRoot $normRam -CheckWritable $true } else { $false }
@@ -602,7 +604,7 @@ function Test-RamDiskAvailable {
     )
 
     try {
-        $normRoot = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+        $normRoot = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
         if (-not [System.IO.Directory]::Exists($normRoot)) {
             return $false
         }
@@ -628,7 +630,7 @@ function Get-RamDiskFreeBytes {
     )
 
     try {
-        $normRoot = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+        $normRoot = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
         if (-not [System.IO.Directory]::Exists($normRoot)) {
             return $null
         }
@@ -647,7 +649,7 @@ function Get-RamDiskFreeBytes {
     }
 }
 
-function Ensure-RamDiskBaseLayout {
+function Initialize-RamDiskBaseLayout {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -657,7 +659,7 @@ function Ensure-RamDiskBaseLayout {
         [int]$CcacheMaxSizeMB = 2048
     )
 
-    $normRoot = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+    $normRoot = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
     $driveRoot = [System.IO.Path]::GetPathRoot($normRoot)
 
     if (-not [System.IO.Directory]::Exists($normRoot)) {
@@ -677,6 +679,7 @@ function Ensure-RamDiskBaseLayout {
         throw "RAMDisk root '$normRoot' is not mounted or not writable."
     }
 
+    $userTempDir = Get-CrbUserTempDir -RamDiskRoot $normRoot
     $dirs = @(
         (Join-CrbPath $normRoot "builds"),
         (Join-CrbPath $normRoot "cache"),
@@ -687,7 +690,8 @@ function Ensure-RamDiskBaseLayout {
         (Join-CrbPath $normRoot "cache\deps\pio-libdeps"),
         (Join-CrbPath $normRoot "plugins"),
         (Join-CrbPath $normRoot "temp"),
-        (Join-CrbPath $normRoot "temp\ccache")
+        $userTempDir,
+        (Join-CrbPath $userTempDir "ccache")
     )
 
     foreach ($d in $dirs) {
@@ -705,3 +709,4 @@ function Ensure-RamDiskBaseLayout {
     Sync-CcacheConfig -RamDiskRoot $normRoot -CcacheMaxSizeMB $CcacheMaxSizeMB | Out-Null
     return $normRoot
 }
+New-Alias -Name Ensure-RamDiskBaseLayout -Value Initialize-RamDiskBaseLayout -Scope Global -Force

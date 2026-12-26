@@ -47,10 +47,11 @@ export function registerUiApi(
     scheduleBackgroundRefresh,
     handleAction,
     probeMigration,
-    browseAimInstallerOpt = null,
+    browseAimInstaller = null,
   }
 ) {
   let browseInFlight = false;
+  const sharedTwoClickPath = path.resolve(webRoot, '..', '..', 'shared', 'ui', 'twoClickArm.js');
   function jsonResponse(body, status = 200) {
     return new Response(JSON.stringify(body), {
       status,
@@ -85,13 +86,23 @@ export function registerUiApi(
         () => `src="/${scriptRel}?v=${getAssetVersion(scriptRel)}"`
       );
     }
-    const firstTag = `<script src="/${UI_SCRIPTS[0]}`;
+    const firstTag = `<script type="module" src="/${UI_SCRIPTS[0]}`;
     rendered = rendered.replace(firstTag, () => `${initialStateTag}${firstTag}`);
     return new Response(rendered, {
       contentType: 'text/html; charset=utf-8',
       headers: { 'Cache-Control': 'no-store' },
     });
   });
+
+  app.api(
+    '/shared/ui/twoClickArm.js',
+    () =>
+      new Response(fs.readFileSync(sharedTwoClickPath, 'utf8'), {
+        contentType: 'application/javascript; charset=utf-8',
+        headers: { 'Cache-Control': 'no-store' },
+      }),
+    'GET'
+  );
 
   app.api(
     '/styles.css',
@@ -229,8 +240,8 @@ export function registerUiApi(
       browseInFlight = true;
       try {
         const res =
-          typeof browseAimInstallerOpt === 'function'
-            ? await browseAimInstallerOpt(pickerArgs)
+          typeof browseAimInstaller === 'function'
+            ? await browseAimInstaller(pickerArgs)
             : await runPowerShellJson('browse-file.ps1', pickerArgs, {
                 psDir,
                 dataDir,

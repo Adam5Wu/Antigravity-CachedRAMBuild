@@ -52,25 +52,29 @@ if ($srcCatalogBytes.Length -ge 3 -and $srcCatalogBytes[0] -eq 0xEF -and $srcCat
 }
 $null = Read-TrustedAimCatalog -CatalogPath $srcCatalogPath
 
-# 3. Verify all 10 expected files and their UTF-8 BOM / no-BOM encodings
-$ps1RelFiles = @(
-    'Elevated-AimProvisioner.ps1',
-    'lib/AimReadOnlyCommon.ps1',
-    'lib/AimDiscovery.ps1',
-    'lib/AimTrust.ps1',
-    'lib/AimCommon.ps1',
-    'lib/AimInstaller.ps1',
-    'lib/AimVolume.ps1',
-    'lib/AimSelfUpdate.ps1'
-)
-$jsonRelFiles = @(
-    'manifest-meta.json',
-    'trusted-aim-releases.json'
-)
-$allRelFiles = @($ps1RelFiles + $jsonRelFiles | Sort-Object)
+# 3. Verify all 11 expected files (10 under provisioner/ + shared/ps/SafeDelete.ps1 -> lib/SafeDelete.ps1) and encodings
+$sourceFileMap = [ordered]@{
+    'Elevated-AimProvisioner.ps1' = (Join-Path $provDir 'Elevated-AimProvisioner.ps1')
+    'lib/AimReadOnlyCommon.ps1'   = (Join-Path $provDir 'lib\AimReadOnlyCommon.ps1')
+    'lib/AimDiscovery.ps1'        = (Join-Path $provDir 'lib\AimDiscovery.ps1')
+    'lib/AimTrust.ps1'            = (Join-Path $provDir 'lib\AimTrust.ps1')
+    'lib/AimCommon.ps1'           = (Join-Path $provDir 'lib\AimCommon.ps1')
+    'lib/AimInstaller.ps1'        = (Join-Path $provDir 'lib\AimInstaller.ps1')
+    'lib/AimVolume.ps1'           = (Join-Path $provDir 'lib\AimVolume.ps1')
+    'lib/AimSelfUpdate.ps1'       = (Join-Path $provDir 'lib\AimSelfUpdate.ps1')
+    'lib/SafeDelete.ps1'          = (Join-Path $repoRoot 'shared\ps\SafeDelete.ps1')
+    'manifest-meta.json'          = (Join-Path $provDir 'manifest-meta.json')
+    'trusted-aim-releases.json'   = (Join-Path $provDir 'trusted-aim-releases.json')
+}
+$ps1RelFiles = @($sourceFileMap.Keys | Where-Object { $_.EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase) })
+$jsonRelFiles = @($sourceFileMap.Keys | Where-Object { $_.EndsWith('.json', [System.StringComparison]::OrdinalIgnoreCase) })
+$allRelFiles = @($sourceFileMap.Keys | Sort-Object)
 
 foreach ($rel in $ps1RelFiles) {
-    $fp = Join-Path $provDir ($rel -replace '/', '\')
+    $fp = $sourceFileMap[$rel]
+    if (-not [System.IO.File]::Exists($fp)) {
+        throw "Required provisioner PS1 source missing: '${fp}' (for '${rel}')."
+    }
     $bytes = [System.IO.File]::ReadAllBytes($fp)
     if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
         throw "Expected UTF-8 BOM in '${fp}'."
@@ -80,7 +84,7 @@ foreach ($rel in $ps1RelFiles) {
     [void]$utf8NoBomStrict.GetString($payload)
 }
 foreach ($rel in $jsonRelFiles) {
-    $fp = Join-Path $provDir ($rel -replace '/', '\')
+    $fp = $sourceFileMap[$rel]
     $bytes = [System.IO.File]::ReadAllBytes($fp)
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
         throw "Unexpected UTF-8 BOM in '${fp}'."
@@ -108,7 +112,7 @@ try {
         $archive = New-Object System.IO.Compression.ZipArchive($fsOut, [System.IO.Compression.ZipArchiveMode]::Create, $false)
         try {
             foreach ($rel in $allRelFiles) {
-                $srcFile = Join-Path $provDir ($rel -replace '/', '\')
+                $srcFile = $sourceFileMap[$rel]
                 $rawBytes = [System.IO.File]::ReadAllBytes($srcFile)
                 $entry = $archive.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)
                 $entry.LastWriteTime = $fixedTimestamp

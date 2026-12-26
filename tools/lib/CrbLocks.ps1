@@ -369,7 +369,7 @@ function Get-RamBuildLocks {
     return $liveLocks.ToArray()
 }
 
-function Acquire-RamBuildLock {
+function Lock-RamBuildState {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -427,7 +427,7 @@ function Acquire-RamBuildLock {
             }
 
             if (-not [string]::IsNullOrWhiteSpace($ExpectedRamRoot)) {
-                $normExpected = Normalize-RamDiskRoot -RamDiskRoot $ExpectedRamRoot
+                $normExpected = Resolve-RamDiskRoot -RamDiskRoot $ExpectedRamRoot
                 $postLetter = [string](Get-CrbJsonPropertyValue $postCfg.volume "driveLetter" "")
                 if ([string]::IsNullOrWhiteSpace($postLetter) -or ($postLetter -notmatch '^[A-Za-z]$') -or ($postLetter.ToUpperInvariant() -eq "C")) {
                     throw "RAMDisk driveLetter '$postLetter' became invalid during $Kind lock acquisition."
@@ -459,8 +459,9 @@ function Acquire-RamBuildLock {
         Nonce            = $nonce
     }
 }
+New-Alias -Name Acquire-RamBuildLock -Value Lock-RamBuildState -Scope Global -Force
 
-function Release-RamBuildLock {
+function Unlock-RamBuildState {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
@@ -491,6 +492,7 @@ function Release-RamBuildLock {
     catch {}
     return $false
 }
+New-Alias -Name Release-RamBuildLock -Value Unlock-RamBuildState -Scope Global -Force
 
 # ==============================================================================
 # Per-Project Build Serialization Mutex
@@ -504,7 +506,7 @@ function Get-ProjectBuildMutexName {
     )
 
     $hash16 = Get-Sha256Hex16 -Text ($ProjectKey.ToLowerInvariant())
-    return "Local\Antigravity-CRB-Build-$hash16"
+    return "${script:CrbBuildMutexPrefix}${hash16}"
 }
 
 function Enter-ProjectBuildMutex {

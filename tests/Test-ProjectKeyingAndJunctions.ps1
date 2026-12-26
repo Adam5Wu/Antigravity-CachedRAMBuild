@@ -536,47 +536,41 @@ Write-Output 'SHELL_OK'
         }
     }
 
-    Assert-Test "8. Register-Plugin.ps1 AgentTooling shim templates (canonical-repo refusal & base-junction Push-Location)" {
+    Assert-Test "8. Registered plugin bundle (lib-readonly, shared/, base-junction Push-Location, Env:\ guard, LASTEXITCODE)" {
         $regScript = Join-Path $repoRoot "Register-Plugin.ps1"
         $regSrc = [System.IO.File]::ReadAllText($regScript)
-        Assert-True ($regSrc -notmatch "tools\\Elevated-AimProvisioner\.ps1") "Register-Plugin.ps1 must not require removed tools\Elevated-AimProvisioner.ps1"
+        Assert-True ($regSrc -notmatch "Add\(['""]tools\\Elevated-AimProvisioner\.ps1") "Register-Plugin.ps1 must not require removed tools\Elevated-AimProvisioner.ps1"
+        Assert-True ($regSrc -notmatch "InstallAgentToolingShims") "Register-Plugin.ps1 must not define removed -InstallAgentToolingShims"
         Assert-True ($regSrc -match "lib-readonly") "Register-Plugin.ps1 must sync tools\lib-readonly"
         foreach ($roFile in @("AimReadOnlyCommon.ps1", "AimDiscovery.ps1", "AimTrust.ps1", "trusted-aim-releases.json")) {
             Assert-True ($regSrc -match [regex]::Escape($roFile)) "Register-Plugin.ps1 must reference read-only file '$roFile'"
         }
-        Assert-True ($regSrc -match "provisioner\\Elevated-AimProvisioner\.ps1") "Register-Plugin.ps1 must require provisioner\Elevated-AimProvisioner.ps1"
 
         $shimIsoRoot = Join-Path $testRoot "shim_iso"
         $fakeUserHome = Join-Path $shimIsoRoot "home"
         $fakePluginRoot = Join-Path $fakeUserHome ".gemini\config\plugins\cached-ram-build"
-        $fakeAgentDir = Join-Path $shimIsoRoot "AgentTooling"
-        $fakeGithubRepo = Join-Path $fakeUserHome "Documents\GitHub\DemoRepo"
         $ramWtTarget = "${ramDrive}:\worktrees\DemoRepo\ephem-slug"
         $wsSpaceDir = Join-Path $shimIsoRoot "Workspace With Spaces"
         $wsBaseJunction = Join-Path $wsSpaceDir "ephem-slug"
 
-        foreach ($d in @($fakeAgentDir, $fakeGithubRepo, $ramWtTarget, $wsSpaceDir)) {
+        foreach ($d in @($ramWtTarget, $wsSpaceDir)) {
             [System.IO.Directory]::CreateDirectory($d) | Out-Null
         }
 
         $null = & cmd /c mklink /J "`"$wsBaseJunction`"" "`"$ramWtTarget`""
         if ($LASTEXITCODE -ne 0) { throw "mklink /J for base junction failed." }
 
-        $invokeShimPath = Join-Path $fakeAgentDir "Invoke-ProjectBuild.ps1"
-        $enterShimPath = Join-Path $fakeAgentDir "Enter-BuildEnv.ps1"
-        $manageShimPath = Join-Path $fakeAgentDir "Manage-BuildRamDisk.ps1"
+        $invokeToolPath = Join-Path $fakePluginRoot "tools\Invoke-CachedBuild.ps1"
+        $enterToolPath = Join-Path $fakePluginRoot "tools\Enter-BuildEnv.ps1"
         $manageToolPath = Join-Path $fakePluginRoot "tools\Manage-BuildRamDisk.ps1"
 
-        # Seed a legacy generated Manage-BuildRamDisk.ps1 shim and verify -InstallAgentToolingShims removes it
-        [System.IO.File]::WriteAllText($manageShimPath, "# legacy shim`r`nfunction Resolve-CrbShimPluginToolsDir {}`r`n", (New-Object System.Text.UTF8Encoding($true)))
+        $regRes = Invoke-InProcessPowerShell -ScriptText "& '$regScript' -PluginRoot '$fakePluginRoot'"
+        Assert-Equal $regRes.ExitCode 0 "Register-Plugin.ps1 failed: $($regRes.Output)"
 
-        $shimRegRes = Invoke-InProcessPowerShell -ScriptText "& '$regScript' -PluginRoot '$fakePluginRoot' -InstallAgentToolingShims -AgentToolingDir '$fakeAgentDir'"
-        Assert-Equal $shimRegRes.ExitCode 0 "Register-Plugin.ps1 -InstallAgentToolingShims failed: $($shimRegRes.Output)"
-
-        Assert-True ([System.IO.File]::Exists($invokeShimPath)) "Invoke-ProjectBuild.ps1 shim missing"
-        Assert-True ([System.IO.File]::Exists($enterShimPath)) "Enter-BuildEnv.ps1 shim missing"
-        Assert-True (-not [System.IO.File]::Exists($manageShimPath)) "Legacy Manage-BuildRamDisk.ps1 shim should be removed and not recreated"
+        Assert-True ([System.IO.File]::Exists($invokeToolPath)) "Registered tools\Invoke-CachedBuild.ps1 missing"
+        Assert-True ([System.IO.File]::Exists($enterToolPath)) "Registered tools\Enter-BuildEnv.ps1 missing"
         Assert-True ([System.IO.File]::Exists($manageToolPath)) "Registered tools\Manage-BuildRamDisk.ps1 missing"
+        Assert-True ([System.IO.File]::Exists((Join-Path $fakePluginRoot "shared\ps\SafeDelete.ps1"))) "Registered shared\ps\SafeDelete.ps1 missing"
         foreach ($roFile in @("AimReadOnlyCommon.ps1", "AimDiscovery.ps1", "AimTrust.ps1", "trusted-aim-releases.json")) {
             Assert-True ([System.IO.File]::Exists((Join-Path $fakePluginRoot "tools\lib-readonly\$roFile"))) "Registered tools\lib-readonly\$roFile missing"
         }
@@ -595,56 +589,47 @@ Write-Output 'SHELL_OK'
 
         Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
         try {
-            $shimTestCmd = @"
+            $bundleTestCmd = @"
 `$ErrorActionPreference = 'Stop'
-# 1. Canonical repo refusal
-`$refused = `$false
-try {
-    & '$invokeShimPath' -WorktreePath '$fakeGithubRepo' -- cmd /c 'echo NO'
-} catch {
-    `$refused = `$_.Exception.Message -match 'Refusing to build inside canonical central repository'
-}
-if (-not `$refused) { throw 'Invoke-ProjectBuild shim did not refuse canonical repo' }
+# 1. Registered Invoke-CachedBuild accepts space-containing base junction via -ProjectPath & scopes TEMP to RAMDisk
+`$invOut = (& '$invokeToolPath' -ProjectPath '$wsBaseJunction' -- cmd /c 'echo TEMP=%TEMP%' 2>&1 | Out-String)
+if (`$LASTEXITCODE -ne 0 -or `$invOut -notmatch [regex]::Escape('${ramDrive}:\temp\')) { throw "Registered Invoke-CachedBuild did not scope TEMP on base junction: `$invOut" }
 
-# 2. Invoke-ProjectBuild resolves base junction to space-free RAMDisk target
-`$invOut = (& '$invokeShimPath' -WorktreePath '$wsBaseJunction' -- cmd /c cd 2>&1 | Out-String)
-if (`$LASTEXITCODE -ne 0 -or `$invOut -notmatch [regex]::Escape('$ramWtTarget')) { throw "Invoke-ProjectBuild did not resolve base junction: `$invOut" }
-
-# 3. Enter-BuildEnv resolves base junction and Push-Locations into space-free target
+# 2. Registered Enter-BuildEnv activates [RAM:...] prompt & per-user TEMP cleanly inside base junction
 Push-Location -LiteralPath '$wsBaseJunction'
-. '$enterShimPath'
-`$curLoc = (Get-Location).Path
-if (-not `$curLoc.Equals('$ramWtTarget', [System.StringComparison]::OrdinalIgnoreCase)) { throw "Enter-BuildEnv shim did not Push-Location to `$ramWtTarget (got `$curLoc)" }
+. '$enterToolPath'
+if (`$env:TEMP -notlike '${ramDrive}:\temp\*') { throw "Registered Enter-BuildEnv did not scope TEMP (got `$env:TEMP)" }
 `$p = prompt
-if (`$p -match '\[OUTSIDE-PROJECT!\]') { throw "Enter-BuildEnv prompt falsely showed [OUTSIDE-PROJECT!]: `$p" }
+if (`$p -notmatch '\[RAM:') { throw "Registered Enter-BuildEnv prompt did not show [RAM:...]: `$p" }
+if (`$p -match '\[OUTSIDE-PROJECT!\]') { throw "Registered Enter-BuildEnv prompt falsely showed [OUTSIDE-PROJECT!]: `$p" }
 Exit-BuildEnv
 Pop-Location
 
-# 4. Non-FileSystem PSDrive (Env:\) omitted -WorktreePath gives clean error (not NotSupportedException), explicit -WorktreePath succeeds
+# 3. Non-FileSystem PSDrive (Env:\) omitted -ProjectPath gives clean error, explicit -ProjectPath succeeds
 Push-Location 'Env:\'
 try {
     `$enterEnvErr = ''
-    try { . '$enterShimPath' } catch { `$enterEnvErr = `$_.Exception.Message }
-    if (`$enterEnvErr -notmatch 'not a FileSystem directory') { throw "Enter-BuildEnv from Env:\ expected clean FileSystem error, got: `$enterEnvErr" }
+    try { . '$enterToolPath' } catch { `$enterEnvErr = `$_.Exception.Message }
+    if (`$enterEnvErr -notmatch 'not a FileSystem directory') { throw "Registered Enter-BuildEnv from Env:\ expected clean FileSystem error, got: `$enterEnvErr" }
 
     `$invokeEnvErr = ''
-    try { & '$invokeShimPath' -- cmd /c 'echo NO' } catch { `$invokeEnvErr = `$_.Exception.Message }
-    if (`$invokeEnvErr -notmatch 'not a FileSystem directory') { throw "Invoke-ProjectBuild from Env:\ expected clean FileSystem error, got: `$invokeEnvErr" }
+    try { & '$invokeToolPath' -- cmd /c 'echo NO' } catch { `$invokeEnvErr = `$_.Exception.Message }
+    if (`$invokeEnvErr -notmatch 'not a FileSystem directory') { throw "Registered Invoke-CachedBuild from Env:\ expected clean FileSystem error, got: `$invokeEnvErr" }
 
-    `$envExpOut = (& '$invokeShimPath' -WorktreePath '$wsBaseJunction' -- cmd /c cd 2>&1 | Out-String)
-    if (`$LASTEXITCODE -ne 0 -or `$envExpOut -notmatch [regex]::Escape('$ramWtTarget')) { throw "Invoke-ProjectBuild explicit -WorktreePath from Env:\ failed: `$envExpOut" }
+    `$envExpOut = (& '$invokeToolPath' -ProjectPath '$wsBaseJunction' -- cmd /c 'echo ENV_PASS' 2>&1 | Out-String)
+    if (`$LASTEXITCODE -ne 0 -or `$envExpOut -notmatch 'ENV_PASS') { throw "Registered Invoke-CachedBuild explicit -ProjectPath from Env:\ failed: `$envExpOut" }
 } finally {
     Pop-Location
 }
 
-# 5. Registered Manage-BuildRamDisk.ps1 tool on non-Git folder leaves `$LASTEXITCODE = 0
+# 4. Registered Manage-BuildRamDisk.ps1 tool on non-Git folder leaves `$LASTEXITCODE = 0
 `$null = & '$manageToolPath' -ProjectPath '$nonGitDir'
 if (`$LASTEXITCODE -ne 0) { throw "Manage-BuildRamDisk.ps1 on non-Git folder leaked LASTEXITCODE=`$LASTEXITCODE" }
-Write-Output 'SHIM_SYNERGY_OK'
+Write-Output 'BUNDLE_SYNERGY_OK'
 "@
-            $shimRunRes = Invoke-InProcessPowerShell -ScriptText $shimTestCmd -EnvOverrides @{ USERPROFILE = $fakeUserHome }
-            Assert-Equal $shimRunRes.ExitCode 0 "Shim test failed: $($shimRunRes.Output)"
-            Assert-True ($shimRunRes.Output -match 'SHIM_SYNERGY_OK') "Expected SHIM_SYNERGY_OK: $($shimRunRes.Output)"
+            $bundleRunRes = Invoke-InProcessPowerShell -ScriptText $bundleTestCmd -EnvOverrides @{ USERPROFILE = $fakeUserHome }
+            Assert-Equal $bundleRunRes.ExitCode 0 "Registered bundle test failed: $($bundleRunRes.Output)"
+            Assert-True ($bundleRunRes.Output -match 'BUNDLE_SYNERGY_OK') "Expected BUNDLE_SYNERGY_OK: $($bundleRunRes.Output)"
         }
         finally {
             Remove-DirectoryJunction -Path $wsBaseJunction | Out-Null

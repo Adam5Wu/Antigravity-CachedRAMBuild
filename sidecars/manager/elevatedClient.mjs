@@ -1,8 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { StringDecoder } from 'node:string_decoder';
-import { queryCurrentUserSid, readJsonSafe, runPowerShellJson, stripBom } from './fsSafe.mjs';
+import {
+  ELEVATED_EXIT_CODES,
+  createElevatedIpcClient,
+  encodeProvisionerWireArgs as encodeSharedProvisionerWireArgs,
+} from '../../shared/js/elevatedClient.mjs';
+import { queryCurrentUserSid, readJsonSafe, runPowerShellJson } from './fsSafe.mjs';
 import { DRIVE_LETTER_RE, USER_SID_RE } from './config.mjs';
 import { isPidAliveBasic } from './locks.mjs';
 import {
@@ -11,6 +15,8 @@ import {
   parseSemver,
   compareSemver,
 } from './provisionerCatalog.mjs';
+
+export { ELEVATED_EXIT_CODES };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,36 +49,11 @@ export const KNOWN_PROVISIONER_SWITCHES = new Set([
   'AsJson',
 ]);
 
-const PS_ARG_KEY_RE = /^-([A-Za-z0-9]+)$/;
-const PS_COLON_ARG_RE = /^-.*:/;
-
 export function encodeProvisionerWireArgs(psArgs) {
   if (!Array.isArray(psArgs)) {
     throw new Error('Provisioner arguments must be an array.');
   }
-  const encoded = [];
-  for (let i = 0; i < psArgs.length; i += 1) {
-    const rawToken = String(psArgs[i] ?? '');
-    const keyMatch = rawToken.match(PS_ARG_KEY_RE);
-    if (!keyMatch) {
-      throw new Error(`Invalid provisioner parameter token '${rawToken}'.`);
-    }
-    const key = keyMatch[1];
-    if (KNOWN_PROVISIONER_SWITCHES.has(key)) {
-      encoded.push(`-${key}=true`);
-      continue;
-    }
-    if (i + 1 >= psArgs.length || psArgs[i + 1] === undefined || psArgs[i + 1] === null) {
-      throw new Error(`Missing value for provisioner parameter '-${key}'.`);
-    }
-    const val = String(psArgs[i + 1]);
-    i += 1;
-    if (PS_COLON_ARG_RE.test(val)) {
-      throw new Error(`Disallowed colon-prefixed value for '-${key}': '${val}'.`);
-    }
-    encoded.push(`-${key}`, val);
-  }
-  return encoded;
+  return encodeSharedProvisionerWireArgs(psArgs, { knownSwitches: KNOWN_PROVISIONER_SWITCHES });
 }
 
 function escapePsSingleQuoted(value) {
@@ -219,7 +200,7 @@ export function buildBootstrapTrampoline({
     '$expectedFiles = @(',
     "  'Elevated-AimProvisioner.ps1', 'manifest-meta.json', 'trusted-aim-releases.json',",
     "  'lib/AimReadOnlyCommon.ps1', 'lib/AimDiscovery.ps1', 'lib/AimTrust.ps1',",
-    "  'lib/AimCommon.ps1', 'lib/AimInstaller.ps1', 'lib/AimVolume.ps1', 'lib/AimSelfUpdate.ps1'",
+    "  'lib/AimCommon.ps1', 'lib/AimInstaller.ps1', 'lib/AimVolume.ps1', 'lib/AimSelfUpdate.ps1', 'lib/SafeDelete.ps1'",
     ')',
     '$secProto = [System.Net.SecurityProtocolType]::Tls12',
     "if ([Enum]::IsDefined([System.Net.SecurityProtocolType], 'Tls13')) { $secProto = $secProto -bor [System.Net.SecurityProtocolType]::Tls13 }",
@@ -427,10 +408,10 @@ export function createElevatedClient({
   clearActiveUiJob,
   bumpSeq,
   isClosed,
-  userSidOpt,
-  refreshExplorerVolumeOpt,
+  userSid,
+  refreshExplorerVolume,
   skipExplorerRefresh = false,
-  probeProvisionerMutexOpt = null,
+  probeProvisionerMutex = null,
   provisionerCatalog = null,
   sidecarVersion = DEFAULT_PKG_VERSION,
   expectedProtocol = 1,
@@ -439,6 +420,11 @@ export function createElevatedClient({
 }) {
   let reconcileTimer = null;
   let cachedUserSid = null;
+  const sharedIpcClient = createElevatedIpcClient({
+    dataDirResolver: () => elevatedDataDir,
+    callerPlugin: 'cached-ram-build',
+    fetchImpl: fetchFn,
+  });
 
   const effectiveCatalog =
     provisionerCatalog ||
@@ -569,167 +555,79 @@ export function createElevatedClient({
       setJobProgress({ logLine: 'Syncing verified AIM catalog…' });
     }
 
-    const url = `http://127.0.0.1:${elev.port}/ipc/requests`;
-    const body = {
-      mode: 'ScriptText',
-      reason: fullReason,
-      script: scriptText,
-      args: encodedArgs,
-      workDir: dataDir,
-      encoding: 'auto',
-      normalWindow: false,
-      targetMeta: null,
-      sourceMeta: {
-        conversationId: '',
-        stepIndex: 0,
-        toolCallId: '',
-      },
-    };
-
     try {
-      const resp = await fetchFn(url, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${elev.token}`,
-          'Content-Type': 'application/json; charset=utf-8',
-          Accept: 'text/event-stream',
+      const ipcRes = await sharedIpcClient.request({
+        mode: 'ScriptText',
+        reason: fullReason,
+        script: scriptText,
+        args: encodedArgs,
+        workDir: dataDir,
+        encoding: 'auto',
+        normalWindow: false,
+        targetMeta: null,
+        sourceMeta: {
+          conversationId: '',
+          stepIndex: 0,
+          toolCallId: '',
         },
-        body: JSON.stringify(body),
-      });
-
-      if (!resp.ok) {
-        let errJson = null;
-        try {
-          errJson = await resp.json();
-        } catch {}
-        const msg = errJson?.message || errJson?.error || `elevated-exec returned HTTP ${resp.status}`;
-        const e = new Error(msg);
-        e.httpStatus = resp.status;
-        e.outcome = errJson?.outcome || null;
-        e.exitCode = errJson?.exitCode ?? null;
-        throw e;
-      }
-
-      const stdoutLines = [];
-      const stderrLines = [];
-      let finalOutcome = null;
-      let currentEvent = 'message';
-      let dataLines = [];
-      const decoder = new StringDecoder('utf8');
-      let lineBuf = '';
-
-      const processLine = (rawLine) => {
-        const line = rawLine.replace(/\r$/, '');
-        if (line === '') {
-          if (dataLines.length > 0) {
-            const payloadStr = dataLines.join('\n');
-            dataLines = [];
-            let payload = null;
-            try {
-              payload = JSON.parse(payloadStr);
-            } catch {
-              payload = { text: payloadStr };
+        onEvent: (currentEvent, payload) => {
+          if (currentEvent === 'pending' || currentEvent === 'state') {
+            const st = payload?.state || 'RUNNING';
+            const runningMsgMap = {
+              Unmount: 'Removing RAMDisk (High IL)…',
+              UninstallAll: 'Removing RAMDisk & AIM Toolkit driver (High IL)…',
+              UpdateAim: 'Updating AIM Toolkit (High IL)…',
+              SetDefenderExclusion: 'Updating Windows Defender exclusion (High IL)…',
+              SetVolumeLabel: 'Updating volume label (High IL)…',
+              MoveDriveLetter: 'Moving RAMDisk drive letter (High IL)…',
+              Rebuild: 'Rebuilding RAMDisk (High IL)…',
+              Mount: 'Remounting RAMDisk (High IL)…',
+              FinishPostRebootMount: 'Mounting RAMDisk after reboot (High IL)…',
+            };
+            const curJob = getActiveUiJob();
+            const runningMsg = runningMsgMap[curJob?.action] || 'Provisioning RAMDisk (High IL)…';
+            const msg =
+              st === 'AWAITING_CLICK1'
+                ? 'Awaiting Click-1 Approval in Elevated Execution…'
+                : st === 'AWAITING_UAC'
+                  ? 'Awaiting Windows UAC prompt…'
+                  : st === 'RUNNING'
+                    ? runningMsg
+                    : `Queued (${st})…`;
+            setJobProgress({ elevatedState: st, phase: st.toLowerCase(), message: msg });
+          } else if (currentEvent === 'stdout' && payload?.text != null) {
+            for (const l of String(payload.text).split(/\r?\n/)) {
+              if (l) {
+                setJobProgress({ logLine: l });
+                if (l.includes('[cached-ram-build] STATUS=SYNC_OK')) {
+                  setJobProgress({ logLine: 'Provisioner & verified AIM catalog synchronized.' });
+                } else if (l.includes('[cached-ram-build] STATUS=SYNC_CATALOG_ONLY_OK')) {
+                  setJobProgress({ logLine: 'Updated verified AIM catalog (compatibility fallback).' });
+                } else if (l.includes('[cached-ram-build] STATUS=SYNC_SKIPPED_OFFLINE')) {
+                  setJobProgress({
+                    logLine: `Provisioner sync skipped (offline; using installed v${installedMeta?.version || sidecarVersion}).`,
+                  });
+                } else if (l.includes('[cached-ram-build] STATUS=SYNC_SKIPPED_INCOMPATIBLE_SCHEMA')) {
+                  setJobProgress({
+                    logLine: 'Skipped AIM catalog sync (newer catalog format requires plugin update).',
+                  });
+                }
+              }
             }
-            if (currentEvent === 'pending' || currentEvent === 'state') {
-              const st = payload?.state || 'RUNNING';
-              const runningMsgMap = {
-                Unmount: 'Removing RAMDisk (High IL)…',
-                UninstallAll: 'Removing RAMDisk & AIM Toolkit driver (High IL)…',
-                UpdateAim: 'Updating AIM Toolkit (High IL)…',
-                SetDefenderExclusion: 'Updating Windows Defender exclusion (High IL)…',
-                SetVolumeLabel: 'Updating volume label (High IL)…',
-                MoveDriveLetter: 'Moving RAMDisk drive letter (High IL)…',
-                Rebuild: 'Rebuilding RAMDisk (High IL)…',
-                Mount: 'Remounting RAMDisk (High IL)…',
-                FinishPostRebootMount: 'Mounting RAMDisk after reboot (High IL)…',
-              };
-              const curJob = getActiveUiJob();
-              const runningMsg = runningMsgMap[curJob?.action] || 'Provisioning RAMDisk (High IL)…';
-              const msg =
-                st === 'AWAITING_CLICK1'
-                  ? 'Awaiting Click-1 Approval in Elevated Execution…'
-                  : st === 'AWAITING_UAC'
-                    ? 'Awaiting Windows UAC prompt…'
-                    : st === 'RUNNING'
-                      ? runningMsg
-                      : `Queued (${st})…`;
-              setJobProgress({ elevatedState: st, phase: st.toLowerCase(), message: msg });
-            } else if (currentEvent === 'stdout' && payload?.text != null) {
-              const txt = String(payload.text);
-              for (const l of txt.split(/\r?\n/)) {
-                if (l) {
-                  stdoutLines.push(l);
-                  setJobProgress({ logLine: l });
-                  if (l.includes('[cached-ram-build] STATUS=SYNC_OK')) {
-                    setJobProgress({ logLine: 'Provisioner & verified AIM catalog synchronized.' });
-                  } else if (l.includes('[cached-ram-build] STATUS=SYNC_CATALOG_ONLY_OK')) {
-                    setJobProgress({ logLine: 'Updated verified AIM catalog (compatibility fallback).' });
-                  } else if (l.includes('[cached-ram-build] STATUS=SYNC_SKIPPED_OFFLINE')) {
-                    setJobProgress({
-                      logLine: `Provisioner sync skipped (offline; using installed v${installedMeta?.version || sidecarVersion}).`,
-                    });
-                  } else if (l.includes('[cached-ram-build] STATUS=SYNC_SKIPPED_INCOMPATIBLE_SCHEMA')) {
-                    setJobProgress({
-                      logLine: 'Skipped AIM catalog sync (newer catalog format requires plugin update).',
-                    });
-                  }
-                }
+          } else if (currentEvent === 'stderr' && payload?.text != null) {
+            for (const l of String(payload.text).split(/\r?\n/)) {
+              if (l) {
+                setJobProgress({ logLine: `[stderr] ${l}` });
               }
-            } else if (currentEvent === 'stderr' && payload?.text != null) {
-              const txt = String(payload.text);
-              for (const l of txt.split(/\r?\n/)) {
-                if (l) {
-                  stderrLines.push(l);
-                  setJobProgress({ logLine: `[stderr] ${l}` });
-                }
-              }
-            } else if (currentEvent === 'outcome' || (currentEvent === 'done' && !finalOutcome)) {
-              finalOutcome = payload;
             }
           }
-          currentEvent = 'message';
-          return;
-        }
-        if (line.startsWith(':')) return;
-        if (line.startsWith('event:')) {
-          currentEvent = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trimStart());
-        }
-      };
+        },
+      });
 
-      if (resp.body && typeof resp.body.getReader === 'function') {
-        const reader = resp.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          lineBuf += decoder.write(Buffer.from(value));
-          const parts = lineBuf.split('\n');
-          lineBuf = parts.pop() || '';
-          for (const p of parts) processLine(p);
-        }
-        lineBuf += decoder.end();
-        if (lineBuf) {
-          for (const p of lineBuf.split('\n')) processLine(p);
-        }
-        processLine('');
-      } else {
-        const fullText = await resp.text();
-        for (const p of fullText.split('\n')) processLine(p);
-        processLine('');
-      }
-
-      const rebootRequired = stdoutLines.some((l) => l.includes('[cached-ram-build] STATUS=REBOOT_REQUIRED'));
-      const exitCode = finalOutcome?.exitCode ?? 0;
-      const outcome = finalOutcome?.outcome || (exitCode === 0 ? 'COMPLETED' : 'FAILED');
+      const rebootRequired = ipcRes.stdoutLines.some((l) => l.includes('[cached-ram-build] STATUS=REBOOT_REQUIRED'));
       return {
-        ok: outcome === 'COMPLETED' && exitCode === 0,
-        outcome,
-        exitCode,
-        message: finalOutcome?.message || '',
+        ...ipcRes,
         rebootRequired,
-        stdoutLines,
-        stderrLines,
       };
     } finally {
       effectiveCatalog.invalidateProvisionerMetaCache();
@@ -745,13 +643,13 @@ export function createElevatedClient({
       typeof oldDriveLetter === 'string' && DRIVE_LETTER_RE.test(oldDriveLetter.trim())
         ? oldDriveLetter.trim().toUpperCase()
         : '';
-    if (typeof refreshExplorerVolumeOpt === 'function') {
+    if (typeof refreshExplorerVolume === 'function') {
       try {
-        await refreshExplorerVolumeOpt({ driveLetter: newLtr || null, oldDriveLetter: oldLtr || null });
+        await refreshExplorerVolume({ driveLetter: newLtr || null, oldDriveLetter: oldLtr || null });
       } catch {}
       return;
     }
-    if (skipExplorerRefresh || process.platform !== 'win32' || (!newLtr && !oldLtr)) {
+    if (skipExplorerRefresh || (!newLtr && !oldLtr)) {
       return;
     }
     try {
@@ -764,31 +662,26 @@ export function createElevatedClient({
   }
 
   async function resolveCurrentUserSid() {
-    if (userSidOpt !== undefined && userSidOpt !== null) {
-      const cand = String(userSidOpt).trim();
+    if (userSid !== undefined && userSid !== null) {
+      const cand = String(userSid).trim();
       return USER_SID_RE.test(cand) ? cand : '';
     }
     if (cachedUserSid) return cachedUserSid;
-    if (process.platform !== 'win32') {
-      cachedUserSid = 'S-1-5-21-0-0-0-1000';
-      return cachedUserSid;
-    }
     const sid = await queryCurrentUserSid({ timeoutMs: 2000, strict: true });
     if (sid) cachedUserSid = sid;
     return sid;
   }
 
   async function probeProvisionerMutexState() {
-    if (typeof probeProvisionerMutexOpt === 'function') {
+    if (typeof probeProvisionerMutex === 'function') {
       try {
-        const res = await probeProvisionerMutexOpt();
+        const res = await probeProvisionerMutex();
         return { held: Boolean(res && typeof res === 'object' ? res.held : res), error: false };
       } catch (err) {
         console.warn('[elevatedClient] provisioner mutex mock probe failed:', err?.message || err);
         return { held: false, error: true };
       }
     }
-    if (process.platform !== 'win32') return { held: false, error: false };
     try {
       const res = await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
       return { held: Boolean(res?.held), error: false };

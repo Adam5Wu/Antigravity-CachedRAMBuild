@@ -64,13 +64,13 @@ Exit-BuildEnv
 
 ## 4. Diagnostics & Troubleshooting
 
-1. **Inspect Status First**: Run `& "<plugin-root>\tools\Manage-BuildRamDisk.ps1"` (or read `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\config.json`, fallback `$HOME\.gemini\antigravity\...`).
+1. **Inspect Status & Data Paths**: Run `& "<plugin-root>\tools\Manage-BuildRamDisk.ps1"` (or read `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\config.json`, fallback `$HOME\.gemini\antigravity\...`; `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). User temporary files live under `<RamRoot>\temp\<userKey>\`.
 2. **Common Failures**:
    - **`unmounted` / `reboot_required`**: Direct user to `[Cached RAM Build](sidecar://cached-ram-build/manager/)` for **Remount** or **Finish Mount After Reboot** (or ask before `-AllowSsdFallback`).
    - **Active lock / `409 Conflict`**: Wait for `Invoke-CachedBuild.ps1`, run `Exit-BuildEnv`, or stop the holding plugin consumer; never delete lock files manually.
    - **Trust / Signature (`AIM_TRUST_CONFIRM_REQUIRED`, `AIM_PINNED_UNAVAILABLE`, `signature_invalid`, `AIM_UNPINNED_INSTALLER`)**: Direct user to `[Cached RAM Build](sidecar://cached-ram-build/manager/)` trust prompt (**Clean Reinstall**, **Clean Uninstall**, or **Trust** — never offered for `signature_invalid`), or select `Latest` / `Local` in Dormant Advanced.
    - **Provisioner Bootstrap / Air-Gapped / Offline Sync**: On first run (or if `C:\Program Files\CachedRamBuild\` fails integrity checks), the next elevated action bootstraps `v<sidecarVersion>` over locked-down GitHub HTTPS + `SHA256SUMS.txt`. In air-gapped environments (or before a release tag exists), extract `CRB-Provisioner.zip` after verifying `SHA256SUMS.txt` and run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Elevated-AimProvisioner.ps1 -Action InstallSelf -InstallDir 'C:\Program Files\CachedRamBuild'` as Administrator (`InstallSelf` strips `:Zone.Identifier` safely). For local worktree dev testing, register with `Register-Plugin.ps1 -LinkSource -TestOnlyTrustSource` (installs to `%LOCALAPPDATA%\CachedRamBuild-Test\` and never touches `%ProgramFiles%`).
-   - **Exit `1223` / `1202`–`1206` / `1460`**: `1223` = UAC cancelled; `1202`–`1206`/`1460` = broker/runner/validation/timeout in `[Elevated Execution](sidecar://elevated-exec/broker/)`.
+   - **Exit `1223` / `1201` / `1202`–`1207` / `1460`**: `1223` = UAC denied; `1201` = request cancelled; `1207` = process terminated; `1202`–`1206` / `1460` = broker, runner, validation, or timeout failure in `[Elevated Execution](sidecar://elevated-exec/broker/)`.
 
 ---
 

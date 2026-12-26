@@ -1877,4 +1877,41 @@ test('14. v3.0.0 UI contract: zero hardcoded 20260420, empty pinnedVer guard, ad
     },
   });
   assert.equal(bannerEl.classList.contains('hidden'), true, '#plugin-update-banner must hide when pluginUpdateAdvisory.available becomes false');
+
+  // 14e. #acl-drift-warn banner shows when active disk has aclDrift.drifted === true and hides when false
+  await hAdv.getEl('btn-settings').dispatch('click');
+  const activeBaseSnap = {
+    ...hAdv.getSnap(),
+    seq: 6,
+    config: {
+      ...hAdv.getSnap().config,
+      state: 'active',
+      volume: { ...hAdv.getSnap().config.volume, driveLetter: 'R' },
+    },
+    scan: { ...hAdv.getSnap().scan, mounted: true },
+    aclDrift: { drifted: false, driveLetter: 'R', issues: [] },
+  };
+  await hAdv.pushStream(activeBaseSnap);
+  const aclEl = hAdv.getEl('acl-drift-warn');
+  assert.equal(aclEl.classList.contains('hidden'), true, '#acl-drift-warn must stay hidden without ACL drift');
+
+  await hAdv.pushStream({
+    ...activeBaseSnap,
+    seq: 7,
+    aclDrift: {
+      drifted: true,
+      driveLetter: 'R',
+      issues: ['Missing Authenticated Users (AD) ACE on R:\\temp'],
+    },
+  });
+  assert.equal(aclEl.classList.contains('hidden'), false, '#acl-drift-warn must show when aclDrift.drifted is true');
+  assert.match(aclEl.textContent, /ACL drift/i);
+  assert.match(aclEl.textContent, /R:\\/);
+
+  await hAdv.pushStream({
+    ...activeBaseSnap,
+    seq: 8,
+    aclDrift: { drifted: false, driveLetter: 'R', issues: [] },
+  });
+  assert.equal(aclEl.classList.contains('hidden'), true, '#acl-drift-warn must hide once ACL drift clears');
 });

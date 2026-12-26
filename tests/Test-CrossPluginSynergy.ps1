@@ -500,18 +500,24 @@ process.exit(0);
     }
 
     Assert-Test "4. Clear Caches preservation of plugins\ and ccache.conf" {
-        [System.IO.Directory]::CreateDirectory("${ramDrive}:\temp") | Out-Null
-        $junkTmp = "${ramDrive}:\temp\junk.tmp"
+        . (Join-Path $toolsDir "lib\CrbCore.ps1")
+        $userTempDir = Get-CrbUserTempDir -RamDiskRoot "${ramDrive}:\"
+        [System.IO.Directory]::CreateDirectory($userTempDir) | Out-Null
+        $junkTmp = Join-Path $userTempDir "junk.tmp"
+        $otherUserTemp = "${ramDrive}:\temp\other_user_9999\keep.tmp"
+        [System.IO.Directory]::CreateDirectory((Split-Path -Parent $otherUserTemp)) | Out-Null
         $ccacheBucket = "${ramDrive}:\cache\ccache\0\0"
         [System.IO.Directory]::CreateDirectory($ccacheBucket) | Out-Null
         $dummyObj = Join-Path $ccacheBucket "dummy.o"
         $ccacheConf = "${ramDrive}:\cache\ccache\ccache.conf"
         [System.IO.File]::WriteAllText($junkTmp, "junk")
+        [System.IO.File]::WriteAllText($otherUserTemp, "other")
         [System.IO.File]::WriteAllText($dummyObj, "obj")
 
         $rClear = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "clear-caches" }
         Assert-Equal $rClear.Status 200 "clear-caches failed"
-        Assert-True (-not [System.IO.File]::Exists($junkTmp)) "temp\\junk.tmp must be deleted"
+        Assert-True (-not [System.IO.File]::Exists($junkTmp)) "temp\<userKey>\junk.tmp must be deleted"
+        Assert-True ([System.IO.File]::Exists($otherUserTemp)) "temp\other_user_9999\keep.tmp must be preserved"
         Assert-True (-not [System.IO.File]::Exists($dummyObj)) "cache\\ccache\\0\\0\\dummy.o must be deleted"
         Assert-True ([System.IO.File]::Exists($ccacheConf)) "ccache.conf must be preserved"
         Assert-True ([System.IO.File]::Exists($mon.log_file)) "plugins\\ log file must be preserved"
@@ -580,14 +586,14 @@ print(f"LEASE_OK|TEMP={temp_val}")
         $buildOut = $leaseRes.Output
         $ec = $leaseRes.ExitCode
         Assert-Equal $ec 0 "Invoke-CachedBuild UploadPortLease failed: $buildOut"
-        Assert-True ($buildOut -match 'LEASE_OK\|TEMP=([A-Za-z]:\\temp)') "Expected redirected TEMP and LEASE_OK: $buildOut"
-        Assert-Equal $Matches[1].ToUpperInvariant() "${ramDrive}:\TEMP" "Redirected TEMP inside Invoke-CachedBuild"
+        Assert-True ($buildOut -match 'LEASE_OK\|TEMP=([A-Za-z]:\\temp\\[^\\\r\n]+)') "Expected per-user redirected TEMP and LEASE_OK: $buildOut"
+        Assert-True ($Matches[1].ToUpperInvariant().StartsWith("${ramDrive}:\TEMP\")) "Redirected TEMP inside Invoke-CachedBuild"
 
-        # Enter-BuildEnv sets TEMP=${ramDrive}:\temp and serial_monitor.py status sees exact same broker
+        # Enter-BuildEnv sets TEMP=${ramDrive}:\temp\<userKey> and serial_monitor.py status sees exact same broker
         $shellVerifyCmd = @"
 `$ErrorActionPreference = 'Stop'
 . '$enterScript' -ProjectPath '$pioProj'
-if (`$env:TEMP -ne '${ramDrive}:\temp') { throw "Shell TEMP mismatch: `$env:TEMP" }
+if (`$env:TEMP -notlike '${ramDrive}:\temp\*') { throw "Shell TEMP mismatch: `$env:TEMP" }
 `$stOut = (& '$py' -B '$serialMonitorPy' status --port '$portUrl' 2>&1 | Out-String)
 if (`$LASTEXITCODE -ne 0) { throw "status inside shell failed: `$stOut" }
 `$stObj = `$stOut | ConvertFrom-Json

@@ -400,6 +400,22 @@
       lowWarnEl.classList.add('hidden');
     }
 
+    const aclWarnEl = $('acl-drift-warn');
+    if (aclWarnEl) {
+      const aclDrift = snap?.aclDrift;
+      if (scan.mounted && aclDrift?.drifted) {
+        const dl = aclDrift.driveLetter || snap?.config?.volume?.driveLetter || '?';
+        const issueSummary = Array.isArray(aclDrift.issues) && aclDrift.issues.length > 0
+          ? ` (${aclDrift.issues[0]})`
+          : '';
+        aclWarnEl.textContent = `RAMDisk ACL drift detected on ${dl}:\\${issueSummary}. Remount or Rebuild the RAMDisk to restore strict multi-user permissions.`;
+        aclWarnEl.classList.remove('hidden');
+      } else {
+        aclWarnEl.textContent = '';
+        aclWarnEl.classList.add('hidden');
+      }
+    }
+
     const cs = scan.ccacheStats;
     const hitStr = cs && cs.hitRate != null ? `${cs.hitRate}%` : '—';
     const maxMb = snap.config?.build?.ccacheMaxSizeMB || 2048;

@@ -94,7 +94,7 @@ try {
         }
     }
 
-    Assert-Test "3. CRB-Provisioner.zip exact sorted 10-entry inventory, normalized timestamps & encodings" {
+    Assert-Test "3. CRB-Provisioner.zip exact sorted 11-entry inventory, normalized timestamps & encodings" {
         $zipPath = Join-Path $outDir1 "CRB-Provisioner.zip"
         $expectedEntries = @(
             "Elevated-AimProvisioner.ps1",
@@ -105,6 +105,7 @@ try {
             "lib/AimSelfUpdate.ps1",
             "lib/AimTrust.ps1",
             "lib/AimVolume.ps1",
+            "lib/SafeDelete.ps1",
             "manifest-meta.json",
             "trusted-aim-releases.json"
         ) | Sort-Object
@@ -112,7 +113,7 @@ try {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
         try {
             $actualEntries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-            Assert-Equal $actualEntries.Count 10 "CRB-Provisioner.zip must contain exactly 10 entries"
+            Assert-Equal $actualEntries.Count 11 "CRB-Provisioner.zip must contain exactly 11 entries"
             Assert-Equal ($actualEntries -join "|") ($expectedEntries -join "|") "CRB-Provisioner.zip entries must be exact and sorted"
 
             $firstTs = $zip.Entries[0].LastWriteTime.UtcDateTime
@@ -133,9 +134,14 @@ try {
 
                 if ($normName.EndsWith(".ps1", [System.StringComparison]::OrdinalIgnoreCase)) {
                     Assert-HasUtf8Bom -Bytes $entryBytes -Label "zip:$normName"
-                    $srcRel = $normName -replace '/', '\'
-                    $srcBytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot "provisioner\$srcRel"))
-                    Assert-Equal (Get-BytesSha256Hex $entryBytes) (Get-BytesSha256Hex $srcBytes) "zip:$normName must match provisioner\$srcRel"
+                    $srcFilePath = if ($normName -eq "lib/SafeDelete.ps1") {
+                        Join-Path $repoRoot "shared\ps\SafeDelete.ps1"
+                    }
+                    else {
+                        Join-Path $repoRoot ("provisioner\" + ($normName -replace '/', '\'))
+                    }
+                    $srcBytes = [System.IO.File]::ReadAllBytes($srcFilePath)
+                    Assert-Equal (Get-BytesSha256Hex $entryBytes) (Get-BytesSha256Hex $srcBytes) "zip:$normName must match $srcFilePath"
                 }
                 else {
                     Assert-NoUtf8Bom -Bytes $entryBytes -Label "zip:$normName"

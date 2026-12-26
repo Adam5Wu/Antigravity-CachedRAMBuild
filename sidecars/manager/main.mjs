@@ -10,6 +10,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getAntigravityAppDataDir, resolveCrbDataDir } from '../../shared/js/dataDir.mjs';
+import {
+  isEntrypoint as isSharedEntrypoint,
+  registerShutdownHandlers,
+} from '../../shared/js/sidecarBootstrap.mjs';
 import {
   deleteDirectorySafe,
   ensureDirSync,
@@ -29,19 +34,19 @@ import { createDefaultSystemProbe, createEmptyCcacheInfo, createScanner } from '
 import { createInstaller } from './installer.mjs';
 import { createElevatedClient } from './elevatedClient.mjs';
 import {
+  compareSemver,
   computePluginUpdateAdvisory,
   createProvisionerCatalog,
   findTrustedReleaseByArchiveSha256,
+  parseSemver,
 } from './provisionerCatalog.mjs';
 import { createIpcServer } from './ipc.mjs';
 import { registerUiApi } from './uiApi.mjs';
 import { createActionDispatcher } from './actions/index.mjs';
-import { createDefaultMigrationPlan } from './actions/helpers.mjs';
 
 export { ensureDirSync, deleteDirectorySafe };
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_VERSION = readJsonSafe(path.join(__dirname, 'package.json'), null)?.version || '3.0.0';
 const EXPECTED_PROTOCOL = 1;
 
@@ -113,27 +118,50 @@ async function loadSidecarSdk() {
   }
 }
 
+function compareVersionStrings(left, right) {
+  const a = String(left ?? '').trim();
+  const b = String(right ?? '').trim();
+  if (!a || !b) return a.localeCompare(b);
+  if (parseSemver(a) && parseSemver(b)) {
+    return compareSemver(a, b);
+  }
+  if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+    const na = BigInt(a);
+    const nb = BigInt(b);
+    return na < nb ? -1 : na > nb ? 1 : 0;
+  }
+  const pa = a.split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p));
+  const pb = b.split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (typeof va === 'number' && typeof vb === 'number') {
+      if (va !== vb) return va < vb ? -1 : 1;
+    } else {
+      const cmp = String(va).localeCompare(String(vb));
+      if (cmp !== 0) return cmp;
+    }
+  }
+  return 0;
+}
+
 function getAppDataRoot(options = {}) {
   if (options.appDataDir && String(options.appDataDir).trim()) {
     return path.resolve(String(options.appDataDir).trim());
   }
-  if (process.env.ANTIGRAVITY_APP_DATA_DIR && process.env.ANTIGRAVITY_APP_DATA_DIR.trim()) {
-    return path.resolve(process.env.ANTIGRAVITY_APP_DATA_DIR.trim());
-  }
-  return path.join(os.homedir(), '.gemini', 'antigravity');
+  return getAntigravityAppDataDir();
 }
 
 function resolveDataDir(options = {}) {
-  if (options.dataDir && String(options.dataDir).trim()) {
-    return path.resolve(String(options.dataDir).trim());
-  }
-  if (process.env.CACHED_RAM_BUILD_DATA_DIR && process.env.CACHED_RAM_BUILD_DATA_DIR.trim()) {
-    return path.resolve(process.env.CACHED_RAM_BUILD_DATA_DIR.trim());
-  }
-  if (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR && process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR.trim()) {
-    return path.resolve(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR.trim());
-  }
-  return path.join(getAppDataRoot(options), 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+  const envView =
+    options.appDataDir && String(options.appDataDir).trim()
+      ? { ...process.env, ANTIGRAVITY_APP_DATA_DIR: getAppDataRoot(options) }
+      : process.env;
+  return resolveCrbDataDir({
+    overrideDir: options.dataDir ? String(options.dataDir).trim() : null,
+    env: envView,
+  });
 }
 
 function resolveElevatedDataDir(options = {}) {
@@ -304,9 +332,9 @@ export async function startManager(options = {}) {
     psDir: PS_DIR,
     binDir: BIN_DIR,
     configStore,
-    probeSystemOpt: options.probeSystem,
-    detectCcacheInfoOpt: options.detectCcacheInfo,
-    resolveProcessStartTimesOpt: options.resolveProcessStartTimes,
+    probeSystem: options.probeSystem,
+    detectCcacheInfo: options.detectCcacheInfo,
+    resolveProcessStartTimes: options.resolveProcessStartTimes,
     provisionerCatalog,
   });
 
@@ -316,7 +344,7 @@ export async function startManager(options = {}) {
     binDir: BIN_DIR,
     psDir: PS_DIR,
     fetchFn,
-    inspectCabOpt: options.inspectAimCab || null,
+    inspectCab: options.inspectAimCab || null,
     setJobProgress,
     bumpSeq,
     isClosed: () => closed,
@@ -336,10 +364,10 @@ export async function startManager(options = {}) {
     clearActiveUiJob,
     bumpSeq,
     isClosed: () => closed,
-    userSidOpt: options.userSid,
-    refreshExplorerVolumeOpt: options.refreshExplorerVolume,
+    userSid: options.userSid,
+    refreshExplorerVolume: options.refreshExplorerVolume,
     skipExplorerRefresh: Boolean(options.skipExplorerRefresh),
-    probeProvisionerMutexOpt: options.probeProvisionerMutex,
+    probeProvisionerMutex: options.probeProvisionerMutex,
     provisionerCatalog,
     sidecarVersion: options.sidecarVersion || PKG_VERSION,
     expectedProtocol: options.expectedProtocol || EXPECTED_PROTOCOL,
@@ -360,7 +388,7 @@ export async function startManager(options = {}) {
     let updateTargetPinned = false;
     let updateAvailable = false;
     let updateRequiresCatalogSync = false;
-    if (installed && installedVer && pinnedVer && pinnedVer > installedVer) {
+    if (installed && installedVer && pinnedVer && compareVersionStrings(pinnedVer, installedVer) > 0) {
       updateTargetVersion = pinnedVer;
       updateTargetPinned = true;
       updateAvailable = true;
@@ -368,7 +396,12 @@ export async function startManager(options = {}) {
       updateRequiresCatalogSync = Boolean(
         pinnedRelease && (!authRel || authRel.archiveSha256 !== pinnedRelease.archiveSha256)
       );
-    } else if (installed && installedVer && aimLatest?.version && aimLatest.version > installedVer) {
+    } else if (
+      installed &&
+      installedVer &&
+      aimLatest?.version &&
+      compareVersionStrings(aimLatest.version, installedVer) > 0
+    ) {
       updateTargetVersion = aimLatest.version;
       const effMatch = findTrustedReleaseByArchiveSha256(effectiveCatalog, aimLatest.sha256);
       const authMatch = findTrustedReleaseByArchiveSha256(authoritativeCatalog, aimLatest.sha256);
@@ -386,6 +419,22 @@ export async function startManager(options = {}) {
     }));
 
     const activeDriveUpper = config.volume.driveLetter ? config.volume.driveLetter.toUpperCase() : null;
+    const activeDisk = activeDriveUpper
+      ? detectedAimDisks.find((d) => String(d.driveLetter).toUpperCase() === activeDriveUpper) || null
+      : null;
+    const activeAcl = activeDisk?.steadyStateAcl || null;
+    const aclDrift =
+      activeDisk?.mounted && activeAcl && activeAcl.compliant === false
+        ? {
+            drifted: true,
+            driveLetter: activeDisk.driveLetter,
+            issues: Array.isArray(activeAcl.issues) ? activeAcl.issues : [],
+          }
+        : {
+            drifted: false,
+            driveLetter: activeDisk?.driveLetter || activeDriveUpper || null,
+            issues: [],
+          };
     const otherAimDisks = detectedAimDisks.filter(
       (d) => !activeDriveUpper || String(d.driveLetter).toUpperCase() !== activeDriveUpper
     );
@@ -433,6 +482,7 @@ export async function startManager(options = {}) {
       maxStaticSizeGB: sys.maxStaticSizeGB || 8,
       totalVisibleMemoryGB: sys.totalVisibleMemoryGB || 8,
       scan: scanner.getCachedScan(),
+      aclDrift,
       activeJob: activeUiJob,
       lastError: lastErrorBanner,
     };
@@ -530,23 +580,6 @@ export async function startManager(options = {}) {
     if (typeof options.probeMigration === 'function') {
       return options.probeMigration({ ...probeArgs, cfg, sys });
     }
-    if (process.platform !== 'win32') {
-      return createDefaultMigrationPlan(
-        isDriverUpgrade ? 'Driver upgrades require on-disk staging.' : '',
-        {
-          directMoveNeededMB: dynamic ? 0 : sizeGB * 1024 + 512,
-          inRamEligible: !isDriverUpgrade,
-          onDisk: {
-            eligible: true,
-            stagingBase: os.tmpdir(),
-            stagingDrive: '/',
-            freeBytes: 100 * 1024 * 1024 * 1024,
-            estimatedWriteMB: 0,
-            reason: '',
-          },
-        }
-      );
-    }
     return runPowerShellJson('probe-migration.ps1', probeArgs, {
       psDir: PS_DIR,
       dataDir: DATA_DIR,
@@ -558,9 +591,6 @@ export async function startManager(options = {}) {
     const reqMB = Math.max(0, Math.trunc(Number(neededMB) || 0));
     if (typeof options.warmupVmMemory === 'function') {
       return options.warmupVmMemory({ neededMB: reqMB, toolsDir: TOOLS_DIR });
-    }
-    if (process.platform !== 'win32') {
-      return { ok: true, finalFreeCommitMB: 8192, hotAddedMB: 0, reason: 'NonWindows' };
     }
     return runPowerShellJson(
       'warmup-vm-memory.ps1',
@@ -586,8 +616,8 @@ export async function startManager(options = {}) {
       lastErrorBanner = msg;
     },
     bumpSeq,
-    resolveProcessStartTimesOpt: options.resolveProcessStartTimes,
-    runPsProjectJunctionHelperOpt: options.runPsProjectJunctionHelper,
+    resolveProcessStartTimes: options.resolveProcessStartTimes,
+    runPsProjectJunctionHelper: options.runPsProjectJunctionHelper,
     probeMigration,
     warmupVmMemory,
   });
@@ -633,7 +663,7 @@ export async function startManager(options = {}) {
     scheduleBackgroundRefresh,
     handleAction: actions.handleAction,
     probeMigration,
-    browseAimInstallerOpt: options.browseAimInstaller || null,
+    browseAimInstaller: options.browseAimInstaller || null,
   });
 
   const webServer = await app.run();
@@ -671,13 +701,18 @@ export async function startManager(options = {}) {
     } catch {}
   }
 
-  if (options.registerSignalHandlers !== false) {
-    const onSig = () => {
-      close().finally(() => process.exit(0));
-    };
-    process.on('SIGINT', onSig);
-    process.on('SIGTERM', onSig);
-  }
+  const detachShutdown =
+    options.registerSignalHandlers !== false
+      ? registerShutdownHandlers(async () => {
+          await close();
+          process.exit(0);
+        }, { signals: ['SIGINT', 'SIGTERM'], includeBeforeExit: false })
+      : null;
+
+  const wrappedClose = async () => {
+    detachShutdown?.();
+    await close();
+  };
 
   return {
     app,
@@ -687,22 +722,11 @@ export async function startManager(options = {}) {
     webServer,
     webPort,
     dataDir: DATA_DIR,
-    close,
+    close: wrappedClose,
   };
 }
 
-function isEntrypoint() {
-  if (!process.argv[1]) return false;
-  try {
-    const argPath = fs.realpathSync(process.argv[1]);
-    const selfPath = fs.realpathSync(__filename);
-    return process.platform === 'win32' ? argPath.toLowerCase() === selfPath.toLowerCase() : argPath === selfPath;
-  } catch {
-    return false;
-  }
-}
-
-if (isEntrypoint()) {
+if (isSharedEntrypoint(import.meta.url)) {
   startManager().catch((err) => {
     console.error('[cached-ram-build] fatal startup error:', err);
     process.exit(1);

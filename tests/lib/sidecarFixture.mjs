@@ -679,7 +679,10 @@ export function seedSyntheticProvisionerInstall(
   fs.mkdirSync(path.join(installDir, 'lib'), { recursive: true });
 
   for (const rel of EXPECTED_PROVISIONER_FILES) {
-    const srcPath = path.join(sourceProvisionerDir, ...rel.split('/'));
+    let srcPath = path.join(sourceProvisionerDir, ...rel.split('/'));
+    if (rel === 'lib/SafeDelete.ps1' && !fs.existsSync(srcPath)) {
+      srcPath = path.join(REPO_ROOT, 'shared', 'ps', 'SafeDelete.ps1');
+    }
     const dstPath = path.join(installDir, ...rel.split('/'));
     fs.mkdirSync(path.dirname(dstPath), { recursive: true });
     if (rel === 'manifest-meta.json') {
@@ -1034,10 +1037,16 @@ export function parseHtmlDom(html) {
 }
 
 export async function createAppJsHarness({ initialSnap, actionHandler, migrationPlanHandler, browseHandler, fakeTimers = false } = {}) {
-  const uiScriptsCode = UI_SCRIPTS.map((rel) => ({
-    rel,
-    code: fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', rel), 'utf8'),
-  }));
+  const sharedTwoClickCode = fs
+    .readFileSync(path.join(REPO_ROOT, 'shared', 'ui', 'twoClickArm.js'), 'utf8')
+    .replace(/export\s+class\s+TwoClickArmController/, 'class TwoClickArmController');
+  const uiScriptsCode = UI_SCRIPTS.map((rel) => {
+    let code = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', rel), 'utf8');
+    if (rel === 'ui/state.js') {
+      code = code.replace(/^\s*import\s+\{[^}]*\}\s+from\s+['"]\/shared\/ui\/twoClickArm\.js['"];?\s*\r?\n/m, '');
+    }
+    return { rel, code };
+  });
   const elements = new Map();
   const fieldRows = new Map();
   const makeClassList = () => {
@@ -1290,6 +1299,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     },
   });
   ctx.globalThis = ctx;
+  vm.runInContext(sharedTwoClickCode, ctx, { filename: 'shared/ui/twoClickArm.js' });
   for (const { rel, code } of uiScriptsCode) {
     vm.runInContext(code, ctx, { filename: rel });
   }

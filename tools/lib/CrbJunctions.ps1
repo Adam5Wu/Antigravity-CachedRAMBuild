@@ -1,6 +1,14 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+if (-not (Test-Path -LiteralPath "Function:\Remove-DirectoryReparseSafe")) {
+    $safeDeletePath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\SafeDelete.ps1"))
+    if (-not [System.IO.File]::Exists($safeDeletePath)) {
+        throw "Required shared SafeDelete helper not found: '$safeDeletePath'."
+    }
+    . $safeDeletePath
+}
+
 # ==============================================================================
 # Reparse-Safe NTFS Junction & Directory Tree Primitives
 # ==============================================================================
@@ -138,28 +146,7 @@ function Remove-DirectoryTreeSafe {
         return
     }
 
-    $dirInfo = New-Object System.IO.DirectoryInfo($Path)
-
-    foreach ($subDir in $dirInfo.GetDirectories()) {
-        if (($subDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            [System.IO.Directory]::Delete($subDir.FullName, $false)
-        }
-        else {
-            Remove-DirectoryTreeSafe -Path $subDir.FullName
-        }
-    }
-
-    foreach ($file in $dirInfo.GetFiles()) {
-        if (($file.Attributes -band ([System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System)) -ne 0) {
-            $file.Attributes = [System.IO.FileAttributes]::Normal
-        }
-        $file.Delete()
-    }
-
-    if (($dirInfo.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-        $dirInfo.Attributes = [System.IO.FileAttributes]::Directory
-    }
-    [System.IO.Directory]::Delete($Path, $false)
+    Remove-DirectoryReparseSafe -Path $Path
 }
 
 function Get-DirectoryTreeBytesSafe {
@@ -231,7 +218,7 @@ function Copy-DirectoryContentsRecursive {
 # Project Junction Management & Dangling Healing
 # ==============================================================================
 
-function Heal-ProjectDanglingJunctions {
+function Repair-ProjectDanglingJunctions {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -248,7 +235,7 @@ function Heal-ProjectDanglingJunctions {
     )
 
     $normProject = Resolve-NormalizedPath -Path $ProjectContext.ProjectRoot
-    $normRam = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+    $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
 
     $junctionedList = New-Object System.Collections.Generic.List[string]
     $junctionedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -276,8 +263,9 @@ function Heal-ProjectDanglingJunctions {
 
     return [string[]]$junctionedList.ToArray()
 }
+New-Alias -Name Heal-ProjectDanglingJunctions -Value Repair-ProjectDanglingJunctions -Scope Global -Force
 
-function Ensure-ProjectBuildJunctions {
+function Initialize-ProjectBuildJunctions {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -306,7 +294,7 @@ function Ensure-ProjectBuildJunctions {
     )
 
     $normProject = Resolve-NormalizedPath -Path $ProjectContext.ProjectRoot
-    $normRam = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+    $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
     $ramBuildRoot = Get-ProjectRamBuildRoot -ProjectKey $ProjectContext.ProjectKey -RamDiskRoot $normRam
 
     $resolvedDirs = if ($PSBoundParameters.ContainsKey('CachedBuildDirs') -and ($null -ne $CachedBuildDirs)) {
@@ -390,7 +378,7 @@ function Ensure-ProjectBuildJunctions {
         }
     }
 
-    [string[]]$healedDirs = Heal-ProjectDanglingJunctions `
+    [string[]]$healedDirs = Repair-ProjectDanglingJunctions `
         -ProjectContext $ProjectContext `
         -RamDiskRoot $normRam `
         -CandidateRelDirs $BuildDirs `
@@ -403,6 +391,7 @@ function Ensure-ProjectBuildJunctions {
         SkippedDirs    = [string[]]$skipped.ToArray()
     }
 }
+New-Alias -Name Ensure-ProjectBuildJunctions -Value Initialize-ProjectBuildJunctions -Scope Global -Force
 
 function Find-ProjectRamJunctions {
     [CmdletBinding()]
@@ -433,7 +422,7 @@ function Find-ProjectRamJunctions {
     foreach ($r in (@($RamDiskRoot) + @($AdditionalRamRoots))) {
         if (-not [string]::IsNullOrWhiteSpace([string]$r)) {
             try {
-                $nr = Normalize-RamDiskRoot -RamDiskRoot ([string]$r)
+                $nr = Resolve-RamDiskRoot -RamDiskRoot ([string]$r)
                 if ($seenRoots.Add($nr)) {
                     $ramRoots.Add($nr)
                 }
@@ -550,7 +539,7 @@ function Remove-ProjectBuildJunctions {
     return [string[]]$removed.ToArray()
 }
 
-function Relink-ProjectJunctions {
+function Reset-ProjectJunctions {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -567,8 +556,8 @@ function Relink-ProjectJunctions {
     )
 
     $normProject = Resolve-NormalizedPath -Path $ProjectContext.ProjectRoot
-    $oldNorm = Normalize-RamDiskRoot -RamDiskRoot $OldRamRoot
-    $newNorm = Normalize-RamDiskRoot -RamDiskRoot $NewRamRoot
+    $oldNorm = Resolve-RamDiskRoot -RamDiskRoot $OldRamRoot
+    $newNorm = Resolve-RamDiskRoot -RamDiskRoot $NewRamRoot
 
     $oldBuildRoot = (Get-ProjectRamBuildRoot -ProjectKey $ProjectContext.ProjectKey -RamDiskRoot $oldNorm).TrimEnd('\')
     $oldBuildPrefix = $oldBuildRoot + "\"
@@ -636,6 +625,7 @@ function Relink-ProjectJunctions {
         RemovedDanglingLibDeps = $removedDanglingLibDeps
     }
 }
+New-Alias -Name Relink-ProjectJunctions -Value Reset-ProjectJunctions -Scope Global -Force
 
 function Remove-DanglingPioLibDepsJunctions {
     [CmdletBinding()]

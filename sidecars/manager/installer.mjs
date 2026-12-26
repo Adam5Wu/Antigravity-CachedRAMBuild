@@ -153,7 +153,7 @@ export function createInstaller({
   binDir,
   psDir,
   fetchFn,
-  inspectCabOpt = null,
+  inspectCab = null,
   setJobProgress,
   bumpSeq,
   isClosed,
@@ -604,8 +604,8 @@ export function createInstaller({
   }
 
   async function inspectAimCab(cabPath) {
-    if (typeof inspectCabOpt === 'function') {
-      return inspectCabOpt(cabPath);
+    if (typeof inspectCab === 'function') {
+      return inspectCab(cabPath);
     }
     const modPaths = catalogProvider.resolveReadOnlyModulePaths?.();
     return runPowerShellJson(

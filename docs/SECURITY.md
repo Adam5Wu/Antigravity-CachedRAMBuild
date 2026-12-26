@@ -1,4 +1,4 @@
-# Security Model (`cached-ram-build` v3.0.0)
+# Security Model (`cached-ram-build`)
 
 `cached-ram-build` enforces strict privilege separation between Medium-IL build/UI components and High-IL Windows volume/driver administration, pairing `Antigravity-ElevatedExecution` (`elevated-exec`) with an admin-protected provisioner installation under `C:\Program Files\CachedRamBuild\`, GitHub-origin `SHA256SUMS.txt` verification, a single-Source-of-Truth multi-version AIM catalog (`trusted-aim-releases.json`), admin-only staging ACLs, TOCTOU-resistant verification, and injection-free subprocess invocation.
 
@@ -19,13 +19,13 @@ C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1 + lib\*.ps1
 
 - **Medium-IL Cannot Self-Elevate**: All High-IL operations (`Install`, `Mount`, `Rebuild`, `SetVolumeLabel`, `MoveDriveLetter`, `SetDefenderExclusion`, `Unmount`, `UninstallAll`, `SelfUpdate`, `InstallSelf`) pass through `elevated-exec` (`Click-1` confirmation + Windows `consent.exe` UAC `Click-2`).
 - **Admin-Protected High-IL Provisioner (`C:\Program Files\CachedRamBuild\`)**:
-  - Replaces the legacy user-writable `tools/Elevated-AimProvisioner.ps1` with a thin front-end (`Elevated-AimProvisioner.ps1`), 7 focused `lib\*.ps1` modules, `manifest-meta.json`, `trusted-aim-releases.json`, and install-time `provisioner.json` inside admin-only `C:\Program Files\CachedRamBuild\` (`SYSTEM` and `BUILTIN\Administrators` `FullControl`, inheritance disabled on root, `BUILTIN\Users` `ReadAndExecute`).
+  - Replaces the legacy user-writable `tools/Elevated-AimProvisioner.ps1` with a thin front-end (`Elevated-AimProvisioner.ps1`), 8 `lib\*.ps1` modules (7 in `provisioner/lib/` plus `lib/SafeDelete.ps1` flattened from `shared/ps/SafeDelete.ps1`), `manifest-meta.json`, `trusted-aim-releases.json`, and install-time `provisioner.json` inside admin-only `C:\Program Files\CachedRamBuild\` (`SYSTEM` and `BUILTIN\Administrators` `FullControl`, inheritance disabled on root, `BUILTIN\Users` `ReadAndExecute`).
   - High-IL scripts are excluded from the installed plugin bundle (`$HOME\.gemini\config\plugins\cached-ram-build\tools\`); only the 4 read-only files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`) are mirrored into `tools\lib-readonly\` as offline Tier 2 fallback.
   - **Self-Check Prelude (before dot-sourcing any `lib\*.ps1` or reading `trusted-aim-releases.json`)**:
     1. Unless `-TestOnlyTrustSource` or `-Action InstallSelf` is passed, verifies `AreAccessRulesProtected -eq $true` on `$PSScriptRoot` (`C:\Program Files\CachedRamBuild\`).
-    2. Verifies `$PSScriptRoot`, `lib\`, and every manifested file have zero ancestry reparse points, are owned by `Administrators` or `SYSTEM`, grant zero write/modify/ACL ACEs to non-admin SIDs, contain zero `:Zone.Identifier` or unexpected Alternate Data Streams (ADS) checked via **`Get-Item -LiteralPath <path> -Stream * -ErrorAction Stop`** *(never `[System.IO.File]::Exists($path + ':Zone.Identifier')`, which silently returns `False` in .NET 4.x / PowerShell 5.1)*, and match the **exact** 10-file + `provisioner.json` inventory (rejecting any extra `.ps1` or `.json` files).
-    3. Loads `provisioner.json` and verifies the uppercase SHA-256 digest of all 10 manifested files before dot-sourcing `lib\*.ps1`.
-    4. **Air-Gapped / Staging `InstallSelf` Exception**: Skips `provisioner.json` verification, `$PSScriptRoot` admin-ACL check, and `:Zone.Identifier` rejection so an Administrator extracting a browser-downloaded zip into `%USERPROFILE%\Downloads` can install manually. Still verifies Administrator role (unless `-TestOnlyTrustSource`), rejects UNC `-LocalSourcePath`, checks zero reparse points, rejects any **non-`:Zone.Identifier`** ADS via `Get-Item -Stream *`, validates `manifest-meta.json` + `trusted-aim-releases.json`, and asserts the exact 7 `lib\*.ps1` modules with zero stray `.ps1`/`.json` files.
+    2. Verifies `$PSScriptRoot`, `lib\`, and every manifested file have zero ancestry reparse points, are owned by `Administrators` or `SYSTEM`, grant zero write/modify/ACL ACEs to non-admin SIDs, contain zero `:Zone.Identifier` or unexpected Alternate Data Streams (ADS) checked via **`Get-Item -LiteralPath <path> -Stream * -ErrorAction Stop`** *(never `[System.IO.File]::Exists($path + ':Zone.Identifier')`, which silently returns `False` in .NET 4.x / PowerShell 5.1)*, and match the **exact** 11-file + `provisioner.json` inventory (rejecting any extra `.ps1` or `.json` files).
+    3. Loads `provisioner.json` and verifies the uppercase SHA-256 digest of all 11 manifested files before dot-sourcing `lib\*.ps1`.
+    4. **Air-Gapped / Staging `InstallSelf` Exception**: Skips `provisioner.json` verification, `$PSScriptRoot` admin-ACL check, and `:Zone.Identifier` rejection so an Administrator extracting a browser-downloaded zip into `%USERPROFILE%\Downloads` can install manually. Still verifies Administrator role (unless `-TestOnlyTrustSource`), rejects UNC `-LocalSourcePath`, checks zero reparse points, rejects any **non-`:Zone.Identifier`** ADS via `Get-Item -Stream *`, validates `manifest-meta.json` + `trusted-aim-releases.json`, and asserts the exact 8 `lib\*.ps1` modules with zero stray `.ps1`/`.json` files.
     5. **Unit-Test Dot-Sourcing & Read-Only Actions**: Bypassing ACL/`provisioner.json` verification when dot-sourced (`$MyInvocation.InvocationName -eq '.'`) requires `-TestOnlyTrustSource`. `InspectAimTrust` and `InspectAimCab` are read-only Medium-IL actions that skip `Initialize-HighIlHklmPath` and `Enter-ProvisionerActiveMutex`.
 - **Auditable Click-1 Trampoline & `-Switch=true` `@p` Wire Format (`elevatedClient.mjs`)**:
   - Submits `mode: 'ScriptText'`, `targetMeta: null` to `elevated-exec` so Click-1 displays the exact trampoline script and explicit arguments.
@@ -39,7 +39,7 @@ C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1 + lib\*.ps1
 
 ---
 
-## 2. GitHub-Origin Provisioner Trust, Autonomous `SelfUpdate` & AIM Model 5B
+## 2. GitHub-Origin Provisioner Trust, Autonomous `SelfUpdate` & AIM Trust Chain
 
 ### Locked-Down GitHub HTTPS + `SHA256SUMS.txt` Release Origin (`AimSelfUpdate.ps1`)
 
@@ -62,9 +62,9 @@ C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1 + lib\*.ps1
   - Validates `-ReleaseTag` parity against `manifest-meta.json.releaseTag`; `-LocalSourcePath <zip>` enforces identical ZipSlip + exact-10-file + zero non-`:Zone.Identifier` ADS checks.
   - Creates `CachedRamBuild.new.<guid>` **directly under the parent of `$InstallDir`** (avoiding NTFS same-volume `Move` ACL preservation from `$env:TEMP`), applies protected ACLs (`SYSTEM`/`Administrators` `FullControl` + `Users` `ReadAndExecute`), copies **`$DATA` bytes only** (`ReadAllBytes`/`WriteAllBytes`, stripping `:Zone.Identifier`), moves both `Set-Location` and `[System.Environment]::CurrentDirectory` out of `$InstallDir` before renaming/deleting, swaps via unique-GUID sibling names with rollback, and writes `provisioner.json`.
 
-### Multi-Version Catalog (`trusted-aim-releases.json`), `advisory-catalog.json` Boundary & Model 5B
+### Multi-Version Catalog (`trusted-aim-releases.json`), `advisory-catalog.json` Boundary & Layered Trust
 
-AIM Toolkit (`v77` on SourceForge) bundles commercially signed Arsenal Image Mounter components (`phdskmnt.sys`, `aim_ll.exe`, `aim_cli.exe`, `aimapi.dll`) alongside unsigned Win32 utilities (`config.exe`, `RamDiskUI.exe`, `RamDyn.exe`, `AIMtk-svc.exe`, `AIMtk-Dlg.exe`, `MountImg.exe`). `RamDyn.exe` is required for dynamic thin-provisioned RAMDisks with `SCSIOP_UNMAP` (TRIM). CRB enforces a 5-layer Model 5B trust chain:
+AIM Toolkit on SourceForge bundles commercially signed Arsenal Image Mounter components (`phdskmnt.sys`, `aim_ll.exe`, `aim_cli.exe`, `aimapi.dll`) alongside unsigned Win32 utilities (`config.exe`, `RamDiskUI.exe`, `RamDyn.exe`, `AIMtk-svc.exe`, `AIMtk-Dlg.exe`, `MountImg.exe`). `RamDyn.exe` is required for dynamic thin-provisioned RAMDisks with `SCSIOP_UNMAP` (TRIM). CRB enforces a 5-layer trust chain:
 
 1. **Single-SoT Multi-Version Catalog (`trusted-aim-releases.json`) & `advisory-catalog.json` Boundary**:
    - Replaces duplicated hardcoded `20260420` constants with `provisioner/trusted-aim-releases.json` (`schemaVersion: 1`, non-decreasing `catalogVersion`, `defaultVersion` initially `"20260420"` with `AIMtk.zip`, `2115314` bytes, SHA-256 `83b88e533dd10917ee38e6b2de3181c7dabb830c9afc76cea366ddc662bbc400`, and 10 `installedFiles`).
@@ -91,12 +91,12 @@ AIM Toolkit (`v77` on SourceForge) bundles commercially signed Arsenal Image Mou
 | Provisioner Action | Case / Flags | Trust & Signature Enforcement |
 | :--- | :--- | :--- |
 | `SelfUpdate` | `-MaxProtocol <N> [-TargetTag] [-BestEffort]` | Locked GitHub HTTPS + `SHA256SUMS.txt` verification, zero `-AllowDowngrade`, same-protocol downgrade refusal, holds `Provisioner-Active` mutex across child `InstallSelf`. |
-| `InstallSelf` | `[-InstallDir] [-LocalSourcePath] [-ReleaseTag] [-AllowProtocolAlignment]` | Admin role check (unless `-TestOnlyTrustSource`), non-UNC `-LocalSourcePath`, ZipSlip + exact 10-file + zero non-`:Zone.Identifier` ADS check, `-ReleaseTag` parity, direct-under-parent ACL + `$DATA`-only copy, `Provisioner-Install` mutex. |
+| `InstallSelf` | `[-InstallDir] [-LocalSourcePath] [-ReleaseTag] [-AllowProtocolAlignment]` | Admin role check (unless `-TestOnlyTrustSource`), non-UNC `-LocalSourcePath`, ZipSlip + exact 11-file + zero non-`:Zone.Identifier` ADS check, `-ReleaseTag` parity, direct-under-parent ACL + `$DATA`-only copy, `Provisioner-Install` mutex. |
 | `InspectAimTrust` / `InspectAimCab` | Read-only Medium IL | Non-throwing Authenticode + snapshot + `TrustedAimDigests` + multi-version `trusted-aim-releases.json` check (skips HKLM write and mutex). |
 | `Install` | With `-InstallerPath` (`Install` or `-UpdateOnly`) | `Expand-VerifiedAimPackage` -> `Invoke-VerifiedAimInstaller` (writes `TrustedAimDigests`) -> (`Invoke-MountAimVolume` runs `Assert-InstalledAimTrusted` if mounting). |
 | `Install` | Without `-InstallerPath` (reusing AIM) | `Assert-InstalledAimTrusted` (honors `-RefreshTrustedAimHashes` + `-ExpectedInstalledDigest`) **before** registry/service writes. |
 | `Mount` | N/A | `Assert-InstalledAimTrusted` **before** `Ensure-AimTkRdService`, `Write-AimDriveRegistryKeys`, or `Start-Service AIMtkRD`. |
-| `Rebuild` | With `-InstallerPath` (R5 upgrade / clean reinstall) | `Expand-VerifiedAimPackage` -> dismount old disk + enforce 0 remaining AIM units / 0 `RamDyn.exe` -> `Test-AimDriverBinaryChanged` (`Invoke-StagedCleanAimTeardown -SkipDismount` when driver changed or `-CleanReinstall`, else `Stop-AimServicesAndProcesses`) -> `Invoke-VerifiedAimInstaller` -> `Invoke-MountAimVolume`. |
+| `Rebuild` | With `-InstallerPath` (driver upgrade / clean reinstall) | `Expand-VerifiedAimPackage` -> dismount old disk + enforce 0 remaining AIM units / 0 `RamDyn.exe` -> `Test-AimDriverBinaryChanged` (`Invoke-StagedCleanAimTeardown -SkipDismount` when driver changed or `-CleanReinstall`, else `Stop-AimServicesAndProcesses`) -> `Invoke-VerifiedAimInstaller` -> `Invoke-MountAimVolume`. |
 | `Rebuild` | Without `-InstallerPath` | `Assert-InstalledAimTrusted` **before** optional `TempRamDisk`/`OnDisk` staging or `Invoke-DismountAimVolume`. |
 | `SetVolumeLabel` | N/A | `Test-AimLlSigned` + active/managed AIM volume guard -> `Set-Volume` + registry label sync; unsigned drift does **not** block label edits. |
 | `MoveDriveLetter` | N/A | `Assert-InstalledAimTrusted` + `Assert-StaticCommitHeadroom` + `Assert-DriveUnoccupied` -> `Invoke-MountAimVolume` -> Robocopy mirror excluding `<TempRelPath>` -> `Invoke-DismountAimVolume` on old drive (rolls back new drive on failure; leaves old drive intact on `REBOOT_REQUIRED`). |
@@ -109,7 +109,7 @@ AIM Toolkit (`v77` on SourceForge) bundles commercially signed Arsenal Image Mou
 1. **GitHub Repository & Release-Asset Threat Boundary**: Provisioner release integrity relies on locked-down GitHub HTTPS transport + `SHA256SUMS.txt` (there is no Sigstore, GPG, or Authenticode signature on `CRB-Provisioner.zip`). Compromise of the `Adam5Wu/Antigravity-CachedRAMBuild` GitHub account or release assets is outside the local threat boundary.
 2. **`elevated-exec` Residual Broker Boundary**: Any compromised local Medium-IL process holding the `elevated-exec` bearer token could still submit a completely unrelated inline script to `elevated-exec` (gated by Click-1 + UAC). Moving CRB's provisioner to admin-only `C:\Program Files\CachedRamBuild\` eliminates silent Medium-IL Trojanization of routine CRB operations without visibly changing Click-1 from a compact `Program Files` trampoline to an unexpected inline script.
 3. **`-TestOnlyTrustSource` Boundary (`%ProgramFiles%` Refusal + Click-1 Banner)**: Because `sidecar.json` and `test-trust-source.json` live in user-writable `$HOME\.gemini\config\plugins\cached-ram-build\`, the security boundary preventing test-source abuse against production is **High-IL's unconditional refusal of `C:\Program Files\CachedRamBuild\` (and any `%ProgramFiles%` subpath)** when `-TestOnlyTrustSource` is active, paired with the loud `[TEST-ONLY UNTRUSTED SOURCE — DO NOT APPROVE IN PRODUCTION]` Click-1 banner.
-4. **Medium-IL Pre-Escalation Consent (Model 5B)**: Consent for `-AllowUnpinnedInstaller` and `-RefreshTrustedAimHashes` is gathered at Medium IL before Click-1, bounded by admin-only `C:\Program Files\AIM Toolkit\`, unconditional Authenticode enforcement, `-ExpectedInstalledDigest` binding, and transparent Click-1 argument display.
+4. **Elevated Execution Two-Click Boundary (`Click-1` Consent vs `Click-2` UAC)**: In Elevated Execution, `Click-1` establishes informed human consent on the exact script and parameters, while Windows UAC (`Click-2`) is the OS privilege boundary. Consent for `-AllowUnpinnedInstaller` and `-RefreshTrustedAimHashes` is gathered at Medium IL before `Click-1`, bounded by admin-only `C:\Program Files\AIM Toolkit\`, unconditional Authenticode enforcement, `-ExpectedInstalledDigest` binding, and transparent `Click-1` argument display.
 
 ---
 
@@ -123,7 +123,7 @@ AIM Toolkit (`v77` on SourceForge) bundles commercially signed Arsenal Image Mou
   - Opens `$safeInstaller` once (`FileShare.Read`), streams it into `$stagedArchive` inside admin-only `$stageDir` (`FileShare.None`), strips `:Zone.Identifier`, and computes SHA-256 **exclusively on `$stagedArchive`**.
 - **On-Disk Migration Staging Guards (`Assert-SafeOnDiskStagingDir`, `New-OnDiskStagingRunDir`, `Assert-SafeOptionalTempRelPath`)**:
   - `Assert-SafeOnDiskStagingDir` rejects reparse points along all path segments, rejects paths resolving (including `QueryDosDeviceW` `subst` targets) to `OldDriveLetter` or `NewDriveLetter`, rejects `Network`/`Unknown`/`NoRootDirectory`/`Ram` drives (`Win32_Volume.DriveType=6`), and rejects virtual RAMDisks (`MSFT_Disk` matching `Arsenal|ImDisk|RAMDisk`).
-  - `New-OnDiskStagingRunDir` validates `$UserSid`, re-verifies the staging base is not a reparse point, creates a unique `crb-stage-<timestamp>-<rand8>` directory, and grants explicit `icacls.exe` `(OI)(CI)F` ACEs to `SYSTEM` (`S-1-5-18`), `Administrators` (`S-1-5-32-544`), and the current user SID.
+  - `New-OnDiskStagingRunDir` validates `$UserSid`, re-verifies the `C:\ProgramData\CachedRamBuild\staging` base is not a reparse point, creates a unique `crb-stage-<timestamp>-<rand8>` directory with inheritance stripped, and grants `FullControl` exclusively to `SYSTEM` (`S-1-5-18`) and `Administrators` (`S-1-5-32-544`) during active migration. The invoking user SID is granted access only inside the `STAGED_DATA_PRESERVED` failure-recovery exit path after elevated copies and deletes cease.
   - `Assert-SafeOptionalTempRelPath` rejects control/illegal characters (`<>:"|?*`), leading/trailing slashes, leading `-`, and empty/`.`/`..` segments before excluding `<OldDrive>:\<TempRelPath>` in Robocopy.
 - **Download, Archive & File-Picker Guards (`installer.mjs`, `uiApi.mjs`, `ps/browse-file.ps1`, `Expand-VerifiedAimPackage`)**:
   - `acquireAimInstaller`, `uiApi.mjs` (`computeSafeInitialDir`), and `ps/browse-file.ps1` reject UNC/network paths (`^[/\\]{2}` / non-drive-rooted paths) before any filesystem probe.
@@ -132,7 +132,11 @@ AIM Toolkit (`v77` on SourceForge) bundles commercially signed Arsenal Image Mou
 
 ---
 
-## 4. Volume, Defender, Service & Reparse-Safe Filesystem Controls
+## 4. Volume, Multi-User ACLs, Defender, Service & Reparse-Safe Controls
+
+- **Admin-Only Mount-to-Restore & Steady-State Multi-User `R:\` ACLs**:
+  - `Invoke-MountAimVolume` immediately strips inherited ACLs on `R:\` (and any `CRB_STAGE` temporary volume) and locks access to `SYSTEM` and `Administrators`. Data restoration (`robocopy /E /XJ /COPY:DATSO`) runs strictly while admin-only.
+  - Only after restore finishes does `Set-RamDiskSteadyStateAcl` grant multi-user access (`R:\`, `builds`, `cache`, `plugins`: `SYSTEM`/`Administrators` FullControl, `CREATOR OWNER` IO FullControl, `Authenticated Users` RX + AddDirectory; `R:\temp`: `Authenticated Users` AddDirectory only with zero directory listing; `R:\temp\<userKey>`: inherited private per-user). `Test-RamDiskSteadyStateAcl` verifies compliance on mount, rebuild, and `detect-env.ps1` (`aclDrift`).
 
 - **AIM-Volume-Restricted Defender Exclusions (`Set-DefenderPathExclusion`)**:
   - Refuses `C:` (`Assert-ValidDriveLetter`) and verifies `$driveUpper` is an active AIM virtual volume (`aim_ll -l` + CIM `VEN_ARSENAL`) or registered managed AIM drive (`Test-ManagedAimDriveRegistry` during dismount/cleanup) before calling `Add-MpPreference` / `Remove-MpPreference`.
@@ -159,5 +163,6 @@ AIM Toolkit (`v77` on SourceForge) bundles commercially signed Arsenal Image Mou
 - **Registration & Bundle Exclusion Safety (`Register-Plugin.ps1`)**:
   - `Assert-SafePluginRoot` refuses to modify or prune non-empty directories outside `$HOME\.gemini\config\plugins\` unless they already contain a `cached-ram-build` `plugin.json` or `-Force` is passed.
   - Excludes `'lib-readonly'` from the `tools/` mirror and syncs/prunes only the 4 read-only files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`) into `tools\lib-readonly\`, keeping all High-IL scripts out of the installed plugin bundle.
-  - `-TestOnlyTrustSource` requires both `-LinkSource` and `-not $sameLocation` (and strips any `test-trust-source.json` / test `args` on normal re-registration).
-  - `-InstallAgentToolingShims` verifies the `Resolve-CrbShimPluginToolsDir` marker before overwriting existing scripts unless `-Force` is passed.
+  - `Test-PluginRegisteredLayout` (via `shared/ps/Mirror-PluginFiles.ps1`) verifies all required runtime files (including `shared/` helpers) and rejects High-IL scripts or stray bytecode artifacts; `-TestOnlyTrustSource` requires both `-LinkSource` and `-not $sameLocation` (and strips any `test-trust-source.json` / test `args` on normal re-registration).
+- **POST-Only JSON Sidecar Endpoints (`uiApi.mjs`)**:
+  - All state, long-poll, picker, and mutating routes (`/api/state`, `/api/stream`, `/api/migration-plan`, `/api/browse-aim-installer`, `/api/action`) enforce `POST`-only registration with zero JSON data `GET` routes.

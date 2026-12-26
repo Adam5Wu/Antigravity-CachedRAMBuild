@@ -125,17 +125,28 @@ Write-Output 'PRIORITY_OK'
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($cfgPath, (($cfgObj | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
 
-        $prep = Prepare-ProjectBuildEnv -ProjectPath $projRoot
+        $userKey = Get-SanitizedCrbUserKey
+        $expectedUserTemp = "${ramDrive}:\temp\${userKey}"
+        $prep = Initialize-ProjectBuildEnv -ProjectPath $projRoot
         Assert-Equal $prep.EnvOverrides["CCACHE_MAXSIZE"] "1536Mi" "CCACHE_MAXSIZE unit mismatch"
         Assert-Equal $prep.EnvOverrides["CRB_CCACHE_EXE"] $explicitExe "CRB_CCACHE_EXE mismatch"
-        Assert-Equal $prep.EnvOverrides["WIN11DEV_CCACHE_EXE"] $explicitExe "WIN11DEV_CCACHE_EXE mismatch"
+        Assert-True (-not $prep.EnvOverrides.Contains("WIN11DEV_CCACHE_EXE")) "WIN11DEV_CCACHE_EXE must be removed"
         Assert-Equal $prep.EnvOverrides["CMAKE_C_COMPILER_LAUNCHER"] $explicitExe "CMAKE_C_COMPILER_LAUNCHER mismatch"
         Assert-Equal $prep.EnvOverrides["CMAKE_CXX_COMPILER_LAUNCHER"] $explicitExe "CMAKE_CXX_COMPILER_LAUNCHER mismatch"
         Assert-Equal $prep.EnvOverrides["IDF_CCACHE_ENABLE"] "1" "IDF_CCACHE_ENABLE mismatch"
-        Assert-Equal $prep.EnvOverrides["TEMP"] "${ramDrive}:\temp" "TEMP mismatch"
-        Assert-Equal $prep.EnvOverrides["TMP"] "${ramDrive}:\temp" "TMP mismatch"
-        Assert-Equal $prep.EnvOverrides["CCACHE_TEMPDIR"] "${ramDrive}:\temp\ccache" "CCACHE_TEMPDIR mismatch"
+        Assert-Equal $prep.EnvOverrides["TEMP"] $expectedUserTemp "TEMP mismatch"
+        Assert-Equal $prep.EnvOverrides["TMP"] $expectedUserTemp "TMP mismatch"
+        Assert-Equal $prep.EnvOverrides["CCACHE_TEMPDIR"] "$expectedUserTemp\ccache" "CCACHE_TEMPDIR mismatch"
         Assert-True ($prep.EnvOverrides["PLATFORMIO_EXTRA_SCRIPTS"] -match 'pre:.*pio_build_cache\.py$') "Missing PLATFORMIO_EXTRA_SCRIPTS"
+
+        # Verify backward-compatible global aliases still resolve
+        Assert-Equal (Get-Command Prepare-ProjectBuildEnv -CommandType Alias).ResolvedCommand.Name "Initialize-ProjectBuildEnv" "Prepare-ProjectBuildEnv alias missing"
+        Assert-Equal (Get-Command Apply-CrbEnvOverrides -CommandType Alias).ResolvedCommand.Name "Set-CrbEnvOverrides" "Apply-CrbEnvOverrides alias missing"
+        Assert-Equal (Get-Command Acquire-RamBuildLock -CommandType Alias).ResolvedCommand.Name "Lock-RamBuildState" "Acquire-RamBuildLock alias missing"
+        Assert-Equal (Get-Command Release-RamBuildLock -CommandType Alias).ResolvedCommand.Name "Unlock-RamBuildState" "Release-RamBuildLock alias missing"
+        Assert-Equal (Get-Command Upsert-CrbProjectEntry -CommandType Alias).ResolvedCommand.Name "Set-CrbProjectEntry" "Upsert-CrbProjectEntry alias missing"
+        Assert-Equal (Get-Command Ensure-ProjectBuildJunctions -CommandType Alias).ResolvedCommand.Name "Initialize-ProjectBuildJunctions" "Ensure-ProjectBuildJunctions alias missing"
+        Assert-Equal (Get-Command Normalize-RamDiskRoot -CommandType Alias).ResolvedCommand.Name "Resolve-RamDiskRoot" "Normalize-RamDiskRoot alias missing"
 
         $prepNoCache = Prepare-ProjectBuildEnv -ProjectPath $projRoot -NoCache
         Assert-Equal $prepNoCache.EnvOverrides["CCACHE_DISABLE"] "1" "-NoCache must set CCACHE_DISABLE=1"

@@ -40,6 +40,121 @@ function Get-MergedPlatformIoExtraScripts {
     return ($entries -join "`n")
 }
 
+function Test-PioDepsFingerprintCache {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$CacheFile,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$CurrentManifestFiles
+    )
+
+    if (-not [System.IO.File]::Exists($CacheFile)) {
+        return $null
+    }
+
+    try {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $cached = [System.IO.File]::ReadAllText($CacheFile, $utf8NoBom) | ConvertFrom-Json
+        $cDepsHash = Get-CrbJsonPropertyValue $cached "depsHash" $null
+        $cFiles = @(Get-CrbJsonPropertyValue $cached "files" @())
+        if ([string]::IsNullOrWhiteSpace([string]$cDepsHash) -or ($cFiles.Count -eq 0)) {
+            return $null
+        }
+
+        $cachedPaths = @($cFiles | ForEach-Object { [string](Get-CrbJsonPropertyValue $_ "path" "") })
+        foreach ($p in $CurrentManifestFiles) {
+            $found = $false
+            foreach ($cp in $cachedPaths) {
+                if ($cp.Equals($p, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $found = $true
+                    break
+                }
+            }
+            if (-not $found) { return $null }
+        }
+
+        foreach ($entry in $cFiles) {
+            $ep = [string](Get-CrbJsonPropertyValue $entry "path" "")
+            if ([string]::IsNullOrWhiteSpace($ep) -or (-not [System.IO.File]::Exists($ep))) {
+                return $null
+            }
+            $fi = New-Object System.IO.FileInfo($ep)
+            $expTicks = [int64](Get-CrbJsonPropertyValue $entry "mtimeUtcTicks" -1)
+            $expLen = [int64](Get-CrbJsonPropertyValue $entry "length" -1)
+            if (($fi.LastWriteTimeUtc.Ticks -ne $expTicks) -or ($fi.Length -ne $expLen)) {
+                return $null
+            }
+        }
+
+        $cHasDeps = [bool](Get-CrbJsonPropertyValue $cached "hasDeps" $false)
+        $cEnvNames = [string[]]@(
+            foreach ($en in @(Get-CrbJsonPropertyValue $cached "envNames" @())) {
+                if ($null -ne $en) { [string]$en }
+            }
+        )
+        return [pscustomobject]@{
+            DepsHash  = [string]$cDepsHash
+            HasDeps   = $cHasDeps
+            EnvNames  = $cEnvNames
+            FromCache = $true
+        }
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-PioProjectParsedConfig {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ProjectRoot,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RamTempDir = ""
+    )
+
+    if ($null -eq (Get-Command "pio" -ErrorAction SilentlyContinue)) {
+        return $null
+    }
+
+    $envOverrides = $null
+    if ((-not [string]::IsNullOrWhiteSpace($RamTempDir)) -and [System.IO.Directory]::Exists($RamTempDir)) {
+        $envOverrides = @{
+            "TEMP" = $RamTempDir
+            "TMP"  = $RamTempDir
+        }
+    }
+
+    $cfgRes = Invoke-CrbExternalCommand `
+        -FilePath "pio" `
+        -ArgumentList @("project", "config", "-d", $ProjectRoot, "--json-output") `
+        -EnvironmentOverrides $envOverrides `
+        -AllowFailure `
+        -SeparateStreams
+
+    if ($null -eq $cfgRes -or $cfgRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($cfgRes.StdOutText)) {
+        $ec = if ($null -ne $cfgRes) { $cfgRes.ExitCode } else { -1 }
+        Write-Warning "Failed to resolve PlatformIO config for deps pooling (`pio project config --json-output` exited $ec); skipping libdeps pool."
+        return $null
+    }
+
+    try {
+        $parsed = $cfgRes.StdOutText | ConvertFrom-Json
+        if ($null -eq $parsed) {
+            Write-Warning "PlatformIO config JSON for deps pooling parsed to null; skipping libdeps pool."
+            return $null
+        }
+        return ,$parsed
+    }
+    catch {
+        Write-Warning "Failed to parse PlatformIO config JSON for deps pooling ($($_.Exception.Message)); skipping libdeps pool."
+        return $null
+    }
+}
+
 function Get-PioDepsFingerprint {
     [CmdletBinding()]
     param(
@@ -63,8 +178,6 @@ function Get-PioDepsFingerprint {
     }
 
     $cacheFile = Join-CrbPath $RamBuildRoot ".depshash-cache.json"
-
-    # Collect current manifest files (platformio.ini + lib/*/library.json + lib/*/library.properties)
     $currentManifestFiles = New-Object System.Collections.Generic.List[string]
     $currentManifestFiles.Add($iniPath)
 
@@ -81,108 +194,13 @@ function Get-PioDepsFingerprint {
         }
     }
 
-    # Fast path: check mtime cache (< 5 ms, avoids ~1s pio project config startup)
-    if ([System.IO.File]::Exists($cacheFile)) {
-        try {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            $cached = [System.IO.File]::ReadAllText($cacheFile, $utf8NoBom) | ConvertFrom-Json
-            $cDepsHash = Get-CrbJsonPropertyValue $cached "depsHash" $null
-            $cFiles = @(Get-CrbJsonPropertyValue $cached "files" @())
-            if ((-not [string]::IsNullOrWhiteSpace([string]$cDepsHash)) -and ($cFiles.Count -gt 0)) {
-                $cachedPaths = @($cFiles | ForEach-Object { [string](Get-CrbJsonPropertyValue $_ "path" "") })
-                $allValid = $true
-
-                foreach ($p in $currentManifestFiles) {
-                    $found = $false
-                    foreach ($cp in $cachedPaths) {
-                        if ($cp.Equals($p, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $found = $true
-                            break
-                        }
-                    }
-                    if (-not $found) {
-                        $allValid = $false
-                        break
-                    }
-                }
-
-                if ($allValid) {
-                    foreach ($entry in $cFiles) {
-                        $ep = [string](Get-CrbJsonPropertyValue $entry "path" "")
-                        if ([string]::IsNullOrWhiteSpace($ep) -or (-not [System.IO.File]::Exists($ep))) {
-                            $allValid = $false
-                            break
-                        }
-                        $fi = New-Object System.IO.FileInfo($ep)
-                        $expTicks = [int64](Get-CrbJsonPropertyValue $entry "mtimeUtcTicks" -1)
-                        $expLen = [int64](Get-CrbJsonPropertyValue $entry "length" -1)
-                        if (($fi.LastWriteTimeUtc.Ticks -ne $expTicks) -or ($fi.Length -ne $expLen)) {
-                            $allValid = $false
-                            break
-                        }
-                    }
-                }
-
-                if ($allValid) {
-                    $cHasDeps = [bool](Get-CrbJsonPropertyValue $cached "hasDeps" $false)
-                    $cEnvNames = [string[]]@(
-                        foreach ($en in @(Get-CrbJsonPropertyValue $cached "envNames" @())) {
-                            if ($null -ne $en) { [string]$en }
-                        }
-                    )
-                    return [pscustomobject]@{
-                        DepsHash  = [string]$cDepsHash
-                        HasDeps   = $cHasDeps
-                        EnvNames  = $cEnvNames
-                        FromCache = $true
-                    }
-                }
-            }
-        }
-        catch {
-            # Cache corrupt or incompatible -- recompute
-        }
+    $cachedHit = Test-PioDepsFingerprintCache -CacheFile $cacheFile -CurrentManifestFiles @($currentManifestFiles.ToArray())
+    if ($null -ne $cachedHit) {
+        return $cachedHit
     }
 
-    # Slow path: resolve expanded PlatformIO project config via `pio project config --json-output`
-    $pioCmd = Get-Command "pio" -ErrorAction SilentlyContinue
-    if ($null -eq $pioCmd) {
-        return $null
-    }
-
-    $envOverrides = $null
-    if ((-not [string]::IsNullOrWhiteSpace($RamTempDir)) -and [System.IO.Directory]::Exists($RamTempDir)) {
-        $envOverrides = @{
-            "TEMP" = $RamTempDir
-            "TMP"  = $RamTempDir
-        }
-    }
-
-    # Capture stdout & stderr separately so PlatformIO stderr warnings never corrupt JSON
-    $cfgRes = Invoke-CrbExternalCommand `
-        -FilePath "pio" `
-        -ArgumentList @("project", "config", "-d", $normRoot, "--json-output") `
-        -EnvironmentOverrides $envOverrides `
-        -AllowFailure `
-        -SeparateStreams
-
-    if ($null -eq $cfgRes -or $cfgRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($cfgRes.StdOutText)) {
-        $ec = if ($null -ne $cfgRes) { $cfgRes.ExitCode } else { -1 }
-        Write-Warning "Failed to resolve PlatformIO config for deps pooling (`pio project config --json-output` exited $ec); skipping libdeps pool."
-        return $null
-    }
-
-    $parsed = $null
-    try {
-        $parsed = $cfgRes.StdOutText | ConvertFrom-Json
-    }
-    catch {
-        Write-Warning "Failed to parse PlatformIO config JSON for deps pooling ($($_.Exception.Message)); skipping libdeps pool."
-        return $null
-    }
-
+    $parsed = Get-PioProjectParsedConfig -ProjectRoot $normRoot -RamTempDir $RamTempDir
     if ($null -eq $parsed) {
-        Write-Warning "PlatformIO config JSON for deps pooling parsed to null; skipping libdeps pool."
         return $null
     }
 
@@ -191,7 +209,6 @@ function Get-PioDepsFingerprint {
         "lib_deps", "lib_extra_dirs", "lib_ignore", "lib_compat_mode",
         "lib_ldf_mode", "test_framework"
     )
-
     $fingerprintSections = New-Object System.Collections.Generic.List[object]
     $envNames = New-Object System.Collections.Generic.List[string]
     $hasDeps = $false
@@ -200,11 +217,9 @@ function Get-PioDepsFingerprint {
     foreach ($sec in @($parsed)) {
         $secName = [string]$sec[0]
         $pairs = $sec[1]
-
         if ($secName -eq "platformio") {
             foreach ($kv in @($pairs)) {
-                $k = [string]$kv[0]
-                if ($k -eq "extra_configs") {
+                if ([string]$kv[0] -eq "extra_configs") {
                     foreach ($pat in @($kv[1])) {
                         if ([string]::IsNullOrWhiteSpace([string]$pat)) { continue }
                         $patStr = [string]$pat
@@ -217,30 +232,22 @@ function Get-PioDepsFingerprint {
             }
         }
         elseif ($secName.StartsWith("env:")) {
-            $envName = $secName.Substring(4)
-            $envNames.Add($envName)
+            $envNames.Add($secName.Substring(4))
             $secMap = [ordered]@{}
             foreach ($kv in @($pairs)) {
                 $k = [string]$kv[0]
                 $v = $kv[1]
                 if ($depRelevantKeys -contains $k) {
                     $secMap[$k] = $v
-                    if ($k -eq "lib_deps" -and ($null -ne $v)) {
-                        $nonEmptyDeps = @($v | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                        if ($nonEmptyDeps.Count -gt 0) {
-                            $hasDeps = $true
-                        }
+                    if ($k -eq "lib_deps" -and ($null -ne $v) -and (@($v | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0)) {
+                        $hasDeps = $true
                     }
                 }
             }
-            $fingerprintSections.Add([ordered]@{
-                section = $secName
-                options = $secMap
-            })
+            $fingerprintSections.Add([ordered]@{ section = $secName; options = $secMap })
         }
     }
 
-    # Combine all tracked manifest files (deduplicated)
     $allFilesSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $allFiles = New-Object System.Collections.Generic.List[string]
     foreach ($p in (@($currentManifestFiles.ToArray()) + @($extraConfigPaths.ToArray()))) {
@@ -249,7 +256,6 @@ function Get-PioDepsFingerprint {
         }
     }
 
-    # Hash private lib/*/library.json contents too
     $libManifestHashes = New-Object System.Collections.Generic.List[object]
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -257,21 +263,10 @@ function Get-PioDepsFingerprint {
             if ($p.Equals($iniPath, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
             $bytes = [System.IO.File]::ReadAllBytes($p)
             $hHex = ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
-            $rel = if ($p.StartsWith($normRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $p.Substring($normRoot.Length).TrimStart('\')
-            }
-            else {
-                $p
-            }
+            $rel = if ($p.StartsWith($normRoot, [System.StringComparison]::OrdinalIgnoreCase)) { $p.Substring($normRoot.Length).TrimStart('\') } else { $p }
             $libManifestHashes.Add([ordered]@{ file = $rel; sha256 = $hHex })
         }
-
-        $payloadObj = [ordered]@{
-            v        = 1
-            sections = $fingerprintSections
-            extra    = $libManifestHashes
-        }
-        $payloadJson = $payloadObj | ConvertTo-Json -Depth 10 -Compress
+        $payloadJson = ([ordered]@{ v = 1; sections = $fingerprintSections; extra = $libManifestHashes }) | ConvertTo-Json -Depth 10 -Compress
         $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($payloadJson))
         $depsHash = ([BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant().Substring(0, 16)
     }
@@ -279,23 +274,11 @@ function Get-PioDepsFingerprint {
         $sha.Dispose()
     }
 
-    # Save mtime cache
-    $fileMeta = New-Object System.Collections.Generic.List[object]
-    foreach ($p in $allFiles) {
-        $fi = New-Object System.IO.FileInfo($p)
-        $fileMeta.Add([ordered]@{
-            path          = $p
-            mtimeUtcTicks = $fi.LastWriteTimeUtc.Ticks
-            length        = $fi.Length
-        })
-    }
-
-    $cachePayload = [ordered]@{
-        depsHash = $depsHash
-        hasDeps  = $hasDeps
-        envNames = $envNames.ToArray()
-        files    = $fileMeta.ToArray()
-    }
+    $fileMeta = @($allFiles | ForEach-Object {
+        $fi = New-Object System.IO.FileInfo($_)
+        [ordered]@{ path = $_; mtimeUtcTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length }
+    })
+    $cachePayload = [ordered]@{ depsHash = $depsHash; hasDeps = $hasDeps; envNames = $envNames.ToArray(); files = $fileMeta }
     if (-not [System.IO.Directory]::Exists($RamBuildRoot)) {
         [System.IO.Directory]::CreateDirectory($RamBuildRoot) | Out-Null
     }
@@ -324,7 +307,7 @@ function Remove-PooledPioLibDepsJunctions {
         return 0
     }
 
-    $normRam = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+    $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
     $poolPrefix = (Join-CrbPath $normRam "cache\deps\pio-libdeps").TrimEnd('\') + "\"
 
     $unlinkedCount = 0
@@ -391,93 +374,65 @@ function Resolve-ActivePioPoolGenerationDir {
     return $null
 }
 
-function Invoke-PioLibDepsPoolGc {
+function Get-ReferencedPioPoolGenerations {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$RamDiskRoot,
+        [string]$NormRam,
 
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$PoolProject = ""
+        [Parameter(Mandatory = $true)]
+        [string]$NormPoolBase
     )
 
-    $normRam = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
-    $pioPoolBase = Join-CrbPath $normRam "cache\deps\pio-libdeps"
-    if (-not [System.IO.Directory]::Exists($pioPoolBase)) {
-        return 0
-    }
-
-    $normPoolBase = Resolve-NormalizedPath -Path $pioPoolBase
-    $poolPrefix = $normPoolBase.TrimEnd('\') + "\"
+    $poolPrefix = $NormPoolBase.TrimEnd('\') + "\"
     $referencedGens = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $poolBaseInfo = New-Object System.IO.DirectoryInfo($NormPoolBase)
 
-    # 1. Active generation pointers & legacy active fallbacks across pool projects
-    $poolBaseInfo = New-Object System.IO.DirectoryInfo($normPoolBase)
     foreach ($projDir in $poolBaseInfo.GetDirectories()) {
-        $activeFiles = @($projDir.GetFiles("*.active.json"))
         $hashesWithActivePtr = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-
-        foreach ($af in $activeFiles) {
+        foreach ($af in @($projDir.GetFiles("*.active.json"))) {
             try {
                 $raw = [System.IO.File]::ReadAllText($af.FullName, $utf8NoBom)
                 if ([string]::IsNullOrWhiteSpace($raw)) { continue }
                 $ptr = $raw | ConvertFrom-Json
                 $genDirName = [string](Get-CrbJsonPropertyValue $ptr "generationDir" "")
                 $ptrHash = [string](Get-CrbJsonPropertyValue $ptr "depsHash" "")
-                if (-not [string]::IsNullOrWhiteSpace($ptrHash)) {
-                    [void]$hashesWithActivePtr.Add($ptrHash)
-                }
+                if (-not [string]::IsNullOrWhiteSpace($ptrHash)) { [void]$hashesWithActivePtr.Add($ptrHash) }
                 if ((-not [string]::IsNullOrWhiteSpace($genDirName)) -and ($genDirName -notmatch '[\\/]')) {
                     $genPath = Join-CrbPath $projDir.FullName $genDirName
-                    if ([System.IO.Directory]::Exists($genPath)) {
-                        [void]$referencedGens.Add((Resolve-NormalizedPath -Path $genPath))
-                    }
+                    if ([System.IO.Directory]::Exists($genPath)) { [void]$referencedGens.Add((Resolve-NormalizedPath -Path $genPath)) }
                 }
             }
             catch {}
         }
-
-        # Preserve legacy <depsHash>\.ready when no <depsHash>.active.json exists
         foreach ($sub in $projDir.GetDirectories()) {
-            if (($sub.Name -match '^[0-9a-f]{16}$') -and (-not $hashesWithActivePtr.Contains($sub.Name))) {
-                if ([System.IO.File]::Exists((Join-CrbPath $sub.FullName ".ready"))) {
-                    [void]$referencedGens.Add((Resolve-NormalizedPath -Path $sub.FullName))
-                }
+            if (($sub.Name -match '^[0-9a-f]{16}$') -and (-not $hashesWithActivePtr.Contains($sub.Name)) -and [System.IO.File]::Exists((Join-CrbPath $sub.FullName ".ready"))) {
+                [void]$referencedGens.Add((Resolve-NormalizedPath -Path $sub.FullName))
             }
         }
     }
 
-    # 2. Live .pio\libdeps junction targets & active .build-locks across <RamRoot>\builds\ and projects.json
     $buildRootsToScan = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $buildsRoot = Join-CrbPath $normRam "builds"
+    $buildsRoot = Join-CrbPath $NormRam "builds"
     if ([System.IO.Directory]::Exists($buildsRoot)) {
-        $buildsInfo = New-Object System.IO.DirectoryInfo($buildsRoot)
-        foreach ($lvl1 in $buildsInfo.GetDirectories()) {
+        foreach ($lvl1 in (New-Object System.IO.DirectoryInfo($buildsRoot)).GetDirectories()) {
             if ($lvl1.Name -match '\.tmp\.') { continue }
             foreach ($lvl2 in $lvl1.GetDirectories()) {
-                if ($lvl2.Name -match '\.tmp\.') { continue }
-                [void]$buildRootsToScan.Add((Resolve-NormalizedPath -Path $lvl2.FullName))
+                if ($lvl2.Name -notmatch '\.tmp\.') { [void]$buildRootsToScan.Add((Resolve-NormalizedPath -Path $lvl2.FullName)) }
             }
         }
     }
-
     try {
         $store = Read-CrbProjects
         if ($null -ne $store) {
             foreach ($pk in $store.projects.Keys) {
-                $ent = $store.projects[$pk]
-                $entRam = [string](Get-CrbJsonPropertyValue $ent "ramRoot" "")
+                $entRam = [string](Get-CrbJsonPropertyValue $store.projects[$pk] "ramRoot" "")
                 if (-not [string]::IsNullOrWhiteSpace($entRam)) {
                     try {
-                        $entNormRam = Normalize-RamDiskRoot -RamDiskRoot $entRam
-                        if ($entNormRam.Equals($normRam, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $br = Get-ProjectRamBuildRoot -ProjectKey ([string]$pk) -RamDiskRoot $normRam
-                            if ([System.IO.Directory]::Exists($br)) {
-                                [void]$buildRootsToScan.Add((Resolve-NormalizedPath -Path $br))
-                            }
+                        if ((Resolve-RamDiskRoot -RamDiskRoot $entRam).Equals($NormRam, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $br = Get-ProjectRamBuildRoot -ProjectKey ([string]$pk) -RamDiskRoot $NormRam
+                            if ([System.IO.Directory]::Exists($br)) { [void]$buildRootsToScan.Add((Resolve-NormalizedPath -Path $br)) }
                         }
                     }
                     catch {}
@@ -490,32 +445,25 @@ function Invoke-PioLibDepsPoolGc {
     foreach ($br in $buildRootsToScan) {
         $libdepsDir = Join-CrbPath $br ".pio\libdeps"
         if ([System.IO.Directory]::Exists($libdepsDir)) {
-            $ldInfo = New-Object System.IO.DirectoryInfo($libdepsDir)
-            foreach ($envSub in $ldInfo.GetDirectories()) {
+            foreach ($envSub in (New-Object System.IO.DirectoryInfo($libdepsDir)).GetDirectories()) {
                 if (($envSub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                 foreach ($libSub in $envSub.GetDirectories()) {
                     if (($libSub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
                     $target = Get-JunctionTarget -Path $libSub.FullName
                     if (-not [string]::IsNullOrWhiteSpace($target) -and $target.StartsWith($poolPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $rel = $target.Substring($poolPrefix.Length)
-                        $parts = $rel.Split('\')
+                        $parts = $target.Substring($poolPrefix.Length).Split('\')
                         if ($parts.Count -ge 2) {
-                            $genRoot = Join-CrbPath (Join-CrbPath $normPoolBase $parts[0]) $parts[1]
-                            [void]$referencedGens.Add((Resolve-NormalizedPath -Path $genRoot))
+                            [void]$referencedGens.Add((Resolve-NormalizedPath -Path (Join-CrbPath (Join-CrbPath $NormPoolBase $parts[0]) $parts[1])))
                         }
                     }
                 }
             }
         }
-
-        # Protect active builds with live locks even if their libdeps junctions are currently updating
-        $liveLocks = @(Get-RamBuildLocks -RamBuildRoot $br)
-        if ($liveLocks.Count -gt 0) {
+        if (@(Get-RamBuildLocks -RamBuildRoot $br).Count -gt 0) {
             $depsCacheFile = Join-CrbPath $br ".depshash-cache.json"
             if ([System.IO.File]::Exists($depsCacheFile)) {
                 try {
-                    $dc = [System.IO.File]::ReadAllText($depsCacheFile, $utf8NoBom) | ConvertFrom-Json
-                    $dHash = [string](Get-CrbJsonPropertyValue $dc "depsHash" "")
+                    $dHash = [string](Get-CrbJsonPropertyValue ([System.IO.File]::ReadAllText($depsCacheFile, $utf8NoBom) | ConvertFrom-Json) "depsHash" "")
                     if (-not [string]::IsNullOrWhiteSpace($dHash)) {
                         foreach ($projDir in $poolBaseInfo.GetDirectories()) {
                             foreach ($sub in $projDir.GetDirectories()) {
@@ -531,7 +479,31 @@ function Invoke-PioLibDepsPoolGc {
         }
     }
 
-    # 3. Delete unreferenced old generation directories (skip fresh in-flight dirs without .ready < 5 min old)
+    return $referencedGens
+}
+
+function Invoke-PioLibDepsPoolGc {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RamDiskRoot,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$PoolProject = ""
+    )
+
+    $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
+    $pioPoolBase = Join-CrbPath $normRam "cache\deps\pio-libdeps"
+    if (-not [System.IO.Directory]::Exists($pioPoolBase)) {
+        return 0
+    }
+
+    $normPoolBase = Resolve-NormalizedPath -Path $pioPoolBase
+    $referencedGens = Get-ReferencedPioPoolGenerations -NormRam $normRam -NormPoolBase $normPoolBase
+    $poolBaseInfo = New-Object System.IO.DirectoryInfo($normPoolBase)
+
     $removedCount = 0
     $targetProjDirs = if (-not [string]::IsNullOrWhiteSpace($PoolProject)) {
         $safeProj = ConvertTo-SafeRamSegment -Name $PoolProject -Fallback "project"
@@ -567,6 +539,162 @@ function Invoke-PioLibDepsPoolGc {
     return $removedCount
 }
 
+function Invoke-PioLibDepsPopulate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$NormProject,
+
+        [Parameter(Mandatory = $true)]
+        [string]$SafeProject,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ProjectPoolBase,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DepsHash,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RamTemp,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$RefreshDeps
+    )
+
+    $safeMutexSeg = $SafeProject -replace '[^A-Za-z0-9._-]', '_'
+    $mutexName = "${script:CrbPioDepsMutexPrefix}${safeMutexSeg}-${DepsHash}"
+    $popState = [ordered]@{ PoolRoot = $null; PopulatedNow = $false; PopulateSeconds = 0.0 }
+
+    Invoke-WithCrbMutex -MutexName $mutexName -TimeoutMs 300000 -ScriptBlock {
+        $currentActive = Resolve-ActivePioPoolGenerationDir -ProjectPoolBase $ProjectPoolBase -DepsHash $DepsHash
+        if ((-not $RefreshDeps) -and ($null -ne $currentActive)) {
+            $popState["PoolRoot"] = $currentActive
+            return
+        }
+
+        $popSw = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-Host "==> Populating PlatformIO lib_deps pool [$SafeProject/$DepsHash]..." -ForegroundColor Cyan
+
+        $genSuffix = [DateTime]::UtcNow.ToString("yyyyMMddHHmmss", [System.Globalization.CultureInfo]::InvariantCulture) + "-" + ([Guid]::NewGuid().ToString("N").Substring(0, 4))
+        $genDirName = "$DepsHash-g$genSuffix"
+        $newPoolRoot = Join-CrbPath $ProjectPoolBase $genDirName
+        $readyFile = Join-CrbPath $newPoolRoot ".ready"
+        $pointerFile = Join-CrbPath $ProjectPoolBase "$DepsHash.active.json"
+
+        [System.IO.Directory]::CreateDirectory($newPoolRoot) | Out-Null
+        if (-not [System.IO.Directory]::Exists($RamTemp)) {
+            [System.IO.Directory]::CreateDirectory($RamTemp) | Out-Null
+        }
+
+        $savedLibDepsDir = $env:PLATFORMIO_LIBDEPS_DIR
+        $savedTemp = $env:TEMP
+        $savedTmp = $env:TMP
+        try {
+            $env:PLATFORMIO_LIBDEPS_DIR = $newPoolRoot
+            $env:TEMP = $RamTemp
+            $env:TMP = $RamTemp
+
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & pio pkg install --project-dir $NormProject | ForEach-Object { Write-Host ($_.ToString()) }
+                $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+            }
+            finally {
+                $ErrorActionPreference = $prevEap
+            }
+
+            if ($exitCode -ne 0) {
+                Remove-DirectoryTreeSafe -Path $newPoolRoot
+                throw "PlatformIO dependency pool population failed (`pio pkg install` exited $exitCode)."
+            }
+
+            $nowIso = [DateTime]::UtcNow.ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+            Write-TextFileAtomicUtf8NoBom -Path $readyFile -Content $nowIso
+            $pointerObj = [ordered]@{ generationDir = $genDirName; depsHash = $DepsHash; updatedAt = $nowIso }
+            Write-TextFileAtomicUtf8NoBom -Path $pointerFile -Content (($pointerObj | ConvertTo-Json -Depth 4) + "`n")
+
+            $popSw.Stop()
+            Write-Host "==> PlatformIO lib_deps pool ready: $newPoolRoot" -ForegroundColor Green
+            $popState["PoolRoot"] = (Resolve-NormalizedPath -Path $newPoolRoot)
+            $popState["PopulatedNow"] = $true
+            $popState["PopulateSeconds"] = $popSw.Elapsed.TotalSeconds
+        }
+        finally {
+            if ($null -eq $savedLibDepsDir) { Remove-Item Env:\PLATFORMIO_LIBDEPS_DIR -ErrorAction SilentlyContinue } else { $env:PLATFORMIO_LIBDEPS_DIR = $savedLibDepsDir }
+            if ($null -eq $savedTemp) { Remove-Item Env:\TEMP -ErrorAction SilentlyContinue } else { $env:TEMP = $savedTemp }
+            if ($null -eq $savedTmp) { Remove-Item Env:\TMP -ErrorAction SilentlyContinue } else { $env:TMP = $savedTmp }
+        }
+    } | Out-Null
+
+    return [pscustomobject]$popState
+}
+
+function Sync-PioEnvLibraryLinks {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PoolRoot,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RamBuildRoot
+    )
+
+    $wtLibDepsRoot = Join-CrbPath $RamBuildRoot ".pio\libdeps"
+    if (-not [System.IO.Directory]::Exists($wtLibDepsRoot)) {
+        [System.IO.Directory]::CreateDirectory($wtLibDepsRoot) | Out-Null
+    }
+
+    $linkedLibs = New-Object System.Collections.Generic.List[string]
+    foreach ($envSub in (New-Object System.IO.DirectoryInfo($PoolRoot)).GetDirectories()) {
+        $wtEnvDir = Join-CrbPath $wtLibDepsRoot $envSub.Name
+        if (Test-IsDirectoryJunction -Path $wtEnvDir) { Remove-DirectoryJunction -Path $wtEnvDir | Out-Null }
+        if (-not [System.IO.Directory]::Exists($wtEnvDir)) { [System.IO.Directory]::CreateDirectory($wtEnvDir) | Out-Null }
+
+        $expectedLibs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($libSub in $envSub.GetDirectories()) {
+            $expectedLibs.Add($libSub.Name) | Out-Null
+            $wtLibLink = Join-CrbPath $wtEnvDir $libSub.Name
+            $targetLib = Resolve-NormalizedPath -Path $libSub.FullName
+            if (Test-PathEntryExists -Path $wtLibLink) {
+                if (Test-IsDirectoryJunction -Path $wtLibLink) {
+                    $curTarget = Get-JunctionTarget -Path $wtLibLink
+                    if ($curTarget -and $curTarget.Equals($targetLib, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $linkedLibs.Add("$($envSub.Name)/$($libSub.Name)")
+                        continue
+                    }
+                    Remove-DirectoryJunction -Path $wtLibLink | Out-Null
+                }
+                else {
+                    Remove-DirectoryTreeSafe -Path $wtLibLink
+                }
+            }
+            New-DirectoryJunction -Path $wtLibLink -Target $targetLib
+            $linkedLibs.Add("$($envSub.Name)/$($libSub.Name)")
+        }
+
+        foreach ($existingSub in (New-Object System.IO.DirectoryInfo($wtEnvDir)).GetDirectories()) {
+            if ((-not $expectedLibs.Contains($existingSub.Name)) -and (($existingSub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                Remove-DirectoryJunction -Path $existingSub.FullName | Out-Null
+            }
+        }
+
+        $poolIntegrity = Join-CrbPath $envSub.FullName "integrity.dat"
+        $wtIntegrity = Join-CrbPath $wtEnvDir "integrity.dat"
+        if ([System.IO.File]::Exists($poolIntegrity)) {
+            $needsCopy = $true
+            if ([System.IO.File]::Exists($wtIntegrity)) {
+                $pInfo = New-Object System.IO.FileInfo($poolIntegrity)
+                $wInfo = New-Object System.IO.FileInfo($wtIntegrity)
+                if (($pInfo.Length -eq $wInfo.Length) -and ($pInfo.LastWriteTimeUtc -le $wInfo.LastWriteTimeUtc)) { $needsCopy = $false }
+            }
+            if ($needsCopy) { [System.IO.File]::Copy($poolIntegrity, $wtIntegrity, $true) }
+        }
+    }
+
+    return [string[]]$linkedLibs.ToArray()
+}
+
 function Sync-PioLibDepsPool {
     [CmdletBinding()]
     param(
@@ -592,14 +720,11 @@ function Sync-PioLibDepsPool {
     )
 
     $normProject = Resolve-NormalizedPath -Path $ProjectRoot
-    $iniPath = Join-CrbPath $normProject "platformio.ini"
-    if (-not [System.IO.File]::Exists($iniPath)) {
+    if (-not [System.IO.File]::Exists((Join-CrbPath $normProject "platformio.ini"))) {
         return $null
     }
 
-    $normRam = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
-
-    # Always heal any existing dangling .pio\libdeps\<env>\<lib> junctions (e.g. after Clear Pooled Deps)
+    $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
     Remove-DanglingPioLibDepsJunctions -RamBuildRoot $RamBuildRoot | Out-Null
 
     if ($IsolatedDeps) {
@@ -607,7 +732,10 @@ function Sync-PioLibDepsPool {
         return [pscustomobject]@{ Pooled = $false; Reason = "IsolatedDeps" }
     }
 
-    $ramTemp = Join-CrbPath $normRam "temp"
+    $ramTemp = Get-CrbUserTempDir -RamDiskRoot $normRam
+    if (-not [System.IO.Directory]::Exists($ramTemp)) {
+        [System.IO.Directory]::CreateDirectory($ramTemp) | Out-Null
+    }
     $fp = Get-PioDepsFingerprint -ProjectRoot $normProject -RamBuildRoot $RamBuildRoot -RamTempDir $ramTemp
     if ($null -eq $fp -or (-not $fp.HasDeps)) {
         Remove-PooledPioLibDepsJunctions -RamBuildRoot $RamBuildRoot -RamDiskRoot $normRam | Out-Null
@@ -622,178 +750,24 @@ function Sync-PioLibDepsPool {
     }
 
     $poolRoot = Resolve-ActivePioPoolGenerationDir -ProjectPoolBase $projectPoolBase -DepsHash $depsHash
-    $needsPopulate = $RefreshDeps -or ($null -eq $poolRoot)
     $populatedNow = $false
     $populateSeconds = 0.0
-
-    if ($needsPopulate) {
-        $safeMutexSeg = $safeProject -replace '[^A-Za-z0-9._-]', '_'
-        $mutexName = "Local\Crb-PioDeps-$safeMutexSeg-$depsHash"
-        $popState = [ordered]@{
-            PoolRoot        = $null
-            PopulatedNow    = $false
-            PopulateSeconds = 0.0
-        }
-        Invoke-WithCrbMutex -MutexName $mutexName -TimeoutMs 300000 -ScriptBlock {
-            $currentActive = Resolve-ActivePioPoolGenerationDir -ProjectPoolBase $projectPoolBase -DepsHash $depsHash
-            if ((-not $RefreshDeps) -and ($null -ne $currentActive)) {
-                $popState["PoolRoot"] = $currentActive
-                $popState["PopulatedNow"] = $false
-                $popState["PopulateSeconds"] = 0.0
-                return
-            }
-
-            $popSw = [System.Diagnostics.Stopwatch]::StartNew()
-            Write-Host "==> Populating PlatformIO lib_deps pool [$safeProject/$depsHash]..." -ForegroundColor Cyan
-
-            $genSuffix = [DateTime]::UtcNow.ToString("yyyyMMddHHmmss", [System.Globalization.CultureInfo]::InvariantCulture) + "-" + ([Guid]::NewGuid().ToString("N").Substring(0, 4))
-            $genDirName = "$depsHash-g$genSuffix"
-            $newPoolRoot = Join-CrbPath $projectPoolBase $genDirName
-            $readyFile = Join-CrbPath $newPoolRoot ".ready"
-            $pointerFile = Join-CrbPath $projectPoolBase "$depsHash.active.json"
-
-            [System.IO.Directory]::CreateDirectory($newPoolRoot) | Out-Null
-            if (-not [System.IO.Directory]::Exists($ramTemp)) {
-                [System.IO.Directory]::CreateDirectory($ramTemp) | Out-Null
-            }
-
-            # Run `pio pkg install` targeting $newPoolRoot via PLATFORMIO_LIBDEPS_DIR
-            $savedLibDepsDir = $env:PLATFORMIO_LIBDEPS_DIR
-            $savedTemp = $env:TEMP
-            $savedTmp = $env:TMP
-            try {
-                $env:PLATFORMIO_LIBDEPS_DIR = $newPoolRoot
-                $env:TEMP = $ramTemp
-                $env:TMP = $ramTemp
-
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = "Continue"
-                try {
-                    # Stream stdout via Write-Host so it never pollutes the mutex return pipeline
-                    # (and remains safe under custom PSHost implementations where PSHost.UI is null).
-                    & pio pkg install --project-dir $normProject | ForEach-Object {
-                        Write-Host ($_.ToString())
-                    }
-                    $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-                }
-                finally {
-                    $ErrorActionPreference = $prevEap
-                }
-
-                if ($exitCode -ne 0) {
-                    Remove-DirectoryTreeSafe -Path $newPoolRoot
-                    throw "PlatformIO dependency pool population failed (`pio pkg install` exited $exitCode)."
-                }
-
-                $nowIso = [DateTime]::UtcNow.ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
-                Write-TextFileAtomicUtf8NoBom -Path $readyFile -Content $nowIso
-
-                $pointerObj = [ordered]@{
-                    generationDir = $genDirName
-                    depsHash      = $depsHash
-                    updatedAt     = $nowIso
-                }
-                Write-TextFileAtomicUtf8NoBom -Path $pointerFile -Content (($pointerObj | ConvertTo-Json -Depth 4) + "`n")
-
-                $popSw.Stop()
-                Write-Host "==> PlatformIO lib_deps pool ready: $newPoolRoot" -ForegroundColor Green
-                $popState["PoolRoot"] = (Resolve-NormalizedPath -Path $newPoolRoot)
-                $popState["PopulatedNow"] = $true
-                $popState["PopulateSeconds"] = $popSw.Elapsed.TotalSeconds
-            }
-            finally {
-                if ($null -eq $savedLibDepsDir) { Remove-Item Env:\PLATFORMIO_LIBDEPS_DIR -ErrorAction SilentlyContinue } else { $env:PLATFORMIO_LIBDEPS_DIR = $savedLibDepsDir }
-                if ($null -eq $savedTemp) { Remove-Item Env:\TEMP -ErrorAction SilentlyContinue } else { $env:TEMP = $savedTemp }
-                if ($null -eq $savedTmp) { Remove-Item Env:\TMP -ErrorAction SilentlyContinue } else { $env:TMP = $savedTmp }
-            }
-        } | Out-Null
-
-        $poolRoot = $popState["PoolRoot"]
-        $populatedNow = [bool]$popState["PopulatedNow"]
-        $populateSeconds = [double]$popState["PopulateSeconds"]
+    if ($RefreshDeps -or ($null -eq $poolRoot)) {
+        $popRes = Invoke-PioLibDepsPopulate -NormProject $normProject -SafeProject $safeProject -ProjectPoolBase $projectPoolBase -DepsHash $depsHash -RamTemp $ramTemp -RefreshDeps:$RefreshDeps
+        $poolRoot = $popRes.PoolRoot
+        $populatedNow = [bool]$popRes.PopulatedNow
+        $populateSeconds = [double]$popRes.PopulateSeconds
     }
 
-    # Link per-library junctions into the project's real .pio\libdeps\<env> directory
-    $wtLibDepsRoot = Join-CrbPath $RamBuildRoot ".pio\libdeps"
-    if (-not [System.IO.Directory]::Exists($wtLibDepsRoot)) {
-        [System.IO.Directory]::CreateDirectory($wtLibDepsRoot) | Out-Null
-    }
-
-    $linkedLibs = New-Object System.Collections.Generic.List[string]
-    $poolInfo = New-Object System.IO.DirectoryInfo($poolRoot)
-    foreach ($envSub in $poolInfo.GetDirectories()) {
-        $wtEnvDir = Join-CrbPath $wtLibDepsRoot $envSub.Name
-        if (Test-IsDirectoryJunction -Path $wtEnvDir) {
-            Remove-DirectoryJunction -Path $wtEnvDir | Out-Null
-        }
-        if (-not [System.IO.Directory]::Exists($wtEnvDir)) {
-            [System.IO.Directory]::CreateDirectory($wtEnvDir) | Out-Null
-        }
-
-        $expectedLibs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($libSub in $envSub.GetDirectories()) {
-            $expectedLibs.Add($libSub.Name) | Out-Null
-            $wtLibLink = Join-CrbPath $wtEnvDir $libSub.Name
-            $targetLib = Resolve-NormalizedPath -Path $libSub.FullName
-
-            if (Test-PathEntryExists -Path $wtLibLink) {
-                if (Test-IsDirectoryJunction -Path $wtLibLink) {
-                    $curTarget = Get-JunctionTarget -Path $wtLibLink
-                    if ($curTarget -and $curTarget.Equals($targetLib, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $linkedLibs.Add("$($envSub.Name)/$($libSub.Name)")
-                        continue
-                    }
-                    Remove-DirectoryJunction -Path $wtLibLink | Out-Null
-                }
-                else {
-                    Remove-DirectoryTreeSafe -Path $wtLibLink
-                }
-            }
-
-            New-DirectoryJunction -Path $wtLibLink -Target $targetLib
-            $linkedLibs.Add("$($envSub.Name)/$($libSub.Name)")
-        }
-
-        # Remove stale library junctions in this env that are no longer in the active pool generation
-        $wtEnvInfo = New-Object System.IO.DirectoryInfo($wtEnvDir)
-        foreach ($existingSub in $wtEnvInfo.GetDirectories()) {
-            if ((-not $expectedLibs.Contains($existingSub.Name)) -and (($existingSub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
-                Remove-DirectoryJunction -Path $existingSub.FullName | Out-Null
-            }
-        }
-
-        # Sync integrity.dat into the per-project env directory (project owns its own copy & .lock)
-        $poolIntegrity = Join-CrbPath $envSub.FullName "integrity.dat"
-        $wtIntegrity = Join-CrbPath $wtEnvDir "integrity.dat"
-        if ([System.IO.File]::Exists($poolIntegrity)) {
-            $needsCopy = $true
-            if ([System.IO.File]::Exists($wtIntegrity)) {
-                $pInfo = New-Object System.IO.FileInfo($poolIntegrity)
-                $wInfo = New-Object System.IO.FileInfo($wtIntegrity)
-                if (($pInfo.Length -eq $wInfo.Length) -and ($pInfo.LastWriteTimeUtc -le $wInfo.LastWriteTimeUtc)) {
-                    $needsCopy = $false
-                }
-            }
-            if ($needsCopy) {
-                [System.IO.File]::Copy($poolIntegrity, $wtIntegrity, $true)
-            }
-        }
-    }
-
-    # Prune any remaining dangling junctions (e.g. from dropped environments)
+    $linkedLibs = Sync-PioEnvLibraryLinks -PoolRoot $poolRoot -RamBuildRoot $RamBuildRoot
     Remove-DanglingPioLibDepsJunctions -RamBuildRoot $RamBuildRoot | Out-Null
-
-    # Lazy GC of old unreferenced generation pools for this project
-    try {
-        Invoke-PioLibDepsPoolGc -RamDiskRoot $normRam -PoolProject $safeProject | Out-Null
-    }
-    catch {}
+    try { Invoke-PioLibDepsPoolGc -RamDiskRoot $normRam -PoolProject $safeProject | Out-Null } catch {}
 
     return [pscustomobject]@{
         Pooled          = $true
         DepsHash        = $depsHash
         PoolRoot        = $poolRoot
-        LinkedLibs      = [string[]]$linkedLibs.ToArray()
+        LinkedLibs      = $linkedLibs
         PopulatedNow    = $populatedNow
         PopulateSeconds = $populateSeconds
     }

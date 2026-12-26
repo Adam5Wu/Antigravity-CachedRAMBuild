@@ -15,7 +15,14 @@ param(
     [int]$MaxParallel = 0,
 
     [Parameter(Mandatory = $false)]
+    [Alias('Sequential')]
     [switch]$Serial,
+
+    [Parameter(Mandatory = $false)]
+    [string]$JsonReport = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$CiOnly,
 
     [Parameter(Mandatory = $false)]
     [switch]$QuietPass,
@@ -27,6 +34,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+. (Join-Path (Split-Path -Parent $PSScriptRoot) "shared\ps\TestEnvResolvers.ps1")
 . (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
 
 function Write-UnitSummaryLine {
@@ -68,6 +76,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-ProjectKeyingAndJunctions.ps1"
         Weight     = 125
         DriveQuota = 2
+        CiSafe     = $true
     },
     [pscustomobject]@{
         Name       = "AgentToolingWorkflow"
@@ -76,6 +85,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-AgentToolingWorkflow.ps1"
         Weight     = 95
         DriveQuota = 1
+        CiSafe     = $false
     },
     [pscustomobject]@{
         Name       = "CrossPluginSynergy"
@@ -84,6 +94,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-CrossPluginSynergy.ps1"
         Weight     = 80
         DriveQuota = 1
+        CiSafe     = $false
     },
     [pscustomobject]@{
         Name       = "BuildEnvAndWarmup"
@@ -92,6 +103,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-BuildEnvAndWarmup.ps1"
         Weight     = 65
         DriveQuota = 2
+        CiSafe     = $true
     },
     [pscustomobject]@{
         Name       = "ProvisionerContract"
@@ -100,6 +112,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-ProvisionerContract.ps1"
         Weight     = 55
         DriveQuota = 2
+        CiSafe     = $true
     },
     [pscustomobject]@{
         Name       = "SidecarActionsCore"
@@ -108,6 +121,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-SidecarActionsCore.mjs"
         Weight     = 45
         DriveQuota = 2
+        CiSafe     = $false
     },
     [pscustomobject]@{
         Name       = "SidecarMigrationAndTrust"
@@ -116,6 +130,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-SidecarMigrationAndTrust.mjs"
         Weight     = 45
         DriveQuota = 2
+        CiSafe     = $false
     },
     [pscustomobject]@{
         Name       = "SidecarStateAndLocks"
@@ -124,6 +139,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-SidecarStateAndLocks.mjs"
         Weight     = 40
         DriveQuota = 1
+        CiSafe     = $false
     },
     [pscustomobject]@{
         Name       = "SidecarUi"
@@ -132,6 +148,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-SidecarUi.mjs"
         Weight     = 40
         DriveQuota = 0
+        CiSafe     = $false
     },
     [pscustomobject]@{
         Name       = "SidecarSecurity"
@@ -140,6 +157,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-SidecarSecurity.mjs"
         Weight     = 25
         DriveQuota = 1
+        CiSafe     = $false
     },
     [pscustomobject]@{
         Name       = "SidecarInstaller"
@@ -148,6 +166,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-SidecarInstaller.mjs"
         Weight     = 20
         DriveQuota = 2
+        CiSafe     = $false
     },
     [pscustomobject]@{
         Name       = "Registration"
@@ -156,6 +175,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-Registration.ps1"
         Weight     = 12
         DriveQuota = 0
+        CiSafe     = $true
     },
     [pscustomobject]@{
         Name       = "BuildProvisionerRelease"
@@ -164,6 +184,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-BuildProvisionerRelease.ps1"
         Weight     = 10
         DriveQuota = 0
+        CiSafe     = $true
     },
     [pscustomobject]@{
         Name       = "EncodingAndSyntax"
@@ -172,6 +193,7 @@ $allUnits = @(
         Path       = Join-Path $testsDir "Test-EncodingAndSyntax.ps1"
         Weight     = 8
         DriveQuota = 0
+        CiSafe     = $true
     }
 )
 
@@ -186,6 +208,9 @@ foreach ($item in @($Only)) {
 
 $selectedUnits = New-Object 'System.Collections.Generic.List[object]'
 foreach ($u in $allUnits) {
+    if ($CiOnly -and (-not $u.CiSafe)) {
+        continue
+    }
     if ($SkipCrossPlugin -and $u.Name -eq "CrossPluginSynergy") {
         continue
     }
@@ -621,7 +646,29 @@ Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Cyan
 Write-Host ("  Programmatic Checks Summary (Wall: {0:N2}s, Sum: {1:N2}s, Speedup: {2:N2}x)" -f $wallSec, $sumSuiteSec, $speedup) -ForegroundColor Cyan
 Write-Host "========================================================================" -ForegroundColor Cyan
-$results | Format-Table -AutoSize Name, Status, Duration, ExitCode | Out-String | Write-Host
+
+$perfRows = @(
+    foreach ($r in $results) {
+        $isPass = ($r.Status -eq "PASS")
+        $isSkip = ($r.Status -eq "SKIP")
+        [pscustomobject]@{
+            Name           = $r.Name
+            Status         = $r.Status
+            ElapsedSeconds = $r.DurationSec
+            Details        = ("exit={0}" -f $r.ExitCode)
+            Passed         = if ($isPass) { 1 } else { 0 }
+            Failed         = if ((-not $isPass) -and (-not $isSkip)) { 1 } else { 0 }
+            Skipped        = if ($isSkip) { 1 } else { 0 }
+        }
+    }
+)
+$null = Write-PerfBudgetSummary `
+    -Results $perfRows `
+    -TotalBudgetSeconds 180.0 `
+    -SuiteBudgetSeconds 30.0 `
+    -TotalElapsedSeconds $wallSec `
+    -JsonReport $JsonReport `
+    -QuietPass:$QuietPass
 
 if ($anyFailed) {
     exit 1

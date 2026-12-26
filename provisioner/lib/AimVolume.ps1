@@ -263,6 +263,169 @@ function Assert-SafeOnDiskStagingDir {
     }
 }
 
+function Set-CrbDirectoryAdminOnlyAcl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+    if ($isAdmin) {
+        $sec.SetOwner($adminSid)
+    }
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+    [System.IO.Directory]::SetAccessControl($Path, $sec)
+}
+
+function Set-CrbDirectorySteadyStateAcl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$IsTempDir
+    )
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $creatorSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-3-0')
+    $authSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-11')
+    $inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $inhNone = [System.Security.AccessControl.InheritanceFlags]::None
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $propIo = [System.Security.AccessControl.PropagationFlags]::InheritOnly
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+    if ($isAdmin) {
+        $sec.SetOwner($adminSid)
+    }
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($creatorSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propIo, $allow)))
+    if ($IsTempDir) {
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::CreateDirectories, $inhNone, $propNone, $allow)))
+    }
+    else {
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhOiCi, $propNone, $allow)))
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::CreateDirectories, $inhNone, $propNone, $allow)))
+    }
+    [System.IO.Directory]::SetAccessControl($Path, $sec)
+}
+
+function Set-RamDiskSteadyStateAcl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = ''
+    )
+
+    $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+    $rootPath = "${upper}:\"
+    Assert-PathNotReparsePoint -Path $rootPath -ExpectDirectory -Context 'RAMDisk root'
+    Set-CrbDirectorySteadyStateAcl -Path $rootPath
+
+    $baseLayoutRoot = $rootPath
+    $tempTarget = [System.IO.Path]::Combine($rootPath, 'temp')
+    if (-not [string]::IsNullOrWhiteSpace($TempRelPath)) {
+        $cleanRel = $TempRelPath.Trim().Replace('/', '\').Trim('\')
+        if (-not [string]::IsNullOrEmpty($cleanRel)) {
+            $tempTarget = [System.IO.Path]::Combine($rootPath, $cleanRel)
+            $parentSeg = [System.IO.Path]::GetDirectoryName($cleanRel)
+            if (-not [string]::IsNullOrWhiteSpace($parentSeg)) {
+                $baseLayoutRoot = [System.IO.Path]::Combine($rootPath, $parentSeg)
+                if (-not [System.IO.Directory]::Exists($baseLayoutRoot)) {
+                    [void][System.IO.Directory]::CreateDirectory($baseLayoutRoot)
+                }
+                Assert-PathNotReparsePoint -Path $baseLayoutRoot -ExpectDirectory -Context 'RAMDisk subfolder root'
+                Set-CrbDirectorySteadyStateAcl -Path $baseLayoutRoot
+            }
+        }
+    }
+
+    foreach ($sub in @('builds', 'cache', 'plugins')) {
+        $subPath = [System.IO.Path]::Combine($baseLayoutRoot, $sub)
+        if (-not [System.IO.Directory]::Exists($subPath)) {
+            [void][System.IO.Directory]::CreateDirectory($subPath)
+        }
+        Assert-PathNotReparsePoint -Path $subPath -ExpectDirectory -Context "RAMDisk '${sub}' directory"
+        Set-CrbDirectorySteadyStateAcl -Path $subPath
+    }
+
+    if (-not [System.IO.Directory]::Exists($tempTarget)) {
+        [void][System.IO.Directory]::CreateDirectory($tempTarget)
+    }
+    Assert-PathNotReparsePoint -Path $tempTarget -ExpectDirectory -Context 'RAMDisk temp directory'
+    Set-CrbDirectorySteadyStateAcl -Path $tempTarget -IsTempDir
+}
+
+function Grant-OnDiskStagingRecoveryAccess {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RunStagingDir,
+
+        [Parameter(Mandatory = $true)]
+        [string]$UserSid
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RunStagingDir) -or (-not [System.IO.Directory]::Exists($RunStagingDir))) {
+        return
+    }
+    $validSid = Assert-ValidUserSid -Sid $UserSid
+    Assert-PathNotReparsePoint -Path $RunStagingDir -ExpectDirectory -Context 'Preserved staging recovery directory'
+
+    try {
+        $sidObj = New-Object System.Security.Principal.SecurityIdentifier($validSid)
+        $inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+        $propNone = [System.Security.AccessControl.PropagationFlags]::None
+        $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+        $rootSec = [System.IO.Directory]::GetAccessControl($RunStagingDir)
+        $rootSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+        [System.IO.Directory]::SetAccessControl($RunStagingDir, $rootSec)
+
+        $diRoot = New-Object System.IO.DirectoryInfo($RunStagingDir)
+        foreach ($sd in @($diRoot.GetDirectories('*', [System.IO.SearchOption]::AllDirectories))) {
+            if (($sd.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            $sdSec = [System.IO.Directory]::GetAccessControl($sd.FullName)
+            if ($sdSec.AreAccessRulesProtected) {
+                $sdSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+                [System.IO.Directory]::SetAccessControl($sd.FullName, $sdSec)
+            }
+        }
+        foreach ($fi in @($diRoot.GetFiles('*', [System.IO.SearchOption]::AllDirectories))) {
+            if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            $fiSec = [System.IO.File]::GetAccessControl($fi.FullName)
+            if ($fiSec.AreAccessRulesProtected) {
+                $fiSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.InheritanceFlags]::None, $propNone, $allow)))
+                [System.IO.File]::SetAccessControl($fi.FullName, $fiSec)
+            }
+        }
+    }
+    catch {
+        Write-Warning "Failed granting recovery access on '${RunStagingDir}' to '${validSid}': $($_.Exception.Message)"
+    }
+}
+
 function New-OnDiskStagingRunDir {
     [CmdletBinding()]
     param(
@@ -273,26 +436,37 @@ function New-OnDiskStagingRunDir {
         [string]$UserSid
     )
 
-    $validSid = Assert-ValidUserSid -Sid $UserSid
+    $null = Assert-ValidUserSid -Sid $UserSid
     if (-not [System.IO.Directory]::Exists($StagingBase)) {
         [void][System.IO.Directory]::CreateDirectory($StagingBase)
     }
     Assert-PathNotReparsePoint -Path $StagingBase -ExpectDirectory -Context 'On-disk staging base'
 
+    $baseFull = [System.IO.Path]::GetFullPath($StagingBase).TrimEnd('\')
+    $progDataCrb = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+        [System.IO.Path]::Combine($env:ProgramData, 'CachedRamBuild')
+    }
+    else {
+        [System.IO.Path]::Combine([System.Environment]::GetFolderPath('CommonApplicationData'), 'CachedRamBuild')
+    }
+    if ($baseFull.StartsWith($progDataCrb.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ([System.IO.Directory]::Exists($progDataCrb)) {
+            Assert-PathNotReparsePoint -Path $progDataCrb -ExpectDirectory -Context 'ProgramData CachedRamBuild root'
+            Set-CrbDirectoryAdminOnlyAcl -Path $progDataCrb
+        }
+        Set-CrbDirectoryAdminOnlyAcl -Path $baseFull
+    }
+
     $runName = 'crb-stage-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
     $runDir = [System.IO.Path]::Combine($StagingBase, $runName)
     [void][System.IO.Directory]::CreateDirectory($runDir)
 
-    $icaclsExe = Get-System32ToolPath -ToolName 'icacls.exe'
-    $aclRes = Invoke-NativeProcess -FilePath $icaclsExe -Arguments @(
-        $runDir,
-        '/grant', '*S-1-5-18:(OI)(CI)F',
-        '/grant', '*S-1-5-32-544:(OI)(CI)F',
-        '/grant', "*${validSid}:(OI)(CI)F"
-    ) -TimeoutMs 30000
-    if ($aclRes.ExitCode -ne 0) {
-        try { [System.IO.Directory]::Delete($runDir, $true) } catch {}
-        throw "icacls.exe failed granting permissions on staging directory '${runDir}' (exit $($aclRes.ExitCode)): $($aclRes.StdOut) $($aclRes.StdErr)"
+    try {
+        Set-CrbDirectoryAdminOnlyAcl -Path $runDir
+    }
+    catch {
+        try { Remove-DirectoryReparseSafe -Path $runDir } catch {}
+        throw "Failed setting admin-only permissions on staging directory '${runDir}': $($_.Exception.Message)"
     }
 
     return $runDir
@@ -314,8 +488,7 @@ function Remove-OnDiskStagingRunDirSafe {
 
     if (-not [string]::IsNullOrWhiteSpace($RunStagingDir) -and [System.IO.Directory]::Exists($RunStagingDir)) {
         try {
-            Clear-DirectoryContentsReparseSafe -Path $RunStagingDir
-            [System.IO.Directory]::Delete($RunStagingDir, $false)
+            Remove-DirectoryReparseSafe -Path $RunStagingDir
         }
         catch {
             Write-Warning "Failed removing on-disk staging directory '${RunStagingDir}': $($_.Exception.Message)"
@@ -349,7 +522,10 @@ function Invoke-RobocopyMirror {
 
         [Parameter(Mandatory = $false)]
         [AllowEmptyCollection()]
-        [string[]]$ExcludeDirs = @()
+        [string[]]$ExcludeDirs = @(),
+
+        [Parameter(Mandatory = $false)]
+        [switch]$CopySecurity
     )
 
     $robocopyExe = Get-System32ToolPath -ToolName 'robocopy.exe'
@@ -360,7 +536,12 @@ function Invoke-RobocopyMirror {
     $rcArgs.Add($srcArg)
     $rcArgs.Add($dstArg)
     $rcArgs.Add('/E')
-    $rcArgs.Add('/COPY:DAT')
+    if ($CopySecurity) {
+        $rcArgs.Add('/COPY:DATSO')
+    }
+    else {
+        $rcArgs.Add('/COPY:DAT')
+    }
     $rcArgs.Add('/XJ')
     $rcArgs.Add('/R:1')
     $rcArgs.Add('/W:1')
@@ -682,7 +863,7 @@ function Set-AimDriveLabelRegistry {
 # Service, Drive Occupancy, Defender, TRIM & ShellHWDetection Helpers
 # ==============================================================================
 
-function Ensure-AimTkRdService {
+function Initialize-AimTkRdService {
     [CmdletBinding()]
     param()
 
@@ -1178,17 +1359,25 @@ function Invoke-MountAimVolume {
         [switch]$SkipPreMountChecks,
 
         [Parameter(Mandatory = $false)]
-        [switch]$SuppressStatusLine
+        [switch]$SuppressStatusLine,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$AdminOnly,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = ''
     )
 
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
-    $validSid = Assert-ValidUserSid -Sid $UserSid
+    $null = Assert-ValidUserSid -Sid $UserSid
     if (-not $SkipPreMountChecks) {
         Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
         Assert-InstalledAimTrusted -RefreshTrustedAimHashes:$RefreshTrustedAimHashes -ExpectedInstalledDigest $ExpectedInstalledDigest
     }
-    Ensure-AimTkRdService
+    Initialize-AimTkRdService
     if (-not $SkipPreMountChecks) {
         Assert-DriveUnoccupied -DriveLetter $upper -MessagePrefix 'Target drive'
     }
@@ -1280,10 +1469,14 @@ function Invoke-MountAimVolume {
         throw "Timed out after ${WaitTimeoutSec}s waiting for ${rootPath} to mount as writable NTFS."
     }
 
-    $icaclsExe = Get-System32ToolPath -ToolName 'icacls.exe'
-    $aclRes = Invoke-NativeProcess -FilePath $icaclsExe -Arguments @($rootPath, '/grant', "*${validSid}:(OI)(CI)F") -TimeoutMs 30000
-    if ($aclRes.ExitCode -ne 0) {
-        throw "icacls.exe failed granting permissions on '${rootPath}' for SID '${validSid}' (exit $($aclRes.ExitCode)): $($aclRes.StdOut) $($aclRes.StdErr)"
+    Set-CrbDirectoryAdminOnlyAcl -Path $rootPath
+    if (-not $AdminOnly) {
+        $isCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        Set-RamDiskSteadyStateAcl -DriveLetter $upper -TempRelPath $TempRelPath
+        $aclCheck = Test-RamDiskSteadyStateAcl -RootPath $rootPath -TempRelPath $TempRelPath -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
+        if (-not $aclCheck.compliant) {
+            throw "Steady-state ACL verification failed after mounting '${rootPath}': $($aclCheck.reasons -join '; ')"
+        }
     }
 
     Test-TrimEnabledWarning
@@ -1541,7 +1734,8 @@ function Invoke-AimActionRebuild {
                         -UserSid $validSid `
                         -WaitTimeoutSec $WaitTimeoutSec `
                         -DefenderExclusionFlag 0 `
-                        -SuppressStatusLine | Out-Null
+                        -SuppressStatusLine `
+                        -AdminOnly | Out-Null
                 }
                 catch {
                     try { Remove-AimDriveRegistryKeys -DriveLetter $tempLetter | Out-Null } catch {}
@@ -1558,7 +1752,7 @@ function Invoke-AimActionRebuild {
                 }
 
                 try {
-                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${tempLetter}:\" -ExcludeDirs $xdArray | Out-Null
+                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${tempLetter}:\" -ExcludeDirs $xdArray -CopySecurity | Out-Null
                     $stagedDataWritten = $true
                 }
                 catch {
@@ -1570,7 +1764,7 @@ function Invoke-AimActionRebuild {
                 $runStagingDir = New-OnDiskStagingRunDir -StagingBase $stagingValidation.StagingBase -UserSid $validSid
                 $stagedDisplayPath = $runStagingDir
                 try {
-                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir $runStagingDir -ExcludeDirs $xdArray | Out-Null
+                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir $runStagingDir -ExcludeDirs $xdArray -CopySecurity | Out-Null
                     $stagedDataWritten = $true
                 }
                 catch {
@@ -1677,7 +1871,9 @@ function Invoke-AimActionRebuild {
                 -UserSid $validSid `
                 -WaitTimeoutSec $WaitTimeoutSec `
                 -DefenderExclusionFlag $SetDefenderExclusion `
-                -SuppressStatusLine | Out-Null
+                -SuppressStatusLine `
+                -AdminOnly `
+                -TempRelPath $relTemp | Out-Null
 
             $targetMounted = [System.IO.Directory]::Exists("${driveUpper}:\")
             if ((-not $targetMounted) -or (Test-AimRebootRequired -MountSucceeded:$targetMounted)) {
@@ -1687,6 +1883,9 @@ function Invoke-AimActionRebuild {
                         $runStagingDir = ''
                     }
                     else {
+                        if ($MigrationMode -eq 'OnDisk' -and (-not [string]::IsNullOrWhiteSpace($runStagingDir))) {
+                            Grant-OnDiskStagingRecoveryAccess -RunStagingDir $runStagingDir -UserSid $validSid
+                        }
                         $preserveStagingOnExit = $true
                         [Console]::Out.WriteLine("[cached-ram-build] STAGED_DATA_PRESERVED=${stagedDisplayPath}")
                     }
@@ -1696,7 +1895,14 @@ function Invoke-AimActionRebuild {
 
             if ($stagedDataWritten) {
                 $restoreSrc = if ($MigrationMode -eq 'TempRamDisk') { "${tempLetter}:\" } else { $runStagingDir }
-                Invoke-RobocopyMirror -SourceDir $restoreSrc -DestDir "${driveUpper}:\" -ExcludeDirs @('System Volume Information', '$RECYCLE.BIN') | Out-Null
+                Invoke-RobocopyMirror -SourceDir $restoreSrc -DestDir "${driveUpper}:\" -ExcludeDirs @('System Volume Information', '$RECYCLE.BIN') -CopySecurity | Out-Null
+            }
+
+            $isCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            Set-RamDiskSteadyStateAcl -DriveLetter $driveUpper -TempRelPath $relTemp
+            $aclVerify = Test-RamDiskSteadyStateAcl -RootPath "${driveUpper}:\" -TempRelPath $relTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
+            if (-not $aclVerify.compliant) {
+                throw "Steady-state ACL verification failed after rebuilding '${driveUpper}:\': $($aclVerify.reasons -join '; ')"
             }
 
             if ($stagedDataWritten) {
@@ -1717,6 +1923,9 @@ function Invoke-AimActionRebuild {
                 [Console]::Out.WriteLine("[cached-ram-build] STATUS=UNMOUNTED OLD_DRIVE=${oldUpper}: NEW_DRIVE=${driveUpper}:")
             }
             if ($stagedDataWritten -and (-not [string]::IsNullOrWhiteSpace($stagedDisplayPath))) {
+                if ($MigrationMode -eq 'OnDisk' -and (-not [string]::IsNullOrWhiteSpace($runStagingDir))) {
+                    Grant-OnDiskStagingRecoveryAccess -RunStagingDir $runStagingDir -UserSid $validSid
+                }
                 $preserveStagingOnExit = $true
                 [Console]::Out.WriteLine("[cached-ram-build] STAGED_DATA_PRESERVED=${stagedDisplayPath}")
                 throw "$($_.Exception.Message) Staged data preserved at '${stagedDisplayPath}'."
@@ -1790,7 +1999,9 @@ function Invoke-AimActionMoveDriveLetter {
         -RefreshTrustedAimHashes:$RefreshTrustedAimHashes `
         -ExpectedInstalledDigest $ExpectedInstalledDigest `
         -SkipPreMountChecks `
-        -SuppressStatusLine | Out-Null
+        -SuppressStatusLine `
+        -AdminOnly `
+        -TempRelPath $relTemp | Out-Null
 
     $newMounted = [System.IO.Directory]::Exists("${newUpper}:\")
     if ((-not $newMounted) -or (Test-AimRebootRequired -MountSucceeded:$newMounted)) {
@@ -1800,12 +2011,20 @@ function Invoke-AimActionMoveDriveLetter {
     if ([System.IO.Directory]::Exists("${oldUpper}:\") -and (Test-VolumeHasUserData -DriveLetter $oldUpper -TempRelPath $relTemp)) {
         $xdArray = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $oldUpper -TempRelPath $relTemp)
         try {
-            Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${newUpper}:\" -ExcludeDirs $xdArray | Out-Null
+            Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${newUpper}:\" -ExcludeDirs $xdArray -CopySecurity | Out-Null
         }
         catch {
             try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force | Out-Null } catch {}
             throw
         }
+    }
+
+    $isCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    Set-RamDiskSteadyStateAcl -DriveLetter $newUpper -TempRelPath $relTemp
+    $aclVerify = Test-RamDiskSteadyStateAcl -RootPath "${newUpper}:\" -TempRelPath $relTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
+    if (-not $aclVerify.compliant) {
+        try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force | Out-Null } catch {}
+        throw "Steady-state ACL verification failed on new drive '${newUpper}:\': $($aclVerify.reasons -join '; ')"
     }
 
     try {
@@ -1883,16 +2102,7 @@ function Invoke-PostDriverUninstallProvisionerCleanup {
         }
         if ([System.IO.Directory]::Exists($progDataCrb)) {
             try {
-                $pdAttrs = [System.IO.File]::GetAttributes($progDataCrb)
-                if (($pdAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    [System.IO.Directory]::Delete($progDataCrb, $false)
-                }
-                else {
-                    Clear-DirectoryContentsReparseSafe -Path $progDataCrb
-                    if (([System.IO.Directory]::GetFileSystemEntries($progDataCrb)).Count -eq 0) {
-                        [System.IO.Directory]::Delete($progDataCrb, $false)
-                    }
-                }
+                Remove-DirectoryReparseSafe -Path $progDataCrb
             }
             catch {
                 Write-Warning "Failed removing '${progDataCrb}': $($_.Exception.Message)"

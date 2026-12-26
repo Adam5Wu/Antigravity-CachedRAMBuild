@@ -1,4 +1,4 @@
-# Architecture (`cached-ram-build` v3.0.0)
+# Architecture (`cached-ram-build`)
 
 `cached-ram-build` pairs a **Medium-IL Antigravity Sidecar Manager** (`sidecars/manager/`), **policy-agnostic PowerShell 5.1 CLI wrappers** (`tools/`), and a **modular, admin-protected High-IL AIM Toolkit provisioner** (`C:\Program Files\CachedRamBuild\`, sourced from `provisioner/` and invoked via auditable `elevated-exec` `ScriptText` trampolines) to manage a dynamic NTFS RAMDisk and redirect project build directories onto volatile RAM without disturbing source files on SSD.
 
@@ -34,7 +34,7 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` (via GitHub Re
 
 | File | Mode | Responsibility |
 | :--- | :--- | :--- |
-| `Elevated-AimProvisioner.ps1` | Entrypoint | Thin front-end (~240 lines): High-IL self-check prelude (`AreAccessRulesProtected`, owner/ACE/non-reparse/`Get-Item -Stream *` ADS, exact 10-file + `provisioner.json` SHA-256 verification, `%ProgramFiles%` refusal under `-TestOnlyTrustSource`), module loading, and action dispatch (including Medium-IL read-only `InspectAimTrust` / `InspectAimCab`). |
+| `Elevated-AimProvisioner.ps1` | Entrypoint | Thin front-end (~240 lines): High-IL self-check prelude (`AreAccessRulesProtected`, owner/ACE/non-reparse/`Get-Item -Stream *` ADS, exact 11-file + `provisioner.json` SHA-256 verification, `%ProgramFiles%` refusal under `-TestOnlyTrustSource`), module loading, and action dispatch (including Medium-IL read-only `InspectAimTrust` / `InspectAimCab`). |
 | `manifest-meta.json` | Metadata | Tracked release metadata (`{ "protocol": 1, "version": "3.0.0", "releaseTag": "v3.0.0" }`). |
 | `trusted-aim-releases.json` | Single SoT | Multi-version verified AIM Toolkit catalog (`schemaVersion`, non-decreasing `catalogVersion`, `defaultVersion`, `releases` map). |
 | `lib/AimReadOnlyCommon.ps1` | `[DUAL-MODE]` | Shared `$script:*` constants (excluding `AimUnprefixedDiskValueNames`), `Get-System32ToolPath`, `Invoke-WithRegistry64Key`, `Assert-ValidDriveLetter`, `Format-NativeProcessArgument(s)`, `Invoke-NativeProcess`, `Get-FileSha256Hex`, `Assert-PathNotReparsePoint`, `Resolve-AimDriverPath`, `Test-AimAuthenticodeSubject`, `Get-CanonicalAimManifestSha256`, `Get-AimChangedFiles`, and ancestor-aware `Test-AdminOnlyDirectoryAcl`. |
@@ -45,29 +45,31 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` (via GitHub Re
 | `lib/AimVolume.ps1` | `[HIGH-IL]` | `$script:AimUnprefixedDiskValueNames`, on-disk/TempRamDisk migration staging, `Invoke-MountAimVolume`, `Invoke-DismountAimVolume`, `Set-DefenderPathExclusion`, `ShellHWDetection` preservation, `Invoke-AimAction*` handlers, and post-`finally` `Remove-InstalledProvisionerDir` + reparse-safe `C:\ProgramData\CachedRamBuild\` cleanup on `UninstallAll -UninstallDriver`. |
 | `lib/AimSelfUpdate.ps1` | `[HIGH-IL]` | `Invoke-LockedGitHubDownload`, `Resolve-LatestGitHubReleaseTag`, `Read-VerifiedSha256Sums`, `Assert-NotSameProtocolDowngrade`, unified `Invoke-AimActionSelfUpdate`, hardened `Invoke-AimActionInstallSelf`, and `Remove-InstalledProvisionerDir` (`Set-Location` + `[System.Environment]::CurrentDirectory` release). |
 
+| `lib/SafeDelete.ps1` | `[DUAL-MODE]` | Flattened by `Build-ProvisionerRelease.ps1` from `shared/ps/SafeDelete.ps1`; provides `Remove-DirectoryReparseSafe` and empty/root guards without duplication. |
+
 ### Sidecar Manager ESM Backend & Frontend (`sidecars/manager/`)
 
 | Module | Responsibility |
 | :--- | :--- |
 | `provisionerCatalog.mjs` | **3-tier read-only resolution** (Tier 1 installed dir -> Tier 2 `tools\lib-readonly\` -> Tier 3 `provisioner\`), `readInstalledProvisionerMeta()`, `loadAuthoritativeCatalog()`, background `checkAdvisoryCatalog()` (`DATA_DIR\advisory-catalog.json`, `waitAdvisoryCheck()`), monotonic `mergeEffectiveCatalog()`, `computePluginUpdateAdvisory()`, `computeProvisionerSyncPlan()` (5 modes), and `invalidateProvisionerMetaCache()`. |
-| `main.mjs` | Entrypoint wiring stores, `provisionerCatalog`, scanner, installer, elevated client, loopback IPC, `SidecarApp` routes, `probeMigration`, `parseCliArgs(argv)` (`--test-trust-source-dir` / `--test-provisioner-install-dir` + `test-trust-source.json` fallback), `close()` (`await waitAdvisoryCheck()`), and `assembleStateSnapshot` (`pluginUpdateAdvisory`, `updateRequiresCatalogSync`); exports `startManager(options)`. |
-| `config.mjs` | Defaults, `normalizeConfig`, field-by-field allowlists (`validateApplySettings`, `validateAimSource`, `validateMigrationMode`, `validateTrustRefreshParams`, `validateTrustResolutionParams`), `syncCcacheConf`, `updateConfigAtomic` / `updateProjectsAtomic` / `removeProjectsKeysSafe`. |
-| `fsSafe.mjs` | Reparse-safe `deleteDirectorySafe`, `writeAtomicUtf8` / `writeAtomicUtf8Async`, `moveDirSameVolume`, `getDirBytesNoFollow` (`lstat` walk), shared `queryCurrentUserSid`, and `runPowerShellJson` (`CRB_PS_ARGS_B64`). |
+| `main.mjs` | Entrypoint wiring stores, `provisionerCatalog`, scanner, installer, elevated client, loopback IPC, `SidecarApp` routes, `probeMigration`, `resolveCrbDataDir` (`shared/js/dataDir.mjs`), shutdown handlers (`shared/js/sidecarBootstrap.mjs`), `parseCliArgs(argv)` (`--test-trust-source-dir` / `--test-provisioner-install-dir` + `test-trust-source.json` fallback), `close()` (`await waitAdvisoryCheck()`), and `assembleStateSnapshot` (`pluginUpdateAdvisory`, `updateRequiresCatalogSync`, `aclDrift`); exports `startManager(options)`. |
+| `config.mjs` | Defaults, `normalizeConfig`, per-user `getCrbUserTempDir` (`sanitizeCrbUserKey`), field-by-field allowlists (`validateApplySettings`, `validateAimSource`, `validateMigrationMode`, `validateTrustRefreshParams`, `validateTrustResolutionParams`), `syncCcacheConf`, `updateConfigAtomic` / `updateProjectsAtomic` / `removeProjectsKeysSafe`. |
+| `fsSafe.mjs` | Reparse-safe `deleteDirectorySafe` / `emptyDirectoryReparseSafe` (from `shared/js/fsSafeDelete.mjs`), `writeAtomicUtf8` / `writeAtomicUtf8Async`, `moveDirSameVolume`, `getDirBytesNoFollow` (`lstat` walk), shared `queryCurrentUserSid`, and `runPowerShellJson` (`CRB_PS_ARGS_B64`). |
 | `locks.mjs` | Lock file parser (`<pid>-<startFt>-<kind>-<nonce8>.json` + legacy `<pid>-<startFt>.json` + `plugins\*\.locks\`), `scanLocks`, and `pruneDeadLocks`. |
 | `scanner.mjs` | `detectSystemEnvironment` (forwards resolved Tier 1/2/3 install/lib/catalog paths via `CRB_PS_ARGS_B64` into `ps/detect-env.ps1`), `detectCcacheInfo`, `getCcacheStats`, `discoverAndScanRamDisk`, and `runAdoptionDiscovery`. |
 | `installer.mjs` | Consumes normalized catalogs from `provisionerCatalog.mjs`, multi-version `acquireAimInstaller` (`'pinned' | 'latest' | 'local'`, `requiresCatalogSync`, offline `local` policy), `verifyInstalledAgainstUpstream` against `catalog.releases`, `CRB_PS_ARGS_B64` path forwarding into `ps/inspect-aim-cab.ps1`, ZipSlip-checked ZIP parser, and `ccache` installer. |
-| `elevatedClient.mjs` | Broker discovery vs `toPublicElevatedExecPrereq()`, `encodeProvisionerWireArgs` (`-Switch=true` present-only switch encoding, strict value pairs, `/^-.*:/` rejection), `mode: 'ScriptText'` + `targetMeta: null` bootstrap (~110–150 lines) and routine (~6–7 lines) `@p` trampolines, Click-1 sync/alignment/test-only banners, SSE `STATUS=SYNC_*` parsing, `invalidateProvisionerMetaCache()` in `finally`, Explorer refresh (`ps/refresh-explorer.ps1`), and `reconcilePendingJobOnStartup()`. |
-| `ipc.mjs` | Loopback `127.0.0.1:0` `/ipc/notify` HTTP server (`timingSafeEqual` bearer auth, `256 KiB` body cap, `150 ms` trailing debounce). |
-| `uiApi.mjs` | Exports `UI_SCRIPTS` and `MAX_STREAM_WAIT_MS`; serves `GET /` (`#crb-initial-state` hydration), `GET /ui/*.js`, `POST /api/state`, `POST /api/stream`, `POST /api/migration-plan`, `POST /api/browse-aim-installer`, and `POST /api/action`. |
-| `actions/*.mjs` | `index.mjs` (`withPendingJob` + `actionInFlight`), `helpers.mjs` (propagates `requiresCatalogSync` + `targetVersion`), `trustPreflight.mjs` (multi-version `catalog.releases`), `adopt.mjs`, `install.mjs`, `settings.mjs`, `cleanup.mjs`, `uninstall.mjs` (`clean_uninstall` from `authoritativeCatalog` only). |
-| `ui/*.js` | Six zero-bundler strict-mode IIFE classic scripts (`state.js`, `dock.js`, `modals.js`, `settings.js`, `render.js`, `events.js`) sharing `globalThis.__crbUi`, loaded in `UI_SCRIPTS` order (zero literal `'20260420'` strings; `#plugin-update-banner` driven by `pluginUpdateAdvisory`). |
-| `ps/*.ps1` | `_ps-common.ps1` shared arg/mutex/atomic-write helpers plus thin dual-mode wrappers `detect-env.ps1` (locked strictly to `authoritativeCatalog`) and `inspect-aim-cab.ps1` (~30–50 lines each receiving `CRB_PS_ARGS_B64` paths with 3-tier standalone fallback), `probe-provisioner-mutex.ps1` (probes both `Active` and `Install` mutexes), `query-locks.ps1`, `relink-junctions.ps1`, `detach-project.ps1`, `clean-libdeps.ps1`, `config-rmw.ps1`, `projects-rmw.ps1`, `probe-migration.ps1`, `warmup-vm-memory.ps1`, `browse-file.ps1`, and `refresh-explorer.ps1`. |
+| `elevatedClient.mjs` | Broker discovery vs `toPublicElevatedExecPrereq()`, `encodeProvisionerWireArgs` and SSE streaming via `shared/js/elevatedClient.mjs`, `mode: 'ScriptText'` + `targetMeta: null` bootstrap and routine `@p` trampolines, Click-1 sync/alignment/test-only banners, SSE `STATUS=SYNC_*` parsing, `invalidateProvisionerMetaCache()` in `finally`, Explorer refresh (`ps/refresh-explorer.ps1`), and `reconcilePendingJobOnStartup()`. |
+| `ipc.mjs` | Loopback `127.0.0.1:0` `/ipc/notify` HTTP server (`timingSafeEqual` bearer auth, capped request body, trailing debounce). |
+| `uiApi.mjs` | Exports `UI_SCRIPTS` and `MAX_STREAM_WAIT_MS`; serves `GET /` (`#crb-initial-state` hydration), `GET /ui/*.js`, `GET /shared/ui/twoClickArm.js`, and `POST`-only JSON endpoints (`/api/state`, `/api/stream`, `/api/migration-plan`, `/api/browse-aim-installer`, `/api/action`). |
+| `actions/*.mjs` | `index.mjs` (`withPendingJob` + `actionInFlight`), `helpers.mjs` (propagates `requiresCatalogSync` + `targetVersion`), `trustPreflight.mjs` (multi-version `catalog.releases`), `adopt.mjs`, `install.mjs`, `settings.mjs`, `cleanup.mjs` (per-user `temp\<userKey>` `EACCES`-safe clearing), `uninstall.mjs` (`clean_uninstall` from `authoritativeCatalog` only). |
+| `ui/*.js` | Six ES-module UI scripts (`state.js`, `dock.js`, `modals.js`, `settings.js`, `render.js`, `events.js`) importing `TwoClickArmController` from `/shared/ui/twoClickArm.js` and sharing `globalThis.__crbUi` (including `#plugin-update-banner` and `#acl-drift-warn`). |
+| `ps/*.ps1` | `_ps-common.ps1` (consolidated onto `tools/lib/CrbCore.ps1`), thin wrappers `detect-env.ps1` (locked to `authoritativeCatalog` and reporting `steadyStateAcl`), `inspect-aim-cab.ps1`, `probe-provisioner-mutex.ps1`, `query-locks.ps1`, `relink-junctions.ps1`, `detach-project.ps1`, `clean-libdeps.ps1`, `config-rmw.ps1`, `projects-rmw.ps1`, `probe-migration.ps1` (`ProgramData`-only `OnDisk` staging), `warmup-vm-memory.ps1`, `browse-file.ps1`, and `refresh-explorer.ps1`. |
 
 ### Release Packaging & Plugin Distribution (`scripts/`, `.github/workflows/`, `Register-Plugin.ps1`)
 
-- **`scripts/Build-ProvisionerRelease.ps1`**: Verifies version parity across `plugin.json`, `sidecars/manager/package.json`, and `provisioner/manifest-meta.json`, validates `provisioner/trusted-aim-releases.json`, and deterministically builds `dist/CRB-Provisioner.zip` (sorted entries, normalized timestamps, UTF-8 BOM on `.ps1`, UTF-8 no-BOM on `.json`), `dist/trusted-aim-releases.json`, and `dist/SHA256SUMS.txt`.
-- **`.github/workflows/release-provisioner.yml`**: On `v*.*.*` tags (`windows-latest`), validates tag/version parity, runs `Run-ProgrammaticChecks.ps1 -Only EncodingAndSyntax,ProvisionerContract,BuildProvisionerRelease,Registration`, builds `dist/`, verifies `SHA256SUMS.txt`, and publishes the GitHub Release (passing `--prerelease` for hyphenated tags like `v3.0.0-rc.1`).
-- **`Register-Plugin.ps1`**: Excludes `'lib-readonly'` from the `tools/` mirror and syncs/prunes only the 4 read-only files into `tools/lib-readonly/`, excluding all High-IL scripts from `$HOME\.gemini\config\plugins\cached-ram-build\`. In dev mode (`-LinkSource -TestOnlyTrustSource`), appends `--test-trust-source-dir` and `--test-provisioner-install-dir` (`%LOCALAPPDATA%\CachedRamBuild-Test`) to `sidecar.json` `args` (with `test-trust-source.json` fallback if a host strips extra `args`), cleaning test state on normal re-registration.
+- **`scripts/Build-ProvisionerRelease.ps1`**: Verifies version parity across `plugin.json`, `sidecars/manager/package.json`, and `provisioner/manifest-meta.json`, validates `provisioner/trusted-aim-releases.json`, flattens `shared/ps/SafeDelete.ps1` into `lib/SafeDelete.ps1`, and composes standalone or `-ExtraAssetsScript` releases (`CRB-Provisioner.zip`, `cached-ram-build-vX.Y.Z.zip`, `trusted-aim-releases.json`, and unified `SHA256SUMS.txt`).
+- **`.github/workflows/ci.yml` & `.github/workflows/release.yml`**: Reusable `Antigravity-PluginCommon` `windows-latest` workflows enforcing `PSScriptAnalyzer`, `ESLint`, `Ruff`, doc hygiene, `-CiOnly` tests, and deterministic 3-asset release publishing.
+- **`Register-Plugin.ps1`**: Uses `shared/ps/Mirror-PluginFiles.ps1` to copy the self-contained bundle (including `LICENSE` and runtime `shared/` files, excluding PNGs and High-IL scripts, syncing the 4 read-only files into `tools/lib-readonly/`), or links source in dev mode (`-LinkSource` / `-TestOnlyTrustSource`).
 
 ---
 
@@ -225,7 +227,7 @@ Managed exclusively at High IL by `C:\Program Files\CachedRamBuild\Elevated-AimP
 
 ### State Snapshot (`prerequisites.aimToolkit`, `pluginUpdateAdvisory` & `migrationPlan`)
 
-`main.mjs` (`assembleStateSnapshot`) exposes AIM Toolkit version, catalog-sync targeting, Model 5B trust status under `prerequisites.aimToolkit`, and top-level `pluginUpdateAdvisory`:
+`main.mjs` (`assembleStateSnapshot`) exposes AIM Toolkit version, catalog-sync targeting, verified trust status under `prerequisites.aimToolkit`, `aclDrift`, and top-level `pluginUpdateAdvisory`:
 
 ```json
 {
@@ -281,7 +283,7 @@ Managed exclusively at High IL by `C:\Program Files\CachedRamBuild\Elevated-AimP
 
 ---
 
-## 4. Volume Lifecycle State Machine & R1–R6 Operations
+## 4. Volume Lifecycle State Machine & In-Place Operations
 
 ```mermaid
 stateDiagram-v2
@@ -310,19 +312,19 @@ stateDiagram-v2
     unmounted --> dormant : uninstall / disconnect / return-to-dormant
 ```
 
-### In-Place Volume Edits, Migration & UX Enhancements (R1–R6)
+### In-Place Volume Edits, Migration & UX Enhancements
 
 - **Tier 1 `MoveRootSubfolder` (0 UAC)**: When `build.rootSubfolder` changes on an active disk, `actions/settings.mjs` validates non-overlapping paths, renames managed subdirectories (`builds`, `cache`, `temp`, `plugins`) on the same NTFS volume with reverse rollback on error, relinks all junctions (`ps/relink-junctions.ps1`), and updates `config.json`.
-- **R1 — Tier 2 `SetVolumeLabel` & `MoveDriveLetter`**:
+- **Tier 2 `SetVolumeLabel` & `MoveDriveLetter`**:
   - Label-only edits run `SetVolumeLabel` (signed-only `aim_ll.exe` check + `Set-Volume` + registry label sync) without dismounting or wiping data.
   - Unlocked drive-letter-only edits run `MoveDriveLetter`: mounts the new drive (using internal `-SkipPreMountChecks` and `-SuppressStatusLine` after pre-flight checks), mirrors user data (excluding `<TempRelPath>`), dismounts the old drive, refreshes Explorer, and relinks junctions. On `REBOOT_REQUIRED` during new-drive mount, the old drive stays mounted untouched and `pendingPostRebootMount.previousDriveLetter` is persisted; on mirror or dismount failure, the new drive is rolled back.
-- **R2 / R3 — Data-Preserving `Rebuild` (`TempRamDisk` / Smart `OnDisk`) & Lock Fallback**:
+- **Data-Preserving `Rebuild` (`TempRamDisk` / Smart `OnDisk`) & Lock Fallback**:
   - `ps/probe-migration.ps1` inspects volume user data (excluding `<TempRelPath>`), virtual commit headroom, Hyper-V Dynamic Memory (`maxMemoryMB`), spare drive letters, and persistent local disk staging eligibility.
   - `TempRamDisk` mounts a temporary dynamic RAMDisk (`CRB_STAGE`), warms Hyper-V memory via `ps/warmup-vm-memory.ps1` if needed, mirrors data in RAM (zero SSD wear), rebuilds the target volume, restores data, and dismounts `CRB_STAGE`. Smart `OnDisk` stages into an `icacls`-hardened run directory when in-RAM staging is ineligible (e.g., driver upgrade or insufficient commit). `<RamRoot>\temp\` is always excluded and wiped.
   - When a drive-letter move has active locks, the UI routes it through the lock-aware Rebuild confirmation modal (`#rebuild-modal`).
-- **R4 — Single-Click Orphan Delete**: Active builds and plugin consumers require 2-click `1.5 s` confirmation to delete; unlocked `Orphan` builds delete in a single click alongside bulk **Prune Orphans**.
-- **R5 — Zero-Reboot Active `Update AIM`**: Active managed **Update AIM** routes through `#rebuild-modal` with Smart `OnDisk` staging and an optional **Dismount other AIM virtual disks** toggle (`dismountOtherAimDisks`). When `Test-AimDriverBinaryChanged` is false and zero other AIM units/`RamDyn.exe` remain, upgrade completes without reboot; if other AIM disks stay mounted, upgrade runs in-place and transitions to `reboot_required`.
-- **R6 — Local Picker, Conditional `Latest` & 2-Click Trust Confirm**: `POST /api/browse-aim-installer` opens a native STA file picker (`ps/browse-file.ps1`) with UNC rejection; the source dropdown shows `Latest` only when `latestVersion !== pinnedVersion` or `pinnedUpstreamMismatch` is true; trust confirmation uses a 2-click receding confirm button (`#btn-confirm-aim-trust`).
+- **Single-Click Orphan Delete**: Active builds and plugin consumers require 2-click `1.5 s` confirmation via `TwoClickArmController` to delete; unlocked `Orphan` builds delete in a single click alongside bulk **Prune Orphans**.
+- **Zero-Reboot Active `Update AIM`**: Active managed **Update AIM** routes through `#rebuild-modal` with Smart `OnDisk` staging (`C:\ProgramData\CachedRamBuild\staging`) and an optional **Dismount other AIM virtual disks** toggle (`dismountOtherAimDisks`). When `Test-AimDriverBinaryChanged` is false and zero other AIM units/`RamDyn.exe` remain, upgrade completes without reboot; if other AIM disks stay mounted, upgrade runs in-place and transitions to `reboot_required`.
+- **Local Picker, Conditional `Latest` & 2-Click Trust Confirm**: `POST /api/browse-aim-installer` opens a native STA file picker (`ps/browse-file.ps1`) with UNC rejection; the source dropdown shows `Latest` only when `latestVersion !== pinnedVersion` or `pinnedUpstreamMismatch` is true; trust confirmation uses a 2-click receding confirm button (`#btn-confirm-aim-trust`).
 
 ---
 

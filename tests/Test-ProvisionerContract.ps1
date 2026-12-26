@@ -92,6 +92,8 @@ function New-SyntheticProvisionerDir {
     foreach ($libFile in (Get-ChildItem -LiteralPath (Join-Path $provDir "lib") -Filter "*.ps1" -File)) {
         [System.IO.File]::WriteAllBytes((Join-Path $libDst $libFile.Name), [System.IO.File]::ReadAllBytes($libFile.FullName))
     }
+    $sharedSafeDel = Join-Path $repoRoot "shared\ps\SafeDelete.ps1"
+    [System.IO.File]::WriteAllBytes((Join-Path $libDst "SafeDelete.ps1"), [System.IO.File]::ReadAllBytes($sharedSafeDel))
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     if ($null -ne $MetaOverride) {
@@ -123,6 +125,7 @@ function New-SyntheticProvisionerDir {
             'lib/AimSelfUpdate.ps1',
             'lib/AimTrust.ps1',
             'lib/AimVolume.ps1',
+            'lib/SafeDelete.ps1',
             'manifest-meta.json',
             'trusted-aim-releases.json'
         ) | Sort-Object
@@ -171,6 +174,7 @@ function New-SyntheticProvisionerZipBytes {
         'lib/AimSelfUpdate.ps1',
         'lib/AimTrust.ps1',
         'lib/AimVolume.ps1',
+        'lib/SafeDelete.ps1',
         'manifest-meta.json',
         'trusted-aim-releases.json'
     ) | Sort-Object
@@ -187,6 +191,9 @@ function New-SyntheticProvisionerZipBytes {
                 elseif ($rp -eq 'trusted-aim-releases.json' -and ($null -ne $CatalogOverride)) {
                     $txt = if ($CatalogOverride -is [string]) { $CatalogOverride } else { ($CatalogOverride | ConvertTo-Json -Depth 8) + "`n" }
                     $utf8NoBom.GetBytes($txt)
+                }
+                elseif ($rp -eq 'lib/SafeDelete.ps1') {
+                    [System.IO.File]::ReadAllBytes((Join-Path $repoRoot 'shared\ps\SafeDelete.ps1'))
                 }
                 else {
                     [System.IO.File]::ReadAllBytes((Join-Path $provDir ($rp -replace '/', '\')))
@@ -1746,7 +1753,7 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
         $reparseRoot = Join-Path $testRoot "reparse_root"
         $null = & cmd /c mklink /J "`"$reparseRoot`"" "`"$outsideKeep`""
         try {
-            Assert-Throws { Clear-DirectoryContentsReparseSafe -Path $reparseRoot } "ReparsePoint" "Clear-DirectoryContentsReparseSafe must reject reparse-point root"
+            Assert-Throws { Clear-DirectoryContentsReparseSafe -Path $reparseRoot } "ReparsePoint|reparse point" "Clear-DirectoryContentsReparseSafe must reject reparse-point root"
         }
         finally {
             [System.IO.Directory]::Delete($reparseRoot, $false)
@@ -1980,7 +1987,7 @@ function Invoke-NativeProcess {
     return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
 }
 function Test-InstalledAimAuthenticode {}
-function Ensure-AimTkRdService {}
+function Initialize-AimTkRdService {}
 function Get-InstalledAimBinarySnapshot { return [pscustomobject]@{ Files = @{}; ManifestSha256 = ('0' * 64) } }
 function Write-TrustedAimDigests { param(`$Snapshot, [string]`$DisplayVersion, [string]`$TrustSource, [string]`$InstallerSha256, `$RegistryHive, [string]`$RegistrySubKey) }
 `$ukRecreate = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey(`$uninstSub, `$true)
@@ -2195,7 +2202,10 @@ if (-not `$script:setVolCalled) { throw 'SetVolumeLabel did not call Set-Volume 
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) throw 'MUST_SKIP_HEADROOM' }
 function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') throw 'MUST_SKIP_TRUST' }
 function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') throw 'MUST_SKIP_UNOCCUPIED' }
-function Ensure-AimTkRdService { `$script:ensureSvcCalls++ }
+function Initialize-AimTkRdService { `$script:ensureSvcCalls++ }
+function Set-CrbDirectoryAdminOnlyAcl { param([string]`$Path) }
+function Set-RamDiskSteadyStateAcl { param([string]`$DriveLetter, [string]`$TempRelPath='') }
+function Test-RamDiskSteadyStateAcl { param([string]`$RootPath, [string]`$TempRelPath='', [switch]`$RequireLayoutDirs, [switch]`$SkipOwnerCheck) return [ordered]@{ compliant = `$true; reasons = @(); checkedPaths = @() } }
 function Write-AimDriveRegistryKeys { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label) return @() }
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') if (`$Name -eq 'AIMtkRD') { return [pscustomobject]@{ Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped } }; return `$null }
 function Start-Service { param([string]`$Name, [string]`$ErrorAction='') }
@@ -2214,14 +2224,14 @@ function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') }
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='', [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine)
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='', [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
     if (-not `$SkipPreMountChecks) { Assert-InstalledAimTrusted }
     if (-not `$SuppressStatusLine) { [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=`${DriveLetter}:") }
     return 0
 }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
 function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$true }
-function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) `$script:robocopyCalls.Add("`$SourceDir->`$DestDir") }
+function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@(), [switch]`$CopySecurity) `$script:robocopyCalls.Add("`$SourceDir->`$DestDir") }
 function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) `$script:dismountCalls.Add(`$DriveLetter) }
 
 `$Action = 'MoveDriveLetter'
@@ -2258,7 +2268,7 @@ if (`$script:trustCalls -ne 1) {
     throw "MoveDriveLetter success must call Assert-InstalledAimTrusted exactly once (got `$script:trustCalls)"
 }
 
-function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) throw 'ROBOCOPY_FAIL' }
+function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@(), [switch]`$CopySecurity) throw 'ROBOCOPY_FAIL' }
 `$DriveLetter = `$newTargetDrive
 `$OldDriveLetter = `$oldSubstDrive
 `$script:dismountCalls.Clear()
@@ -2359,7 +2369,7 @@ function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Get-SpareTempDriveLetter { param([string[]]`$ExcludeLetters=@()) return `$oldDrv }
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine)
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
     `$script:mountSuppressFlags.Add([bool]`$SuppressStatusLine)
     `$script:steps.Add("Mount:`${DriveLetter}:`${Label}")
     if (-not `$SuppressStatusLine) {
@@ -2369,12 +2379,15 @@ function Invoke-MountAimVolume {
 }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
 function Invoke-RobocopyMirror {
-    param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@())
+    param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@(), [switch]`$CopySecurity)
     `$script:steps.Add("Robocopy:`$SourceDir->`$DestDir")
     if (`$script:robocopyExcludes.Count -eq 0) {
         `$script:robocopyExcludes = @(`$ExcludeDirs)
     }
 }
+function Set-RamDiskSteadyStateAcl { param([string]`$DriveLetter, [string]`$TempRelPath='') }
+function Test-RamDiskSteadyStateAcl { param([string]`$RootPath, [string]`$TempRelPath='', [switch]`$RequireLayoutDirs, [switch]`$SkipOwnerCheck) return [ordered]@{ compliant = `$true; reasons = @(); checkedPaths = @() } }
+function Grant-OnDiskStagingRecoveryAccess { param([string]`$RunStagingDir, [string]`$UserSid) }
 function Invoke-DismountAimVolume {
     param([string]`$DriveLetter, [switch]`$Force)
     `$script:steps.Add("Dismount:`$DriveLetter")
@@ -2415,7 +2428,7 @@ if ((`$script:steps -join '|') -ne `$expectedOrder) {
 `$script:steps.Clear()
 `$script:mountCount = 0
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine)
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
     `$script:mountCount++
     `$script:steps.Add("Mount:`$DriveLetter")
     return 0
@@ -2450,7 +2463,7 @@ if (`$script:dismountedDrives -contains `$oldDrv) {
 }
 
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine)
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
     throw 'STEP1_TEMP_MOUNT_FAIL'
 }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
@@ -2513,7 +2526,7 @@ function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Test-AimLlSigned { }
 function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) }
 function New-OnDiskStagingRunDir { param([string]`$StagingBase, [string]`$UserSid) `$d = Join-Path `$StagingBase ('run_' + [guid]::NewGuid().ToString('N').Substring(0,6)); [System.IO.Directory]::CreateDirectory(`$d) | Out-Null; return `$d }
-function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) }
+function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@(), [switch]`$CopySecurity) }
 function Get-AimLlFullListOutput { param([string]`$AimLlPath) return '' }
 function Get-CimAimDisks { param([string]`$ExcludeDriveUpper='') return @() }
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
@@ -2569,7 +2582,7 @@ function Invoke-NativeProcess {
 function Test-AimDriverBinaryChanged { param([pscustomobject]`$StagedPackage, [string]`$DriverPath='') return `$false }
 function Invoke-StagedCleanAimTeardown { param([pscustomobject]`$StagedPackage, [string]`$ScExe, [switch]`$Force, [switch]`$PreserveExternalAimConfig, [string]`$CleanupDriveLetter='', [switch]`$SkipDismount) `$script:teardownCalls++ }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
-function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine) return 0 }
+function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='') return 0 }
 
 `$rcUserMode = Invoke-AimActionRebuild -ScExe 'sc.exe'
 if (`$rcUserMode -ne 0 -or (`$script:zombieDismounts -notcontains '000002') -or `$script:teardownCalls -ne 0 -or (-not `$script:installerRan)) {
@@ -3187,6 +3200,80 @@ Write-Output 'INSPECT_AIM_TRUST_ALL_OK'
         finally {
             try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuInspBase, $false) } catch {}
         }
+    }
+
+    Assert-Test "22. Amendments A/B/C: admin-only staging ACL, steady-state ACL & drift detection, multi-entry SHA256SUMS.txt" {
+        $amTestDir = Join-Path $testRoot "amendments_abc"
+        [System.IO.Directory]::CreateDirectory($amTestDir) | Out-Null
+
+        $amChild = Invoke-ProvisionerDotSourcedChild @"
+`$utf8 = New-Object System.Text.UTF8Encoding(`$false)
+# C: multi-entry SHA256SUMS.txt (plugin zip + provisioner zip + catalog) parses cleanly
+`$zHash = ('a' * 64)
+`$pHash = ('b' * 64)
+`$cHash = ('c' * 64)
+`$sumsRaw = "`${zHash}  CRB-Provisioner.zip`n`${pHash}  cached-ram-build-v3.0.0.zip`n`${cHash}  trusted-aim-releases.json`n"
+`$sumsMap = Read-VerifiedSha256Sums -SumsBytes (`$utf8.GetBytes(`$sumsRaw))
+if (`$sumsMap['CRB-Provisioner.zip'] -ne `$zHash.ToUpperInvariant()) { throw 'Multi-entry sums zip mismatch' }
+if (`$sumsMap['cached-ram-build-v3.0.0.zip'] -ne `$pHash.ToUpperInvariant()) { throw 'Multi-entry sums plugin entry missing' }
+if (`$sumsMap['trusted-aim-releases.json'] -ne `$cHash.ToUpperInvariant()) { throw 'Multi-entry sums catalog mismatch' }
+
+# A: New-OnDiskStagingRunDir must NOT grant invoking UserSid during active migration
+`$stgBase = Join-Path '$($amTestDir.Replace("'", "''"))' 'stg_base'
+[System.IO.Directory]::CreateDirectory(`$stgBase) | Out-Null
+`$testSid = 'S-1-5-21-11111-22222-33333-1001'
+`$runDir = New-OnDiskStagingRunDir -StagingBase `$stgBase -UserSid `$testSid
+`$runAcl = [System.IO.Directory]::GetAccessControl(`$runDir)
+if (-not `$runAcl.AreAccessRulesProtected) { throw 'OnDisk runDir must disable ACL inheritance' }
+`$runSids = @(`$runAcl.GetAccessRules(`$true, `$false, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { `$_.IdentityReference.Value })
+if (`$runSids -contains `$testSid) { throw 'OnDisk runDir must NOT grant UserSid during migration' }
+if ((`$runSids -notcontains 'S-1-5-18') -or (`$runSids -notcontains 'S-1-5-32-544')) { throw 'OnDisk runDir must grant SYSTEM and Administrators' }
+
+# Grant-OnDiskStagingRecoveryAccess only grants UserSid for STAGED_DATA_PRESERVED recovery
+Grant-OnDiskStagingRecoveryAccess -RunStagingDir `$runDir -UserSid `$testSid
+`$recAcl = [System.IO.Directory]::GetAccessControl(`$runDir)
+`$recSids = @(`$recAcl.GetAccessRules(`$true, `$false, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { `$_.IdentityReference.Value })
+if (`$recSids -notcontains `$testSid) { throw 'Recovery grant must add UserSid after stop' }
+
+# Restore user access before cleanup
+[System.IO.Directory]::SetAccessControl(`$runDir, (New-Object System.Security.AccessControl.DirectorySecurity))
+
+# B: Steady-state ACL layout + drift detection
+`$aclRoot = Join-Path '$($amTestDir.Replace("'", "''"))' 'ram_acl_root'
+[System.IO.Directory]::CreateDirectory(`$aclRoot) | Out-Null
+Set-CrbDirectorySteadyStateAcl -Path `$aclRoot
+foreach (`$sub in @('builds', 'cache', 'plugins')) {
+    `$sp = Join-Path `$aclRoot `$sub
+    [System.IO.Directory]::CreateDirectory(`$sp) | Out-Null
+    Set-CrbDirectorySteadyStateAcl -Path `$sp
+}
+`$tp = Join-Path `$aclRoot 'temp'
+[System.IO.Directory]::CreateDirectory(`$tp) | Out-Null
+Set-CrbDirectorySteadyStateAcl -Path `$tp -IsTempDir
+
+`$chkOk = Test-RamDiskSteadyStateAcl -RootPath `$aclRoot -RequireLayoutDirs -SkipOwnerCheck
+if (-not `$chkOk.compliant) { throw ("Expected compliant steady-state ACL, got: " + (`$chkOk.reasons -join '; ')) }
+
+# Drift check 1: extra user ACE on root must fail compliance
+`$driftedSec = [System.IO.Directory]::GetAccessControl(`$aclRoot)
+`$inh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+`$driftedSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]`$testSid), 'FullControl', `$inh, 'None', 'Allow')))
+[System.IO.Directory]::SetAccessControl(`$aclRoot, `$driftedSec)
+`$chkDrift1 = Test-RamDiskSteadyStateAcl -RootPath `$aclRoot -RequireLayoutDirs -SkipOwnerCheck
+if (`$chkDrift1.compliant) { throw 'Expected drift when non-admin SID granted FullControl on root' }
+
+# Restore root & drift temp with RX -> must fail compliance
+Set-CrbDirectorySteadyStateAcl -Path `$aclRoot
+`$tempDrift = [System.IO.Directory]::GetAccessControl(`$tp)
+`$tempDrift.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]'S-1-5-11'), 'ReadAndExecute', `$inh, 'None', 'Allow')))
+[System.IO.Directory]::SetAccessControl(`$tp, `$tempDrift)
+`$chkDrift2 = Test-RamDiskSteadyStateAcl -RootPath `$aclRoot -RequireLayoutDirs -SkipOwnerCheck
+if (`$chkDrift2.compliant) { throw 'Expected drift when Authenticated Users granted ReadAndExecute on temp/' }
+
+Write-Output 'AMENDMENTS_ABC_OK'
+"@
+        Assert-Equal $amChild.ExitCode 0 "Amendments A/B/C test failed: $($amChild.Output)"
+        Assert-True ($amChild.Output -match 'AMENDMENTS_ABC_OK') "Expected AMENDMENTS_ABC_OK"
     }
 }
 finally {

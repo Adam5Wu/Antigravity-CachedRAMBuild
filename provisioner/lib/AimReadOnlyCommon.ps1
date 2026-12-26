@@ -31,7 +31,8 @@ $script:ProvisionerExpectedLibFiles = @(
     'AimCommon.ps1',
     'AimInstaller.ps1',
     'AimVolume.ps1',
-    'AimSelfUpdate.ps1'
+    'AimSelfUpdate.ps1',
+    'SafeDelete.ps1'
 )
 $script:ProvisionerExpectedFiles = @(
     'Elevated-AimProvisioner.ps1',
@@ -43,7 +44,8 @@ $script:ProvisionerExpectedFiles = @(
     'lib/AimCommon.ps1',
     'lib/AimInstaller.ps1',
     'lib/AimVolume.ps1',
-    'lib/AimSelfUpdate.ps1'
+    'lib/AimSelfUpdate.ps1',
+    'lib/SafeDelete.ps1'
 )
 
 # ==============================================================================

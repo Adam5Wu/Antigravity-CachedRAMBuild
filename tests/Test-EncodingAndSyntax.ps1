@@ -16,11 +16,11 @@ $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
 . (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
 Initialize-CrbTestCounters
 
-# Enumerate all files excluding .git, node_modules, __pycache__, .pytest_cache, dist
+# Enumerate all files excluding .git, node_modules, __pycache__, .pytest_cache, .ruff_cache, dist, shared
 $allFiles = @(
     Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force | Where-Object {
         $rel = $_.FullName.Substring($repoRoot.Length).TrimStart('\')
-        $rel -notmatch '(^|\\)(\.git|node_modules|__pycache__|\.pytest_cache|dist)(\\|$)'
+        $rel -notmatch '(^|\\)(\.git|node_modules|__pycache__|\.pytest_cache|\.ruff_cache|dist|shared)(\\|$)'
     }
 )
 
@@ -28,8 +28,8 @@ if ($allFiles.Count -eq 0) {
     throw "No files discovered under '$repoRoot'."
 }
 
-$ps1Files = @($allFiles | Where-Object { $_.Extension.Equals('.ps1', [System.StringComparison]::OrdinalIgnoreCase) })
-$noBomExtensions = @('.json', '.mjs', '.js', '.html', '.css', '.py', '.md', '.svg')
+$ps1Files = @($allFiles | Where-Object { $_.Extension.ToLowerInvariant() -in @('.ps1', '.psd1', '.psm1') })
+$noBomExtensions = @('.json', '.mjs', '.js', '.html', '.css', '.py', '.md', '.svg', '.yml', '.yaml')
 $noBomFiles = @($allFiles | Where-Object { $noBomExtensions -contains $_.Extension.ToLowerInvariant() })
 
 Assert-Test "PS1 UTF-8 BOM + strict UTF-8 + PowerShell 5.1 AST parse ($($ps1Files.Count) files)" {

@@ -1,6 +1,8 @@
+import { TwoClickArmController } from '/shared/ui/twoClickArm.js';
+
 /*
  * Cached RAM Build Side Pane — Shared State, API Helpers & Formatters.
- * Classic strict-mode IIFE; shares symbols on globalThis.__crbUi.
+ * ES module; shares symbols on globalThis.__crbUi.
  */
 (() => {
   'use strict';
@@ -172,45 +174,91 @@
     return `${bytes} B`;
   }
 
-  function disarmConfirm() {
-    if (!ui.armedConfirm) return;
-    clearTimeout(ui.armedConfirm.timerId);
-    if (ui.armedConfirm.el) {
-      ui.armedConfirm.el.classList.remove('armed');
-      const lbl = ui.armedConfirm.el.querySelector('.clear-audit-label');
-      if (lbl && ui.armedConfirm.origLabel) {
-        lbl.textContent = ui.armedConfirm.origLabel;
-      }
+  function restoreConfirmButtonVisual(btn, origLabel) {
+    if (!btn) return;
+    btn.classList.remove('armed');
+    const lbl = btn.querySelector('.clear-audit-label');
+    if (lbl && origLabel) {
+      lbl.textContent = origLabel;
     }
-    ui.armedConfirm = null;
   }
 
-  function handleTwoClickConfirm(btn, role, key, onConfirmed) {
-    if (!btn || btn.disabled || ui.actionBusy) return;
-    const isSame = ui.armedConfirm && ui.armedConfirm.role === role && ui.armedConfirm.key === key;
-    if (!isSame) {
-      disarmConfirm();
+  const confirmArm = new TwoClickArmController({
+    ttlMs: CONFIRM_TIMEOUT_MS,
+    guardMs: CONFIRM_GUARD_MS,
+    onArm(slotKey, ctx) {
+      const p = ctx?.payload || {};
+      const btn = p.btn;
+      if (!btn) return;
       const lbl = btn.querySelector('.clear-audit-label');
-      const origLabel = lbl ? lbl.textContent : btn.textContent;
       if (lbl) {
-        if (lbl.dataset && !lbl.dataset.idleLabel) lbl.dataset.idleLabel = origLabel;
+        if (lbl.dataset && !lbl.dataset.idleLabel) lbl.dataset.idleLabel = p.origLabel;
         lbl.textContent = 'Confirm';
       }
       btn.classList.remove('armed');
       void btn.offsetWidth;
       btn.classList.add('armed');
-      const timerId = setTimeout(() => {
-        disarmConfirm();
-      }, CONFIRM_TIMEOUT_MS);
-      ui.armedConfirm = { el: btn, role, key, origLabel, armedAt: Date.now(), timerId };
-      return;
-    }
+      ui.armedConfirm = {
+        el: btn,
+        role: p.role,
+        key: p.key,
+        slotKey,
+        origLabel: p.origLabel,
+        armedAt: ctx.armedAt,
+      };
+    },
+    onExpire(_slotKey, ctx) {
+      const p = ctx?.payload || {};
+      restoreConfirmButtonVisual(p.btn, p.origLabel);
+      if (ui.armedConfirm?.slotKey === _slotKey) {
+        ui.armedConfirm = null;
+      }
+    },
+    onCancel(_slotKey, ctx) {
+      const p = ctx?.payload || {};
+      restoreConfirmButtonVisual(p.btn, p.origLabel);
+      if (ui.armedConfirm?.slotKey === _slotKey) {
+        ui.armedConfirm = null;
+      }
+    },
+    onConfirm(_slotKey, ctx) {
+      const p = ctx?.payload || {};
+      restoreConfirmButtonVisual(p.btn, p.origLabel);
+      if (ui.armedConfirm?.slotKey === _slotKey) {
+        ui.armedConfirm = null;
+      }
+      p.onConfirmed?.();
+    },
+  });
 
-    if (Date.now() - ui.armedConfirm.armedAt < CONFIRM_GUARD_MS) {
-      return;
+  function disarmConfirm() {
+    if (!ui.armedConfirm) return;
+    const slotKey = ui.armedConfirm.slotKey;
+    if (slotKey) {
+      confirmArm.cancel(slotKey, 'disarm');
     }
-    disarmConfirm();
-    onConfirmed();
+    if (ui.armedConfirm) {
+      restoreConfirmButtonVisual(ui.armedConfirm.el, ui.armedConfirm.origLabel);
+      ui.armedConfirm = null;
+    }
+  }
+
+  function handleTwoClickConfirm(btn, role, key, onConfirmed) {
+    if (!btn || btn.disabled || ui.actionBusy) return;
+    const slotKey = `${role}\0${key}`;
+    if (ui.armedConfirm && ui.armedConfirm.slotKey !== slotKey) {
+      disarmConfirm();
+    }
+    const lbl = btn.querySelector('.clear-audit-label');
+    const origLabel =
+      ui.armedConfirm && ui.armedConfirm.slotKey === slotKey
+        ? ui.armedConfirm.origLabel
+        : lbl
+          ? lbl.textContent
+          : btn.textContent;
+    confirmArm.trigger(slotKey, {
+      payload: { btn, role, key, origLabel, onConfirmed },
+    });
   }
 
   Object.assign(G, {

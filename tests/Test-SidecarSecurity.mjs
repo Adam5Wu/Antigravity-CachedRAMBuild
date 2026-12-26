@@ -32,6 +32,10 @@ import {
   validateTrustResolutionParams,
 } from '../sidecars/manager/config.mjs';
 import {
+  resolveCrbDataDir,
+  sanitizeCrbUserKey,
+} from '../shared/js/dataDir.mjs';
+import {
   TEST_ONLY_TRUST_SOURCE_BANNER,
   toPublicElevatedExecPrereq,
   buildSyncBannerLines,
@@ -1105,5 +1109,71 @@ test('8. v3.0.0 Trust Model: ScriptText/targetMeta null, Click-1 banners, parseC
     if (savedEnvInst === undefined) delete process.env.CRB_TEST_PROVISIONER_INSTALL_DIR;
     else process.env.CRB_TEST_PROVISIONER_INSTALL_DIR = savedEnvInst;
     deleteDirectorySafe(tmpSec);
+  }
+});
+
+test('10. POST-only JSON API (zero JSON GET routes, 401/405 guards), CRB dataDir isolation, sanitizeCrbUserKey parity & provider contract schemas', async () => {
+  const uiApiSrc = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'uiApi.mjs'), 'utf8');
+  const getApiMatches = [...uiApiSrc.matchAll(/app\.api\(\s*['"]([^'"]+)['"][\s\S]*?['"]GET['"]\s*\)/g)].map((m) => m[1]);
+  assert.deepEqual(
+    getApiMatches.filter((p) => p.startsWith('/api/')),
+    [],
+    `Expected zero JSON data GET routes under /api/, found: ${getApiMatches.join(', ')}`
+  );
+
+  // resolveCrbDataDir NEVER reads ANTIGRAVITY_EXECUTABLE_DATA_DIR
+  const isolatedDataDir = resolveCrbDataDir({
+    env: {
+      ANTIGRAVITY_APP_DATA_DIR: 'C:\\Temp\\MockAppData',
+      ANTIGRAVITY_EXECUTABLE_DATA_DIR: 'C:\\Temp\\WrongExecutableDataDir',
+    },
+  });
+  assert.equal(
+    isolatedDataDir,
+    path.resolve('C:\\Temp\\MockAppData\\sidecar_data\\cached-ram-build\\manager\\data'),
+    'resolveCrbDataDir must ignore ANTIGRAVITY_EXECUTABLE_DATA_DIR'
+  );
+
+  // sanitizeCrbUserKey matches PowerShell Get-SanitizedCrbUserKey across special characters & reserved device names
+  assert.equal(sanitizeCrbUserKey('Alice.Smith', 'S-1-5-21-1-2-3-1001'), 'alice.smith_1001');
+  assert.equal(sanitizeCrbUserKey('con', 'S-1-5-21-1-2-3-1002'), 'u_con_1002');
+  assert.equal(sanitizeCrbUserKey('  ..  ', ''), 'user_0');
+
+  const fx = await createIsolatedFixture({ mountSubst: false });
+  try {
+    // 10a. Unauthenticated POSTs reject (401/405) & GET on JSON routes rejects with 405
+    for (const ep of ['/api/state', '/api/stream', '/api/action']) {
+      const rGet = await fetch(`http://127.0.0.1:${fx.handle.webPort}${ep}`, {
+        method: 'GET',
+        headers: { 'x-antigravity-token': 'ui-tok-test' },
+      });
+      assert.equal(rGet.status, 405, `GET ${ep} must be rejected with 405`);
+
+      const rUnauth = await fetch(`http://127.0.0.1:${fx.handle.webPort}${ep}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(rUnauth.status, 401, `Unauthenticated POST ${ep} must return 401`);
+    }
+
+    // 10b. Provider contract schema check: runtime.json & config.json conform to CONSUMER_CONTRACT
+    const rt = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'runtime.json'), 'utf8'));
+    assert.equal(Number.isInteger(rt.port) && rt.port > 0 && rt.port <= 65535, true);
+    assert.equal(typeof rt.token === 'string' && rt.token.length >= 16, true);
+    assert.equal(rt.pid, process.pid);
+    assert.equal(typeof rt.startedAt === 'string' && !Number.isNaN(Date.parse(rt.startedAt)), true);
+
+    await fx.apiPost('/api/action', { action: 'apply-settings', build: { lowSpaceWarnMB: 512 } });
+    const cfg = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
+    assert.equal(cfg.schemaVersion, 1);
+    assert.equal(['dormant', 'provisioning', 'active', 'unmounted', 'rebuilding', 'reboot_required'].includes(cfg.state), true);
+    assert.equal(['managed', 'adopted'].includes(cfg.ownershipMode), true);
+    assert.equal(typeof cfg.volume, 'object');
+    assert.equal(typeof cfg.build, 'object');
+    assert.equal(cfg.build.lowSpaceWarnMB, 512);
+    assert.equal(Array.isArray(cfg.build.extraDefaultBuildDirs), true);
+  } finally {
+    await fx.cleanup();
   }
 });

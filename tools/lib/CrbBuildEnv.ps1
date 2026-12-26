@@ -51,7 +51,7 @@ function Get-ProjectDanglingRamJunctions {
     return @($existing | Where-Object { -not $_.IsLive })
 }
 
-function Ensure-GitExcludePattern {
+function Add-GitExcludePattern {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -92,6 +92,7 @@ function Ensure-GitExcludePattern {
     Write-TextFileAtomicUtf8NoBom -Path $excludePath -Content $newText
     return $true
 }
+New-Alias -Name Ensure-GitExcludePattern -Value Add-GitExcludePattern -Scope Global -Force
 
 function Remove-ProjectManualBuildReadme {
     [CmdletBinding()]
@@ -110,6 +111,110 @@ function Remove-ProjectManualBuildReadme {
         return $true
     }
     return $false
+}
+
+function Get-ManualBuildStackSnippets {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [psobject]$StackInfo,
+
+        [Parameter(Mandatory = $true)]
+        [string]$NormRam,
+
+        [Parameter(Mandatory = $true)]
+        [string]$InvokeScript,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$RedirectedDirs
+    )
+
+    $rawToolName = switch ($StackInfo.Stack) {
+        "PlatformIO" { "``pio``" }
+        "Cargo"      { "``cargo``" }
+        "Meson"      { "``meson``" }
+        "CMake"      { "``cmake``" }
+        "PythonUv"   { "``uv``" }
+        default      { "raw build tools" }
+    }
+
+    $interactiveExamples = switch ($StackInfo.Stack) {
+        "PlatformIO" {
+            if ($StackInfo.HasFilesystem) { "``pio run``, ``pio run -t buildfs``, etc." } else { "``pio run``, ``pio run -t clean``, etc." }
+        }
+        "Cargo"    { "``cargo build``, ``cargo test``, etc." }
+        "Meson"    { "``meson compile -C builddir``, ``meson test -C builddir``, etc." }
+        "CMake"    { "``cmake --build build``, ``ctest --test-dir build``, etc." }
+        "PythonUv" {
+            if ($StackInfo.HasPyprojectOrLock) { "``uv sync``, ``uv run pytest``, etc." } else { "``uv venv``, ``uv pip install -r requirements.txt``, etc." }
+        }
+        default    { "your build commands" }
+    }
+
+    $cmdLines = New-Object System.Collections.Generic.List[string]
+    $extraStackNote = $null
+
+    switch ($StackInfo.Stack) {
+        "PlatformIO" {
+            $cmdLines.Add("# Build firmware (heals $NormRam junctions, pools lib_deps, enables ccache)")
+            $cmdLines.Add("& `"$InvokeScript`" -- pio run")
+            if ($StackInfo.HasFilesystem) {
+                $cmdLines.Add("")
+                $cmdLines.Add("# Build LittleFS filesystem image")
+                $cmdLines.Add("& `"$InvokeScript`" -- pio run -t buildfs")
+            }
+            $cmdLines.Add("")
+            $cmdLines.Add("# Clean build outputs (fullclean safely preserves ${NormRam}\cache\deps\)")
+            $cmdLines.Add("& `"$InvokeScript`" -- pio run -t clean")
+            $cmdLines.Add("& `"$InvokeScript`" -- pio run -t fullclean")
+            $cmdLines.Add("")
+            $cmdLines.Add("# Refresh floating-branch lib_deps pool / bypass ccache for one run")
+            $cmdLines.Add("& `"$InvokeScript`" -RefreshDeps -- pio run")
+            $cmdLines.Add("& `"$InvokeScript`" -NoCache -- pio run")
+            $extraStackNote = '*(When flashing via `upload` / `uploadfs`, pass `--disable-auto-clean` so PlatformIO does not wipe `.pio\build\` before flashing.)*'
+        }
+        "Cargo" {
+            $cmdLines.Add("# Build, test, and clean (heals $NormRam junctions and uses sccache if installed)")
+            $cmdLines.Add("& `"$InvokeScript`" -- cargo build")
+            $cmdLines.Add("& `"$InvokeScript`" -- cargo test")
+            $cmdLines.Add("& `"$InvokeScript`" -- cargo clean")
+        }
+        "Meson" {
+            $cmdLines.Add("# Configure, compile, and test (heals $NormRam junctions and enables ccache)")
+            $cmdLines.Add("& `"$InvokeScript`" -- meson setup builddir")
+            $cmdLines.Add("& `"$InvokeScript`" -- meson compile -C builddir")
+            $cmdLines.Add("& `"$InvokeScript`" -- meson test -C builddir")
+        }
+        "CMake" {
+            $cmdLines.Add("# Configure, build, and test (heals $NormRam junctions and enables ccache)")
+            $cmdLines.Add("& `"$InvokeScript`" -- cmake -B build")
+            $cmdLines.Add("& `"$InvokeScript`" -- cmake --build build")
+            $cmdLines.Add("& `"$InvokeScript`" -- ctest --test-dir build")
+        }
+        "PythonUv" {
+            if ($StackInfo.HasPyprojectOrLock) {
+                $cmdLines.Add("# Sync virtualenv onto $NormRam and run tests")
+                $cmdLines.Add("& `"$InvokeScript`" -- uv sync")
+                $cmdLines.Add("& `"$InvokeScript`" -- uv run pytest")
+            }
+            else {
+                $cmdLines.Add("# Create virtualenv on $NormRam and install requirements")
+                $cmdLines.Add("& `"$InvokeScript`" -- uv venv")
+                $cmdLines.Add("& `"$InvokeScript`" -- uv pip install -r requirements.txt")
+            }
+        }
+        default {
+            $cmdLines.Add("# Run your project build inside the RAMDisk-backed build environment (redirected: $($RedirectedDirs -join ', '))")
+            $cmdLines.Add("& `"$InvokeScript`" -- <build-command>")
+        }
+    }
+
+    return [pscustomobject]@{
+        RawToolName         = $rawToolName
+        InteractiveExamples = $interactiveExamples
+        CommandLines        = @($cmdLines.ToArray())
+        ExtraStackNote      = $extraStackNote
+    }
 }
 
 function Write-ProjectManualBuildReadme {
@@ -131,7 +236,6 @@ function Write-ProjectManualBuildReadme {
         [string]$PluginToolsDir = (Split-Path -Parent $PSScriptRoot)
     )
 
-    # Always skip non-Git folders so user folders stay clean
     if (-not $ProjectContext.IsGit) {
         return $false
     }
@@ -144,10 +248,10 @@ function Write-ProjectManualBuildReadme {
     }
 
     if (-not [string]::IsNullOrWhiteSpace([string]$ProjectContext.GitCommonDir)) {
-        Ensure-GitExcludePattern -GitCommonDir $ProjectContext.GitCommonDir -Pattern $script:ManualBuildReadmeExcludePattern | Out-Null
+        Add-GitExcludePattern -GitCommonDir $ProjectContext.GitCommonDir -Pattern $script:ManualBuildReadmeExcludePattern | Out-Null
     }
 
-    $normRam = Normalize-RamDiskRoot -RamDiskRoot $RamDiskRoot
+    $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
     $ramBuildRoot = Get-ProjectRamBuildRoot -ProjectKey $ProjectContext.ProjectKey -RamDiskRoot $normRam
     $stackInfo = Get-ProjectPrimaryBuildStack -ProjectRoot $normProject
     $dirListText = ($dirs | ForEach-Object { "``$_``" }) -join ", "
@@ -155,86 +259,7 @@ function Write-ProjectManualBuildReadme {
     $invokeScript = Join-CrbPath $PluginToolsDir "Invoke-CachedBuild.ps1"
     $enterScript = Join-CrbPath $PluginToolsDir "Enter-BuildEnv.ps1"
     $manageScript = Join-CrbPath $PluginToolsDir "Manage-BuildRamDisk.ps1"
-
-    $rawToolName = switch ($stackInfo.Stack) {
-        "PlatformIO" { "``pio``" }
-        "Cargo"      { "``cargo``" }
-        "Meson"      { "``meson``" }
-        "CMake"      { "``cmake``" }
-        "PythonUv"   { "``uv``" }
-        default      { "raw build tools" }
-    }
-
-    $interactiveExamples = switch ($stackInfo.Stack) {
-        "PlatformIO" {
-            if ($stackInfo.HasFilesystem) { "``pio run``, ``pio run -t buildfs``, etc." } else { "``pio run``, ``pio run -t clean``, etc." }
-        }
-        "Cargo"    { "``cargo build``, ``cargo test``, etc." }
-        "Meson"    { "``meson compile -C builddir``, ``meson test -C builddir``, etc." }
-        "CMake"    { "``cmake --build build``, ``ctest --test-dir build``, etc." }
-        "PythonUv" {
-            if ($stackInfo.HasPyprojectOrLock) { "``uv sync``, ``uv run pytest``, etc." } else { "``uv venv``, ``uv pip install -r requirements.txt``, etc." }
-        }
-        default    { "your build commands" }
-    }
-
-    $cmdLines = New-Object System.Collections.Generic.List[string]
-    $extraStackNote = $null
-
-    switch ($stackInfo.Stack) {
-        "PlatformIO" {
-            $cmdLines.Add("# Build firmware (heals $normRam junctions, pools lib_deps, enables ccache)")
-            $cmdLines.Add("& `"$invokeScript`" -- pio run")
-            if ($stackInfo.HasFilesystem) {
-                $cmdLines.Add("")
-                $cmdLines.Add("# Build LittleFS filesystem image")
-                $cmdLines.Add("& `"$invokeScript`" -- pio run -t buildfs")
-            }
-            $cmdLines.Add("")
-            $cmdLines.Add("# Clean build outputs (fullclean safely preserves ${normRam}\cache\deps\)")
-            $cmdLines.Add("& `"$invokeScript`" -- pio run -t clean")
-            $cmdLines.Add("& `"$invokeScript`" -- pio run -t fullclean")
-            $cmdLines.Add("")
-            $cmdLines.Add("# Refresh floating-branch lib_deps pool / bypass ccache for one run")
-            $cmdLines.Add("& `"$invokeScript`" -RefreshDeps -- pio run")
-            $cmdLines.Add("& `"$invokeScript`" -NoCache -- pio run")
-            $extraStackNote = '*(When flashing via `upload` / `uploadfs`, pass `--disable-auto-clean` so PlatformIO does not wipe `.pio\build\` before flashing.)*'
-        }
-        "Cargo" {
-            $cmdLines.Add("# Build, test, and clean (heals $normRam junctions and uses sccache if installed)")
-            $cmdLines.Add("& `"$invokeScript`" -- cargo build")
-            $cmdLines.Add("& `"$invokeScript`" -- cargo test")
-            $cmdLines.Add("& `"$invokeScript`" -- cargo clean")
-        }
-        "Meson" {
-            $cmdLines.Add("# Configure, compile, and test (heals $normRam junctions and enables ccache)")
-            $cmdLines.Add("& `"$invokeScript`" -- meson setup builddir")
-            $cmdLines.Add("& `"$invokeScript`" -- meson compile -C builddir")
-            $cmdLines.Add("& `"$invokeScript`" -- meson test -C builddir")
-        }
-        "CMake" {
-            $cmdLines.Add("# Configure, build, and test (heals $normRam junctions and enables ccache)")
-            $cmdLines.Add("& `"$invokeScript`" -- cmake -B build")
-            $cmdLines.Add("& `"$invokeScript`" -- cmake --build build")
-            $cmdLines.Add("& `"$invokeScript`" -- ctest --test-dir build")
-        }
-        "PythonUv" {
-            if ($stackInfo.HasPyprojectOrLock) {
-                $cmdLines.Add("# Sync virtualenv onto $normRam and run tests")
-                $cmdLines.Add("& `"$invokeScript`" -- uv sync")
-                $cmdLines.Add("& `"$invokeScript`" -- uv run pytest")
-            }
-            else {
-                $cmdLines.Add("# Create virtualenv on $normRam and install requirements")
-                $cmdLines.Add("& `"$invokeScript`" -- uv venv")
-                $cmdLines.Add("& `"$invokeScript`" -- uv pip install -r requirements.txt")
-            }
-        }
-        default {
-            $cmdLines.Add("# Run your project build inside the RAMDisk-backed build environment (redirected: $($dirs -join ', '))")
-            $cmdLines.Add("& `"$invokeScript`" -- <build-command>")
-        }
-    }
+    $snippets = Get-ManualBuildStackSnippets -StackInfo $stackInfo -NormRam $normRam -InvokeScript $invokeScript -RedirectedDirs $dirs
 
     $titleTarget = if (-not [string]::IsNullOrWhiteSpace([string]$ProjectContext.WorktreeId)) {
         "``$($ProjectContext.Name)`` / ``$($ProjectContext.WorktreeId)``"
@@ -254,7 +279,7 @@ function Write-ProjectManualBuildReadme {
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("## Key Nuances")
     [void]$sb.AppendLine("- **Source on SSD, builds on RAMDisk (``$normRam``)**: Redirected dir(s) ($dirListText) are NTFS junctions into ``$ramBuildRoot``. Uncommitted source edits stay durable on SSD; build outputs clear on reboot and self-heal on demand when you build via the wrappers below.")
-    [void]$sb.AppendLine("- **Always build via the wrappers (especially after reboot)**: Do not run raw $rawToolName directly after a reboot before the junction target is recreated, and never run raw ``git worktree remove`` or PowerShell 5.1 ``Remove-Item`` on junctions.")
+    [void]$sb.AppendLine("- **Always build via the wrappers (especially after reboot)**: Do not run raw $($snippets.RawToolName) directly after a reboot before the junction target is recreated, and never run raw ``git worktree remove`` or PowerShell 5.1 ``Remove-Item`` on junctions.")
     [void]$sb.AppendLine("- **Missing ``$normRam`` guard**: Wrappers fail fast if ``$normRam`` is unmounted. Pass ``-AllowSsdFallback`` only if you intentionally want an SSD build.")
     [void]$sb.AppendLine("- **VM Dynamic Memory warm-up**: ``Invoke-CachedBuild.ps1`` automatically warms up Hyper-V Dynamic Memory when enabled and free commit drops below threshold (auto-skipped for ``clean``/``upload``; pass ``-SkipMemWarmup`` to bypass).")
     [void]$sb.AppendLine("")
@@ -263,13 +288,13 @@ function Write-ProjectManualBuildReadme {
     [void]$sb.AppendLine("Run from this project root in PowerShell:")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine('```powershell')
-    foreach ($cl in $cmdLines) {
+    foreach ($cl in $snippets.CommandLines) {
         [void]$sb.AppendLine($cl)
     }
     [void]$sb.AppendLine('```')
-    if ($extraStackNote) {
+    if ($snippets.ExtraStackNote) {
         [void]$sb.AppendLine("")
-        [void]$sb.AppendLine($extraStackNote)
+        [void]$sb.AppendLine($snippets.ExtraStackNote)
     }
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("## Interactive Shell Session (Multiple Commands)")
@@ -278,7 +303,7 @@ function Write-ProjectManualBuildReadme {
     [void]$sb.AppendLine(". `"$enterScript`"")
     [void]$sb.AppendLine('# Optional: pre-warm Hyper-V Dynamic Memory if enabled')
     [void]$sb.AppendLine('Invoke-VmMemoryWarmup')
-    [void]$sb.AppendLine("# Run $interactiveExamples directly")
+    [void]$sb.AppendLine("# Run $($snippets.InteractiveExamples) directly")
     [void]$sb.AppendLine('Exit-BuildEnv')
     [void]$sb.AppendLine('```')
     [void]$sb.AppendLine("")
@@ -358,7 +383,7 @@ function Set-CrbEnvDictionary {
     }
 }
 
-function Apply-CrbEnvOverrides {
+function Set-CrbEnvOverrides {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
@@ -368,6 +393,7 @@ function Apply-CrbEnvOverrides {
 
     Set-CrbEnvDictionary -Values $EnvOverrides
 }
+New-Alias -Name Apply-CrbEnvOverrides -Value Set-CrbEnvOverrides -Scope Global -Force
 
 function Restore-CrbEnvSnapshot {
     [CmdletBinding()]
@@ -391,7 +417,141 @@ function Get-NoCacheEnvOverrides {
     }
 }
 
-function Prepare-ProjectBuildEnv {
+function New-CrbBuildEnvResult {
+    [CmdletBinding()]
+    param(
+        [psobject]$Context,
+        [psobject]$StackInfo,
+        [psobject]$RamConfig,
+        [bool]$IsDormant,
+        [bool]$UsingRamDisk,
+        [string]$RamDiskRoot,
+        [string]$RamBuildRoot,
+        [string[]]$JunctionedDirs = @(),
+        [string[]]$SkippedDirs = @(),
+        [System.Collections.IDictionary]$EnvOverrides = @{},
+        [string]$CcacheExe = $null,
+        [bool]$CcacheEnabled = $false,
+        [int]$CcacheMaxSizeMB = 2048,
+        [object]$DepsPool = $null,
+        [object]$MemWarmup = $null,
+        [bool]$SlowDepsFetch = $false
+    )
+
+    return [pscustomobject]@{
+        Context         = $Context
+        StackInfo       = $StackInfo
+        Stack           = $StackInfo.Stack
+        RamConfig       = $RamConfig
+        IsDormant       = $IsDormant
+        IsOverride      = $RamConfig.IsOverride
+        State           = $RamConfig.State
+        BlockingReason  = if ($IsDormant) { $null } else { $RamConfig.BlockingReason }
+        UsingRamDisk    = $UsingRamDisk
+        RamDiskRoot     = $RamDiskRoot
+        RamBuildRoot    = $RamBuildRoot
+        JunctionedDirs  = $JunctionedDirs
+        SkippedDirs     = $SkippedDirs
+        EnvOverrides    = $EnvOverrides
+        CcacheExe       = $CcacheExe
+        CcacheEnabled   = $CcacheEnabled
+        CcacheMaxSizeMB = $CcacheMaxSizeMB
+        DepsPool        = $DepsPool
+        MemWarmup       = $MemWarmup
+        VmWarmupEnabled = if ($IsDormant) { $false } else { [bool]$RamConfig.VmWarmupEnabled }
+        SlowDepsFetch   = $SlowDepsFetch
+    }
+}
+
+function New-CrbRamDiskEnvOverrides {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$NormRam,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ProjectRoot,
+
+        [Parameter(Mandatory = $true)]
+        [int]$CcacheMaxSizeMB,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$NoCache,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ConfiguredCcachePath = "",
+
+        [Parameter(Mandatory = $true)]
+        [string]$ToolsDir
+    )
+
+    $ramTemp = Get-CrbUserTempDir -RamDiskRoot $NormRam
+    $ccacheDir = Join-CrbPath $NormRam "cache\ccache"
+    $ccacheTemp = Join-CrbPath $ramTemp "ccache"
+    foreach ($td in @($ramTemp, $ccacheTemp)) {
+        if (-not [System.IO.Directory]::Exists($td)) {
+            [System.IO.Directory]::CreateDirectory($td) | Out-Null
+        }
+    }
+    $sccacheDir = Join-CrbPath $NormRam "cache\sccache"
+    $goCacheDir = Join-CrbPath $NormRam "cache\go-build"
+
+    $envOverrides = [ordered]@{
+        "TEMP"                        = $ramTemp
+        "TMP"                         = $ramTemp
+        "CCACHE_DIR"                  = $ccacheDir
+        "CCACHE_TEMPDIR"              = $ccacheTemp
+        "CCACHE_MAXSIZE"              = "${CcacheMaxSizeMB}Mi"
+        "CCACHE_BASEDIR"              = $ProjectRoot
+        "CCACHE_NOHASHDIR"            = "1"
+        "CCACHE_RESPONSE_FILE_FORMAT" = "posix"
+        "CCACHE_SLOPPINESS"           = "pch_defines,include_file_mtime,include_file_ctime"
+        "UV_LINK_MODE"                = "copy"
+        "GOCACHE"                     = $goCacheDir
+    }
+
+    $ccacheExe = $null
+    if ($NoCache) {
+        $envOverrides["CCACHE_DISABLE"] = "1"
+        $envOverrides["RUSTC_WRAPPER"] = $null
+        $envOverrides["SCCACHE_DIR"] = $null
+    }
+    else {
+        $envOverrides["CCACHE_DISABLE"] = $null
+        $envOverrides["SCCACHE_DIR"] = $sccacheDir
+        $ccacheExe = Get-CrbCcachePath -ConfiguredPath $ConfiguredCcachePath
+        if ($ccacheExe) {
+            $envOverrides["CRB_CCACHE_EXE"]              = $ccacheExe
+            $envOverrides["CMAKE_C_COMPILER_LAUNCHER"]   = $ccacheExe
+            $envOverrides["CMAKE_CXX_COMPILER_LAUNCHER"] = $ccacheExe
+            $envOverrides["IDF_CCACHE_ENABLE"]           = "1"
+        }
+        if (Get-Command "sccache" -ErrorAction SilentlyContinue) {
+            $envOverrides["RUSTC_WRAPPER"] = "sccache"
+        }
+    }
+
+    $pioIni = Join-CrbPath $ProjectRoot "platformio.ini"
+    if ([System.IO.File]::Exists($pioIni) -and (-not $NoCache) -and $ccacheExe) {
+        $adapterPath = Join-CrbPath $ToolsDir "pio_build_cache.py"
+        if ([System.IO.File]::Exists($adapterPath)) {
+            $preEntry = "pre:$adapterPath"
+            $existingScripts = [Environment]::GetEnvironmentVariable("PLATFORMIO_EXTRA_SCRIPTS")
+            $envOverrides["PLATFORMIO_EXTRA_SCRIPTS"] = Get-MergedPlatformIoExtraScripts `
+                -ExistingValue $existingScripts `
+                -PreScriptEntry $preEntry
+        }
+    }
+
+    return [pscustomobject]@{
+        EnvOverrides = $envOverrides
+        CcacheExe    = $ccacheExe
+    }
+}
+
+function Initialize-ProjectBuildEnv {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -440,7 +600,6 @@ function Prepare-ProjectBuildEnv {
         [psobject]$StackInfo = $null
     )
 
-    # Ensure sibling build-env libraries are available even if caller only loaded _RamBuildCommon.ps1
     if (-not (Test-Path -LiteralPath "Function:\Sync-PioLibDepsPool")) {
         $pioLib = Join-CrbPath $PSScriptRoot "CrbPioDeps.ps1"
         if ([System.IO.File]::Exists($pioLib)) { . $pioLib }
@@ -462,114 +621,55 @@ function Prepare-ProjectBuildEnv {
     $extraDefaults = @($ramCfg.ExtraDefaultBuildDirs)
     Assert-SafeBuildDirs -BuildDirs $BuildDirs -ExtraDefaultBuildDirs $extraDefaults -ProjectContext $ctx
     $candidateDirs = @($BuildDirs) + $extraDefaults
-
     $toolsDir = Split-Path -Parent $PSScriptRoot
 
-    # 1. Dormant mode: clean SSD pass-through, skip VM warm-up, warn if dangling RAMDisk junctions exist
     if ($ramCfg.IsDormant) {
         $dangling = @(Get-ProjectDanglingRamJunctions -ProjectContext $ctx -CandidateRelDirs $candidateDirs)
         if ($dangling.Count -gt 0) {
             $relList = ($dangling | ForEach-Object { $_.RelativePath }) -join ", "
             Write-Warning "Detected dangling RAMDisk junction(s) in '$($ctx.ProjectRoot)' ($relList) while plugin is Dormant. Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ctx.ProjectRoot)`"' to unlink them."
         }
-
         $dormantOverrides = if ($effectiveNoCache) { Get-NoCacheEnvOverrides } else { @{} }
-
-        return [pscustomobject]@{
-            Context         = $ctx
-            StackInfo       = $stackObj
-            Stack           = $stackObj.Stack
-            RamConfig       = $ramCfg
-            IsDormant       = $true
-            IsOverride      = $ramCfg.IsOverride
-            State           = $ramCfg.State
-            BlockingReason  = $null
-            UsingRamDisk    = $false
-            RamDiskRoot     = $null
-            RamBuildRoot    = $null
-            JunctionedDirs  = [string[]]@()
-            SkippedDirs     = [string[]]@()
-            EnvOverrides    = $dormantOverrides
-            CcacheExe       = $null
-            CcacheEnabled   = $false
-            CcacheMaxSizeMB = $effectiveCcacheMaxSizeMB
-            DepsPool        = $null
-            MemWarmup       = $null
-            VmWarmupEnabled = $false
-            SlowDepsFetch   = $false
-        }
+        return (New-CrbBuildEnvResult -Context $ctx -StackInfo $stackObj -RamConfig $ramCfg -IsDormant $true -UsingRamDisk $false -RamDiskRoot $null -RamBuildRoot $null -EnvOverrides $dormantOverrides -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB)
     }
 
-    # 2. Active-unavailable / intermediate state: fail fast unless -AllowSsdFallback is explicitly passed
     if (-not $ramCfg.IsActive) {
         if (-not $AllowSsdFallback) {
             throw "$($ramCfg.BlockingReason) Resolve via the Cached RAM Build side panel or pass -AllowSsdFallback explicitly to allow SSD build writes."
         }
-
         Write-Warning "$($ramCfg.BlockingReason) Proceeding on SSD (-AllowSsdFallback specified). RAMDisk redirection and pooled caching are disabled for this run."
         $dangling = @(Get-ProjectDanglingRamJunctions -ProjectContext $ctx -CandidateRelDirs $candidateDirs -RamDiskRoot ([string]$ramCfg.RamRoot))
         if ($dangling.Count -gt 0) {
             $relList = ($dangling | ForEach-Object { $_.RelativePath }) -join ", "
             Write-Warning "Detected dangling RAMDisk junction(s) in '$($ctx.ProjectRoot)' ($relList). Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ctx.ProjectRoot)`"' to unlink them before building on SSD."
         }
-
-        $warmupResFallback = $null
-        if ($WarmupVmMemory -and $ramCfg.VmWarmupEnabled) {
-            $warmupResFallback = Invoke-VmMemoryWarmup -TriggerMB $effectiveTriggerMB -TargetMB $effectiveTargetMB
-        }
-
+        $warmupResFallback = if ($WarmupVmMemory -and $ramCfg.VmWarmupEnabled) {
+            Invoke-VmMemoryWarmup -TriggerMB $effectiveTriggerMB -TargetMB $effectiveTargetMB
+        } else { $null }
         $fallbackOverrides = if ($effectiveNoCache) { Get-NoCacheEnvOverrides } else { @{} }
-
-        return [pscustomobject]@{
-            Context         = $ctx
-            StackInfo       = $stackObj
-            Stack           = $stackObj.Stack
-            RamConfig       = $ramCfg
-            IsDormant       = $false
-            IsOverride      = $ramCfg.IsOverride
-            State           = $ramCfg.State
-            BlockingReason  = $ramCfg.BlockingReason
-            UsingRamDisk    = $false
-            RamDiskRoot     = $ramCfg.RamRoot
-            RamBuildRoot    = $null
-            JunctionedDirs  = [string[]]@()
-            SkippedDirs     = [string[]]@()
-            EnvOverrides    = $fallbackOverrides
-            CcacheExe       = $null
-            CcacheEnabled   = $false
-            CcacheMaxSizeMB = $effectiveCcacheMaxSizeMB
-            DepsPool        = $null
-            MemWarmup       = $warmupResFallback
-            VmWarmupEnabled = [bool]$ramCfg.VmWarmupEnabled
-            SlowDepsFetch   = $false
-        }
+        return (New-CrbBuildEnvResult -Context $ctx -StackInfo $stackObj -RamConfig $ramCfg -IsDormant $false -UsingRamDisk $false -RamDiskRoot $ramCfg.RamRoot -RamBuildRoot $null -EnvOverrides $fallbackOverrides -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB -MemWarmup $warmupResFallback)
     }
 
-    # 3. Active RAMDisk path
     $normRam = $ramCfg.RamRoot
+    $warmupRes = if ($WarmupVmMemory -and $ramCfg.VmWarmupEnabled) {
+        Invoke-VmMemoryWarmup -TriggerMB $effectiveTriggerMB -TargetMB $effectiveTargetMB
+    } else { $null }
 
-    $warmupRes = $null
-    if ($WarmupVmMemory -and $ramCfg.VmWarmupEnabled) {
-        $warmupRes = Invoke-VmMemoryWarmup -TriggerMB $effectiveTriggerMB -TargetMB $effectiveTargetMB
-    }
-
-    # Low free-space pre-flight guard
     $freeBytes = Get-RamDiskFreeBytes -RamDiskRoot $normRam
     if (($effectiveLowSpaceWarnMB -gt 0) -and ($null -ne $freeBytes) -and ($freeBytes -lt ([int64]$effectiveLowSpaceWarnMB * 1MB))) {
         $freeMB = [math]::Round($freeBytes / 1MB, 0)
         Write-Warning "RAMDisk '$normRam' has only ${freeMB} MB free (< ${effectiveLowSpaceWarnMB} MB threshold). Consider running 'Manage-BuildRamDisk.ps1 -Prune' or 'ccache -C' to reclaim space."
     }
 
-    Ensure-RamDiskBaseLayout -RamDiskRoot $normRam -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB | Out-Null
+    Initialize-RamDiskBaseLayout -RamDiskRoot $normRam -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB | Out-Null
 
-    $jRes = Ensure-ProjectBuildJunctions `
+    $jRes = Initialize-ProjectBuildJunctions `
         -ProjectContext $ctx `
         -RamDiskRoot $normRam `
         -BuildDirs $BuildDirs `
         -ExtraDefaultBuildDirs $extraDefaults
 
-    # Heal any dangling ad-hoc junctions matching ExtraDefaultBuildDirs as well
-    [string[]]$finalJunctionedDirs = Heal-ProjectDanglingJunctions `
+    [string[]]$finalJunctionedDirs = Repair-ProjectDanglingJunctions `
         -ProjectContext $ctx `
         -RamDiskRoot $normRam `
         -CandidateRelDirs $candidateDirs `
@@ -577,60 +677,14 @@ function Prepare-ProjectBuildEnv {
     [string[]]$finalSkippedDirs = [string[]]@($jRes.SkippedDirs)
 
     if ($ramCfg.GenerateManualReadme) {
-        Write-ProjectManualBuildReadme `
-            -ProjectContext $ctx `
-            -RedirectedDirs $finalJunctionedDirs `
-            -RamDiskRoot $normRam `
-            -RamDiskAvailable $true `
-            -PluginToolsDir $toolsDir | Out-Null
+        Write-ProjectManualBuildReadme -ProjectContext $ctx -RedirectedDirs $finalJunctionedDirs -RamDiskRoot $normRam -RamDiskAvailable $true -PluginToolsDir $toolsDir | Out-Null
     }
     else {
         Remove-ProjectManualBuildReadme -ProjectRoot $ctx.ProjectRoot | Out-Null
     }
 
-    $ramTemp = Join-CrbPath $normRam "temp"
-    $ccacheDir = Join-CrbPath $normRam "cache\ccache"
-    $ccacheTemp = Join-CrbPath $normRam "temp\ccache"
-    $sccacheDir = Join-CrbPath $normRam "cache\sccache"
-    $goCacheDir = Join-CrbPath $normRam "cache\go-build"
+    $envInfo = New-CrbRamDiskEnvOverrides -NormRam $normRam -ProjectRoot $ctx.ProjectRoot -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB -NoCache $effectiveNoCache -ConfiguredCcachePath $ramCfg.CcachePath -ToolsDir $toolsDir
 
-    $envOverrides = [ordered]@{
-        "TEMP"                        = $ramTemp
-        "TMP"                         = $ramTemp
-        "CCACHE_DIR"                  = $ccacheDir
-        "CCACHE_TEMPDIR"              = $ccacheTemp
-        "CCACHE_MAXSIZE"              = "${effectiveCcacheMaxSizeMB}Mi"
-        "CCACHE_BASEDIR"              = $ctx.ProjectRoot
-        "CCACHE_NOHASHDIR"            = "1"
-        "CCACHE_RESPONSE_FILE_FORMAT" = "posix"
-        "CCACHE_SLOPPINESS"           = "pch_defines,include_file_mtime,include_file_ctime"
-        "UV_LINK_MODE"                = "copy"
-        "GOCACHE"                     = $goCacheDir
-    }
-
-    $ccacheExe = $null
-    if ($effectiveNoCache) {
-        $envOverrides["CCACHE_DISABLE"] = "1"
-        $envOverrides["RUSTC_WRAPPER"] = $null
-        $envOverrides["SCCACHE_DIR"] = $null
-    }
-    else {
-        $envOverrides["CCACHE_DISABLE"] = $null
-        $envOverrides["SCCACHE_DIR"] = $sccacheDir
-        $ccacheExe = Get-CrbCcachePath -ConfiguredPath $ramCfg.CcachePath
-        if ($ccacheExe) {
-            $envOverrides["CRB_CCACHE_EXE"]              = $ccacheExe
-            $envOverrides["WIN11DEV_CCACHE_EXE"]         = $ccacheExe
-            $envOverrides["CMAKE_C_COMPILER_LAUNCHER"]   = $ccacheExe
-            $envOverrides["CMAKE_CXX_COMPILER_LAUNCHER"] = $ccacheExe
-            $envOverrides["IDF_CCACHE_ENABLE"]           = "1"
-        }
-        if (Get-Command "sccache" -ErrorAction SilentlyContinue) {
-            $envOverrides["RUSTC_WRAPPER"] = "sccache"
-        }
-    }
-
-    # Ecosystem adapter: PlatformIO (only if platformio.ini exists)
     $depsPool = $null
     $pioIni = Join-CrbPath $ctx.ProjectRoot "platformio.ini"
     if ([System.IO.File]::Exists($pioIni)) {
@@ -641,45 +695,13 @@ function Prepare-ProjectBuildEnv {
             -RamDiskRoot $normRam `
             -RefreshDeps:$RefreshDeps `
             -IsolatedDeps:$IsolatedDeps
-
-        if ((-not $effectiveNoCache) -and $ccacheExe) {
-            $adapterPath = Join-CrbPath $toolsDir "pio_build_cache.py"
-            if ([System.IO.File]::Exists($adapterPath)) {
-                $preEntry = "pre:$adapterPath"
-                $existingScripts = [Environment]::GetEnvironmentVariable("PLATFORMIO_EXTRA_SCRIPTS")
-                $envOverrides["PLATFORMIO_EXTRA_SCRIPTS"] = Get-MergedPlatformIoExtraScripts `
-                    -ExistingValue $existingScripts `
-                    -PreScriptEntry $preEntry
-            }
-        }
     }
 
-    $slowDepsFetch = $false
-    if (($null -ne $depsPool) -and ($null -ne $depsPool.PSObject.Properties["PopulatedNow"]) -and $depsPool.PopulatedNow -and ($depsPool.PopulateSeconds -gt 15.0)) {
-        $slowDepsFetch = $true
-    }
-
-    return [pscustomobject]@{
-        Context         = $ctx
-        StackInfo       = $stackObj
-        Stack           = $stackObj.Stack
-        RamConfig       = $ramCfg
-        IsDormant       = $false
-        IsOverride      = $ramCfg.IsOverride
-        State           = $ramCfg.State
-        BlockingReason  = $null
-        UsingRamDisk    = $true
-        RamDiskRoot     = $normRam
-        RamBuildRoot    = $jRes.RamBuildRoot
-        JunctionedDirs  = $finalJunctionedDirs
-        SkippedDirs     = $finalSkippedDirs
-        EnvOverrides    = $envOverrides
-        CcacheExe       = $ccacheExe
-        CcacheEnabled   = (-not $effectiveNoCache)
-        CcacheMaxSizeMB = $effectiveCcacheMaxSizeMB
-        DepsPool        = $depsPool
-        MemWarmup       = $warmupRes
-        VmWarmupEnabled = [bool]$ramCfg.VmWarmupEnabled
-        SlowDepsFetch   = $slowDepsFetch
-    }
+    $slowDepsFetch = ($null -ne $depsPool) -and ($null -ne $depsPool.PSObject.Properties["PopulatedNow"]) -and $depsPool.PopulatedNow -and ($depsPool.PopulateSeconds -gt 15.0)
+    return (New-CrbBuildEnvResult `
+        -Context $ctx -StackInfo $stackObj -RamConfig $ramCfg -IsDormant $false -UsingRamDisk $true `
+        -RamDiskRoot $normRam -RamBuildRoot $jRes.RamBuildRoot -JunctionedDirs $finalJunctionedDirs -SkippedDirs $finalSkippedDirs `
+        -EnvOverrides $envInfo.EnvOverrides -CcacheExe $envInfo.CcacheExe -CcacheEnabled (-not $effectiveNoCache) `
+        -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB -DepsPool $depsPool -MemWarmup $warmupRes -SlowDepsFetch $slowDepsFetch)
 }
+New-Alias -Name Prepare-ProjectBuildEnv -Value Initialize-ProjectBuildEnv -Scope Global -Force

@@ -19,6 +19,7 @@ export const EXPECTED_PROVISIONER_FILES = Object.freeze([
   'lib/AimInstaller.ps1',
   'lib/AimVolume.ps1',
   'lib/AimSelfUpdate.ps1',
+  'lib/SafeDelete.ps1',
 ]);
 export const REQUIRED_AIM_INSTALLED_FILES = Object.freeze([
   'aim_ll.exe',

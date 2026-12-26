@@ -1076,8 +1076,8 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
       bumpSeq: () => 99,
       setLastErrorBanner: () => {},
       clearActiveUiJob: () => true,
-      resolveProcessStartTimesOpt: resolvePidMock,
-      runPsProjectJunctionHelperOpt: nodeProjectJunctionHelper,
+      resolveProcessStartTimes: resolvePidMock,
+      runPsProjectJunctionHelper: nodeProjectJunctionHelper,
     });
 
     // Trigger pruneDeadLocks onVerifyPids with a live lock on current PID (for UnitRepo\wt1)

@@ -4,11 +4,18 @@ import {
   badRequest,
   computeRamRoot,
   conflictError,
+  getCrbUserTempDir,
   syncCcacheConf,
   validatePluginName,
   validateProjectKey,
 } from '../config.mjs';
-import { deleteDirectorySafe, ensureDirSync, readJsonSafe, runExe } from '../fsSafe.mjs';
+import {
+  deleteDirectorySafe,
+  emptyDirectoryReparseSafe,
+  ensureDirSync,
+  readJsonSafe,
+  runExe,
+} from '../fsSafe.mjs';
 
 export function createCleanupActions({
   dataDir,
@@ -33,26 +40,33 @@ export function createCleanupActions({
     } catch {}
   }
 
-  function emptyDirectoryReparseSafe(dirPath, { excludeNames = [], ensureExists = false, deleteFile = false } = {}) {
-    let st = null;
+  function clearUserTempSubtreeSafe(targetDir, { excludeNames = [], deleteFile = false } = {}) {
     try {
-      st = fs.lstatSync(dirPath);
+      emptyDirectoryReparseSafe(targetDir, { excludeNames, ensureExists: true, deleteFile });
+      return;
     } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
+      if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
     }
-    if (st?.isSymbolicLink()) {
-      deleteDirectorySafe(dirPath);
-    } else if (st && st.isDirectory()) {
-      const excl = new Set(excludeNames.map((n) => n.toLowerCase()));
-      for (const ent of fs.readdirSync(dirPath)) {
-        if (excl.has(ent.toLowerCase())) continue;
-        deleteDirectorySafe(path.join(dirPath, ent));
+    const excl = new Set(excludeNames.map((n) => n.toLowerCase()));
+    let entries = [];
+    try {
+      entries = fs.readdirSync(targetDir);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'EACCES' || err?.code === 'EPERM') return;
+      throw err;
+    }
+    for (const ent of entries) {
+      if (excl.has(ent.toLowerCase())) continue;
+      try {
+        deleteDirectorySafe(path.join(targetDir, ent));
+      } catch (err) {
+        if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
       }
-    } else if (st && deleteFile) {
-      deleteDirectorySafe(dirPath);
     }
-    if (ensureExists) {
-      ensureDirSync(dirPath);
+    try {
+      ensureDirSync(targetDir);
+    } catch (err) {
+      if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
     }
   }
 
@@ -215,10 +229,10 @@ export function createCleanupActions({
           emptyDirectoryReparseSafe(path.join(ramRoot, sub));
         }
 
-        // Empty temp\* children while preserving temp\ and temp\ccache\ (never touch plugins\ or cache\deps\pio-libdeps\)
-        const tempDir = path.join(ramRoot, 'temp');
-        emptyDirectoryReparseSafe(tempDir, { excludeNames: ['ccache'], ensureExists: true });
-        emptyDirectoryReparseSafe(path.join(tempDir, 'ccache'), { ensureExists: true, deleteFile: true });
+        // Empty current user's temp\<userKey>\* children while preserving temp\<userKey>\ and ccache\
+        const userTempDir = getCrbUserTempDir(ramRoot);
+        clearUserTempSubtreeSafe(userTempDir, { excludeNames: ['ccache'] });
+        clearUserTempSubtreeSafe(path.join(userTempDir, 'ccache'), { deleteFile: true });
 
         return finalizeCleanupJob('ClearCaches');
       }

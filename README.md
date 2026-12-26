@@ -75,17 +75,14 @@ Run `Register-Plugin.ps1` from a repository checkout:
 # Self-contained install into $HOME\.gemini\config\plugins\cached-ram-build
 .\Register-Plugin.ps1
 
-# Active development install (links sidecars/manager/main.mjs, prunes stale copied sidecar files, and junctions tools/)
+# Active development install (links sidecars/manager/main.mjs, prunes stale copied sidecar files, and junctions tools/ + shared/)
 .\Register-Plugin.ps1 -LinkSource
 
 # Active development with isolated test provisioner (targets %LOCALAPPDATA%\CachedRamBuild-Test\; never touches Program Files)
 .\Register-Plugin.ps1 -LinkSource -TestOnlyTrustSource
-
-# Optional: install thin WIN11DEV forwarding shims into $HOME\Documents\AgentTooling
-.\Register-Plugin.ps1 -LinkSource -InstallAgentToolingShims
 ```
 
-`Register-Plugin.ps1` dynamically mirrors `tools\` (including `tools\lib\`), `sidecars\manager\` (including `actions\`, `ps\`, `ui\`), `assets\`, `skills\cached-ram-build\`, and `docs\`, pruning stale destination files. In copy mode, it bundles only the 4 read-only fallback files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`) into `tools\lib-readonly\` and excludes all High-IL scripts from the installed plugin directory. Outside `$HOME\.gemini\config\plugins\`, it refuses to modify or prune non-empty directories unless they already contain a `cached-ram-build` `plugin.json` or `-Force` is passed.
+`Register-Plugin.ps1` dynamically mirrors `tools\` (including `tools\lib\`), `sidecars\manager\` (including `actions\`, `ps\`, `ui\`), `assets\` (excluding PNG screenshots), `shared\` runtime helpers, `skills\cached-ram-build\`, `LICENSE`, and `docs\`, pruning stale destination files via `shared/ps/Mirror-PluginFiles.ps1`. In copy mode, it bundles only the 4 read-only fallback files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`) into `tools\lib-readonly\` and excludes all High-IL scripts from the installed plugin directory. Outside `$HOME\.gemini\config\plugins\`, it refuses to modify or prune non-empty directories unless they already contain a `cached-ram-build` `plugin.json` or `-Force` is passed.
 
 ### Air-Gapped / Manual Provisioner Install
 
@@ -186,7 +183,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 |---|---|
 | `-Only <name[]>` | Run only named suites (e.g. `EncodingAndSyntax,SidecarUi,ProvisionerContract`). |
 | `-MaxParallel <int>` | Cap concurrent worker suites (`0` = auto-tuned to CPU/drive quota). |
-| `-Serial` | Run suites sequentially (`MaxParallel = 1`) for isolated debugging. |
+| `-Sequential` (`-Serial`) | Run suites sequentially (`MaxParallel = 1`) for isolated debugging. |
+| `-JsonReport <path>` | Write machine-readable slowest-first suite timings and budget status JSON. |
+| `-CiOnly` | Run only host-independent suites (excludes `sidecar_sdk` and sibling-repo suites on CI runners). |
 | `-QuietPass` | Suppress per-suite detail logs on passing suites (always prints on failures). |
 | `-FailFast` | Abort scheduling remaining suites immediately after the first failure. |
 | `-SkipCrossPlugin` | Skip optional `CrossPluginSynergy` integration suite. |
@@ -209,7 +208,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
    $appData = if ($env:ANTIGRAVITY_APP_DATA_DIR) { $env:ANTIGRAVITY_APP_DATA_DIR } else { "$HOME\.gemini\antigravity" }
    Remove-Item -LiteralPath (Join-Path $appData "sidecar_data\cached-ram-build") -Recurse -Force -ErrorAction SilentlyContinue
    ```
-   *(If you installed `AgentTooling` forwarding shims with `-InstallAgentToolingShims`, also delete `Invoke-ProjectBuild.ps1` / `Enter-BuildEnv.ps1` from `$HOME\Documents\AgentTooling` if no longer wanted.)*
 
 ---
 
@@ -228,12 +226,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 ```text
 Antigravity-CachedRAMBuild/
 ├── plugin.json, LICENSE, README.md, CHANGELOG.md
-├── Register-Plugin.ps1            # Dynamic plugin bundler, tools/lib-readonly/ sync, -LinkSource & -TestOnlyTrustSource
-├── .github/workflows/             # CI release workflow (release-provisioner.yml)
+├── Register-Plugin.ps1            # Dynamic plugin bundler via shared/ps/Mirror-PluginFiles.ps1, tools/lib-readonly/ sync, -LinkSource & -TestOnlyTrustSource
+├── .github/workflows/             # Shared CI and release workflows (ci.yml, release.yml)
 ├── assets/                        # Plugin logo and Dark/Light Side Pane screenshots
-├── docs/                          # ARCHITECTURE.md and SECURITY.md
+├── docs/                          # ARCHITECTURE.md, SECURITY.md, and CONSUMER_CONTRACT.md
 ├── provisioner/                   # Modular High-IL & dual-mode provisioner, manifest-meta.json, trusted-aim-releases.json, lib/*.ps1
-├── scripts/                       # Deterministic release builder (Build-ProvisionerRelease.ps1)
+├── scripts/                       # Deterministic provisioner archive builder (Build-ProvisionerRelease.ps1)
+├── shared/                        # Submodule (Antigravity-PluginCommon) runtime helpers, lint configs, and reusable workflows
 ├── sidecars/manager/              # Modular ESM backend, provisionerCatalog.mjs, actions/, ps/*.ps1, ui/*.js Side Pane UI
 ├── skills/cached-ram-build/       # Canonical agent skill (SKILL.md)
 ├── tests/                         # Parallel non-elevated programmatic verification suites & lib/
@@ -245,6 +244,7 @@ Antigravity-CachedRAMBuild/
 ## Documentation
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Config/project schemas, 3-tier resolution, immutable v1 `SelfUpdate` state machine, locking/concurrency model, versioned `pio-libdeps` pool, and IPC/UI internals
-- [`docs/SECURITY.md`](docs/SECURITY.md) — Privilege boundaries, `C:\Program Files\CachedRamBuild\` self-checks, GitHub-origin `SHA256SUMS.txt` trust, Model 5B trust store, staging ACLs, and validation allowlists
+- [`docs/SECURITY.md`](docs/SECURITY.md) — Privilege boundaries, `C:\Program Files\CachedRamBuild\` self-checks, GitHub-origin `SHA256SUMS.txt` trust, AIM trust store, staging/volume ACLs, and validation allowlists
+- [`docs/CONSUMER_CONTRACT.md`](docs/CONSUMER_CONTRACT.md) — External plugin and build wrapper contract for `config.json`, `runtime.json`, `/ipc/notify`, `.locks\`, per-user `temp\<userKey>`, and `tools\` APIs
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v1.0.0` – `v3.0.0`)
 - [`skills/cached-ram-build/SKILL.md`](skills/cached-ram-build/SKILL.md) — Agent usage instructions and diagnostic workflow

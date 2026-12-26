@@ -362,16 +362,17 @@ try {
 } catch {}
 
 $candidates = New-Object 'System.Collections.Generic.List[string]'
-if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-    $candidates.Add([System.IO.Path]::Combine($env:LOCALAPPDATA, 'CachedRamBuild\staging'))
+$progData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+    $env:ProgramData
 }
-$tempBase = [System.IO.Path]::GetTempPath()
-if (-not [string]::IsNullOrWhiteSpace($tempBase)) {
-    $candidates.Add($tempBase.TrimEnd('\'))
+elseif (-not [string]::IsNullOrWhiteSpace($env:SystemDrive)) {
+    ($env:SystemDrive.TrimEnd('\')) + '\ProgramData'
 }
-if (-not [string]::IsNullOrWhiteSpace($env:SystemDrive)) {
-    $sysDrv = $env:SystemDrive.TrimEnd('\')
-    $candidates.Add("$sysDrv\ProgramData\CachedRamBuild\staging")
+else {
+    [System.Environment]::GetFolderPath('CommonApplicationData')
+}
+if (-not [string]::IsNullOrWhiteSpace($progData)) {
+    $candidates.Add([System.IO.Path]::Combine($progData, 'CachedRamBuild\staging'))
 }
 
 $onDisk = [ordered]@{

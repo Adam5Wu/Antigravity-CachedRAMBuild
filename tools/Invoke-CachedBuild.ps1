@@ -227,7 +227,7 @@ function Invoke-CrbTargetCommand {
 
 # Branch 1: Dormant mode (clean SSD pass-through, skip VM warm-up)
 if ($ramCfg.IsDormant) {
-    $prep = Prepare-ProjectBuildEnv `
+    $prep = Initialize-ProjectBuildEnv `
         -ProjectPath $ctx.ProjectRoot `
         -BuildDirs $BuildDirs `
         -NoCache:$NoCache `
@@ -240,7 +240,7 @@ if ($ramCfg.IsDormant) {
     $savedEnv = Save-CrbEnvSnapshot -EnvOverrides $prep.EnvOverrides
     $exitCode = 0
     try {
-        Apply-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+        Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
         Invoke-CrbTargetCommand -WorkingDir $ctx.ProjectRoot -Executable $exe -Arguments $cmdArgs -ExitCodeRef ([ref]$exitCode)
     }
     finally {
@@ -252,7 +252,7 @@ if ($ramCfg.IsDormant) {
 
 # Branch 2: Active-unavailable / intermediate state
 if (-not $ramCfg.IsActive) {
-    $prep = Prepare-ProjectBuildEnv `
+    $prep = Initialize-ProjectBuildEnv `
         -ProjectPath $ctx.ProjectRoot `
         -BuildDirs $BuildDirs `
         -AllowSsdFallback:$AllowSsdFallback `
@@ -268,7 +268,7 @@ if (-not $ramCfg.IsActive) {
     $savedEnv = Save-CrbEnvSnapshot -EnvOverrides $prep.EnvOverrides
     $exitCode = 0
     try {
-        Apply-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+        Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
         Invoke-CrbTargetCommand -WorkingDir $ctx.ProjectRoot -Executable $exe -Arguments $cmdArgs -ExitCodeRef ([ref]$exitCode)
     }
     finally {
@@ -293,14 +293,14 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
 
     try {
         # Acquire hard lock BEFORE Prepare-ProjectBuildEnv so junction/libdeps setup is protected
-        $lockHandle = Acquire-RamBuildLock `
+        $lockHandle = Lock-RamBuildState `
             -RamBuildRoot $ramBuildRoot `
             -Kind "build" `
             -Command $cmdSummary `
             -CheckConfigActive:(-not $ramCfg.IsOverride) `
             -ExpectedRamRoot $expectedRam
 
-        $prep = Prepare-ProjectBuildEnv `
+        $prep = Initialize-ProjectBuildEnv `
             -ProjectPath $ctx.ProjectRoot `
             -BuildDirs $BuildDirs `
             -AllowSsdFallback:$AllowSsdFallback `
@@ -323,7 +323,7 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
         }
 
         Write-ProjectRamMeta -ProjectContext $ctx -RamBuildRoot $ramBuildRoot -Stack $stackInfo.Stack | Out-Null
-        Upsert-CrbProjectEntry -ProjectContext $ctx -RamRoot $ramCfg.RamRoot -JunctionedDirs @($prep.JunctionedDirs) -Stack $stackInfo.Stack | Out-Null
+        Set-CrbProjectEntry -ProjectContext $ctx -RamRoot $ramCfg.RamRoot -JunctionedDirs @($prep.JunctionedDirs) -Stack $stackInfo.Stack | Out-Null
         Send-CrbIpcNotify -EventName "build-start" -Payload @{
             projectKey = $ctx.ProjectKey
             pid        = $PID
@@ -332,7 +332,7 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
 
         # Save existing env vars before applying subprocess-scoped overrides
         $savedEnv = Save-CrbEnvSnapshot -EnvOverrides $prep.EnvOverrides
-        Apply-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+        Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
 
         if ($prep.UsingRamDisk -and $prep.CcacheEnabled -and $prep.CcacheExe) {
             $beforeStats = Get-CcacheStatsMap -CcacheExe $prep.CcacheExe
@@ -375,7 +375,7 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
         }
         Restore-CrbEnvSnapshot -SavedEnv $savedEnv
         if ($null -ne $lockHandle) {
-            Release-RamBuildLock -LockHandle $lockHandle | Out-Null
+            Unlock-RamBuildState -LockHandle $lockHandle | Out-Null
             Send-CrbIpcNotify -EventName "build-end" -Payload @{
                 projectKey = $ctx.ProjectKey
                 pid        = $PID
