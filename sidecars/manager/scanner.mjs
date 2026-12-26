@@ -76,7 +76,7 @@ export function createScanner({
       res = await probeSystem();
     } else {
       const modPaths = provisionerCatalog?.resolveReadOnlyModulePaths?.();
-      const cfg = configStore?.load?.();
+      const cfg = configStore?.readConfigSync?.();
       const rootSub = typeof cfg?.build?.rootSubfolder === 'string' ? cfg.build.rootSubfolder.trim() : '';
       const tempRelPath = rootSub ? `${rootSub}\\temp` : 'temp';
       const activeDriveLetter = typeof cfg?.volume?.driveLetter === 'string' ? cfg.volume.driveLetter.trim().toUpperCase() : '';

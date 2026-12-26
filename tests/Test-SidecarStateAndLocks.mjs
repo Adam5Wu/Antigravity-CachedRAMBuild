@@ -13,7 +13,8 @@ import {
 } from './lib/sidecarFixture.mjs';
 import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import { isVolumeWritable } from '../sidecars/manager/fsSafe.mjs';
-import { getCrbUserTempDir } from '../sidecars/manager/config.mjs';
+import { createConfigStore, getCrbUserTempDir } from '../sidecars/manager/config.mjs';
+import { createScanner } from '../sidecars/manager/scanner.mjs';
 import {
   extractLockMetadataFromFile,
   scanLocks,
@@ -680,5 +681,48 @@ test('5. Steady-state (RX+AD) isVolumeWritable probe & Test-RamDiskSteadyStateAc
     } finally {
       await fxDrift.cleanup();
     }
+  }
+});
+
+test('7. createScanner forwards real configStore rootSubfolder tempRelPath & activeDriveLetter via CRB_PS_ARGS_B64', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-scanner-cfg-'));
+  try {
+    const dataDir = path.join(tmpRoot, 'data');
+    const psDir = path.join(tmpRoot, 'ps');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(psDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(psDir, 'detect-env.ps1'),
+      [
+        '$raw = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:CRB_PS_ARGS_B64))',
+        '$obj = $raw | ConvertFrom-Json',
+        '[ordered]@{ captured = $obj } | ConvertTo-Json -Depth 6 -Compress',
+      ].join('\n'),
+      'utf8'
+    );
+    const configStore = createConfigStore({ dataDir, psDir });
+    fs.writeFileSync(
+      configStore.configPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: 'r', sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: 'work' },
+      }),
+      'utf8'
+    );
+    const scanner = createScanner({
+      dataDir,
+      psDir,
+      binDir: path.join(tmpRoot, 'bin'),
+      configStore,
+    });
+    const probeOut = await scanner.detectSystemEnvironment();
+    assert.equal(probeOut.captured.tempRelPath, 'work\\temp');
+    assert.equal(probeOut.captured.activeDriveLetter, 'R');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
