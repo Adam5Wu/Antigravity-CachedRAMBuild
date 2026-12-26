@@ -99,6 +99,45 @@ Write-Output 'PRIORITY_OK'
         Assert-True ($confText -match '(?m)^max_size = 1536Mi$') "ccache.conf missing max_size = 1536Mi: $confText"
         Assert-True ($confText -match '(?m)^sloppiness = pch_defines$') "ccache.conf lost sloppiness line"
 
+        # Matching read-only ccache.conf skips rewrite; mismatched read-only ccache.conf warns gracefully without throwing
+        $confItem = Get-Item -LiteralPath $confPath
+        $confItem.IsReadOnly = $true
+        try {
+            $syncSame = Sync-CcacheConfig -RamDiskRoot $ramRoot -CcacheMaxSizeMB 1536
+            Assert-Equal $syncSame $confPath "Matching read-only ccache.conf should return confPath cleanly"
+            $warnMsgs = @()
+            $syncDiff = Sync-CcacheConfig -RamDiskRoot $ramRoot -CcacheMaxSizeMB 2048 -WarningVariable warnMsgs 3>$null
+            Assert-Equal $syncDiff $confPath "Unwritable mismatched ccache.conf must degrade non-fatally"
+            Assert-True (@($warnMsgs).Count -ge 1) "Expected non-fatal warning when updating read-only ccache.conf"
+        }
+        finally {
+            $confItem.IsReadOnly = $false
+        }
+
+        # Test-RamDiskAvailable must succeed on steady-state (RX + AD without CreateFiles) directories
+        $adOnlyDir = Join-Path $testRoot "steady_ad_rx_probe"
+        [System.IO.Directory]::CreateDirectory($adOnlyDir) | Out-Null
+        $icaclsExe = Join-Path $env:SystemRoot "System32\icacls.exe"
+        try {
+            $curAcct = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $icRes = (& $icaclsExe $adOnlyDir /inheritance:r /grant "${curAcct}:(RX,AD)" /grant "*S-1-3-0:(OI)(CI)(IO)F" 2>&1 | Out-String)
+            Assert-Equal $LASTEXITCODE 0 "icacls (RX,AD) setup failed: $icRes"
+            $fileWriteDenied = $false
+            try {
+                [System.IO.File]::WriteAllBytes((Join-Path $adOnlyDir "should_fail.tmp"), [byte[]]@())
+            }
+            catch {
+                $fileWriteDenied = $true
+            }
+            Assert-True $fileWriteDenied "Expected file write to be denied under (RX,AD) without CreateFiles"
+            Assert-Equal (Test-RamDiskAvailable -RamDiskRoot $adOnlyDir -CheckWritable $true) $true "Test-RamDiskAvailable must probe via directory creation under (RX,AD) steady-state ACL"
+        }
+        finally {
+            $curAcctRestore = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $null = & $icaclsExe $adOnlyDir /grant "${curAcctRestore}:(OI)(CI)F" 2>&1
+            Remove-Item -LiteralPath $adOnlyDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
         # Prepare-ProjectBuildEnv sets Mi + env overrides and -NoCache disables injection
         $dataDir = Get-CrbDataDir
         [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null

@@ -76,16 +76,19 @@ export function createScanner({
       res = await probeSystem();
     } else {
       const modPaths = provisionerCatalog?.resolveReadOnlyModulePaths?.();
-      res = await runPowerShellJson(
-        'detect-env.ps1',
-        modPaths
-          ? {
-              readOnlyLibDir: modPaths.readOnlyLibDir,
-              authoritativeCatalogPath: modPaths.authoritativeCatalogPath,
-            }
-          : {},
-        { psDir, dataDir, timeoutMs: 25000 }
-      );
+      const cfg = configStore?.load?.();
+      const rootSub = typeof cfg?.build?.rootSubfolder === 'string' ? cfg.build.rootSubfolder.trim() : '';
+      const tempRelPath = rootSub ? `${rootSub}\\temp` : 'temp';
+      const activeDriveLetter = typeof cfg?.volume?.driveLetter === 'string' ? cfg.volume.driveLetter.trim().toUpperCase() : '';
+      const payload = modPaths
+        ? {
+            readOnlyLibDir: modPaths.readOnlyLibDir,
+            authoritativeCatalogPath: modPaths.authoritativeCatalogPath,
+            tempRelPath,
+            activeDriveLetter,
+          }
+        : { tempRelPath, activeDriveLetter };
+      res = await runPowerShellJson('detect-env.ps1', payload, { psDir, dataDir, timeoutMs: 25000 });
     }
     if (res && typeof res === 'object') {
       cachedSystemProbe = res;

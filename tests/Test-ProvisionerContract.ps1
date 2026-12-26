@@ -3268,14 +3268,22 @@ Set-CrbDirectorySteadyStateAcl -Path `$tp -IsTempDir
 
 `$chkOk = Test-RamDiskSteadyStateAcl -RootPath `$aclRoot -RequireLayoutDirs -SkipOwnerCheck
 if (-not `$chkOk.compliant) { throw ("Expected compliant steady-state ACL, got: " + (`$chkOk.reasons -join '; ')) }
+if (`$chkOk.issues.Count -ne 0 -or `$chkOk.reasons.Count -ne 0) { throw 'Expected zero issues and zero reasons on compliant ACL' }
 
-# Drift check 1: extra user ACE on root must fail compliance
+# Drift check 1: extra user ACE on root must fail compliance and emit matching reasons & issues
 `$driftedSec = [System.IO.Directory]::GetAccessControl(`$aclRoot)
 `$inh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
 `$driftedSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]`$testSid), 'FullControl', `$inh, 'None', 'Allow')))
 [System.IO.Directory]::SetAccessControl(`$aclRoot, `$driftedSec)
 `$chkDrift1 = Test-RamDiskSteadyStateAcl -RootPath `$aclRoot -RequireLayoutDirs -SkipOwnerCheck
 if (`$chkDrift1.compliant) { throw 'Expected drift when non-admin SID granted FullControl on root' }
+if (`$chkDrift1.issues.Count -eq 0 -or (`$chkDrift1.issues -join '|') -ne (`$chkDrift1.reasons -join '|')) { throw 'Test-RamDiskSteadyStateAcl must populate matching reasons and issues arrays' }
+
+# Verify Get-CrbConfiguredTempRelInfo derives TempRelPath from active config.json rootSubfolder
+`$cfgTmpPath = Join-Path '$($amTestDir.Replace("'", "''"))' 'cfg_temprel.json'
+[System.IO.File]::WriteAllText(`$cfgTmpPath, '{"schemaVersion":1,"volume":{"driveLetter":"r"},"build":{"rootSubfolder":"crb/sub"}}', `$utf8)
+`$relInfo = Get-CrbConfiguredTempRelInfo -ConfigPath `$cfgTmpPath
+if (`$relInfo.DriveLetter -ne 'R' -or `$relInfo.TempRelPath -ne 'crb\sub\temp') { throw ("Unexpected TempRelInfo: " + `$relInfo.DriveLetter + ' / ' + `$relInfo.TempRelPath) }
 
 # Restore root & drift temp with RX -> must fail compliance
 Set-CrbDirectorySteadyStateAcl -Path `$aclRoot

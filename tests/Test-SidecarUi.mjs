@@ -251,7 +251,7 @@ test('5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fas
   }
 });
 
-test('7. Model 5B UI harness: #inst-aim-source, conditional Update AIM & unified #aim-trust-modal (radio options, disks warning, force dismount, reactive 409)', async () => {
+test('7. UI harness: #inst-aim-source, conditional Update AIM & unified #aim-trust-modal (radio options, disks warning, force dismount, reactive 409)', async () => {
   const digestA = 'A'.repeat(64);
   const digestB = 'B'.repeat(64);
   const verifiedTrust = {

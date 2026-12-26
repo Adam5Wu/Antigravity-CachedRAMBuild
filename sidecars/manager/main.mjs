@@ -428,7 +428,11 @@ export async function startManager(options = {}) {
         ? {
             drifted: true,
             driveLetter: activeDisk.driveLetter,
-            issues: Array.isArray(activeAcl.issues) ? activeAcl.issues : [],
+            issues: Array.isArray(activeAcl.issues)
+              ? activeAcl.issues
+              : Array.isArray(activeAcl.reasons)
+                ? activeAcl.reasons
+                : [],
           }
         : {
             drifted: false,

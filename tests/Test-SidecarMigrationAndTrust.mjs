@@ -37,7 +37,7 @@ const CANONICAL_CATALOG = normalizeCatalog(
 );
 const PINNED_AIM_RELEASE = getDefaultTrustedRelease(CANONICAL_CATALOG);
 
-test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), refresh escalation, stale digest, signature_invalid & signed-only ops', async () => {
+test('9. preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), refresh escalation, stale digest, signature_invalid & signed-only ops', async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
   try {
     const digestA = 'A'.repeat(64);

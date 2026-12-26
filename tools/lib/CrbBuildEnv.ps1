@@ -551,6 +551,46 @@ function New-CrbRamDiskEnvOverrides {
     }
 }
 
+function Resolve-CrbNonActiveBuildEnv {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][psobject]$ProjectContext,
+        [Parameter(Mandatory = $true)][psobject]$StackInfo,
+        [Parameter(Mandatory = $true)][psobject]$RamConfig,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowNull()][string[]]$CandidateDirs,
+        [Parameter(Mandatory = $true)][bool]$AllowSsdFallback,
+        [Parameter(Mandatory = $true)][bool]$EffectiveNoCache,
+        [Parameter(Mandatory = $true)][bool]$WarmupVmMemory,
+        [Parameter(Mandatory = $true)][int]$TriggerMB,
+        [Parameter(Mandatory = $true)][int]$TargetMB,
+        [Parameter(Mandatory = $true)][int]$CcacheMaxSizeMB
+    )
+
+    $envOverrides = if ($EffectiveNoCache) { Get-NoCacheEnvOverrides } else { @{} }
+    if ($RamConfig.IsDormant) {
+        $dangling = @(Get-ProjectDanglingRamJunctions -ProjectContext $ProjectContext -CandidateRelDirs $CandidateDirs)
+        if ($dangling.Count -gt 0) {
+            $relList = ($dangling | ForEach-Object { $_.RelativePath }) -join ", "
+            Write-Warning "Detected dangling RAMDisk junction(s) in '$($ProjectContext.ProjectRoot)' ($relList) while plugin is Dormant. Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ProjectContext.ProjectRoot)`"' to unlink them."
+        }
+        return (New-CrbBuildEnvResult -Context $ProjectContext -StackInfo $StackInfo -RamConfig $RamConfig -IsDormant $true -UsingRamDisk $false -RamDiskRoot $null -RamBuildRoot $null -EnvOverrides $envOverrides -CcacheMaxSizeMB $CcacheMaxSizeMB)
+    }
+
+    if (-not $AllowSsdFallback) {
+        throw "$($RamConfig.BlockingReason) Resolve via the Cached RAM Build side panel or pass -AllowSsdFallback explicitly to allow SSD build writes."
+    }
+    Write-Warning "$($RamConfig.BlockingReason) Proceeding on SSD (-AllowSsdFallback specified). RAMDisk redirection and pooled caching are disabled for this run."
+    $dangling = @(Get-ProjectDanglingRamJunctions -ProjectContext $ProjectContext -CandidateRelDirs $CandidateDirs -RamDiskRoot ([string]$RamConfig.RamRoot))
+    if ($dangling.Count -gt 0) {
+        $relList = ($dangling | ForEach-Object { $_.RelativePath }) -join ", "
+        Write-Warning "Detected dangling RAMDisk junction(s) in '$($ProjectContext.ProjectRoot)' ($relList). Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ProjectContext.ProjectRoot)`"' to unlink them before building on SSD."
+    }
+    $warmupResFallback = if ($WarmupVmMemory -and $RamConfig.VmWarmupEnabled) {
+        Invoke-VmMemoryWarmup -TriggerMB $TriggerMB -TargetMB $TargetMB
+    } else { $null }
+    return (New-CrbBuildEnvResult -Context $ProjectContext -StackInfo $StackInfo -RamConfig $RamConfig -IsDormant $false -UsingRamDisk $false -RamDiskRoot $RamConfig.RamRoot -RamBuildRoot $null -EnvOverrides $envOverrides -CcacheMaxSizeMB $CcacheMaxSizeMB -MemWarmup $warmupResFallback)
+}
+
 function Initialize-ProjectBuildEnv {
     [CmdletBinding()]
     param(
@@ -623,31 +663,12 @@ function Initialize-ProjectBuildEnv {
     $candidateDirs = @($BuildDirs) + $extraDefaults
     $toolsDir = Split-Path -Parent $PSScriptRoot
 
-    if ($ramCfg.IsDormant) {
-        $dangling = @(Get-ProjectDanglingRamJunctions -ProjectContext $ctx -CandidateRelDirs $candidateDirs)
-        if ($dangling.Count -gt 0) {
-            $relList = ($dangling | ForEach-Object { $_.RelativePath }) -join ", "
-            Write-Warning "Detected dangling RAMDisk junction(s) in '$($ctx.ProjectRoot)' ($relList) while plugin is Dormant. Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ctx.ProjectRoot)`"' to unlink them."
-        }
-        $dormantOverrides = if ($effectiveNoCache) { Get-NoCacheEnvOverrides } else { @{} }
-        return (New-CrbBuildEnvResult -Context $ctx -StackInfo $stackObj -RamConfig $ramCfg -IsDormant $true -UsingRamDisk $false -RamDiskRoot $null -RamBuildRoot $null -EnvOverrides $dormantOverrides -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB)
-    }
-
-    if (-not $ramCfg.IsActive) {
-        if (-not $AllowSsdFallback) {
-            throw "$($ramCfg.BlockingReason) Resolve via the Cached RAM Build side panel or pass -AllowSsdFallback explicitly to allow SSD build writes."
-        }
-        Write-Warning "$($ramCfg.BlockingReason) Proceeding on SSD (-AllowSsdFallback specified). RAMDisk redirection and pooled caching are disabled for this run."
-        $dangling = @(Get-ProjectDanglingRamJunctions -ProjectContext $ctx -CandidateRelDirs $candidateDirs -RamDiskRoot ([string]$ramCfg.RamRoot))
-        if ($dangling.Count -gt 0) {
-            $relList = ($dangling | ForEach-Object { $_.RelativePath }) -join ", "
-            Write-Warning "Detected dangling RAMDisk junction(s) in '$($ctx.ProjectRoot)' ($relList). Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ctx.ProjectRoot)`"' to unlink them before building on SSD."
-        }
-        $warmupResFallback = if ($WarmupVmMemory -and $ramCfg.VmWarmupEnabled) {
-            Invoke-VmMemoryWarmup -TriggerMB $effectiveTriggerMB -TargetMB $effectiveTargetMB
-        } else { $null }
-        $fallbackOverrides = if ($effectiveNoCache) { Get-NoCacheEnvOverrides } else { @{} }
-        return (New-CrbBuildEnvResult -Context $ctx -StackInfo $stackObj -RamConfig $ramCfg -IsDormant $false -UsingRamDisk $false -RamDiskRoot $ramCfg.RamRoot -RamBuildRoot $null -EnvOverrides $fallbackOverrides -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB -MemWarmup $warmupResFallback)
+    if ($ramCfg.IsDormant -or (-not $ramCfg.IsActive)) {
+        return (Resolve-CrbNonActiveBuildEnv `
+            -ProjectContext $ctx -StackInfo $stackObj -RamConfig $ramCfg -CandidateDirs $candidateDirs `
+            -AllowSsdFallback:([bool]$AllowSsdFallback) -EffectiveNoCache $effectiveNoCache `
+            -WarmupVmMemory:([bool]$WarmupVmMemory) -TriggerMB $effectiveTriggerMB -TargetMB $effectiveTargetMB `
+            -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB)
     }
 
     $normRam = $ramCfg.RamRoot

@@ -26,6 +26,7 @@ import {
   validateExtraDefaultBuildDirs,
   validatePluginName,
   validateProjectKey,
+  validateRootSubfolder,
   validateApplySettings,
   validateTrustRefreshParams,
   validateTrustResolutionParams,
@@ -502,7 +503,7 @@ test('5. Live HTTP secret isolation, UNC/relative path 400 guards & CRB_PS_ARGS_
   }
 });
 
-test('6. Model 5B config/security validators: validateAimSource, validateTrustRefreshParams, allowUnpinnedInstaller & UNC ordering', async () => {
+test('6. config/security validators: validateAimSource, validateTrustRefreshParams, allowUnpinnedInstaller & UNC ordering', async () => {
   // 6a. validateAimSource
   assert.equal(validateAimSource(undefined), 'pinned');
   assert.equal(validateAimSource(undefined, 'local'), 'local');
@@ -1133,10 +1134,23 @@ test('10. POST-only JSON API (zero JSON GET routes, 401/405 guards), CRB dataDir
     'resolveCrbDataDir must ignore ANTIGRAVITY_EXECUTABLE_DATA_DIR'
   );
 
-  // sanitizeCrbUserKey matches PowerShell Get-SanitizedCrbUserKey across special characters & reserved device names
+  // sanitizeCrbUserKey matches PowerShell Get-SanitizedCrbUserKey across special characters, domains & reserved device names
   assert.equal(sanitizeCrbUserKey('Alice.Smith', 'S-1-5-21-1-2-3-1001'), 'alice.smith_1001');
+  assert.equal(sanitizeCrbUserKey('DOMAIN\\alice', 'S-1-5-21-1-2-3-500'), 'domain_alice_500');
   assert.equal(sanitizeCrbUserKey('con', 'S-1-5-21-1-2-3-1002'), 'u_con_1002');
+  assert.equal(sanitizeCrbUserKey('nul.txt', 'S-1-5-21-1-2-3-1001'), 'u_nul.txt_1001');
   assert.equal(sanitizeCrbUserKey('  ..  ', ''), 'user_0');
+
+  // validateRootSubfolder matches Resolve-SafeRootSubfolder across reserved names & leading/trailing slashes
+  assert.equal(validateRootSubfolder(''), '');
+  assert.equal(validateRootSubfolder('my/sub_dir'), 'my\\sub_dir');
+  for (const badSub of [
+    'builds', 'CACHE', 'Temp', 'plugins', 'builds\\sub',
+    '\\leading', '/leading', 'trailing\\', 'trailing/', '\\\\unc\\share',
+    'a\\\\b', 'C:\\sub', 'with space', '.', '..', 'sub\\..\\x', 'a.', 'con', 'nul.txt', 'sub\\LPT1',
+  ]) {
+    assert.throws(() => validateRootSubfolder(badSub), { httpStatus: 400 }, `validateRootSubfolder must reject '${badSub}'`);
+  }
 
   const fx = await createIsolatedFixture({ mountSubst: false });
   try {

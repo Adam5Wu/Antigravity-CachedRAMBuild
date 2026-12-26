@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sanitizeCrbUserKey } from '../../shared/js/dataDir.mjs';
+import {
+  isWindowsReservedName,
+  sanitizeCrbUserKey,
+  validateRootSubfolder as validateSharedRootSubfolder,
+} from '../../shared/js/dataDir.mjs';
 import {
   deleteDirectorySafe,
   ensureDirSync,
@@ -28,8 +32,6 @@ export const VALID_AIM_TRUST_RESOLUTIONS = new Set([
   'clean_reinstall_latest',
   'clean_uninstall',
 ]);
-const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
-const RESERVED_RAMROOT_DIRS = /^(builds|cache|temp|plugins)$/i;
 export const VALID_STATES = new Set(['dormant', 'provisioning', 'active', 'unmounted', 'rebuilding', 'reboot_required']);
 
 export function badRequest(message) {
@@ -355,34 +357,7 @@ export function validateLabel(label) {
 }
 
 export function validateRootSubfolder(rootSubfolder) {
-  if (rootSubfolder === null || rootSubfolder === undefined || rootSubfolder === '') {
-    return '';
-  }
-  const raw = String(rootSubfolder);
-  if (/\s/.test(raw)) {
-    throw badRequest(`Invalid rootSubfolder '${raw}': whitespace is not allowed.`);
-  }
-  const norm = raw.replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
-  if (!norm) {
-    throw badRequest(`Invalid rootSubfolder '${raw}': cannot consist solely of path separators.`);
-  }
-  const segments = norm.split('\\');
-  if (RESERVED_RAMROOT_DIRS.test(segments[0])) {
-    throw badRequest(`Invalid rootSubfolder '${raw}': '${segments[0]}' is a reserved top-level RAMDisk folder name.`);
-  }
-  for (const seg of segments) {
-    if (!seg || /^\.+$/.test(seg)) {
-      throw badRequest(`Invalid rootSubfolder '${raw}': empty, '.', '..', or dot-only segments are not allowed.`);
-    }
-    if (/[\x00-\x1F]/.test(seg) || /[<>:"|?*]/.test(seg) || seg.endsWith('.')) {
-      throw badRequest(`Invalid rootSubfolder '${raw}': invalid Windows path characters.`);
-    }
-    const base = seg.split('.', 2)[0];
-    if (RESERVED_WIN_NAMES.test(base)) {
-      throw badRequest(`Invalid rootSubfolder '${raw}': Windows reserved device name '${seg}' is not allowed.`);
-    }
-  }
-  return segments.join('\\');
+  return validateSharedRootSubfolder(rootSubfolder);
 }
 
 export function validatePluginName(name) {
@@ -470,8 +445,7 @@ export function validateExtraDefaultBuildDirs(rawValue, fallback = []) {
       if (!seg || /^\.+$/.test(seg) || seg.toLowerCase() === '.git' || seg.endsWith('.')) {
         throw badRequest(`Invalid extraDefaultBuildDirs entry '${trimmed}': unsafe segment '${seg}'.`);
       }
-      const base = seg.split('.', 2)[0];
-      if (RESERVED_WIN_NAMES.test(base)) {
+      if (isWindowsReservedName(seg)) {
         throw badRequest(`Invalid extraDefaultBuildDirs entry '${trimmed}': reserved device name '${seg}'.`);
       }
     }

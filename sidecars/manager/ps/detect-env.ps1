@@ -7,6 +7,8 @@ $ProgressPreference = 'SilentlyContinue'
 $argsObj = Get-CrbPsArgs -Optional
 $readOnlyLibDir = [string](Get-CrbPsProp -Object $argsObj -Name 'readOnlyLibDir' -Default '' -TrimString)
 $authCatPath = [string](Get-CrbPsProp -Object $argsObj -Name 'authoritativeCatalogPath' -Default '' -TrimString)
+$tempRelPath = [string](Get-CrbPsProp -Object $argsObj -Name 'tempRelPath' -Default '' -TrimString)
+$activeDriveLetter = [string](Get-CrbPsProp -Object $argsObj -Name 'activeDriveLetter' -Default '' -TrimString)
 $resolved = Resolve-CrbReadOnlyProvisionerPaths -ReadOnlyLibDir $readOnlyLibDir -AuthoritativeCatalogPath $authCatPath
 
 . (Join-Path $resolved.ReadOnlyLibDir 'AimReadOnlyCommon.ps1')
@@ -14,7 +16,7 @@ $resolved = Resolve-CrbReadOnlyProvisionerPaths -ReadOnlyLibDir $readOnlyLibDir 
 . (Join-Path $resolved.ReadOnlyLibDir 'AimTrust.ps1')
 
 $ErrorActionPreference = 'SilentlyContinue'
-$envDisc = Get-CrbEnvironmentDiscovery
+$envDisc = Get-CrbEnvironmentDiscovery -TempRelPath $tempRelPath -ActiveDriveLetter $activeDriveLetter
 $aimTrust = Get-AimTrustInspection -CatalogPath $resolved.AuthoritativeCatalogPath
 
 $ErrorActionPreference = 'Stop'

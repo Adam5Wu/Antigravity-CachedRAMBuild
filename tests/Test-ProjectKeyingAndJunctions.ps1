@@ -1530,6 +1530,25 @@ public static class CrbBgHold13 {
             Assert-Equal $normBadDrive.pendingPostRebootMount $null "Invalid/C driveLetter ('$badDrive') must clear pendingPostRebootMount to null"
         }
     }
+
+    Assert-Test "16. Cross-language Resolve-SafeRootSubfolder & Get-SanitizedCrbUserKey parity" {
+        Assert-Equal (Resolve-SafeRootSubfolder -RootSubfolder "") "" "Empty rootSubfolder must return empty"
+        Assert-Equal (Resolve-SafeRootSubfolder -RootSubfolder "my/sub_dir") "my\sub_dir" "Forward slashes must normalize to backslash"
+
+        foreach ($badSub in @(
+            "builds", "CACHE", "Temp", "plugins", "builds\sub",
+            "\leading", "/leading", "trailing\", "trailing/", "\\unc\share",
+            "a\\b", "C:\sub", "with space", ".", "..", "sub\..\x", "a.", "con", "nul.txt", "sub\LPT1"
+        )) {
+            Assert-Throws { Resolve-SafeRootSubfolder -RootSubfolder $badSub } "Invalid rootSubfolder" "Resolve-SafeRootSubfolder must reject '$badSub'"
+        }
+
+        Assert-Equal (Get-SanitizedCrbUserKey -Username "Alice.Smith" -UserSid "S-1-5-21-1-2-3-1001") "alice.smith_1001" "Standard user key mismatch"
+        Assert-Equal (Get-SanitizedCrbUserKey -Username "DOMAIN\alice" -UserSid "S-1-5-21-1-2-3-500") "domain_alice_500" "DOMAIN\\user must keep normalized domain prefix"
+        Assert-Equal (Get-SanitizedCrbUserKey -Username "con" -UserSid "S-1-5-21-1-2-3-1002") "u_con_1002" "Reserved name con mismatch"
+        Assert-Equal (Get-SanitizedCrbUserKey -Username "nul.txt" -UserSid "S-1-5-21-1-2-3-1001") "u_nul.txt_1001" "Reserved device stem nul.txt mismatch"
+        Assert-Equal (Get-SanitizedCrbUserKey -Username "  ..  " -UserSid "") "user_0" "Blank/dot username fallback mismatch"
+    }
 }
 finally {
     foreach ($p in $spawnedProcs) {

@@ -57,21 +57,51 @@ function Sync-CcacheConfig {
         $CcacheMaxSizeMB = 2048
     }
 
-    $normRoot = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
-    $cacheDir = Join-CrbPath $normRoot "cache"
-    $ccacheDir = Join-CrbPath $cacheDir "ccache"
-    if (-not [System.IO.Directory]::Exists($ccacheDir)) {
-        [System.IO.Directory]::CreateDirectory($ccacheDir) | Out-Null
+    $isAccessOrIoErr = {
+        param($errRecord)
+        $ex = $errRecord.Exception
+        while ($null -ne $ex) {
+            if (($ex -is [System.UnauthorizedAccessException]) -or ($ex -is [System.IO.IOException])) {
+                return $true
+            }
+            $ex = $ex.InnerException
+        }
+        return $false
     }
 
-    $confPath = Join-CrbPath $ccacheDir "ccache.conf"
+    $normRoot = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
+    $cacheDir = Join-Path $normRoot "cache"
+    $ccacheDir = Join-Path $cacheDir "ccache"
+    if (-not [System.IO.Directory]::Exists($ccacheDir)) {
+        try {
+            [System.IO.Directory]::CreateDirectory($ccacheDir) | Out-Null
+        }
+        catch {
+            if (& $isAccessOrIoErr $_) {
+                Write-Warning "Unable to create shared ccache directory '$ccacheDir' ($($_.Exception.Message)); relying on CCACHE_MAXSIZE and per-user cache environment variables."
+                return $null
+            }
+            throw
+        }
+    }
+
+    $confPath = Join-Path $ccacheDir "ccache.conf"
     $targetLine = "max_size = ${CcacheMaxSizeMB}Mi"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
     $existing = $null
     $newContent = $targetLine + "`n"
     if ([System.IO.File]::Exists($confPath)) {
-        $existing = [System.IO.File]::ReadAllText($confPath, $utf8NoBom)
+        try {
+            $existing = [System.IO.File]::ReadAllText($confPath, $utf8NoBom)
+        }
+        catch {
+            if (& $isAccessOrIoErr $_) {
+                Write-Warning "Unable to read shared ccache config '$confPath' ($($_.Exception.Message)); relying on CCACHE_MAXSIZE and per-user cache environment variables."
+                return $confPath
+            }
+            throw
+        }
         $lines = @($existing -split '\r?\n')
         $updated = New-Object System.Collections.Generic.List[string]
         $replaced = $false
@@ -99,7 +129,16 @@ function Sync-CcacheConfig {
         }
     }
 
-    Write-TextFileAtomicUtf8NoBom -Path $confPath -Content $newContent
+    try {
+        Write-TextFileAtomicUtf8NoBom -Path $confPath -Content $newContent
+    }
+    catch {
+        if (& $isAccessOrIoErr $_) {
+            Write-Warning "Unable to update shared ccache config '$confPath' ($($_.Exception.Message)); relying on CCACHE_MAXSIZE and per-user cache environment variables."
+            return $confPath
+        }
+        throw
+    }
     return $confPath
 }
 

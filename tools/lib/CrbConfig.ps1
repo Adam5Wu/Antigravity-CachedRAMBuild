@@ -414,31 +414,32 @@ function Resolve-SafeRootSubfolder {
     if ($RootSubfolder -match '\s') {
         throw "Invalid rootSubfolder '$RootSubfolder': whitespace is not allowed."
     }
+    if ($RootSubfolder.Contains(':')) {
+        throw "Invalid rootSubfolder '$RootSubfolder': drive letters and colons are not allowed."
+    }
+    if ($RootSubfolder.StartsWith('\') -or $RootSubfolder.StartsWith('/') -or $RootSubfolder.EndsWith('\') -or $RootSubfolder.EndsWith('/')) {
+        throw "Invalid rootSubfolder '$RootSubfolder': leading/trailing slashes and UNC paths are not allowed."
+    }
 
-    $norm = ($RootSubfolder -replace '/', '\').Trim('\')
-    if ($norm -eq "") {
-        throw "Invalid rootSubfolder '$RootSubfolder': cannot consist solely of path separators."
+    $norm = $RootSubfolder.Replace('/', '\')
+    if ($norm.Contains('\\')) {
+        throw "Invalid rootSubfolder '$RootSubfolder': empty path segments are not allowed."
     }
 
     $segments = $norm.Split('\')
+    if ($segments[0] -imatch '^(?:builds|cache|temp|plugins)$') {
+        throw "Invalid rootSubfolder '$RootSubfolder': '$($segments[0])' is a reserved top-level RAMDisk folder name."
+    }
+
     foreach ($seg in $segments) {
-        if ($seg -eq "") {
-            throw "Invalid rootSubfolder '$RootSubfolder': empty path segments are not allowed."
+        if ([string]::IsNullOrEmpty($seg) -or $seg -match '^\.+$') {
+            throw "Invalid rootSubfolder '$RootSubfolder': empty, '.', '..', or dot-only segments are not allowed."
         }
-        if ($seg -eq "." -or $seg -eq "..") {
-            throw "Invalid rootSubfolder '$RootSubfolder': '.' and '..' segments are not allowed."
-        }
-        if ($seg -match '[\x00-\x1F]') {
-            throw "Invalid rootSubfolder '$RootSubfolder': control characters are not allowed."
-        }
-        if ($seg -match '[<>:"|?*]') {
+        if ($seg -match '[\x00-\x1F<>:"|?*]' -or $seg.EndsWith('.')) {
             throw "Invalid rootSubfolder '$RootSubfolder': invalid Windows filename characters are not allowed."
         }
-        if ($seg.EndsWith(".")) {
-            throw "Invalid rootSubfolder '$RootSubfolder': trailing '.' in segment '$seg' is not allowed."
-        }
         $baseName = ($seg.Split('.', 2))[0]
-        if ($baseName -imatch '^(con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
+        if ($baseName -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
             throw "Invalid rootSubfolder '$RootSubfolder': Windows reserved device name '$seg' is not allowed."
         }
     }
@@ -613,8 +614,8 @@ function Test-RamDiskAvailable {
         }
 
         $probePath = Join-CrbPath $normRoot (".crb-probe-" + [Guid]::NewGuid().ToString("N"))
-        [System.IO.File]::WriteAllBytes($probePath, [byte[]]@())
-        [System.IO.File]::Delete($probePath)
+        [void][System.IO.Directory]::CreateDirectory($probePath)
+        [System.IO.Directory]::Delete($probePath, $false)
         return $true
     }
     catch {

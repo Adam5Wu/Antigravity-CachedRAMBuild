@@ -916,21 +916,19 @@ function Get-SanitizedCrbUserKey {
     if ([string]::IsNullOrWhiteSpace($effectiveUser)) {
         $effectiveUser = [Environment]::UserName
     }
-    if ($effectiveUser -match '\\([^\\]+)$') {
-        $effectiveUser = $Matches[1]
-    }
     $rawUser = if ($null -eq $effectiveUser) { '' } else { $effectiveUser.Trim().ToLowerInvariant() }
     $safeUser = [regex]::Replace($rawUser, '[^a-z0-9._-]+', '_')
     $safeUser = [regex]::Replace($safeUser, '^[._]+|[._]+$', '')
     if ([string]::IsNullOrWhiteSpace($safeUser) -or ($safeUser -match '^\.+$')) {
         $safeUser = 'user'
     }
-    if ($safeUser -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
+    $userStem = ($safeUser.Split('.', 2))[0]
+    if ($userStem -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
         $safeUser = "u_$safeUser"
     }
 
     $effectiveSid = $UserSid
-    if ([string]::IsNullOrWhiteSpace($effectiveSid)) {
+    if (-not $PSBoundParameters.ContainsKey('UserSid')) {
         try {
             $effectiveSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         }
@@ -962,6 +960,9 @@ function Get-CrbUserTempDir {
     )
 
     $normRam = Resolve-NormalizedPath -Path $RamDiskRoot
-    $userKey = Get-SanitizedCrbUserKey -Username $Username -UserSid $UserSid
+    $keyParams = @{}
+    if ($PSBoundParameters.ContainsKey('Username')) { $keyParams['Username'] = $Username }
+    if ($PSBoundParameters.ContainsKey('UserSid')) { $keyParams['UserSid'] = $UserSid }
+    $userKey = Get-SanitizedCrbUserKey @keyParams
     return (Join-CrbPath (Join-CrbPath $normRam "temp") $userKey)
 }

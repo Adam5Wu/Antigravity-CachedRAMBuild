@@ -907,7 +907,56 @@ function Test-RamDiskSteadyStateAcl {
     return [ordered]@{
         compliant    = ($reasonArr.Count -eq 0)
         reasons      = $reasonArr
+        issues       = $reasonArr
         checkedPaths = @($checked.ToArray())
+    }
+}
+
+function Get-CrbConfiguredTempRelInfo {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$ConfigPath = ''
+    )
+
+    $cfgPath = $ConfigPath
+    if ([string]::IsNullOrWhiteSpace($cfgPath)) {
+        $dataDir = if (-not [string]::IsNullOrWhiteSpace($env:CACHED_RAM_BUILD_DATA_DIR)) {
+            $env:CACHED_RAM_BUILD_DATA_DIR.Trim()
+        }
+        else {
+            $appData = if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_APP_DATA_DIR)) {
+                $env:ANTIGRAVITY_APP_DATA_DIR.Trim()
+            }
+            else {
+                [System.IO.Path]::Combine([Environment]::GetFolderPath('UserProfile'), '.gemini', 'antigravity')
+            }
+            [System.IO.Path]::Combine($appData, 'sidecar_data', 'cached-ram-build', 'manager', 'data')
+        }
+        $cfgPath = [System.IO.Path]::Combine($dataDir, 'config.json')
+    }
+
+    $driveLetter = ''
+    $tempRelPath = ''
+    if ([System.IO.File]::Exists($cfgPath)) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($cfgPath, (New-Object System.Text.UTF8Encoding($false))).TrimStart([char]0xFEFF)
+            $cfgObj = $raw | ConvertFrom-Json
+            if ($null -ne $cfgObj -and $null -ne $cfgObj.PSObject.Properties['volume'] -and $null -ne $cfgObj.volume -and $null -ne $cfgObj.volume.PSObject.Properties['driveLetter']) {
+                $dl = [string]$cfgObj.volume.driveLetter
+                if (-not [string]::IsNullOrWhiteSpace($dl)) { $driveLetter = $dl.Trim().ToUpperInvariant() }
+            }
+            if ($null -ne $cfgObj -and $null -ne $cfgObj.PSObject.Properties['build'] -and $null -ne $cfgObj.build -and $null -ne $cfgObj.build.PSObject.Properties['rootSubfolder']) {
+                $sub = ([string]$cfgObj.build.rootSubfolder).Trim().Replace('/', '\').Trim('\')
+                if (-not [string]::IsNullOrWhiteSpace($sub)) { $tempRelPath = "${sub}\temp" }
+            }
+        }
+        catch {}
+    }
+    return [pscustomobject]@{
+        DriveLetter = $driveLetter
+        TempRelPath = $tempRelPath
     }
 }
 
@@ -918,8 +967,30 @@ function Get-CrbAimDiskInventory {
         [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
 
         [Parameter(Mandatory = $false)]
-        [string]$RegistrySubKey = $script:AimRegSubKey
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$TempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$ActiveDriveLetter = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$ConfigPath = ''
     )
+
+    $effectiveTempRel = $TempRelPath.Trim()
+    $effectiveActiveDrive = $ActiveDriveLetter.Trim().ToUpperInvariant()
+    if ([string]::IsNullOrWhiteSpace($effectiveTempRel)) {
+        $cfgInfo = Get-CrbConfiguredTempRelInfo -ConfigPath $ConfigPath
+        $effectiveTempRel = $cfgInfo.TempRelPath
+        if ([string]::IsNullOrWhiteSpace($effectiveActiveDrive)) {
+            $effectiveActiveDrive = $cfgInfo.DriveLetter
+        }
+    }
 
     $regRes = Get-CrbAimRegistryDiskMap -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey
     $cimRes = Get-CimMountedAimDiskMap
@@ -938,8 +1009,14 @@ function Get-CrbAimDiskInventory {
         $totalBytes = if ($mntInfo) { [int64]$mntInfo.totalBytes } elseif ($regInfo) { [int64]$regInfo.sizeGB * 1GB } else { 0 }
         $freeBytes = if ($mntInfo) { [int64]$mntInfo.freeBytes } else { 0 }
         $label = if ($mntInfo -and $mntInfo.volumeName) { $mntInfo.volumeName } elseif ($regInfo) { $regInfo.label } else { 'RAMBUILD' }
+        $diskTempRel = if (-not [string]::IsNullOrWhiteSpace($effectiveTempRel) -and ([string]::IsNullOrWhiteSpace($effectiveActiveDrive) -or $effectiveActiveDrive.Equals($ltr, [System.StringComparison]::OrdinalIgnoreCase))) {
+            $effectiveTempRel
+        }
+        else {
+            ''
+        }
         $aclCheck = if ($null -ne $mntInfo) {
-            Test-RamDiskSteadyStateAcl -RootPath "${ltr}:\"
+            Test-RamDiskSteadyStateAcl -RootPath "${ltr}:\" -TempRelPath $diskTempRel
         }
         else {
             $null
@@ -1033,7 +1110,19 @@ function Get-CrbEnvironmentDiscovery {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
-        [string]$AimInstallDir = $script:DefaultAimInstallDir
+        [string]$AimInstallDir = $script:DefaultAimInstallDir,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$TempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$ActiveDriveLetter = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$ConfigPath = ''
     )
 
     $aimBinsOk = ([System.IO.File]::Exists([System.IO.Path]::Combine($AimInstallDir, 'aim_ll.exe'))) -and
@@ -1061,7 +1150,7 @@ function Get-CrbEnvironmentDiscovery {
     $pfroArr = if ($null -ne $pfroRaw) { @($pfroRaw | ForEach-Object { [string]$_ }) } else { @() }
     $rebootPending = Test-PfroHasAimRebootTrigger -PendingFileRenameOperations $pfroArr
 
-    $inventory = Get-CrbAimDiskInventory
+    $inventory = Get-CrbAimDiskInventory -TempRelPath $TempRelPath -ActiveDriveLetter $ActiveDriveLetter -ConfigPath $ConfigPath
     $usedLettersArr = @($inventory.UsedLetters)
     $freeLetters = @(Get-FreeDriveLetters -ExtraOccupiedLetters $usedLettersArr)
 

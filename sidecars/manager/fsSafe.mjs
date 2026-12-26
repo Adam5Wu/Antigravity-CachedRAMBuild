@@ -150,10 +150,13 @@ export function isVolumeWritable(targetDir) {
   if (!targetDir || !fs.existsSync(targetDir)) return false;
   const probe = path.join(targetDir, `.crb-probe-${process.pid}-${Date.now()}`);
   try {
-    fs.writeFileSync(probe, '');
-    fs.rmSync(probe, { force: true });
+    fs.mkdirSync(probe);
+    fs.rmdirSync(probe);
     return true;
   } catch {
+    try {
+      if (fs.existsSync(probe)) fs.rmdirSync(probe);
+    } catch {}
     return false;
   }
 }
@@ -226,7 +229,7 @@ export function runPowerShellJson(scriptName, argsObj = {}, { psDir, dataDir = n
 
 let cachedUserSidSync = null;
 
-export function queryCurrentUserSidSync({ timeoutMs = 2000, strict = false } = {}) {
+export function queryCurrentUserSidSync({ timeoutMs = 10000, strict = false } = {}) {
   if (!strict && cachedUserSidSync) return cachedUserSidSync;
   const re = strict ? /"(S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*)"/ : /"(S-1-[0-9-]+)"/;
   try {
@@ -244,7 +247,7 @@ export function queryCurrentUserSidSync({ timeoutMs = 2000, strict = false } = {
   }
 }
 
-export function queryCurrentUserSid({ timeoutMs = 2000, strict = false } = {}) {
+export function queryCurrentUserSid({ timeoutMs = 10000, strict = false } = {}) {
   return new Promise((resolve) => {
     const re = strict ? /"(S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*)"/ : /"(S-1-[0-9-]+)"/;
     execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: timeoutMs, windowsHide: true }, (err, stdout) => {

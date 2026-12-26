@@ -12,6 +12,7 @@ import {
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
 import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { isVolumeWritable } from '../sidecars/manager/fsSafe.mjs';
 import { getCrbUserTempDir } from '../sidecars/manager/config.mjs';
 import {
   extractLockMetadataFromFile,
@@ -622,5 +623,62 @@ test('6. /ipc/notify 150ms burst coalescing, concurrent refresh/settings & real 
   } finally {
     for (const p of childProcs) { try { p.kill(); } catch {} }
     await fx.cleanup();
+  }
+});
+
+test('5. Steady-state (RX+AD) isVolumeWritable probe & Test-RamDiskSteadyStateAcl aclDrift wiring', async () => {
+  const probeTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-adrx-probe-'));
+  const adRxDir = path.join(probeTmpRoot, 'steady_ad_rx');
+  fs.mkdirSync(adRxDir, { recursive: true });
+  const icaclsExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe');
+  const curUser = `${os.userInfo().username}`;
+  try {
+    execFileSync(icaclsExe, [adRxDir, '/inheritance:r', '/grant', `${curUser}:(RX,AD)`, '/grant', '*S-1-3-0:(OI)(CI)(IO)F'], { windowsHide: true });
+    assert.throws(() => fs.writeFileSync(path.join(adRxDir, 'file_must_fail.tmp'), ''), 'File creation must be denied under (RX,AD)');
+    assert.equal(isVolumeWritable(adRxDir), true, 'isVolumeWritable must succeed via directory probe under (RX,AD)');
+    assert.equal(isVolumeWritable(path.join(probeTmpRoot, 'missing_dir')), false);
+  } finally {
+    try { execFileSync(icaclsExe, [adRxDir, '/grant', `${curUser}:(OI)(CI)F`], { windowsHide: true }); } catch {}
+    fs.rmSync(probeTmpRoot, { recursive: true, force: true });
+  }
+
+  for (const aclShape of [
+    { compliant: false, reasons: ['ACL drift on R:\\temp'], issues: ['ACL drift on R:\\temp'] },
+    { compliant: false, reasons: ['Fallback reasons-only drift'] },
+  ]) {
+    let fxDrift = null;
+    fxDrift = await createIsolatedFixture({
+      mountSubst: true,
+      probeState: () => ({
+        aimToolkit: { installed: true, version: '20260420', phdskmntStatus: 'Running', rebootPending: false, trust: null },
+        aimDisks: [{ driveLetter: fxDrift.ramDrive, mounted: true, steadyStateAcl: aclShape }],
+        defenderAvailable: false,
+        freeDriveLetters: [],
+        recommendedDriveLetter: fxDrift.ramDrive,
+        recommendedSizeGB: 4,
+        maxStaticSizeGB: 8,
+        totalVisibleMemoryGB: 16,
+      }),
+    });
+    try {
+      fs.writeFileSync(
+        path.join(fxDrift.handle.dataDir, 'config.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          state: 'active',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: fxDrift.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+          build: { rootSubfolder: '' },
+        })
+      );
+      const stateRes = await fxDrift.apiPost('/api/state', {});
+      assert.equal(stateRes.status, 200);
+      assert.equal(stateRes.json.state.aclDrift.drifted, true);
+      assert.equal(stateRes.json.state.aclDrift.driveLetter, fxDrift.ramDrive);
+      assert.deepEqual(stateRes.json.state.aclDrift.issues, aclShape.reasons);
+    } finally {
+      await fxDrift.cleanup();
+    }
   }
 });
