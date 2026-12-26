@@ -11,8 +11,15 @@ import {
   getProcessStartFileTimeUtc,
   buildStoredZip,
   createIsolatedFixture,
+  seedSyntheticProvisionerInstall,
 } from './lib/sidecarFixture.mjs';
-import { startManager, ensureDirSync, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import {
+  startManager,
+  ensureDirSync,
+  deleteDirectorySafe,
+  parseCliArgs,
+  resolveTestTrustSourceConfig,
+} from '../sidecars/manager/main.mjs';
 import {
   normalizeConfig,
   validateAimSource,
@@ -24,7 +31,18 @@ import {
   validateTrustRefreshParams,
   validateTrustResolutionParams,
 } from '../sidecars/manager/config.mjs';
-import { toPublicElevatedExecPrereq } from '../sidecars/manager/elevatedClient.mjs';
+import {
+  TEST_ONLY_TRUST_SOURCE_BANNER,
+  toPublicElevatedExecPrereq,
+  buildSyncBannerLines,
+  buildRoutineTrampoline,
+  buildBootstrapTrampoline,
+} from '../sidecars/manager/elevatedClient.mjs';
+import {
+  createProvisionerCatalog,
+  isValidReleaseTag,
+  normalizeCatalog,
+} from '../sidecars/manager/provisionerCatalog.mjs';
 import { isSubPath, moveDirSameVolume, readJsonSafe, writeAtomicUtf8, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 
 test('1. ensureDirSync Windows drive-root & junction guards', async () => {
@@ -298,6 +316,14 @@ test('4. Elevated token stripping, Entra/empty SID & fsSafe helpers', async () =
     const mgrEntra = await startManager({
       appDataDir: fxEntra.appDataDir,
       elevatedDataDir: fxEntra.elevatedDataDir,
+      provisionerInstallDir: fxEntra.provisionerInstallDir,
+      sidecarDir: fxEntra.root,
+      argv: [],
+      disableAdvisoryFetch: true,
+      fetchImpl: (url, init) =>
+        String(url).startsWith('http://127.0.0.1:')
+          ? globalThis.fetch(url, init)
+          : Promise.resolve({ ok: false, status: 404 }),
       webPort: 0,
       uiToken: 'entra-tok',
       skipAclHardening: true,
@@ -335,6 +361,14 @@ test('4. Elevated token stripping, Entra/empty SID & fsSafe helpers', async () =
     const mgrEmpty = await startManager({
       appDataDir: path.join(fxEntra.root, 'emptySidAppData'),
       elevatedDataDir: fxEntra.elevatedDataDir,
+      provisionerInstallDir: fxEntra.provisionerInstallDir,
+      sidecarDir: fxEntra.root,
+      argv: [],
+      disableAdvisoryFetch: true,
+      fetchImpl: (url, init) =>
+        String(url).startsWith('http://127.0.0.1:')
+          ? globalThis.fetch(url, init)
+          : Promise.resolve({ ok: false, status: 404 }),
       webPort: 0,
       uiToken: 'empty-tok',
       skipAclHardening: true,
@@ -810,5 +844,266 @@ test('7. R4 & R6 security guards: server-side stagingDir authority, migrationMod
     assert.equal(unicodeParsed.resolvedInitialDir, localSubDir, 'browse-file.ps1 must preserve UTF-8/Unicode local initialDir via CRB_PS_ARGS_B64');
   } finally {
     await fx.cleanup();
+  }
+});
+
+test('8. v3.0.0 Trust Model: ScriptText/targetMeta null, Click-1 banners, parseCliArgs/test-trust-source.json, URL/tag rejection & readInstalledProvisionerMeta integrity', async () => {
+  // 8a. Broker wire contract (mode: ScriptText, targetMeta: null), Click-1 banners & -TestOnlyTrustSource isolation
+  const fx = await createIsolatedFixture({
+    mountSubst: false,
+    installedProvisioner: false,
+    testTrustSourceDir: path.join(REPO_ROOT, 'provisioner'),
+    testProvisionerInstallDir: 'C:\\Temp\\TestOnlyProv',
+    testOnlyTrustSource: true,
+  });
+  try {
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+      aimDisks: [],
+      defenderAvailable: false,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    const r = await fx.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fx.ramDrive,
+      installCcache: false,
+    });
+    assert.equal(r.status, 200);
+    assert.equal(fx.elevRequests.length, 1);
+    const req = fx.elevRequests[0];
+    assert.equal(req.mode, 'ScriptText');
+    assert.equal(req.targetMeta, null);
+    assert.ok(req.reason.startsWith(TEST_ONLY_TRUST_SOURCE_BANNER));
+    assert.match(req.reason, /\[Provisioner Sync: bootstrap -> v/);
+    assert.match(req.script, /-Action InstallSelf -InstallDir 'C:\\Temp\\TestOnlyProv' -TestOnlyTrustSource/);
+    assert.match(req.script, /-TestOnlyTrustSource @p/);
+  } finally {
+    await fx.cleanup();
+  }
+
+  assert.deepEqual(
+    buildSyncBannerLines({ mode: 'self_update_required', protocolAlignment: true }, { version: '4.0.0' }, { sidecarVersion: '3.0.0' }),
+    ['[Provisioner Protocol Alignment: v4.0.0 -> v3.0.0]']
+  );
+  assert.deepEqual(
+    buildSyncBannerLines({ mode: 'self_update_required', protocolAlignment: false }, { version: '3.0.0' }, { sidecarVersion: '3.0.0' }),
+    ['[Mandatory Provisioner/Catalog Sync]']
+  );
+  assert.deepEqual(
+    buildSyncBannerLines({ mode: 'self_update_optional' }, { version: '3.0.0' }, { sidecarVersion: '3.0.0' }),
+    ['[Provisioner Sync: v3.0.0 -> latest]']
+  );
+  const prodBootScript = buildBootstrapTrampoline({
+    installDir: 'C:\\Program Files\\CachedRamBuild',
+    sidecarVersion: '3.0.0',
+    expectedProtocol: 1,
+  });
+  assert.ok(prodBootScript.split('\n').length <= 160, 'Production bootstrap trampoline must remain compact & human-auditable');
+  assert.match(prodBootScript, /-ReleaseTag \$tag/);
+  const routineScript = buildRoutineTrampoline({
+    installDir: 'C:\\Program Files\\CachedRamBuild',
+    syncPlan: { mode: 'self_update_optional', bestEffort: true, targetTag: null },
+    expectedProtocol: 1,
+  });
+  assert.ok(routineScript.split('\n').length <= 15, 'Routine trampoline must remain compact');
+
+  // 8b. parseCliArgs(argv) & test-trust-source.json fallback (never process.env)
+  const savedEnvTrust = process.env.CRB_TEST_TRUST_SOURCE_DIR;
+  const savedEnvInst = process.env.CRB_TEST_PROVISIONER_INSTALL_DIR;
+  const tmpSec = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-sec-v3-'));
+  try {
+    process.env.CRB_TEST_TRUST_SOURCE_DIR = 'C:\\Evil\\EnvTrust';
+    process.env.CRB_TEST_PROVISIONER_INSTALL_DIR = 'C:\\Evil\\EnvInst';
+
+    assert.deepEqual(parseCliArgs([]), { testTrustSourceDir: null, testProvisionerInstallDir: null });
+    assert.deepEqual(
+      parseCliArgs(['--test-trust-source-dir', 'C:\\Repo\\provisioner', '--test-provisioner-install-dir=C:\\Local\\TestProv']),
+      { testTrustSourceDir: 'C:\\Repo\\provisioner', testProvisionerInstallDir: 'C:\\Local\\TestProv' }
+    );
+
+    const fbSidecarDir = path.join(tmpSec, 'sidecarDir');
+    fs.mkdirSync(fbSidecarDir, { recursive: true });
+    assert.deepEqual(
+      resolveTestTrustSourceConfig([], { sidecarDir: fbSidecarDir }),
+      { testTrustSourceDir: null, testProvisionerInstallDir: null },
+      'process.env CRB_TEST_* must be ignored'
+    );
+
+    fs.writeFileSync(
+      path.join(fbSidecarDir, 'test-trust-source.json'),
+      JSON.stringify({ testTrustSourceDir: 'C:\\Fallback\\prov', testProvisionerInstallDir: 'C:\\Fallback\\inst' })
+    );
+    assert.deepEqual(
+      resolveTestTrustSourceConfig([], { sidecarDir: fbSidecarDir }),
+      { testTrustSourceDir: 'C:\\Fallback\\prov', testProvisionerInstallDir: 'C:\\Fallback\\inst' }
+    );
+    assert.deepEqual(
+      resolveTestTrustSourceConfig(['--test-trust-source-dir', 'C:\\Cli\\prov'], { sidecarDir: fbSidecarDir }),
+      { testTrustSourceDir: 'C:\\Cli\\prov', testProvisionerInstallDir: null },
+      'CLI args must take precedence over test-trust-source.json fallback'
+    );
+
+    // 8c. Reject arbitrary URLs, invalid release tags & untrusted advisory redirects
+    assert.equal(isValidReleaseTag('v3.0.0'), true);
+    assert.equal(isValidReleaseTag('v10.12.3'), true);
+    assert.equal(isValidReleaseTag('v3.0.0-rc.1'), false, 'Pre-release tags must be rejected outside -TestOnlyTrustSource');
+    assert.equal(isValidReleaseTag('v3.0.0-rc.1', { testOnlyTrustSource: true }), true);
+    for (const badTag of ['3.0.0', 'v3.0', 'v3.0.0-alpha', 'v3.0.0+build', '../v3.0.0']) {
+      assert.equal(isValidReleaseTag(badTag, { testOnlyTrustSource: true }), false);
+    }
+
+    const baseCat = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'provisioner', 'trusted-aim-releases.json'), 'utf8'));
+    for (const badUrl of [
+      'http://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip',
+      'https://evil.example/project/aim-toolkit/20260420/AIMtk.zip',
+      'file:///C:/Temp/AIMtk.zip',
+    ]) {
+      const badCat = structuredClone(baseCat);
+      badCat.releases['20260420'].url = badUrl;
+      assert.throws(() => normalizeCatalog(badCat), /invalid url/i);
+    }
+
+    // checkAdvisoryCatalog: 302 -> .../releases returns latestTag: null; untrusted host / HTTP downgrade / bad tag rejected
+    let advMockMode = 'no_releases';
+    const advTestCat = createProvisionerCatalog({
+      dataDir: path.join(tmpSec, 'advData'),
+      installDir: path.join(tmpSec, 'missingInst'),
+      provisionerDir: path.join(REPO_ROOT, 'provisioner'),
+      disableAdvisoryFetch: false,
+      fetchFn: async () => {
+        if (advMockMode === 'no_releases') {
+          return { status: 302, headers: new Headers({ location: 'https://github.com/Adam5Wu/Antigravity-CachedRAMBuild/releases' }) };
+        }
+        if (advMockMode === 'evil_host') {
+          return { status: 302, headers: new Headers({ location: 'https://evil.example/Adam5Wu/Antigravity-CachedRAMBuild/releases/tag/v3.1.0' }) };
+        }
+        if (advMockMode === 'http_downgrade') {
+          return { status: 302, headers: new Headers({ location: 'http://github.com/Adam5Wu/Antigravity-CachedRAMBuild/releases/tag/v3.1.0' }) };
+        }
+        return { status: 302, headers: new Headers({ location: 'https://github.com/Adam5Wu/Antigravity-CachedRAMBuild/releases/tag/v3.1.0-alpha' }) };
+      },
+    });
+    const rNoRel = await advTestCat.checkAdvisoryCatalog({ allowNetwork: true });
+    assert.equal(rNoRel.latestTag, null);
+
+    // Clear disk cache and test rejection modes
+    for (const mode of ['evil_host', 'http_downgrade', 'bad_tag']) {
+      fs.rmSync(path.join(tmpSec, 'advData', 'advisory-catalog.json'), { force: true });
+      advMockMode = mode;
+      const catReject = createProvisionerCatalog({
+        dataDir: path.join(tmpSec, `advData_${mode}`),
+        installDir: path.join(tmpSec, 'missingInst'),
+        provisionerDir: path.join(REPO_ROOT, 'provisioner'),
+        disableAdvisoryFetch: false,
+        fetchFn: async () => {
+          if (mode === 'evil_host') return { status: 302, headers: new Headers({ location: 'https://evil.example/releases/tag/v3.1.0' }) };
+          if (mode === 'http_downgrade') return { status: 302, headers: new Headers({ location: 'http://github.com/Adam5Wu/Antigravity-CachedRAMBuild/releases/tag/v3.1.0' }) };
+          return { status: 302, headers: new Headers({ location: 'https://github.com/Adam5Wu/Antigravity-CachedRAMBuild/releases/tag/v3.1.0-alpha' }) };
+        },
+      });
+      const resReject = await catReject.checkAdvisoryCatalog({ allowNetwork: true });
+      assert.equal(resReject, null, `checkAdvisoryCatalog must reject ${mode}`);
+    }
+
+    // 8d. readInstalledProvisionerMeta() corruption, stray-file & junction reparse checks
+    const metaRoot = path.join(tmpSec, 'metaInst');
+    seedSyntheticProvisionerInstall(metaRoot);
+    const metaCat = createProvisionerCatalog({
+      dataDir: path.join(tmpSec, 'metaData'),
+      installDir: metaRoot,
+      provisionerDir: path.join(REPO_ROOT, 'provisioner'),
+      disableAdvisoryFetch: true,
+    });
+    assert.equal(metaCat.readInstalledProvisionerMeta()?.version, '3.0.0');
+
+    // Stray .ps1 in lib/ -> null
+    const strayFile = path.join(metaRoot, 'lib', 'EvilExtra.ps1');
+    fs.writeFileSync(strayFile, '# stray');
+    metaCat.invalidateProvisionerMetaCache();
+    assert.equal(metaCat.readInstalledProvisionerMeta(), null, 'Stray .ps1 in lib/ must invalidate installed meta');
+    fs.rmSync(strayFile, { force: true });
+
+    // Tampered file hash -> null
+    const targetPs1 = path.join(metaRoot, 'Elevated-AimProvisioner.ps1');
+    const origBytes = fs.readFileSync(targetPs1);
+    fs.writeFileSync(targetPs1, Buffer.concat([origBytes, Buffer.from('\n# tampered')]));
+    metaCat.invalidateProvisionerMetaCache();
+    assert.equal(metaCat.readInstalledProvisionerMeta(), null, 'Tampered script hash must invalidate installed meta');
+    fs.writeFileSync(targetPs1, origBytes);
+    assert.equal(metaCat.readInstalledProvisionerMeta()?.version, '3.0.0');
+
+    // Junction reparse point on installDir -> null
+    const juncInst = path.join(tmpSec, 'metaInstJunction');
+    execFileSync('cmd', ['/c', 'mklink', '/J', juncInst, metaRoot], { windowsHide: true });
+    const juncCat = createProvisionerCatalog({
+      dataDir: path.join(tmpSec, 'metaDataJ'),
+      installDir: juncInst,
+      provisionerDir: path.join(REPO_ROOT, 'provisioner'),
+      disableAdvisoryFetch: true,
+    });
+    assert.equal(juncCat.readInstalledProvisionerMeta(), null, 'Reparse point installDir must return null');
+    try { fs.rmdirSync(juncInst); } catch {}
+
+    // 8e. Test-CrbAdminDir [int64] bitmask regression against GenericRead (0x80000000 / icacls (GR)) & GenericWrite ((GW))
+    const fnStart = prodBootScript.indexOf('function Test-CrbAdminDir');
+    const fnEnd = prodBootScript.indexOf('$stageBase = $env:TEMP');
+    assert.ok(fnStart >= 0 && fnEnd > fnStart, 'Expected Test-CrbAdminDir in buildBootstrapTrampoline');
+    const testCrbAdminDirFn = prodBootScript.slice(fnStart, fnEnd);
+
+    const grDir = path.join(tmpSec, 'acl_gr');
+    const gwDir = path.join(tmpSec, 'acl_gw');
+    fs.mkdirSync(grDir, { recursive: true });
+    fs.mkdirSync(gwDir, { recursive: true });
+    execFileSync('icacls', [grDir, '/grant', '*S-1-5-32-545:(OI)(CI)(IO)(GR)'], { windowsHide: true });
+    execFileSync('icacls', [gwDir, '/grant', '*S-1-5-32-545:(OI)(CI)(IO)(GW)'], { windowsHide: true });
+
+    const aceCheckMatch = testCrbAdminDirFn.match(/if\s*\((\$r\.AccessControlType\s*-eq\s*'Allow'[\s\S]*?)\)\s*\{\s*return\s+\$false\s*\}/);
+    assert.ok(aceCheckMatch, 'Expected ACE bitmask condition inside Test-CrbAdminDir');
+    const aceMaskMatch = testCrbAdminDirFn.match(/\$mask\s*=\s*([^\r\n;]+)/);
+    assert.ok(aceMaskMatch, 'Expected $mask definition inside Test-CrbAdminDir');
+
+    const psAclScript = `
+      $ErrorActionPreference = 'Stop'
+      ${testCrbAdminDirFn}
+      $grDir = '${grDir.replace(/'/g, "''")}'
+      $gwDir = '${gwDir.replace(/'/g, "''")}'
+      $grRes = Test-CrbAdminDir $grDir
+      $gwRes = Test-CrbAdminDir $gwDir
+      $adm = @('S-1-5-32-544', 'S-1-5-18')
+      $mask = ${aceMaskMatch[1]}
+      $grAcl = [System.IO.Directory]::GetAccessControl($grDir, [System.Security.AccessControl.AccessControlSections]::Access)
+      $grUsersAce = @($grAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' })[0]
+      $grIsWriteBlocked = $false
+      foreach ($r in @($grUsersAce)) { if (${aceCheckMatch[1]}) { $grIsWriteBlocked = $true } }
+      $gwAcl = [System.IO.Directory]::GetAccessControl($gwDir, [System.Security.AccessControl.AccessControlSections]::Access)
+      $gwUsersAce = @($gwAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' })[0]
+      $gwIsWriteBlocked = $false
+      foreach ($r in @($gwUsersAce)) { if (${aceCheckMatch[1]}) { $gwIsWriteBlocked = $true } }
+      [ordered]@{
+        grResType = ($grRes -is [bool])
+        gwRes = [bool]$gwRes
+        grSignedNeg = ([int]$grUsersAce.FileSystemRights -lt 0)
+        grIsWriteBlocked = $grIsWriteBlocked
+        gwIsWriteBlocked = $gwIsWriteBlocked
+      } | ConvertTo-Json -Compress
+    `;
+    const aclOut = JSON.parse(
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psAclScript], {
+        encoding: 'utf8',
+        windowsHide: true,
+      }).trim()
+    );
+    assert.equal(aclOut.grResType, true, 'Test-CrbAdminDir must evaluate to boolean without UInt32 overflow on GenericRead (0x80000000)');
+    assert.equal(aclOut.gwRes, false, 'Test-CrbAdminDir must return false on GenericWrite');
+    assert.equal(aclOut.grSignedNeg, true, 'icacls (GR) must produce 0x80000000 sign-bit ACE');
+    assert.equal(aclOut.grIsWriteBlocked, false, 'GenericRead (0x80000000) must NOT match write ACE mask');
+    assert.equal(aclOut.gwIsWriteBlocked, true, 'GenericWrite (0x40000000) MUST match write ACE mask');
+  } finally {
+    if (savedEnvTrust === undefined) delete process.env.CRB_TEST_TRUST_SOURCE_DIR;
+    else process.env.CRB_TEST_TRUST_SOURCE_DIR = savedEnvTrust;
+    if (savedEnvInst === undefined) delete process.env.CRB_TEST_PROVISIONER_INSTALL_DIR;
+    else process.env.CRB_TEST_PROVISIONER_INSTALL_DIR = savedEnvInst;
+    deleteDirectorySafe(tmpSec);
   }
 });

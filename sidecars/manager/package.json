@@ -1,6 +1,6 @@
 {
   "name": "cached_ram_build_manager",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
   "description": "Antigravity sidecar manager and Auxiliary Side Pane UI for Cached RAM Build"
 }

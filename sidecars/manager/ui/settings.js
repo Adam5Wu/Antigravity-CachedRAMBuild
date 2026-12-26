@@ -245,15 +245,29 @@
     const updateUnpinnedCallout = $('set-update-unpinned-callout');
     if (aimPrereq.installed && aimPrereq.updateAvailable) {
       updateRow.classList.remove('hidden');
-      const targetVer = aimPrereq.updateTargetVersion;
+      const pinnedVer = aimPrereq.pinnedVersion || '';
+      const targetVer = aimPrereq.updateTargetVersion || (aimPrereq.updateTargetPinned ? pinnedVer : '') || '';
       if (aimPrereq.updateTargetPinned) {
-        $('settings-aim-update-note').textContent = `Update available: ${aimPrereq.installedVersion} \u2192 ${targetVer || '20260420'} (verified, reboot may be required).`;
+        const displayTarget = targetVer || pinnedVer;
+        $('settings-aim-update-note').textContent = displayTarget
+          ? `Update available: ${aimPrereq.installedVersion} \u2192 ${displayTarget} (verified, reboot may be required).`
+          : `Update available from ${aimPrereq.installedVersion} (verified, reboot may be required).`;
         updateUnpinnedWrap?.classList.add('hidden');
         if (updateUnpinnedChk) updateUnpinnedChk.checked = false;
       } else {
-        $('settings-aim-update-note').textContent = `Installed ${aimPrereq.installedVersion} \u2192 Latest ${targetVer} (reboot may be required).`;
+        $('settings-aim-update-note').textContent = targetVer
+          ? `Installed ${aimPrereq.installedVersion} \u2192 Latest ${targetVer} (reboot may be required).`
+          : `Installed ${aimPrereq.installedVersion} \u2192 Latest release (reboot may be required).`;
         if (updateUnpinnedCallout) {
-          updateUnpinnedCallout.textContent = `v${targetVer} is newer than our verified v20260420 release. Official driver signatures are still checked before install.`;
+          if (targetVer && pinnedVer) {
+            updateUnpinnedCallout.textContent = `v${targetVer} is newer than our verified v${pinnedVer} release. Official driver signatures are still checked before install.`;
+          } else if (targetVer) {
+            updateUnpinnedCallout.textContent = `v${targetVer} is not in our verified catalog. Official driver signatures are still checked before install.`;
+          } else if (pinnedVer) {
+            updateUnpinnedCallout.textContent = `Latest release is newer than our verified v${pinnedVer} release. Official driver signatures are still checked before install.`;
+          } else {
+            updateUnpinnedCallout.textContent = 'Latest release is not in our verified catalog. Official driver signatures are still checked before install.';
+          }
         }
         updateUnpinnedWrap?.classList.remove('hidden');
       }

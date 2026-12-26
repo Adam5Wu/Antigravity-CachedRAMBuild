@@ -8,6 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startManager, deleteDirectorySafe } from '../../sidecars/manager/main.mjs';
 import { readJsonSafe, writeAtomicUtf8 } from '../../sidecars/manager/fsSafe.mjs';
+import { EXPECTED_PROVISIONER_FILES } from '../../sidecars/manager/provisionerCatalog.mjs';
 import { UI_SCRIPTS } from '../../sidecars/manager/uiApi.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -663,16 +664,73 @@ export async function spawnTestSleeper(seconds = 60, { needStartFileTime = false
   return { proc, pid: proc.pid, startFileTimeUtc, kill };
 }
 
+export function seedSyntheticProvisionerInstall(
+  installDir,
+  {
+    sourceProvisionerDir = path.join(REPO_ROOT, 'provisioner'),
+    protocol = 1,
+    version = '3.0.0',
+    releaseTag = 'v3.0.0',
+    catalogVersion = null,
+    catalogOverride = null,
+    omitProvisionerJson = false,
+  } = {}
+) {
+  fs.mkdirSync(path.join(installDir, 'lib'), { recursive: true });
+
+  for (const rel of EXPECTED_PROVISIONER_FILES) {
+    const srcPath = path.join(sourceProvisionerDir, ...rel.split('/'));
+    const dstPath = path.join(installDir, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+    if (rel === 'manifest-meta.json') {
+      const meta = { protocol, version, releaseTag };
+      fs.writeFileSync(dstPath, JSON.stringify(meta, null, 2) + '\n', 'utf8');
+    } else if (rel === 'trusted-aim-releases.json' && catalogOverride) {
+      fs.writeFileSync(dstPath, JSON.stringify(catalogOverride, null, 2) + '\n', 'utf8');
+    } else {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+
+  const files = {};
+  for (const rel of EXPECTED_PROVISIONER_FILES) {
+    const buf = fs.readFileSync(path.join(installDir, ...rel.split('/')));
+    files[rel] = crypto.createHash('sha256').update(buf).digest('hex').toUpperCase();
+  }
+
+  const catRaw = JSON.parse(
+    fs.readFileSync(path.join(installDir, 'trusted-aim-releases.json'), 'utf8').replace(/^\uFEFF/, '')
+  );
+  const effectiveCatVer = Number.isInteger(catalogVersion) ? catalogVersion : Number(catRaw.catalogVersion || 1);
+  const provMeta = {
+    protocol,
+    version,
+    releaseTag,
+    catalogVersion: effectiveCatVer,
+    installedAtUtc: '2026-12-26T00:00:00Z',
+    files,
+  };
+  if (!omitProvisionerJson) {
+    fs.writeFileSync(path.join(installDir, 'provisioner.json'), JSON.stringify(provMeta, null, 2) + '\n', 'utf8');
+  }
+  return provMeta;
+}
+
 export async function createIsolatedFixture(opts = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-sidecar-test-'));
   const appDataDir = path.join(root, 'appData');
   const elevatedDataDir = path.join(root, 'elevData');
   const workRoot = path.join(root, 'work');
   const ramBacking = path.join(root, 'ramBacking');
+  const provisionerInstallDir = opts.provisionerInstallDir || path.join(root, 'provisionerInstall');
   fs.mkdirSync(appDataDir, { recursive: true });
   fs.mkdirSync(elevatedDataDir, { recursive: true });
   fs.mkdirSync(workRoot, { recursive: true });
   fs.mkdirSync(ramBacking, { recursive: true });
+
+  if (opts.installedProvisioner !== false) {
+    seedSyntheticProvisionerInstall(provisionerInstallDir, opts.installedProvisionerOptions || {});
+  }
 
   let ramDrive = opts.driveLetter || null;
   let substActive = false;
@@ -754,6 +812,17 @@ export async function createIsolatedFixture(opts = {}) {
   const handle = await startManager({
     appDataDir,
     elevatedDataDir,
+    provisionerInstallDir,
+    provisionerDir: opts.provisionerDir,
+    toolsDir: opts.toolsDir,
+    sidecarDir: opts.sidecarDir || root,
+    argv: opts.argv !== undefined ? opts.argv : [],
+    testTrustSourceDir: opts.testTrustSourceDir !== undefined ? opts.testTrustSourceDir : null,
+    testProvisionerInstallDir: opts.testProvisionerInstallDir !== undefined ? opts.testProvisionerInstallDir : null,
+    testOnlyTrustSource: opts.testOnlyTrustSource,
+    sidecarVersion: opts.sidecarVersion,
+    expectedProtocol: opts.expectedProtocol,
+    disableAdvisoryFetch: opts.disableAdvisoryFetch !== undefined ? Boolean(opts.disableAdvisoryFetch) : true,
     webPort: 0,
     uiToken,
     skipAclHardening: true,
@@ -880,6 +949,7 @@ export async function createIsolatedFixture(opts = {}) {
     root,
     appDataDir,
     elevatedDataDir,
+    provisionerInstallDir,
     workRoot,
     ramBacking,
     ramDrive,

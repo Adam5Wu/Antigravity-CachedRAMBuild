@@ -60,6 +60,7 @@ export async function withAcquiredAimInstaller(
     aimSource = 'pinned',
     localInstallerPath = '',
     allowUnpinned = false,
+    authoritativeOnly = false,
     affectedDisks = [],
     alreadyInstalled = false,
     actionName = '',
@@ -72,11 +73,16 @@ export async function withAcquiredAimInstaller(
       try {
         installerInfo = await installer.acquireAimInstaller({
           aimSource,
+          allowUnpinned,
+          authoritativeOnly,
           ...(localInstallerPath ? { localInstallerPath } : {}),
         });
       } catch (dlErr) {
         if (dlErr?.isPinnedUnavailable) {
           const aimLatest = await installer.checkAimLatestRelease({ allowNetwork: true }).catch(() => null);
+          const catalog = authoritativeOnly
+            ? installer?.getAuthoritativeCatalog?.() || null
+            : installer?.getEffectiveCatalog?.() || null;
           const planErr = conflictError(dlErr.message);
           planErr.code = 'AIM_PINNED_UNAVAILABLE';
           planErr.resolutionPlan = buildPinnedUnavailablePlan({
@@ -84,6 +90,7 @@ export async function withAcquiredAimInstaller(
             affectedDisks: typeof affectedDisks === 'function' ? affectedDisks() : affectedDisks,
             alreadyInstalled: Boolean(alreadyInstalled),
             actionName,
+            catalog,
           });
           throw planErr;
         }

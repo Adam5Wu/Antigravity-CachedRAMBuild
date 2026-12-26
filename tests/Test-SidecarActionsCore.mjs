@@ -14,11 +14,12 @@ import {
   seedProjectJunctionFixture,
   nodeProjectJunctionHelper,
 } from './lib/sidecarFixture.mjs';
-import { deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
 import { pruneDeadLocks } from '../sidecars/manager/locks.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { preflightInstalledAimTrust } from '../sidecars/manager/actions/trustPreflight.mjs';
+import { createProvisionerCatalog } from '../sidecars/manager/provisionerCatalog.mjs';
 
 test('1. Dormant startup, elevatedExec status, multi-disk & legacy adoption discovery + take-over', async () => {
   const fx = await createIsolatedFixture({ useInProcessMutexOnly: true });
@@ -1224,5 +1225,145 @@ test('16. R6 POST /api/browse-aim-installer serialization (409 busy), cancel/sel
     await instP;
   } finally {
     await fx.cleanup();
+  }
+});
+
+test('17. v3.0.0 bootstrap vs skip_teardown trampolines, close() awaits waitAdvisoryCheck & CRB_PS_ARGS_B64 detect-env.ps1 resolution', async () => {
+  // 17a. Uninstalled provisioner -> bootstrap trampoline + banner
+  const fxBoot = await createIsolatedFixture({ installedProvisioner: false, mountSubst: false });
+  try {
+    fxBoot.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+      aimDisks: [],
+      defenderAvailable: false,
+      freeDriveLetters: [fxBoot.ramDrive],
+      recommendedDriveLetter: fxBoot.ramDrive,
+    });
+    const rBoot = await fxBoot.apiPost('/api/action', {
+      action: 'install',
+      driveLetter: fxBoot.ramDrive,
+      installCcache: false,
+    });
+    assert.equal(rBoot.status, 200);
+    assert.equal(fxBoot.elevRequests.length, 1);
+    assert.match(fxBoot.elevRequests[0].script, /CRB-Provisioner\.zip/);
+    assert.match(fxBoot.elevRequests[0].script, /-Action InstallSelf/);
+    assert.match(fxBoot.elevRequests[0].reason, /\[Provisioner Sync: bootstrap -> v/);
+  } finally {
+    await fxBoot.cleanup();
+  }
+
+  // 17b. Installed provisioner + UninstallAll -UninstallDriver -> skip_teardown omits SelfUpdate
+  const fxTeardown = await createIsolatedFixture({ mountSubst: true });
+  try {
+    fs.writeFileSync(
+      path.join(fxTeardown.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fxTeardown.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheMaxSizeMB: 1024 },
+      })
+    );
+    fxTeardown.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+      aimDisks: [{ driveLetter: fxTeardown.ramDrive, mounted: true }],
+      defenderAvailable: false,
+      freeDriveLetters: [],
+      recommendedDriveLetter: fxTeardown.ramDrive,
+    });
+    const rUninst = await fxTeardown.apiPost('/api/action', { action: 'uninstall', uninstallDriver: true });
+    assert.equal(rUninst.status, 200);
+    assert.equal(fxTeardown.elevRequests.length, 1);
+    assert.equal(fxTeardown.elevRequests[0].script.includes('-Action SelfUpdate'), false, 'skip_teardown must omit SelfUpdate');
+    assert.ok(fxTeardown.elevRequests[0].args.includes('-UninstallDriver=true'));
+  } finally {
+    await fxTeardown.cleanup();
+  }
+
+  // 17c. main.mjs close() awaits in-flight provisionerCatalog.waitAdvisoryCheck()
+  const fxAdv = await createIsolatedFixture({
+    mountSubst: false,
+    disableAdvisoryFetch: true,
+  });
+  try {
+    let releaseAdv;
+    let advStarted;
+    let advFinished = false;
+    const advGate = new Promise((r) => { releaseAdv = r; });
+    const advStartedP = new Promise((r) => { advStarted = r; });
+    const customCatalog = createProvisionerCatalog({
+      dataDir: fxAdv.appDataDir,
+      installDir: fxAdv.provisionerInstallDir,
+      provisionerDir: path.join(REPO_ROOT, 'provisioner'),
+      disableAdvisoryFetch: false,
+      fetchFn: async () => {
+        advStarted();
+        await advGate;
+        advFinished = true;
+        return { ok: false, status: 404, headers: new Headers() };
+      },
+    });
+    const mgr = await startManager({
+      appDataDir: path.join(fxAdv.root, 'advApp'),
+      elevatedDataDir: fxAdv.elevatedDataDir,
+      provisionerInstallDir: fxAdv.provisionerInstallDir,
+      provisionerCatalog: customCatalog,
+      sidecarDir: fxAdv.root,
+      argv: [],
+      webPort: 0,
+      uiToken: 'adv-close-tok',
+      skipAclHardening: true,
+      useInProcessMutexOnly: true,
+      registerSignalHandlers: false,
+      disableAutoScan: true,
+      probeSystem: async () => ({
+        aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+        aimDisks: [],
+        defenderAvailable: false,
+        freeDriveLetters: [fxAdv.ramDrive],
+        recommendedDriveLetter: fxAdv.ramDrive,
+      }),
+    });
+    const bgCheck = customCatalog.checkAdvisoryCatalog({ allowNetwork: true });
+    await advStartedP;
+    let closeDone = false;
+    const closeP = mgr.close().then(() => { closeDone = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(closeDone, false, 'close() must wait for in-flight waitAdvisoryCheck()');
+    releaseAdv();
+    await bgCheck;
+    await closeP;
+    assert.equal(advFinished, true);
+    assert.equal(closeDone, true);
+  } finally {
+    await fxAdv.cleanup();
+  }
+
+  // 17d. detect-env.ps1 consumes forwarded readOnlyLibDir & authoritativeCatalogPath via CRB_PS_ARGS_B64
+  const fxPs = await createIsolatedFixture({ mountSubst: false });
+  try {
+    const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
+    const modPaths = createProvisionerCatalog({
+      dataDir: fxPs.handle.dataDir,
+      installDir: fxPs.provisionerInstallDir,
+      provisionerDir: path.join(REPO_ROOT, 'provisioner'),
+      disableAdvisoryFetch: true,
+    }).resolveReadOnlyModulePaths();
+    assert.equal(modPaths?.tier, 1);
+    const detRes = await runPowerShellJson(
+      'detect-env.ps1',
+      {
+        readOnlyLibDir: modPaths.readOnlyLibDir,
+        authoritativeCatalogPath: modPaths.authoritativeCatalogPath,
+      },
+      { psDir, dataDir: fxPs.handle.dataDir, timeoutMs: 30000 }
+    );
+    assert.equal(typeof detRes.aimToolkit?.installed, 'boolean');
+    assert.ok(Array.isArray(detRes.freeDriveLetters));
+  } finally {
+    await fxPs.cleanup();
   }
 });

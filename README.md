@@ -32,21 +32,21 @@ flowchart LR
     Mgr["Sidecar Manager (ESM)\n(sidecars/manager/main.mjs + ps/*.ps1)"]
     UI["Auxiliary Side Pane UI\n(Dormant, Active, Unmounted, Reboot, Settings)"]
     Elev["elevated-exec/broker\n(Click-1 + Windows UAC + High-IL Runner)"]
-    Prov["tools/Elevated-AimProvisioner.ps1\n(Self-Contained High-IL AIM Provisioner)"]
+    Prov["C:\\Program Files\\CachedRamBuild\\\nElevated-AimProvisioner.ps1\n(Admin-Protected High-IL Provisioner)"]
     RAM["RAMDisk (<Drive>:\\[<RootSubfolder>\\])"]
 
     CLI -- "config.json / projects.json + POST /ipc/notify" --> Mgr
     CLI -- "NTFS Junctions + Env Overrides + Build Mutex" --> RAM
     Mgr <-- "window.sidecar.fetch + POST /api/stream" --> UI
-    Mgr -- "POST /ipc/requests (Bearer + SSE)" --> Elev
+    Mgr -- "POST /ipc/requests (ScriptText + Bearer + SSE)" --> Elev
     Elev -- "Click-1 + UAC" --> Prov
     Prov -- "Session-0 AIMtkRD Mount & Format" --> RAM
 ```
 
 - **Dormant by Default**: Registering `cached-ram-build` makes zero disk, service, or system registry changes; `Invoke-CachedBuild.ps1` passes through cleanly to standard SSD builds.
 - **Zero-UAC Adoption**: Automatically detects pre-existing AIM virtual disks and lets you adopt them with 0 UAC prompts and 0 wipes, preserving unrelated directories via customizable `rootSubfolder`.
-- **Single-UAC Verified Provisioning**: Downloads and verifies pinned AIM Toolkit `20260420` by default (with explicit Dormant Advanced opt-in for `Latest SourceForge` or local `.zip`/`.cab`).
-- **Pre-Escalation Trust Store**: Unconditionally checks Authenticode on signed Arsenal/Microsoft components, records installed digests at High IL, and installs `ccache` in user space when enabled.
+- **Admin-Protected Provisioner & Automatic Bootstrap**: On first elevated action (or self-heal), CRB's ~110–150 line GitHub bootstrapper fetches `v<sidecarVersion>` from `Adam5Wu/Antigravity-CachedRAMBuild` over locked-down HTTPS, verifies `SHA256SUMS.txt`, and installs the modular `provisioner/` into admin-only `C:\Program Files\CachedRamBuild\` (`1` UAC prompt total). Subsequent operations invoke `C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1` via a ~6–7 line `@p` trampoline with autonomous silent `SelfUpdate` (no extra Settings buttons).
+- **Single-SoT Multi-Version Catalog (`trusted-aim-releases.json`)**: Replaces duplicated hardcoded version constants with a normalized multi-version catalog (defaulting to verified AIM Toolkit `20260420`, with explicit Dormant Advanced opt-in for `Latest SourceForge` or local `.zip`/`.cab`). Unconditional Authenticode checks and High-IL `HKLM` digests still guard every binary, and `#plugin-update-banner` notifies you when a newer major CRB release is published.
 - **3-Tier Settings Smart Diff**: Routes edits cleanly by impact:
 
 | Tier | Triggered Edits | Elevation & Data Impact |
@@ -78,11 +78,26 @@ Run `Register-Plugin.ps1` from a repository checkout:
 # Active development install (links sidecars/manager/main.mjs, prunes stale copied sidecar files, and junctions tools/)
 .\Register-Plugin.ps1 -LinkSource
 
+# Active development with isolated test provisioner (targets %LOCALAPPDATA%\CachedRamBuild-Test\; never touches Program Files)
+.\Register-Plugin.ps1 -LinkSource -TestOnlyTrustSource
+
 # Optional: install thin WIN11DEV forwarding shims into $HOME\Documents\AgentTooling
 .\Register-Plugin.ps1 -LinkSource -InstallAgentToolingShims
 ```
 
-`Register-Plugin.ps1` dynamically mirrors `tools\` (including `tools\lib\`), `sidecars\manager\` (including `actions\`, `ps\`, `ui\`), `assets\`, `skills\cached-ram-build\`, and `docs\`, pruning stale destination files. Outside `$HOME\.gemini\config\plugins\`, it refuses to modify or prune non-empty directories unless they already contain a `cached-ram-build` `plugin.json` or `-Force` is passed.
+`Register-Plugin.ps1` dynamically mirrors `tools\` (including `tools\lib\`), `sidecars\manager\` (including `actions\`, `ps\`, `ui\`), `assets\`, `skills\cached-ram-build\`, and `docs\`, pruning stale destination files. In copy mode, it bundles only the 4 read-only fallback files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`) into `tools\lib-readonly\` and excludes all High-IL scripts from the installed plugin directory. Outside `$HOME\.gemini\config\plugins\`, it refuses to modify or prune non-empty directories unless they already contain a `cached-ram-build` `plugin.json` or `-Force` is passed.
+
+### Air-Gapped / Manual Provisioner Install
+
+If automatic GitHub Release bootstrap is unavailable (offline/air-gapped host or pre-release validation):
+
+1. Download `CRB-Provisioner.zip` and `SHA256SUMS.txt` from the matching `vX.Y.Z` GitHub Release (or build locally with `.\scripts\Build-ProvisionerRelease.ps1`).
+2. Verify the archive digest against `SHA256SUMS.txt` (`Get-FileHash -Algorithm SHA256 .\CRB-Provisioner.zip`) and extract `CRB-Provisioner.zip` (e.g., under `%USERPROFILE%\Downloads\CRB-Provisioner`).
+3. From an **elevated Administrator** PowerShell window, run:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Elevated-AimProvisioner.ps1 -Action InstallSelf -InstallDir 'C:\Program Files\CachedRamBuild'
+   ```
+   *(Browser-downloaded zips carry a `:Zone.Identifier` Mark-of-the-Web stream. `InstallSelf` safely exempts `:Zone.Identifier` on the staging input while rejecting any other unexpected ADS, and copies only raw `$DATA` bytes into protected `C:\Program Files\CachedRamBuild\` so subsequent High-IL runs pass strict ADS/ACL self-checks offline.)*
 
 ---
 
@@ -93,12 +108,12 @@ Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` in Antigravity:
 | View / Flow | Key Capabilities |
 |---|---|
 | **Dormant / Adoption** | Prerequisites strip (`elevated-exec`, `AIM Toolkit`, `ccache`), detected disk adoption card, paired volume/cache inputs, and live phased progress log. |
-| **Installer Source Picker** | Advanced selector defaults to `Pinned v20260420`; shows `Latest` conditionally when upstream differs or changed, or `Local .zip/.cab` with native `Browse…` picker. |
+| **Installer Source Picker** | Advanced selector defaults to the catalog's verified release (initially `v20260420`); shows `Latest` conditionally when upstream differs or changed, or `Local .zip/.cab` with native `Browse…` picker. |
 | **Active Dashboard** | `lstat` usage bar, live `ccache` hit-rate/size stats, Active Builds (`Building…`, `Shell Open`, `Orphan`), Plugin Consumers (`In Use`), and 2-click **Clear Caches**. |
 | **Build & Orphan Cleanup** | Unlocked `Orphan` builds delete in a single click (and bulk **Prune Orphans**); active builds and plugin data use a 2-click `1.5 s` confirmation button. |
 | **Settings & Migration** | 3-tier smart diff with sticky action dock, data-preserving Rebuild modal (`TempRamDisk` / Smart `OnDisk` staging), and 2-click **Clear Deps (`pio-libdeps`)** / **Remove**. |
 | **Active AIM Update** | Zero-reboot active `Update AIM` routes through the upgrade confirmation modal with `OnDisk` staging and an optional **Dismount other AIM virtual disks** toggle. |
-| **Trust & Recovery** | Unified trust-resolution modal with 2-click confirmation on drift/unrecorded/unavailable states (auto-seeding exact `20260420`), plus **Finish Mount After Reboot** recovery. |
+| **Trust, Sync & Banners** | Unified trust-resolution modal with 2-click confirmation on drift/unrecorded/unavailable states (auto-seeding verified catalog matches), `#plugin-update-banner` on newer major CRB releases, and **Finish Mount After Reboot** recovery. |
 
 ---
 
@@ -142,6 +157,7 @@ All CLI scripts live under `<plugin-root>\tools\` (default `$HOME\.gemini\config
 | | `-PassThru` | `switch` | Emits the structured `[pscustomobject]` result to the pipeline (suppressed by default to avoid noisy dual console output). |
 | `Register-Plugin.ps1` | `-PluginRoot` *(alias `-PluginDir`)* | `string` (`$HOME\.gemini\config\plugins\cached-ram-build`) | Target Antigravity plugin installation directory (guarded against overwriting non-CRB non-empty directories). |
 | | `-LinkSource` | `switch` | Development mode: points `sidecar.json` at repo `main.mjs`, prunes stale copied sidecar files, and creates an NTFS junction for `tools\`. |
+| | `-TestOnlyTrustSource` | `switch` | Development-only (requires `-LinkSource` and non-self `-PluginRoot`): wires `--test-trust-source-dir` and `--test-provisioner-install-dir` (`%LOCALAPPDATA%\CachedRamBuild-Test`) so test provisioner runs bypass `%ProgramFiles%` with a loud `[TEST-ONLY UNTRUSTED SOURCE]` Click-1 banner. |
 | | `-InstallAgentToolingShims` | `switch` | Installs guarded `Invoke-ProjectBuild.ps1` / `Enter-BuildEnv.ps1` forwarding shims into `-AgentToolingDir`. |
 | | `-AgentToolingDir` | `string` (`$HOME\Documents\AgentTooling`) | Target directory for `AgentTooling` forwarding shims. |
 | | `-Force` | `switch` | Overrides `-PluginRoot` safety guard and unrelated-script shim overwrite guard. |
@@ -182,7 +198,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 ## Uninstallation / Removal
 
 1. **Unmount & Remove RAMDisk / Driver (if managed)**:
-   - Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` -> **Settings** -> **Remove RAMDisk** (optionally check **Uninstall AIM Toolkit driver**), or **Disconnect** if `adopted` / `reboot_required`.
+   - Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` -> **Settings** -> **Remove RAMDisk** (optionally check **Also silently uninstall AIM Toolkit driver** — which also cleanly removes `C:\Program Files\CachedRamBuild\`, `C:\ProgramData\CachedRamBuild\`, and `HKLM:\SOFTWARE\CachedRamBuild\TrustedAimDigests`), or **Disconnect** if `adopted` / `reboot_required`.
    - Alternatively, detach project junctions from any project via `Manage-BuildRamDisk.ps1 -Detach`.
 2. **Remove Plugin Bundle & Data**:
    ```powershell
@@ -200,6 +216,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 ## Troubleshooting
 
 - **Missing `elevated-exec`**: Install/start `Antigravity-ElevatedExecution` and open `[Elevated Execution](sidecar://elevated-exec/broker/)` to verify its High-IL runner is installed.
+- **First-run bootstrap fails offline or before release tag exists**: When `C:\Program Files\CachedRamBuild\` is not yet installed, the bootstrapper needs HTTPS access to `github.com` for `v<sidecarVersion>` (or pre-release `CRB-Provisioner.zip`). Restore connectivity and retry, or install `C:\Program Files\CachedRamBuild\` manually via **Air-Gapped / Manual Provisioner Install** above (or `-Action InstallSelf -LocalSourcePath <zip>`).
 - **Active build fails with `RAMDisk state is 'unmounted'`**: Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` to click **Remount** (or **Finish Mount After Reboot**), or authorize `-AllowSsdFallback`.
 - **Operation blocked by a lock**: Close the active `Invoke-CachedBuild.ps1` build, run `Exit-BuildEnv` in any open build shell, or stop the holding plugin consumer shown in **Plugin Consumers**.
 - **Elevation denied (`1223`)**: User declined Click-1 or Windows UAC; sidecar preserves existing junctions and rolls back `pendingJob` cleanly.
@@ -211,20 +228,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 ```text
 Antigravity-CachedRAMBuild/
 ├── plugin.json, LICENSE, README.md, CHANGELOG.md
-├── Register-Plugin.ps1            # Dynamic plugin bundler, -LinkSource dev mode & shim installer
+├── Register-Plugin.ps1            # Dynamic plugin bundler, tools/lib-readonly/ sync, -LinkSource & -TestOnlyTrustSource
+├── .github/workflows/             # CI release workflow (release-provisioner.yml)
 ├── assets/                        # Plugin logo and Dark/Light Side Pane screenshots
 ├── docs/                          # ARCHITECTURE.md and SECURITY.md
-├── sidecars/manager/              # Modular ESM backend, actions/, ps/*.ps1, ui/*.js Side Pane UI
+├── provisioner/                   # Modular High-IL & dual-mode provisioner, manifest-meta.json, trusted-aim-releases.json, lib/*.ps1
+├── scripts/                       # Deterministic release builder (Build-ProvisionerRelease.ps1)
+├── sidecars/manager/              # Modular ESM backend, provisionerCatalog.mjs, actions/, ps/*.ps1, ui/*.js Side Pane UI
 ├── skills/cached-ram-build/       # Canonical agent skill (SKILL.md)
 ├── tests/                         # Parallel non-elevated programmatic verification suites & lib/
-└── tools/                         # CLI wrappers, High-IL provisioner, pio_build_cache.py, lib/*.ps1
+└── tools/                         # CLI wrappers, pio_build_cache.py, lib/*.ps1
 ```
 
 ---
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Config/project schemas, state machine, locking/concurrency model, versioned `pio-libdeps` pool, and IPC/UI internals
-- [`docs/SECURITY.md`](docs/SECURITY.md) — Privilege boundaries, Model 5B trust store, staging ACLs, TOCTOU/traversal guards, and validation allowlists
-- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v1.0.0` – `v2.0.0`)
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Config/project schemas, 3-tier resolution, immutable v1 `SelfUpdate` state machine, locking/concurrency model, versioned `pio-libdeps` pool, and IPC/UI internals
+- [`docs/SECURITY.md`](docs/SECURITY.md) — Privilege boundaries, `C:\Program Files\CachedRamBuild\` self-checks, GitHub-origin `SHA256SUMS.txt` trust, Model 5B trust store, staging ACLs, and validation allowlists
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v1.0.0` – `v3.0.0`)
 - [`skills/cached-ram-build/SKILL.md`](skills/cached-ram-build/SKILL.md) — Agent usage instructions and diagnostic workflow

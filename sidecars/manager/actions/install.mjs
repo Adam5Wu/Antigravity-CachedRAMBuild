@@ -30,6 +30,7 @@ export function createInstallActions({
   scanner,
   installer,
   elevatedClient,
+  provisionerCatalog = null,
   withPendingJob,
   runPsProjectJunctionHelper,
   buildStateSnapshot,
@@ -138,7 +139,13 @@ export function createInstallActions({
           expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
           changedSummary: trustPre?.changedSummary || [],
         });
-        const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+        const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs, {
+          actionName: actionName === 'FinishPostRebootMount' ? 'finish-post-reboot-mount' : 'mount',
+          uninstallDriver: false,
+          requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
+          bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
+          targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
+        });
         assertElevatedOk(elevRes, { onError: setLastErrorBanner });
 
         const prevDrive = mountSpec.previousDriveLetter || null;
@@ -320,7 +327,13 @@ export function createInstallActions({
                 allowUnpinnedInstaller: Boolean(installerInfo && !installerInfo.isPinned),
                 installerSha256: installerInfo?.sha256 || '',
               });
-              const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+              const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs, {
+                actionName: 'update-aim',
+                uninstallDriver: false,
+                requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
+                bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
+                targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
+              });
               assertElevatedOk(elevRes);
 
               const nextAimVersion = installerInfo?.version || sys?.aimToolkit?.version || prevCfg.volume.aimVersion;
@@ -400,6 +413,7 @@ export function createInstallActions({
       ? await preflightInstalledAimTrust(scanner, rawPayload, {
           installer,
           configStore,
+          provisionerCatalog,
           actionName: isAimUpdateOnly ? 'update-aim' : 'install',
           jobAction,
           setJobProgress,
@@ -494,7 +508,14 @@ export function createInstallActions({
                   expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
                   changedSummary: trustPre?.changedSummary || [],
                 }),
-                psArgs
+                psArgs,
+                {
+                  actionName: isAimUpdateOnly ? 'update-aim' : 'install',
+                  uninstallDriver: false,
+                  requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
+                  bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
+                  targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
+                }
               );
               assertElevatedOk(elevRes);
 
@@ -769,6 +790,7 @@ export function createInstallActions({
     const trustPre = await preflightInstalledAimTrust(scanner, rawPayload, {
       installer,
       configStore,
+      provisionerCatalog,
       actionName,
       jobAction,
       setJobProgress,

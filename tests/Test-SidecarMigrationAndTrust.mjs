@@ -19,9 +19,23 @@ import {
   TRUST_REFRESH_WARNING_BANNER,
   CLEAN_REINSTALL_WARNING_BANNER,
   CLEAN_UNINSTALL_WARNING_BANNER,
+  encodeProvisionerWireArgs,
+  buildRoutineTrampoline,
 } from '../sidecars/manager/elevatedClient.mjs';
-import { PINNED_AIM_RELEASE } from '../sidecars/manager/installer.mjs';
+import {
+  createProvisionerCatalog,
+  normalizeCatalog,
+  getDefaultTrustedRelease,
+  computePluginUpdateAdvisory,
+  computeProvisionerSyncPlan,
+} from '../sidecars/manager/provisionerCatalog.mjs';
 import { buildAffectedDisksSummary, buildTrustResolutionPlan } from '../sidecars/manager/actions/trustPreflight.mjs';
+import { seedSyntheticProvisionerInstall } from './lib/sidecarFixture.mjs';
+
+const CANONICAL_CATALOG = normalizeCatalog(
+  JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'provisioner', 'trusted-aim-releases.json'), 'utf8'))
+);
+const PINNED_AIM_RELEASE = getDefaultTrustedRelease(CANONICAL_CATALOG);
 
 test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), refresh escalation, stale digest, signature_invalid & signed-only ops', async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
@@ -96,7 +110,7 @@ test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), 
       expectedInstalledDigest: digestA.toLowerCase(),
     });
     assert.equal(rInstOk.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes=true'));
     assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-ExpectedInstalledDigest') + 1], digestA);
     assert.ok(String(fx.elevRequests[0].reason || '').includes(TRUST_REFRESH_WARNING_BANNER));
 
@@ -127,7 +141,7 @@ test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), 
       expectedInstalledDigest: digestA,
     });
     assert.equal(rMountOk.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes=true'));
     assert.ok(String(fx.elevRequests[0].reason || '').includes(TRUST_REFRESH_WARNING_BANNER));
     assert.match(String(fx.elevRequests[0].reason || ''), /ramdyn\.exe \(modified\)/);
 
@@ -154,13 +168,13 @@ test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), 
       expectedInstalledDigest: digestA,
     });
     assert.equal(rFprmOk.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes=true'));
 
     // 9c. apply-settings Rebuild under drifted trust, vs Defender exclusion (signed-only) succeeding under drifted trust!
     fx.elevRequests.length = 0;
     const rDefOk = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { defenderExclusion: true } });
     assert.equal(rDefOk.status, 200, 'Signed-only SetDefenderExclusion must succeed under unsigned drift');
-    assert.equal(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'), false);
+    assert.equal(fx.elevRequests[0].args.some((a) => /^-RefreshTrustedAimHashes(?:=|$)/.test(a)), false);
 
     fx.elevRequests.length = 0;
     const rReb409 = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 8, label: 'DRIFTED' }, confirmRebuild: true });
@@ -176,7 +190,7 @@ test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), 
       expectedInstalledDigest: digestA,
     });
     assert.equal(rRebOk.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes=true'));
     assert.ok(String(fx.elevRequests[0].reason || '').includes(TRUST_REFRESH_WARNING_BANNER));
 
     // 9d. uninstallDriver: true requires trust confirmation under drift; signature_invalid is hard 409 (no bypass); uninstallDriver: false succeeds under drift!
@@ -193,7 +207,7 @@ test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), 
       expectedInstalledDigest: digestA,
     });
     assert.equal(rUniDrvOk.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'));
+    assert.ok(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes=true'));
     assert.ok(String(fx.elevRequests[0].reason || '').includes(TRUST_REFRESH_WARNING_BANNER));
 
     // Restore active state and test signature_invalid hard 409 vs uninstallDriver: false under unsigned drift
@@ -233,7 +247,7 @@ test('9. Model 5B preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), 
     });
     const rUnmountOk = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
     assert.equal(rUnmountOk.status, 200);
-    assert.equal(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'), false);
+    assert.equal(fx.elevRequests[0].args.some((a) => /^-RefreshTrustedAimHashes(?:=|$)/.test(a)), false);
   } finally {
     await fx.cleanup();
   }
@@ -264,6 +278,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     aimLatest: { version: '20260501' },
     affectedDisks: disks,
     actionName: 'mount',
+    catalog: CANONICAL_CATALOG,
   });
   assert.equal(planPinMismatch.scenario, 'pinned_mismatch_upstream_unchanged');
   assert.equal(planPinMismatch.severity, 'error');
@@ -277,6 +292,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     aimLatest: { version: '20260501' },
     affectedDisks: [],
     actionName: 'install',
+    catalog: CANONICAL_CATALOG,
   });
   assert.equal(planPinUpChangedUnrec.scenario, 'pinned_upstream_changed');
   assert.equal(planPinUpChangedUnrec.defaultOption, 'trust_current');
@@ -288,6 +304,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     aimLatest: { version: '20260420' },
     affectedDisks: [],
     actionName: 'mount',
+    catalog: CANONICAL_CATALOG,
   });
   assert.equal(planOtherMatched.scenario, 'other_version_upstream_matched');
   assert.equal(planOtherMatched.severity, 'warn');
@@ -300,6 +317,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     aimLatest: { version: '20260420' },
     affectedDisks: [],
     actionName: 'mount',
+    catalog: CANONICAL_CATALOG,
   });
   assert.equal(planOtherMismatch.scenario, 'other_version_upstream_mismatched');
   assert.equal(planOtherMismatch.severity, 'error');
@@ -310,6 +328,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     aimLatest: { version: '20260501' },
     affectedDisks: disks,
     actionName: 'mount',
+    catalog: CANONICAL_CATALOG,
   });
   assert.equal(planSigBad.scenario, 'signature_invalid');
   assert.equal(planSigBad.options.some((o) => o.id === 'trust_current'), false);
@@ -373,8 +392,8 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
     });
     const rAutoSeedPass = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
     assert.equal(rAutoSeedPass.status, 200, 'Exact pinned unrecorded match must proceed with zero 409 modal');
-    assert.equal(fx.elevRequests[0].args.includes('-RefreshTrustedAimHashes'), false);
-    assert.equal(fx.elevRequests[0].args.includes('-CleanReinstall'), false);
+    assert.equal(fx.elevRequests[0].args.some((a) => /^-RefreshTrustedAimHashes(?:=|$)/.test(a)), false);
+    assert.equal(fx.elevRequests[0].args.some((a) => /^-CleanReinstall(?:=|$)/.test(a)), false);
     assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-SetDefenderExclusion') + 1], '0', 'install with defenderAvailable:false must pass -SetDefenderExclusion 0');
 
     // Clean re-install latest on Mount forwards -CleanReinstall, -AllowUnpinnedInstaller, banner, and persists pendingPostRebootMount on REBOOT_REQUIRED
@@ -410,9 +429,9 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
       forceDismount: true,
     });
     assert.equal(rMountClean.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall'));
-    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
-    assert.ok(fx.elevRequests[0].args.includes('-ForceDismount'));
+    assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall=true'));
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller=true'));
+    assert.ok(fx.elevRequests[0].args.includes('-ForceDismount=true'));
     assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-SetDefenderExclusion') + 1], '0', 'mount with defenderAvailable:false must pass -SetDefenderExclusion 0');
     assert.ok(String(fx.elevRequests[0].reason || '').includes(CLEAN_REINSTALL_WARNING_BANNER));
     assert.equal(rMountClean.json.state.config.state, 'reboot_required');
@@ -442,7 +461,7 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
       allowUnpinnedInstaller: true,
     });
     assert.equal(rRebClean.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall'));
+    assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall=true'));
     assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-SetDefenderExclusion') + 1], '0', 'rebuild with defenderAvailable:false must pass -SetDefenderExclusion 0');
     assert.ok(String(fx.elevRequests[0].reason || '').includes(CLEAN_REINSTALL_WARNING_BANNER));
     assert.equal(fs.existsSync(path.join(fx.handle.dataDir, 'downloads', 'AIMtk.zip')), false);
@@ -499,8 +518,8 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
       allowUnpinnedInstaller: true,
     });
     assert.equal(rCleanUninstLatest.status, 200, `clean_uninstall latest failed: ${JSON.stringify(rCleanUninstLatest.json)}`);
-    assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall'));
-    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
+    assert.ok(fx.elevRequests[0].args.includes('-CleanReinstall=true'));
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller=true'));
     assert.ok(String(fx.elevRequests[0].reason || '').includes(CLEAN_UNINSTALL_WARNING_BANNER));
 
     // update-aim pinned 404 -> 409 AIM_PINNED_UNAVAILABLE with defaultOption: 'install_latest' and clean lastError; retry latest -> 200
@@ -523,25 +542,22 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
       allowUnpinnedInstaller: true,
     });
     assert.equal(rUpdLatestOk.status, 200);
-    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller=true'));
     assert.ok(pinnedBytes.length === PINNED_AIM_RELEASE.bytes);
   } finally {
     await fx.cleanup();
   }
 });
 
-test('12. R2 & R4 PowerShell helpers: detect-env.ps1 *.old PFRO filter, probe-migration.ps1 & warmup-vm-memory.ps1', async () => {
+test('12. R2 & R4 PowerShell helpers: Test-PfroHasAimRebootTrigger *.old PFRO filter, probe-migration.ps1 & warmup-vm-memory.ps1', async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
   try {
     const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
     const toolsDir = path.join(REPO_ROOT, 'tools');
+    const aimRoCommonPath = path.join(REPO_ROOT, 'provisioner', 'lib', 'AimReadOnlyCommon.ps1');
+    const aimDiscoveryPath = path.join(REPO_ROOT, 'provisioner', 'lib', 'AimDiscovery.ps1');
 
-    // 12a+12b+12c. Combined single cold-PS session: detect-env.ps1 PFRO filter + 3x probe-migration.ps1 + warmup-vm-memory.ps1
-    const detectText = fs.readFileSync(path.join(psDir, 'detect-env.ps1'), 'utf8');
-    const pfroStart = detectText.indexOf('$rebootPending = $false');
-    const pfroEnd = detectText.indexOf('$pinnedAimVersion =');
-    assert.ok(pfroStart > 0 && pfroEnd > pfroStart, 'Expected PFRO filter block in detect-env.ps1');
-    const pfroBlock = detectText.slice(pfroStart, pfroEnd);
+    // 12a+12b+12c. Combined single cold-PS session: Test-PfroHasAimRebootTrigger + 3x probe-migration.ps1 + warmup-vm-memory.ps1
     const pfroCases = [
       ['*1\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.old', ''],
       ['\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.old', '\\??\\C:\\Program Files\\AIM Toolkit\\RamDyn.exe'],
@@ -572,11 +588,11 @@ test('12. R2 & R4 PowerShell helpers: detect-env.ps1 *.old PFRO filter, probe-mi
     };
     const artifactPath = path.join(ramRoot, 'rambuild', 'builds', 'artifact.bin');
     const combinedCmd = `
+      . '${aimRoCommonPath.replace(/'/g, "''")}'
+      . '${aimDiscoveryPath.replace(/'/g, "''")}'
       $cases = '${JSON.stringify(pfroCases).replace(/'/g, "''")}' | ConvertFrom-Json
       $pfroResults = @(foreach ($case in $cases) {
-        $pfro = @($case)
-        ${pfroBlock}
-        [bool]$rebootPending
+        [bool](Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @($case))
       })
       $probe = '${probeScript.replace(/'/g, "''")}'
       $env:CRB_PS_ARGS_B64 = '${b64Arg(baseProbeArgs)}'
@@ -837,7 +853,7 @@ test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall
     });
     assert.equal(rMoveInRamDirect.status, 200);
     assert.equal(fx.elevRequests[0].args[1], 'MoveDriveLetter');
-    assert.ok(fx.elevRequests[0].args.includes('-ForceDismount'));
+    assert.ok(fx.elevRequests[0].args.includes('-ForceDismount=true'));
 
     mockPlan = { ...mockPlan, directMoveEligible: false, inRamEligible: true };
     fx.elevRequests.length = 0;
@@ -853,7 +869,7 @@ test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall
     const fbArgs = fx.elevRequests[0].args;
     assert.equal(fbArgs[fbArgs.indexOf('-Action') + 1], 'Rebuild');
     assert.equal(fbArgs[fbArgs.indexOf('-MigrationMode') + 1], 'TempRamDisk');
-    assert.ok(fbArgs.includes('-ForceDismount'));
+    assert.ok(fbArgs.includes('-ForceDismount=true'));
   } finally {
     if (newSubst && newDrive) removeSubst(newDrive);
     await fx.cleanup();
@@ -1079,7 +1095,7 @@ test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot 
     assert.equal(zArgs[zArgs.indexOf('-Action') + 1], 'Rebuild');
     assert.equal(zArgs[zArgs.indexOf('-MigrationMode') + 1], 'OnDisk');
     assert.equal(zArgs[zArgs.indexOf('-StagingDir') + 1], 'C:\\R5Stage');
-    assert.equal(zArgs.includes('-DismountOtherAimDisks'), false);
+    assert.equal(zArgs.some((a) => /^-DismountOtherAimDisks(?:=|$)/.test(a)), false);
 
     // 15b. 0 other AIM disks + REBOOT_REQUIRED -> state: 'reboot_required' + pendingPostRebootMount
     fx.setElevHandler(async () => ({
@@ -1128,7 +1144,7 @@ test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot 
     });
     assert.equal(rMultiKeep.status, 200);
     assert.equal(fx.elevRequests[0].args[1], 'Install');
-    assert.ok(fx.elevRequests[0].args.includes('-UpdateOnly'));
+    assert.ok(fx.elevRequests[0].args.includes('-UpdateOnly=true'));
     assert.equal(rMultiKeep.json.state.config.state, 'reboot_required');
     assert.equal(rMultiKeep.json.state.config.pendingPostRebootMount, null);
 
@@ -1156,7 +1172,7 @@ test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot 
     assert.equal(rMultiDismount.status, 200);
     const mdArgs = fx.elevRequests[0].args;
     assert.equal(mdArgs[mdArgs.indexOf('-Action') + 1], 'Rebuild');
-    assert.ok(mdArgs.includes('-DismountOtherAimDisks'));
+    assert.ok(mdArgs.includes('-DismountOtherAimDisks=true'));
     assert.equal(mdArgs[mdArgs.indexOf('-MigrationMode') + 1], 'OnDisk');
     assert.equal(rMultiDismount.json.state.config.state, 'active');
 
@@ -1175,7 +1191,7 @@ test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot 
     });
     assert.equal(rAdopted.status, 200);
     assert.equal(fx.elevRequests[0].args[1], 'Install');
-    assert.ok(fx.elevRequests[0].args.includes('-UpdateOnly'));
+    assert.ok(fx.elevRequests[0].args.includes('-UpdateOnly=true'));
 
     // 15f. Active-managed update-aim with pinned 404 -> 409 AIM_PINNED_UNAVAILABLE (install_latest) -> retry latest & clean_reinstall_latest (no infinite loop)
     cfgRest.ownershipMode = 'managed';
@@ -1234,8 +1250,8 @@ test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot 
     });
     assert.equal(rRetryLatest.status, 200);
     assert.equal(fx.elevRequests.length, 1);
-    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller'));
-    assert.equal(fx.elevRequests[0].args.includes('-CleanReinstall'), false);
+    assert.ok(fx.elevRequests[0].args.includes('-AllowUnpinnedInstaller=true'));
+    assert.equal(fx.elevRequests[0].args.some((a) => /^-CleanReinstall(?:=|$)/.test(a)), false);
 
     const rRetryCleanLatest = await fx.apiPost('/api/action', {
       action: 'update-aim',
@@ -1248,9 +1264,300 @@ test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot 
     });
     assert.equal(rRetryCleanLatest.status, 200);
     assert.equal(fx.elevRequests.length, 2);
-    assert.ok(fx.elevRequests[1].args.includes('-CleanReinstall'));
-    assert.ok(fx.elevRequests[1].args.includes('-AllowUnpinnedInstaller'));
+    assert.ok(fx.elevRequests[1].args.includes('-CleanReinstall=true'));
+    assert.ok(fx.elevRequests[1].args.includes('-AllowUnpinnedInstaller=true'));
   } finally {
     await fx.cleanup();
+  }
+});
+
+test('16. v3.0.0 Provisioner Sync Plan (5 modes), Tier 2 fallback, pluginUpdateAdvisory, @p wire splat, clean_uninstall auth-only & clean_reinstall_pinned sync', async () => {
+  // 16a. computeProvisionerSyncPlan across all 5 modes
+  const baseInstalled = { protocol: 1, version: '3.0.0', releaseTag: 'v3.0.0', catalogVersion: 1 };
+
+  // bootstrap (including adopted-disk uninstallDriver teardown precedence)
+  const pBoot = computeProvisionerSyncPlan({
+    installedMeta: null,
+    expectedProtocol: 1,
+    sidecarVersion: '3.0.0',
+    actionName: 'uninstall',
+    uninstallDriver: true,
+  });
+  assert.equal(pBoot.mode, 'bootstrap');
+  assert.equal(pBoot.targetTag, 'v3.0.0');
+
+  // skip_teardown when installed
+  const pSkip = computeProvisionerSyncPlan({
+    installedMeta: baseInstalled,
+    expectedProtocol: 1,
+    sidecarVersion: '3.0.0',
+    actionName: 'uninstall',
+    uninstallDriver: true,
+  });
+  assert.equal(pSkip.mode, 'skip_teardown');
+
+  // self_update_required: protocol mismatch (installed.protocol > expectedProtocol -> protocolAlignment)
+  const pProtoAlign = computeProvisionerSyncPlan({
+    installedMeta: { protocol: 2, version: '4.0.0', releaseTag: 'v4.0.0', catalogVersion: 2 },
+    expectedProtocol: 1,
+    sidecarVersion: '3.0.0',
+    actionName: 'install',
+  });
+  assert.equal(pProtoAlign.mode, 'self_update_required');
+  assert.equal(pProtoAlign.protocolAlignment, true);
+  assert.equal(pProtoAlign.targetTag, 'v3.0.0');
+  assert.equal(pProtoAlign.bestEffort, false);
+
+  // self_update_required: simultaneous installed < sidecar + requiresCatalogSync
+  const pSimul = computeProvisionerSyncPlan({
+    installedMeta: { protocol: 1, version: '3.0.0', releaseTag: 'v3.0.0', catalogVersion: 1 },
+    expectedProtocol: 1,
+    sidecarVersion: '3.1.0',
+    requiresCatalogSync: true,
+    actionName: 'install',
+  });
+  assert.equal(pSimul.mode, 'self_update_required');
+  assert.equal(pSimul.targetTag, 'v3.1.0');
+  assert.equal(pSimul.bestEffort, false);
+
+  // self_update_required: requiresCatalogSync only (version current) -> targetTag: null
+  const pCatOnly = computeProvisionerSyncPlan({
+    installedMeta: baseInstalled,
+    expectedProtocol: 1,
+    sidecarVersion: '3.0.0',
+    requiresCatalogSync: true,
+    actionName: 'mount',
+  });
+  assert.equal(pCatOnly.mode, 'self_update_required');
+  assert.equal(pCatOnly.targetTag, null);
+  assert.equal(pCatOnly.bestEffort, false);
+
+  // self_update_optional: same-major newer tag & cross-major catalog-only non-loop rule
+  const pOptSameMajor = computeProvisionerSyncPlan({
+    installedMeta: baseInstalled,
+    expectedProtocol: 1,
+    sidecarVersion: '3.0.0',
+    advisoryLatestTag: 'v3.0.1',
+    advisoryCatalog: { schemaVersion: 1, catalogVersion: 1 },
+  });
+  assert.equal(pOptSameMajor.mode, 'self_update_optional');
+  assert.equal(pOptSameMajor.bestEffort, true);
+
+  const pOptCrossNewerCat = computeProvisionerSyncPlan({
+    installedMeta: baseInstalled,
+    expectedProtocol: 1,
+    sidecarVersion: '3.0.0',
+    advisoryLatestTag: 'v4.0.0',
+    advisoryCatalog: { schemaVersion: 1, catalogVersion: 2 },
+  });
+  assert.equal(pOptCrossNewerCat.mode, 'self_update_optional');
+
+  const pNoLoopCrossEqualCat = computeProvisionerSyncPlan({
+    installedMeta: { ...baseInstalled, catalogVersion: 2 },
+    expectedProtocol: 1,
+    sidecarVersion: '3.0.0',
+    advisoryLatestTag: 'v4.0.0',
+    advisoryCatalog: { schemaVersion: 1, catalogVersion: 2 },
+  });
+  assert.equal(pNoLoopCrossEqualCat.mode, 'up_to_date', 'Cross-major with equal catalogVersion must not loop');
+
+  const pNoLoopIncompatSchema = computeProvisionerSyncPlan({
+    installedMeta: baseInstalled,
+    expectedProtocol: 1,
+    sidecarVersion: '3.0.0',
+    advisoryLatestTag: 'v5.0.0',
+    advisoryCatalog: null,
+  });
+  assert.equal(pNoLoopIncompatSchema.mode, 'up_to_date');
+
+  // 16b. pluginUpdateAdvisory
+  assert.equal(computePluginUpdateAdvisory({ currentVersion: '3.0.0', advisoryLatestTag: 'v3.2.0', advisorySchemaVersion: 1 }).available, false);
+  assert.deepEqual(
+    computePluginUpdateAdvisory({ currentVersion: '3.0.0', advisoryLatestTag: 'v4.0.0', advisorySchemaVersion: 1 }),
+    { available: true, latestTag: 'v4.0.0', currentVersion: '3.0.0', schemaCompatible: true }
+  );
+  assert.deepEqual(
+    computePluginUpdateAdvisory({ currentVersion: '3.0.0', advisoryLatestTag: 'v5.0.0', advisorySchemaVersion: 2 }),
+    { available: true, latestTag: 'v5.0.0', currentVersion: '3.0.0', schemaCompatible: false }
+  );
+
+  // 16c. Tier 2 fallback when Tier 1 catalog schemaVersion is unsupported
+  const osMod = await import('node:os');
+  const tierTmp = fs.mkdtempSync(path.join(osMod.default.tmpdir(), 'crb-tier2-'));
+  try {
+    const t1Dir = path.join(tierTmp, 'tier1');
+    const t2ToolsDir = path.join(tierTmp, 'tools');
+    const t2RoDir = path.join(t2ToolsDir, 'lib-readonly');
+    fs.mkdirSync(t2RoDir, { recursive: true });
+    for (const f of ['AimReadOnlyCommon.ps1', 'AimDiscovery.ps1', 'AimTrust.ps1', 'trusted-aim-releases.json']) {
+      const src = f === 'trusted-aim-releases.json' ? path.join(REPO_ROOT, 'provisioner', f) : path.join(REPO_ROOT, 'provisioner', 'lib', f);
+      fs.copyFileSync(src, path.join(t2RoDir, f));
+    }
+    seedSyntheticProvisionerInstall(t1Dir, {
+      protocol: 2,
+      version: '4.0.0',
+      releaseTag: 'v4.0.0',
+      catalogVersion: 5,
+      catalogOverride: { schemaVersion: 2, catalogVersion: 5, defaultVersion: '20260420', releases: {} },
+    });
+
+    const catTier2 = createProvisionerCatalog({
+      dataDir: path.join(tierTmp, 'data'),
+      installDir: t1Dir,
+      toolsDir: t2ToolsDir,
+      provisionerDir: path.join(tierTmp, 'missing-prov'),
+      disableAdvisoryFetch: true,
+    });
+    const instMeta = catTier2.readInstalledProvisionerMeta();
+    assert.equal(instMeta?.protocol, 2);
+    const authCat = catTier2.loadAuthoritativeCatalog();
+    assert.equal(authCat?.schemaVersion, 1, 'loadAuthoritativeCatalog must fall back to Tier 2 when Tier 1 schemaVersion is unsupported');
+    assert.equal(catTier2.resolveReadOnlyModulePaths()?.tier, 2);
+    const planAfterRollback = computeProvisionerSyncPlan({
+      installedMeta: instMeta,
+      expectedProtocol: 1,
+      sidecarVersion: '3.0.0',
+    });
+    assert.equal(planAfterRollback.mode, 'self_update_required');
+    assert.equal(planAfterRollback.protocolAlignment, true);
+  } finally {
+    fs.rmSync(tierTmp, { recursive: true, force: true });
+  }
+
+  // 16d. encodeProvisionerWireArgs (-Switch=true, omitted false switches, /^-.*:/ rejection) & real PS 5.1 @p splat with leading-'-' value
+  assert.throws(() => encodeProvisionerWireArgs(['-Action', 'SetVolumeLabel', '-Label', '-Foo:Bar']), /colon-prefixed/i);
+  const wire = encodeProvisionerWireArgs(['-Action', 'SetVolumeLabel', '-DriveLetter', 'R', '-Label', '-Action', '-ForceDismount']);
+  assert.deepEqual(wire, ['-Action', 'SetVolumeLabel', '-DriveLetter', 'R', '-Label', '-Action', '-ForceDismount=true']);
+  assert.equal(wire.some((t) => t.startsWith('-UninstallDriver')), false, 'Absent switches must be omitted');
+
+  const splatTmp = fs.mkdtempSync(path.join(osMod.default.tmpdir(), 'crb-ps-splat-'));
+  try {
+    const fakeInst = path.join(splatTmp, 'prov');
+    fs.mkdirSync(fakeInst, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeInst, 'Elevated-AimProvisioner.ps1'),
+      [
+        'param([string]$Action, [string]$DriveLetter, [string]$Label, [switch]$ForceDismount, [switch]$UninstallDriver)',
+        '[ordered]@{ Action=$Action; DriveLetter=$DriveLetter; Label=$Label; ForceDismount=[bool]$ForceDismount; HasUninstallDriver=$PSBoundParameters.ContainsKey("UninstallDriver") } | ConvertTo-Json -Compress',
+      ].join('\r\n'),
+      'utf8'
+    );
+    const trampPath = path.join(splatTmp, 'trampoline.ps1');
+    const trampCode = buildRoutineTrampoline({
+      installDir: fakeInst,
+      syncPlan: { mode: 'up_to_date' },
+      expectedProtocol: 1,
+    });
+    fs.writeFileSync(trampPath, '\uFEFF' + trampCode, 'utf8');
+    const splatRes = JSON.parse(
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', trampPath, ...wire], {
+        encoding: 'utf8',
+        windowsHide: true,
+      }).trim()
+    );
+    assert.equal(splatRes.Action, 'SetVolumeLabel');
+    assert.equal(splatRes.DriveLetter, 'R');
+    assert.equal(splatRes.Label, '-Action', '@p splat must preserve leading-dash value "-Action" without treating it as a switch');
+    assert.equal(splatRes.ForceDismount, true);
+    assert.equal(splatRes.HasUninstallDriver, false, 'Omitted switch must preserve $PSBoundParameters.ContainsKey false');
+  } finally {
+    fs.rmSync(splatTmp, { recursive: true, force: true });
+  }
+
+  // 16e. clean_uninstall uses authoritativeCatalog only, whereas clean_reinstall_pinned on mount triggers requiresCatalogSync for advisory-only release
+  const cryptoMod = await import('node:crypto');
+  const advZip = buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-adv-20260701') }]);
+  const advSha = cryptoMod.createHash('sha256').update(advZip).digest('hex');
+  const advUrl = 'https://downloads.sourceforge.net/project/aim-toolkit/20260701/AIMtk.zip';
+  const authRel20260420 = CANONICAL_CATALOG.releases['20260420'];
+  const advCatalog = {
+    schemaVersion: 1,
+    catalogVersion: 2,
+    defaultVersion: '20260701',
+    releases: {
+      '20260420': authRel20260420,
+      '20260701': {
+        url: advUrl,
+        bytes: advZip.length,
+        archiveSha256: advSha,
+        installedFiles: authRel20260420.installedFiles,
+      },
+    },
+  };
+
+  const fxSync = await createIsolatedFixture({ mountSubst: true });
+  try {
+    fs.writeFileSync(
+      path.join(fxSync.handle.dataDir, 'advisory-catalog.json'),
+      JSON.stringify({ checkedAt: Date.now(), latestTag: 'v3.1.0', schemaVersion: 1, catalog: advCatalog })
+    );
+
+    const fetchedUrls = [];
+    fxSync.setFetchImpl(async (url) => {
+      fetchedUrls.push(url);
+      if (url === advUrl) return { ok: true, status: 200, arrayBuffer: async () => advZip };
+      return { ok: false, status: 404 };
+    });
+
+    // clean_uninstall uses authoritativeCatalog (20260420), NOT advisory default (20260701)
+    const cfgPath = path.join(fxSync.handle.dataDir, 'config.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fxSync.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+      })
+    );
+    fxSync.setProbeState({
+      aimToolkit: {
+        installed: true,
+        version: '20260420',
+        rebootPending: false,
+        trust: { status: 'signature_invalid', installedVersion: '20260420', signatureErrors: ['bad'], changedFiles: [] },
+      },
+      aimDisks: [{ driveLetter: fxSync.ramDrive, mounted: true }],
+      defenderAvailable: false,
+      freeDriveLetters: [],
+      recommendedDriveLetter: fxSync.ramDrive,
+    });
+    const rCleanUninst = await fxSync.apiPost('/api/action', {
+      action: 'uninstall',
+      uninstallDriver: true,
+      aimTrustResolution: 'clean_uninstall',
+      confirmCleanReinstall: true,
+    });
+    assert.equal(rCleanUninst.status, 409);
+    assert.equal(rCleanUninst.json.code, 'AIM_PINNED_UNAVAILABLE');
+    assert.ok(fetchedUrls.includes(authRel20260420.url), 'clean_uninstall must fetch from authoritativeCatalog');
+    assert.equal(fetchedUrls.includes(advUrl), false, 'clean_uninstall must NOT fetch advisory-only defaultVersion');
+
+    // clean_reinstall_pinned on mount acquires advisory default (20260701) and triggers mandatory SelfUpdate in trampoline
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'unmounted',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fxSync.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+      })
+    );
+    fxSync.elevRequests.length = 0;
+    const rMountPin = await fxSync.apiPost('/api/action', {
+      action: 'mount',
+      aimTrustResolution: 'clean_reinstall_pinned',
+      confirmCleanReinstall: true,
+    });
+    assert.equal(rMountPin.status, 200);
+    assert.match(fxSync.elevRequests[0].script, /-Action SelfUpdate -MaxProtocol 1/);
+    assert.equal(fxSync.elevRequests[0].script.includes('-BestEffort'), false, 'Mandatory catalog sync must omit -BestEffort');
+    assert.match(fxSync.elevRequests[0].reason, /\[Mandatory Provisioner\/Catalog Sync\]/);
+  } finally {
+    await fxSync.cleanup();
   }
 });

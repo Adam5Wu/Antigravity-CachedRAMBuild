@@ -147,11 +147,41 @@
     }
   }
 
+  function renderPluginUpdateBanner(snap) {
+    const banner = $('plugin-update-banner');
+    if (!banner) return;
+    const advisory = snap?.pluginUpdateAdvisory;
+    if (!advisory || !advisory.available) {
+      banner.classList.add('hidden', 'callout', 'info', 'plugin-update-banner');
+      banner.classList.remove('warn', 'error', 'is-compatible', 'is-incompatible-schema');
+      banner.setAttribute('role', 'status');
+      banner.textContent = '';
+      return;
+    }
+    const latestTag = String(advisory.latestTag || '').trim() || 'update';
+    const rawCur = String(advisory.currentVersion || '').trim();
+    const curVerText = rawCur ? (rawCur.startsWith('v') ? rawCur : `v${rawCur}`) : 'the current version';
+    banner.classList.remove('hidden');
+    banner.classList.add('callout', 'plugin-update-banner');
+    if (advisory.schemaCompatible) {
+      banner.classList.add('info', 'is-compatible');
+      banner.classList.remove('warn', 'error', 'is-incompatible-schema');
+      banner.setAttribute('role', 'status');
+      banner.textContent = `Cached RAM Build ${latestTag} is available (you are on ${curVerText}). Verified AIM catalog updates continue to sync automatically.`;
+    } else {
+      banner.classList.add('warn', 'is-incompatible-schema');
+      banner.classList.remove('info', 'error', 'is-compatible');
+      banner.setAttribute('role', 'alert');
+      banner.textContent = `Cached RAM Build ${latestTag} is available with a newer catalog format. Update the CRB plugin to resume verified AIM catalog updates.`;
+    }
+  }
+
   function populateDormantAimSourceOptions(snap) {
     const sel = $('inst-aim-source');
     if (!sel) return;
     const aim = snap?.prerequisites?.aimToolkit || {};
-    const pinnedVer = aim.pinnedVersion || '20260420';
+    const pinnedVer = aim.pinnedVersion || '';
+    const pinnedLabel = pinnedVer ? `v${pinnedVer}` : 'release';
     const latestVer = aim.latestVersion || null;
     const pinnedMismatch = Boolean(aim.pinnedUpstreamMismatch);
     const hasUnpinnedLatest = Boolean((latestVer && latestVer !== pinnedVer) || pinnedMismatch);
@@ -161,18 +191,19 @@
       {
         value: 'pinned',
         label: pinnedMismatch
-          ? `Verified v${pinnedVer} (changed on SourceForge)`
-          : latestVer === pinnedVer
-            ? `Verified v${pinnedVer} (Recommended \u00b7 latest)`
-            : `Verified v${pinnedVer} (Recommended)`,
+          ? `Verified ${pinnedLabel} (changed on SourceForge)`
+          : latestVer && pinnedVer && latestVer === pinnedVer
+            ? `Verified ${pinnedLabel} (Recommended \u00b7 latest)`
+            : `Verified ${pinnedLabel} (Recommended)`,
       },
     ];
     if (hasUnpinnedLatest) {
+      const latestLabel = latestVer ? `v${latestVer}` : 'release';
       options.push({
         value: 'latest',
         label: pinnedMismatch
-          ? `Latest v${latestVer} (re-uploaded, unverified)`
-          : `Latest v${latestVer} (unverified)`,
+          ? `Latest ${latestLabel} (re-uploaded, unverified)`
+          : `Latest ${latestLabel} (unverified)`,
       });
     }
     options.push({
@@ -193,7 +224,7 @@
   function syncDormantAimSourceUi(snap = ui.snapshot) {
     const aimSource = $('inst-aim-source')?.value || 'pinned';
     const aim = snap?.prerequisites?.aimToolkit || {};
-    const pinnedVer = aim.pinnedVersion || '20260420';
+    const pinnedVer = aim.pinnedVersion || '';
     const latestVer = aim.latestVersion || null;
     const pinnedMismatch = Boolean(aim.pinnedUpstreamMismatch);
     $('inst-local-aim-wrap')?.classList.toggle('hidden', aimSource !== 'local');
@@ -206,13 +237,19 @@
       } else if (aimSource === 'latest') {
         warnEl.classList.remove('hidden');
         warnEl.textContent = pinnedMismatch
-          ? `SourceForge replaced v${latestVer} with a different file. Official driver signatures are still checked before install.`
+          ? `SourceForge replaced ${latestVer ? `v${latestVer}` : 'the release'} with a different file. Official driver signatures are still checked before install.`
           : latestVer
-            ? `v${latestVer} is newer than our verified v${pinnedVer} release. Official driver signatures are still checked before install.`
-            : `Releases newer than v${pinnedVer} are not pre-verified. Official driver signatures are still checked before install.`;
+            ? pinnedVer
+              ? `v${latestVer} is newer than our verified v${pinnedVer} release. Official driver signatures are still checked before install.`
+              : `v${latestVer} is not pre-verified. Official driver signatures are still checked before install.`
+            : pinnedVer
+              ? `Releases newer than v${pinnedVer} are not pre-verified. Official driver signatures are still checked before install.`
+              : 'Latest release is not pre-verified. Official driver signatures are still checked before install.';
       } else if (pinnedMismatch) {
         warnEl.classList.remove('hidden');
-        warnEl.textContent = `SourceForge changed the file for v${pinnedVer}. If a download is needed, Install will ask before using the updated release.`;
+        warnEl.textContent = pinnedVer
+          ? `SourceForge changed the file for v${pinnedVer}. If a download is needed, Install will ask before using the updated release.`
+          : 'SourceForge changed the file for the verified release. If a download is needed, Install will ask before using the updated release.';
       } else {
         warnEl.classList.add('hidden');
         warnEl.textContent = '';
@@ -550,6 +587,8 @@
       ui.seq = snap.seq;
     }
 
+    renderPluginUpdateBanner(snap);
+
     const cfg = snap.config;
     const statusBadge = $('status-badge');
     const ownerBadge = $('ownership-badge');
@@ -657,6 +696,7 @@
 
   Object.assign(G, {
     renderPrereqs,
+    renderPluginUpdateBanner,
     populateDormantAimSourceOptions,
     syncDormantAimSourceUi,
     renderDormant,

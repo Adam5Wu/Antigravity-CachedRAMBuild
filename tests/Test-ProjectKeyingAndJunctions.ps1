@@ -539,7 +539,12 @@ Write-Output 'SHELL_OK'
     Assert-Test "8. Register-Plugin.ps1 AgentTooling shim templates (canonical-repo refusal & base-junction Push-Location)" {
         $regScript = Join-Path $repoRoot "Register-Plugin.ps1"
         $regSrc = [System.IO.File]::ReadAllText($regScript)
-        Assert-True ($regSrc -match "tools\\Elevated-AimProvisioner\.ps1") "Register-Plugin.ps1 must require tools\Elevated-AimProvisioner.ps1"
+        Assert-True ($regSrc -notmatch "tools\\Elevated-AimProvisioner\.ps1") "Register-Plugin.ps1 must not require removed tools\Elevated-AimProvisioner.ps1"
+        Assert-True ($regSrc -match "lib-readonly") "Register-Plugin.ps1 must sync tools\lib-readonly"
+        foreach ($roFile in @("AimReadOnlyCommon.ps1", "AimDiscovery.ps1", "AimTrust.ps1", "trusted-aim-releases.json")) {
+            Assert-True ($regSrc -match [regex]::Escape($roFile)) "Register-Plugin.ps1 must reference read-only file '$roFile'"
+        }
+        Assert-True ($regSrc -match "provisioner\\Elevated-AimProvisioner\.ps1") "Register-Plugin.ps1 must require provisioner\Elevated-AimProvisioner.ps1"
 
         $shimIsoRoot = Join-Path $testRoot "shim_iso"
         $fakeUserHome = Join-Path $shimIsoRoot "home"
@@ -572,6 +577,21 @@ Write-Output 'SHELL_OK'
         Assert-True ([System.IO.File]::Exists($enterShimPath)) "Enter-BuildEnv.ps1 shim missing"
         Assert-True (-not [System.IO.File]::Exists($manageShimPath)) "Legacy Manage-BuildRamDisk.ps1 shim should be removed and not recreated"
         Assert-True ([System.IO.File]::Exists($manageToolPath)) "Registered tools\Manage-BuildRamDisk.ps1 missing"
+        foreach ($roFile in @("AimReadOnlyCommon.ps1", "AimDiscovery.ps1", "AimTrust.ps1", "trusted-aim-releases.json")) {
+            Assert-True ([System.IO.File]::Exists((Join-Path $fakePluginRoot "tools\lib-readonly\$roFile"))) "Registered tools\lib-readonly\$roFile missing"
+        }
+        foreach ($excludedRel in @(
+            "tools\Elevated-AimProvisioner.ps1",
+            "tools\lib-readonly\Elevated-AimProvisioner.ps1",
+            "tools\lib-readonly\AimCommon.ps1",
+            "tools\lib-readonly\AimInstaller.ps1",
+            "tools\lib-readonly\AimVolume.ps1",
+            "tools\lib-readonly\AimSelfUpdate.ps1",
+            "tools\lib-readonly\manifest-meta.json",
+            "provisioner"
+        )) {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $fakePluginRoot $excludedRel))) "Registered bundle must exclude High-IL artifact '$excludedRel'"
+        }
 
         Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
         try {

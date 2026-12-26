@@ -6,32 +6,18 @@ import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildChildEnv, ensureDirSync, readJsonSafe, runPowerShellJson } from './fsSafe.mjs';
+import {
+  createProvisionerCatalog,
+  findTrustedReleaseByArchiveSha256,
+  getDefaultTrustedRelease,
+} from './provisionerCatalog.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PKG_VERSION = readJsonSafe(path.join(__dirname, 'package.json'), null)?.version || '1.0.0';
+const PKG_VERSION = readJsonSafe(path.join(__dirname, 'package.json'), null)?.version || '3.0.0';
 const USER_AGENT = `cached-ram-build/${PKG_VERSION}`;
 
 export const SOURCEFORGE_BEST_RELEASE_URL = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
 export const CCACHE_LATEST_RELEASE_URL = 'https://api.github.com/repos/ccache/ccache/releases/latest';
-export const PINNED_AIM_RELEASE = Object.freeze({
-  version: '20260420',
-  filename: '/20260420/AIMtk.zip',
-  url: 'https://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip',
-  bytes: 2115314,
-  sha256: '83b88e533dd10917ee38e6b2de3181c7dabb830c9afc76cea366ddc662bbc400',
-});
-export const PINNED_AIM_INSTALLED_FILES = Object.freeze({
-  'aim_cli.exe': '28986A8432CD4612A29F9EDDD01F41F364C9DDF658F38BDBB69FEA585058FA15',
-  'aim_ll.exe': '667F63680654184998232D599E508D46EE16EBC4EA81580D0C3DEBB9882CE607',
-  'aimapi.dll': '7DCA99ED272E1FFFCAD79D0A068A24E95057C28E2D3BA2EF5485617C5AF7B575',
-  'aimtk-dlg.exe': '096293F2B09E3FAD98271506B534C9BF67AD4428083DBE776E46AB6DB329969D',
-  'aimtk-svc.exe': 'F2E0F0D029A6C1DD551136F2E68FEA3CB4DA82026844235DE8443FCFD8827219',
-  'config.exe': '75FA96818D6122FD2F6496D168ADD83637E4D62B8F8FE293A8C4D1B5950D802D',
-  'driver:phdskmnt.sys': '3C23DF3D22D2BD9ED34F4BBD12713EF9ADB131B6178F88C0CD3DBFCBDA9DF6F9',
-  'mountimg.exe': '7169EA487B8F9787D615AE709C3D82B4EEE5D6850E113A07AF586D0C17AE44D9',
-  'ramdiskui.exe': '294C6FEB7A7B5C4BD0A24BB855F05605D03540C47F40D0CA4761B8C7489A94C7',
-  'ramdyn.exe': 'D3AD871D5FA825CA93E52EA133F8F66101267859D30F58BC3F7CA87E5AAAED8B',
-});
 
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 150;
 const UPSTREAM_VERIFY_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -171,11 +157,31 @@ export function createInstaller({
   setJobProgress,
   bumpSeq,
   isClosed,
+  provisionerCatalog = null,
 }) {
   let cachedAimLatest = null;
   let aimCheckPromise = null;
   let lastAimFailureAt = 0;
   const upstreamVerifyCache = new Map();
+
+  const catalogProvider =
+    provisionerCatalog ||
+    createProvisionerCatalog({
+      dataDir,
+      toolsDir: path.resolve(__dirname, '..', '..', 'tools'),
+      fetchFn,
+      bumpSeq,
+      isClosed,
+      disableAdvisoryFetch: true,
+    });
+
+  function getAuthoritativeCatalog() {
+    return catalogProvider.loadAuthoritativeCatalog();
+  }
+
+  function getEffectiveCatalog() {
+    return catalogProvider.getEffectiveCatalog();
+  }
 
   async function checkAimLatestRelease({ allowNetwork = true } = {}) {
     if (cachedAimLatest && Date.now() - cachedAimLatest.checkedAt < 10 * 60 * 1000) {
@@ -329,6 +335,8 @@ export function createInstaller({
   async function acquireAimInstaller(options = {}) {
     let aimSource;
     let localInstallerPath = '';
+    let allowUnpinnedConsent = false;
+    let authoritativeOnly = false;
     if (typeof options === 'string') {
       localInstallerPath = options.trim();
       aimSource = localInstallerPath ? 'local' : 'pinned';
@@ -342,6 +350,8 @@ export function createInstaller({
       } else {
         aimSource = localInstallerPath ? 'local' : 'pinned';
       }
+      allowUnpinnedConsent = Boolean(options?.allowUnpinned ?? options?.allowUnpinnedInstaller);
+      authoritativeOnly = Boolean(options?.authoritativeOnly);
     }
 
     if (aimSource !== 'pinned' && aimSource !== 'latest' && aimSource !== 'local') {
@@ -349,6 +359,9 @@ export function createInstaller({
       err.httpStatus = 400;
       throw err;
     }
+
+    const authCat = getAuthoritativeCatalog();
+    const effCat = authoritativeOnly ? authCat : getEffectiveCatalog();
 
     ensureDirSync(downloadsDir);
     if (aimSource === 'local') {
@@ -385,11 +398,53 @@ export function createInstaller({
         throw new Error('Local AIM installer must be a .zip (containing files.cab) or .cab file.');
       }
       const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      const authMatch = findTrustedReleaseByArchiveSha256(authCat, sha256);
+      const effMatch = authoritativeOnly ? null : findTrustedReleaseByArchiveSha256(effCat, sha256);
+
+      if (authMatch) {
+        return {
+          installerPath: path.resolve(localInstallerPath),
+          sha256,
+          version: authMatch.version,
+          isPinned: true,
+          matchedTrustedVersion: authMatch.version,
+          requiresCatalogSync: false,
+          bestEffortCatalogSync: false,
+          source: 'local',
+        };
+      }
+      if (effMatch) {
+        if (allowUnpinnedConsent) {
+          return {
+            installerPath: path.resolve(localInstallerPath),
+            sha256,
+            version: effMatch.version,
+            isPinned: false,
+            matchedTrustedVersion: effMatch.version,
+            requiresCatalogSync: true,
+            bestEffortCatalogSync: true,
+            source: 'local',
+          };
+        }
+        return {
+          installerPath: path.resolve(localInstallerPath),
+          sha256,
+          version: effMatch.version,
+          isPinned: true,
+          matchedTrustedVersion: effMatch.version,
+          requiresCatalogSync: true,
+          bestEffortCatalogSync: false,
+          source: 'local',
+        };
+      }
       return {
         installerPath: path.resolve(localInstallerPath),
         sha256,
         version: null,
-        isPinned: sha256 === PINNED_AIM_RELEASE.sha256,
+        isPinned: false,
+        matchedTrustedVersion: null,
+        requiresCatalogSync: false,
+        bestEffortCatalogSync: false,
         source: 'local',
       };
     }
@@ -399,18 +454,26 @@ export function createInstaller({
     }
 
     if (aimSource === 'pinned') {
+      const pinnedRel = getDefaultTrustedRelease(effCat);
+      if (!pinnedRel) {
+        throw new Error('No default trusted AIM Toolkit release is configured in catalog.');
+      }
       try {
         const { outPath, actualSha } = await downloadAndVerifyAimZip({
-          downloadUrl: PINNED_AIM_RELEASE.url,
-          expectedBytes: PINNED_AIM_RELEASE.bytes,
-          expectedSha: PINNED_AIM_RELEASE.sha256,
-          label: `pinned v${PINNED_AIM_RELEASE.version}`,
+          downloadUrl: pinnedRel.url,
+          expectedBytes: pinnedRel.bytes,
+          expectedSha: pinnedRel.archiveSha256,
+          label: `pinned v${pinnedRel.version}`,
         });
+        const inAuth = Boolean(findTrustedReleaseByArchiveSha256(authCat, actualSha));
         return {
           installerPath: outPath,
           sha256: actualSha,
-          version: PINNED_AIM_RELEASE.version,
+          version: pinnedRel.version,
           isPinned: true,
+          matchedTrustedVersion: pinnedRel.version,
+          requiresCatalogSync: !inAuth,
+          bestEffortCatalogSync: false,
           source: 'pinned',
         };
       } catch (err) {
@@ -457,11 +520,17 @@ export function createInstaller({
       label: path.posix.basename(rel.filename),
     });
     const verMatch = String(rel.filename).match(/(\d{8})/);
+    const authMatch = findTrustedReleaseByArchiveSha256(authCat, actualSha);
+    const effMatch = authoritativeOnly ? authMatch : findTrustedReleaseByArchiveSha256(effCat, actualSha);
+    const inEff = Boolean(effMatch);
     return {
       installerPath: outPath,
       sha256: actualSha,
       version: verMatch ? verMatch[1] : null,
-      isPinned: actualSha === PINNED_AIM_RELEASE.sha256,
+      isPinned: inEff,
+      matchedTrustedVersion: effMatch?.version || null,
+      requiresCatalogSync: Boolean(effMatch && !authMatch),
+      bestEffortCatalogSync: false,
       source: 'latest',
     };
   }
@@ -538,7 +607,15 @@ export function createInstaller({
     if (typeof inspectCabOpt === 'function') {
       return inspectCabOpt(cabPath);
     }
-    return runPowerShellJson('inspect-aim-cab.ps1', { cabPath }, { psDir, dataDir, timeoutMs: 60000 });
+    const modPaths = catalogProvider.resolveReadOnlyModulePaths?.();
+    return runPowerShellJson(
+      'inspect-aim-cab.ps1',
+      {
+        cabPath,
+        ...(modPaths ? { readOnlyLibDir: modPaths.readOnlyLibDir } : {}),
+      },
+      { psDir, dataDir, timeoutMs: 60000 }
+    );
   }
 
   async function verifyInstalledAgainstUpstream({ version, installedFiles = {}, manifestSha256 = '' } = {}) {
@@ -546,7 +623,11 @@ export function createInstaller({
     if (!/^\d{8}$/.test(ver)) {
       return { status: 'unavailable', version: ver || null, reason: 'invalid_version' };
     }
-    const cacheKey = `${ver}:${String(manifestSha256 || '').toUpperCase()}`;
+    const effCat = getEffectiveCatalog();
+    const trustedRel = effCat?.releases?.[ver] || null;
+    const isKnownTrusted = Boolean(trustedRel);
+
+    const cacheKey = `${ver}:${String(manifestSha256 || '').toUpperCase()}:${trustedRel ? trustedRel.archiveSha256 : ''}`;
     const cached = upstreamVerifyCache.get(cacheKey);
     if (cached && Date.now() - cached.checkedAt < UPSTREAM_VERIFY_CACHE_TTL_MS) {
       return cached.result;
@@ -562,9 +643,10 @@ export function createInstaller({
     }
 
     const downloadUrl =
-      cachedAimLatest?.version === ver && cachedAimLatest?.url
+      trustedRel?.url ||
+      (cachedAimLatest?.version === ver && cachedAimLatest?.url
         ? cachedAimLatest.url
-        : `https://downloads.sourceforge.net/project/aim-toolkit/${ver}/AIMtk.zip`;
+        : `https://downloads.sourceforge.net/project/aim-toolkit/${ver}/AIMtk.zip`);
 
     let archiveBuf;
     try {
@@ -577,7 +659,7 @@ export function createInstaller({
       }
       const resp = await fetchFn(downloadUrl, init);
       if (!resp.ok) {
-        if (ver === PINNED_AIM_RELEASE.version && (resp.status === 404 || resp.status === 410)) {
+        if (isKnownTrusted && (resp.status === 404 || resp.status === 410)) {
           return storeAndReturn({
             status: 'pinned_unavailable',
             version: ver,
@@ -602,11 +684,11 @@ export function createInstaller({
     const actualSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
 
     if (
-      ver === PINNED_AIM_RELEASE.version &&
-      archiveBuf.length === PINNED_AIM_RELEASE.bytes &&
-      actualSha === PINNED_AIM_RELEASE.sha256
+      trustedRel &&
+      archiveBuf.length === trustedRel.bytes &&
+      actualSha === trustedRel.archiveSha256
     ) {
-      const diff = diffManifestFiles(PINNED_AIM_INSTALLED_FILES, installedFiles);
+      const diff = diffManifestFiles(trustedRel.installedFiles, installedFiles);
       return storeAndReturn({
         status: 'pinned_unchanged',
         version: ver,
@@ -652,7 +734,7 @@ export function createInstaller({
     const diff = diffManifestFiles(cabRes.files, installedFiles);
     const sigValid = Boolean(cabRes.signatureValid);
 
-    if (ver === PINNED_AIM_RELEASE.version) {
+    if (isKnownTrusted) {
       return storeAndReturn({
         status: 'pinned_upstream_changed',
         version: ver,
@@ -688,6 +770,8 @@ export function createInstaller({
     acquireAimInstaller,
     verifyInstalledAgainstUpstream,
     installCcacheNonElevated,
+    getEffectiveCatalog,
+    getAuthoritativeCatalog,
     getCachedAimLatest: () => cachedAimLatest,
     waitAimCheck: () => (aimCheckPromise ? aimCheckPromise.catch(() => {}) : Promise.resolve()),
   };

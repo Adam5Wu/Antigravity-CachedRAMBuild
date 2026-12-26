@@ -43,21 +43,26 @@ function Test-ProvisionerMutexName {
     }
 }
 
-$globalRes = Test-ProvisionerMutexName -MutexName 'Global\Antigravity-CRB-Provisioner-Active'
-if ($globalRes.held) {
-    $globalRes | ConvertTo-Json -Compress
-    exit 0
-}
-
-$localRes = Test-ProvisionerMutexName -MutexName 'Local\Antigravity-CRB-Provisioner-Active'
-if ($localRes.held) {
-    $localRes | ConvertTo-Json -Compress
-    exit 0
+$anyAbandoned = $false
+foreach ($mutexName in @(
+    'Global\Antigravity-CRB-Provisioner-Active',
+    'Local\Antigravity-CRB-Provisioner-Active',
+    'Global\Antigravity-CRB-Provisioner-Install',
+    'Local\Antigravity-CRB-Provisioner-Install'
+)) {
+    $res = Test-ProvisionerMutexName -MutexName $mutexName
+    if ($res.abandoned) {
+        $anyAbandoned = $true
+    }
+    if ($res.held) {
+        $res | ConvertTo-Json -Compress
+        exit 0
+    }
 }
 
 [ordered]@{
     held       = $false
-    abandoned  = ([bool]$globalRes.abandoned -or [bool]$localRes.abandoned)
+    abandoned  = $anyAbandoned
     unverified = $false
 } | ConvertTo-Json -Compress
 exit 0

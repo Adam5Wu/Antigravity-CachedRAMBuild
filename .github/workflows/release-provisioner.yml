@@ -1,0 +1,114 @@
+name: Release Provisioner Assets
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches repository version manifests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "$env:GITHUB_REF_NAME"
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$') {
+            throw "Unsupported release tag format '$tag'. Expected vX.Y.Z or vX.Y.Z-rc.N."
+          }
+          $tagCore = ($Matches[1] -split '-', 2)[0]
+          $pluginJson = Get-Content -LiteralPath 'plugin.json' -Raw | ConvertFrom-Json
+          $pkgJson = Get-Content -LiteralPath 'sidecars/manager/package.json' -Raw | ConvertFrom-Json
+          $metaJson = Get-Content -LiteralPath 'provisioner/manifest-meta.json' -Raw | ConvertFrom-Json
+          if ([string]$pluginJson.version -ne $tagCore) {
+            throw "plugin.json version '$($pluginJson.version)' does not match tag '$tag' (core '$tagCore')."
+          }
+          if ([string]$pkgJson.version -ne $tagCore) {
+            throw "sidecars/manager/package.json version '$($pkgJson.version)' does not match tag '$tag' (core '$tagCore')."
+          }
+          if ([string]$metaJson.version -ne $tagCore) {
+            throw "provisioner/manifest-meta.json version '$($metaJson.version)' does not match tag '$tag' (core '$tagCore')."
+          }
+          if ([string]$metaJson.releaseTag -ne $tag -and [string]$metaJson.releaseTag -ne "v$tagCore") {
+            throw "provisioner/manifest-meta.json releaseTag '$($metaJson.releaseTag)' is incompatible with tag '$tag'."
+          }
+
+      - name: Setup Node.js for CI programmatic checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run programmatic checks
+        shell: powershell
+        env:
+          AGY_NODE_PATH: ${{ env.AGY_NODE_PATH }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nodeCmd = Get-Command node -ErrorAction Stop
+          $env:AGY_NODE_PATH = $nodeCmd.Source
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1 -Only EncodingAndSyntax,ProvisionerContract,BuildProvisionerRelease,Registration
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build deterministic provisioner release assets
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ProvisionerRelease.ps1 -OutputDir .\dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify SHA256SUMS.txt digests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sumsPath = Join-Path (Resolve-Path '.\dist').Path 'SHA256SUMS.txt'
+          $lines = [System.IO.File]::ReadAllLines($sumsPath) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          if ($lines.Count -ne 2) { throw "Expected 2 entries in SHA256SUMS.txt, got $($lines.Count)." }
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (CRB-Provisioner\.zip|trusted-aim-releases\.json)$') {
+              throw "Malformed SHA256SUMS.txt line: '$line'"
+            }
+            $expected = $Matches[1]
+            $file = Join-Path (Resolve-Path '.\dist').Path $Matches[2]
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "SHA256SUMS.txt mismatch for '$($Matches[2])': expected $expected, got $actual."
+            }
+          }
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "$env:GITHUB_REF_NAME"
+          $isPrerelease = $tag.Contains('-')
+          $assets = @(
+            'dist/CRB-Provisioner.zip',
+            'dist/trusted-aim-releases.json',
+            'dist/SHA256SUMS.txt'
+          )
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch { $exists = $false }
+
+          if (-not $exists) {
+            $createArgs = @('release', 'create', $tag) + $assets + @('--title', "Cached RAM Build $tag", '--generate-notes')
+            if ($isPrerelease) {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            & gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

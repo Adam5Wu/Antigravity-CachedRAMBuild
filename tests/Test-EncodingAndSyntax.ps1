@@ -16,11 +16,11 @@ $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
 . (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
 Initialize-CrbTestCounters
 
-# Enumerate all files excluding .git, node_modules, __pycache__, .pytest_cache
+# Enumerate all files excluding .git, node_modules, __pycache__, .pytest_cache, dist
 $allFiles = @(
     Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force | Where-Object {
         $rel = $_.FullName.Substring($repoRoot.Length).TrimStart('\')
-        $rel -notmatch '(^|\\)(\.git|node_modules|__pycache__|\.pytest_cache)(\\|$)'
+        $rel -notmatch '(^|\\)(\.git|node_modules|__pycache__|\.pytest_cache|dist)(\\|$)'
     }
 )
 
@@ -98,6 +98,24 @@ Assert-Test "JSON schema & manifest validation" {
     }
     if ([string]$pluginJson.version -ne [string]$pkgJson.version) {
         throw "Version mismatch: plugin.json.version ('$($pluginJson.version)') != sidecars/manager/package.json.version ('$($pkgJson.version)')."
+    }
+
+    $metaPath = Join-Path $repoRoot "provisioner\manifest-meta.json"
+    if (-not [System.IO.File]::Exists($metaPath)) {
+        throw "Required manifest file not found: '$metaPath'."
+    }
+    $metaJson = ([System.IO.File]::ReadAllText($metaPath, $strictUtf8)) | ConvertFrom-Json
+    if ([string]::IsNullOrWhiteSpace([string]$metaJson.version)) {
+        throw "provisioner/manifest-meta.json.version must be non-empty."
+    }
+    if ([string]$pluginJson.version -ne [string]$metaJson.version) {
+        throw "Version mismatch: plugin.json.version ('$($pluginJson.version)') != provisioner/manifest-meta.json.version ('$($metaJson.version)')."
+    }
+    if ([string]$metaJson.releaseTag -ne ("v" + [string]$metaJson.version)) {
+        throw "provisioner/manifest-meta.json.releaseTag ('$($metaJson.releaseTag)') != 'v$($metaJson.version)'."
+    }
+    if ($null -eq $metaJson.protocol -or [int]$metaJson.protocol -lt 1) {
+        throw "provisioner/manifest-meta.json.protocol must be a positive integer."
     }
 }
 

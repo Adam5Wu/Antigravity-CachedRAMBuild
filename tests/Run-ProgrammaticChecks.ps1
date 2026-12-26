@@ -158,6 +158,14 @@ $allUnits = @(
         DriveQuota = 0
     },
     [pscustomobject]@{
+        Name       = "BuildProvisionerRelease"
+        Kind       = "ps1"
+        Group      = ""
+        Path       = Join-Path $testsDir "Test-BuildProvisionerRelease.ps1"
+        Weight     = 10
+        DriveQuota = 0
+    },
+    [pscustomobject]@{
         Name       = "EncodingAndSyntax"
         Kind       = "ps1"
         Group      = ""

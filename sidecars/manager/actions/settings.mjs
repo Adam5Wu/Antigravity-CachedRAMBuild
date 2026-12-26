@@ -30,6 +30,7 @@ export function createSettingsActions({
   scanner,
   installer,
   elevatedClient,
+  provisionerCatalog = null,
   withPendingJob,
   runPsProjectJunctionHelper,
   buildStateSnapshot,
@@ -153,7 +154,11 @@ export function createSettingsActions({
       '-SetDefenderExclusion',
       enable ? '1' : '0',
     ];
-    const elevRes = await elevatedClient.invokeElevatedProvisioner('Update Windows Defender RAMDisk Exclusion', psArgs);
+    const elevRes = await elevatedClient.invokeElevatedProvisioner('Update Windows Defender RAMDisk Exclusion', psArgs, {
+      actionName: 'set-defender-exclusion',
+      uninstallDriver: false,
+      requiresCatalogSync: false,
+    });
     assertElevatedOk(elevRes, { onError: setLastErrorBanner });
   }
 
@@ -281,7 +286,12 @@ export function createSettingsActions({
       ];
       const elevRes = await elevatedClient.invokeElevatedProvisioner(
         `Update RAMDisk ${cfg.volume.driveLetter}:\\ volume label`,
-        psArgs
+        psArgs,
+        {
+          actionName: 'set-volume-label',
+          uninstallDriver: false,
+          requiresCatalogSync: false,
+        }
       );
       assertElevatedOk(elevRes, { onError: setLastErrorBanner });
 
@@ -336,6 +346,7 @@ export function createSettingsActions({
       const trustPre = await preflightInstalledAimTrust(scanner, rawPayload, {
         installer,
         configStore,
+        provisionerCatalog,
         actionName: 'move-drive-letter',
         jobAction: 'MoveDriveLetter',
         setJobProgress,
@@ -455,7 +466,11 @@ export function createSettingsActions({
             expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
             changedSummary: trustPre?.changedSummary || [],
           });
-          const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+          const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs, {
+            actionName: 'move-drive-letter',
+            uninstallDriver: false,
+            requiresCatalogSync: false,
+          });
           assertElevatedOk(elevRes, { onError: setLastErrorBanner });
 
           const newRamRoot = computeRamRoot(nextDrive, nextBuild.rootSubfolder);
@@ -534,6 +549,7 @@ export function createSettingsActions({
       (await preflightInstalledAimTrust(scanner, rawPayload, {
         installer,
         configStore,
+        provisionerCatalog,
         actionName: 'rebuild',
         jobAction: 'Rebuild',
         setJobProgress,
@@ -714,7 +730,13 @@ export function createSettingsActions({
               expectedInstalledDigest: trustPre?.expectedInstalledDigest || '',
               changedSummary: trustPre?.changedSummary || [],
             });
-            const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+            const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs, {
+              actionName: 'rebuild',
+              uninstallDriver: false,
+              requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
+              bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
+              targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
+            });
             assertElevatedOk(elevRes, { onError: setLastErrorBanner });
 
             const newRamRoot = computeRamRoot(nextDrive, nextBuild.rootSubfolder);

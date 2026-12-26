@@ -27,6 +27,9 @@ param(
     [switch]$LinkSource,
 
     [Parameter(Mandatory = $false)]
+    [switch]$TestOnlyTrustSource,
+
+    [Parameter(Mandatory = $false)]
     [switch]$InstallAgentToolingShims,
 
     [Parameter(Mandatory = $false)]
@@ -46,6 +49,15 @@ $sameLocation = $srcRoot.TrimEnd('\', '/').Equals($regDir.TrimEnd('\', '/'), [Sy
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+
+if ($TestOnlyTrustSource) {
+    if (-not $LinkSource) {
+        throw '-TestOnlyTrustSource requires -LinkSource.'
+    }
+    if ($sameLocation) {
+        throw "-TestOnlyTrustSource cannot be used when PluginRoot '$regDir' is the same location as the source repository '$srcRoot'."
+    }
+}
 
 function Remove-DirOrJunctionSafe {
     param([Parameter(Mandatory = $true)][string]$TargetPath)
@@ -291,14 +303,33 @@ if (-not $sameLocation) {
     $requiredSourceRelPaths.Add('tools\Enter-BuildEnv.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\Manage-BuildRamDisk.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\pio_build_cache.py') | Out-Null
-    $requiredSourceRelPaths.Add('tools\Elevated-AimProvisioner.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\lib\CrbCore.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('tools\lib\CrbPioDeps.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('provisioner\Elevated-AimProvisioner.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('provisioner\manifest-meta.json') | Out-Null
+    $requiredSourceRelPaths.Add('provisioner\trusted-aim-releases.json') | Out-Null
+    foreach ($provLib in @(
+        'AimReadOnlyCommon.ps1',
+        'AimDiscovery.ps1',
+        'AimTrust.ps1',
+        'AimCommon.ps1',
+        'AimInstaller.ps1',
+        'AimVolume.ps1',
+        'AimSelfUpdate.ps1'
+    )) {
+        $requiredSourceRelPaths.Add("provisioner\lib\$provLib") | Out-Null
+    }
 
     if ($LinkSource) {
         $requiredSourceRelPaths.Add('sidecars\manager\main.mjs') | Out-Null
     }
     else {
-        foreach ($f in @('package.json', 'main.mjs', 'index.html', 'styles.css', 'ui\state.js', 'ui\dock.js', 'ui\modals.js', 'ui\settings.js', 'ui\render.js', 'ui\events.js')) {
+        foreach ($f in @(
+            'package.json', 'main.mjs', 'provisionerCatalog.mjs',
+            'config.mjs', 'elevatedClient.mjs', 'fsSafe.mjs', 'installer.mjs', 'ipc.mjs', 'locks.mjs', 'scanner.mjs', 'uiApi.mjs',
+            'index.html', 'styles.css',
+            'ui\state.js', 'ui\dock.js', 'ui\modals.js', 'ui\settings.js', 'ui\render.js', 'ui\events.js'
+        )) {
             $requiredSourceRelPaths.Add("sidecars\manager\$f") | Out-Null
         }
     }
@@ -347,29 +378,88 @@ if (-not $sameLocation) {
     $srcSidecarDir = Join-Path $srcRoot 'sidecars\manager'
     $destSidecarDir = Join-Path $regDir 'sidecars\manager'
 
+    # Ensure no High-IL provisioner directory lingers inside the registered plugin bundle
+    $destProvDir = Join-Path $regDir 'provisioner'
+    if (Test-Path -LiteralPath $destProvDir) {
+        Remove-DirOrJunctionSafe -TargetPath $destProvDir
+    }
+
     if ($LinkSource) {
         Remove-DirOrJunctionSafe -TargetPath $destToolsDir
         New-Item -ItemType Junction -Path $destToolsDir -Target $srcToolsDir | Out-Null
 
-        # Prune any previously copied sidecar files/subdirs so only sidecar.json remains
+        # Prune any previously copied sidecar files/subdirs (including stale test-trust-source.json) so only sidecar.json remains
         $keepSidecar = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
         [void]$keepSidecar.Add('sidecar.json')
         Prune-StaleMirrorEntries -DestDir $destSidecarDir -ExpectedRelPaths $keepSidecar
 
         $normSrcRoot = $srcRoot -replace '\\', '/'
         $sidecarArgs = @("$normSrcRoot/sidecars/manager/main.mjs")
-        $targetDesc = "$normSrcRoot/sidecars/manager/main.mjs (linked)"
+        if ($TestOnlyTrustSource) {
+            $localAppData = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+                $env:LOCALAPPDATA
+            }
+            else {
+                [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
+            }
+            if ([string]::IsNullOrWhiteSpace($localAppData)) {
+                throw 'Cannot resolve LOCALAPPDATA directory for -TestOnlyTrustSource.'
+            }
+            $testTrustSourceDir = Join-Path $srcRoot 'provisioner'
+            $testInstallDir = Join-Path $localAppData 'CachedRamBuild-Test'
+            $sidecarArgs += @('--test-trust-source-dir', $testTrustSourceDir, '--test-provisioner-install-dir', $testInstallDir)
+            $targetDesc = "$normSrcRoot/sidecars/manager/main.mjs (linked, test-only-trust-source)"
+        }
+        else {
+            $targetDesc = "$normSrcRoot/sidecars/manager/main.mjs (linked)"
+        }
     }
     else {
-        Sync-DirectoryMirror -SourceDir $srcToolsDir -DestDir $destToolsDir
+        Sync-DirectoryMirror `
+            -SourceDir $srcToolsDir `
+            -DestDir $destToolsDir `
+            -ExcludeNames @('node_modules', '__pycache__', '.git', 'runtime.json', 'lib-readonly') `
+            -ExcludeSourceRelPaths @('Elevated-AimProvisioner.ps1')
+
+        # Sync tools\lib-readonly\ separately with ONLY the 4 read-only files (excluding all High-IL scripts/manifest-meta)
+        $destLibReadOnlyDir = Join-Path $destToolsDir 'lib-readonly'
+        if (Test-Path -LiteralPath $destLibReadOnlyDir) {
+            $roItem = Get-Item -LiteralPath $destLibReadOnlyDir -Force
+            if ((($roItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (-not $roItem.PSIsContainer)) {
+                Remove-DirOrJunctionSafe -TargetPath $destLibReadOnlyDir
+            }
+        }
+        if (-not (Test-Path -LiteralPath $destLibReadOnlyDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $destLibReadOnlyDir -Force | Out-Null
+        }
+        $srcProvDir = Join-Path $srcRoot 'provisioner'
+        $readOnlyMap = [ordered]@{
+            'AimReadOnlyCommon.ps1'     = Join-Path $srcProvDir 'lib\AimReadOnlyCommon.ps1'
+            'AimDiscovery.ps1'          = Join-Path $srcProvDir 'lib\AimDiscovery.ps1'
+            'AimTrust.ps1'              = Join-Path $srcProvDir 'lib\AimTrust.ps1'
+            'trusted-aim-releases.json' = Join-Path $srcProvDir 'trusted-aim-releases.json'
+        }
+        $expectedReadOnly = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($roEntry in $readOnlyMap.GetEnumerator()) {
+            $destRoFile = Join-Path $destLibReadOnlyDir $roEntry.Key
+            [System.IO.File]::Copy($roEntry.Value, $destRoFile, $true)
+            [void]$expectedReadOnly.Add($roEntry.Key)
+        }
+        Prune-StaleMirrorEntries -DestDir $destLibReadOnlyDir -ExpectedRelPaths $expectedReadOnly
+
         Sync-DirectoryMirror `
             -SourceDir $srcSidecarDir `
             -DestDir $destSidecarDir `
-            -ExcludeSourceRelPaths @('sidecar.json') `
+            -ExcludeSourceRelPaths @('sidecar.json', 'test-trust-source.json') `
             -PreserveDestRelPaths @('sidecar.json')
 
         $sidecarArgs = @('main.mjs')
         $targetDesc = (Join-Path $regDir 'sidecars\manager\main.mjs') + ' (self-contained)'
+    }
+
+    $regTestTrustPath = Join-Path $destSidecarDir 'test-trust-source.json'
+    if (-not $TestOnlyTrustSource -and (Test-Path -LiteralPath $regTestTrustPath)) {
+        Remove-DirOrJunctionSafe -TargetPath $regTestTrustPath
     }
 
     $srcSidecarPath = Join-Path $srcRoot 'sidecars\manager\sidecar.json'
@@ -415,6 +505,9 @@ if (-not $sameLocation) {
     }
     elseif ($sidecarEnv.Contains('CACHED_RAM_BUILD_TOOLS_DIR')) {
         $sidecarEnv.Remove('CACHED_RAM_BUILD_TOOLS_DIR')
+    }
+    foreach ($staleTestKey in @($sidecarEnv.Keys | Where-Object { $_ -like 'CRB_TEST_*' })) {
+        $sidecarEnv.Remove($staleTestKey)
     }
     $sidecarEnv['CACHED_RAM_BUILD_SYNCED_AT'] = [DateTime]::UtcNow.ToString('o')
 

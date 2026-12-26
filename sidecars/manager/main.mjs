@@ -26,8 +26,13 @@ import {
   validateIntRange,
 } from './config.mjs';
 import { createDefaultSystemProbe, createEmptyCcacheInfo, createScanner } from './scanner.mjs';
-import { createInstaller, PINNED_AIM_RELEASE } from './installer.mjs';
+import { createInstaller } from './installer.mjs';
 import { createElevatedClient } from './elevatedClient.mjs';
+import {
+  computePluginUpdateAdvisory,
+  createProvisionerCatalog,
+  findTrustedReleaseByArchiveSha256,
+} from './provisionerCatalog.mjs';
 import { createIpcServer } from './ipc.mjs';
 import { registerUiApi } from './uiApi.mjs';
 import { createActionDispatcher } from './actions/index.mjs';
@@ -37,6 +42,56 @@ export { ensureDirSync, deleteDirectorySafe };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const PKG_VERSION = readJsonSafe(path.join(__dirname, 'package.json'), null)?.version || '3.0.0';
+const EXPECTED_PROTOCOL = 1;
+
+export function parseCliArgs(argv = []) {
+  const args = Array.isArray(argv) ? argv : [];
+  let testTrustSourceDir = null;
+  let testProvisionerInstallDir = null;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = String(args[i] ?? '');
+    if (tok === '--test-trust-source-dir' && i + 1 < args.length) {
+      const val = String(args[++i] ?? '').trim();
+      if (val) testTrustSourceDir = val;
+    } else if (tok.startsWith('--test-trust-source-dir=')) {
+      const val = tok.slice('--test-trust-source-dir='.length).trim();
+      if (val) testTrustSourceDir = val;
+    } else if (tok === '--test-provisioner-install-dir' && i + 1 < args.length) {
+      const val = String(args[++i] ?? '').trim();
+      if (val) testProvisionerInstallDir = val;
+    } else if (tok.startsWith('--test-provisioner-install-dir=')) {
+      const val = tok.slice('--test-provisioner-install-dir='.length).trim();
+      if (val) testProvisionerInstallDir = val;
+    }
+  }
+
+  return { testTrustSourceDir, testProvisionerInstallDir };
+}
+
+export function resolveTestTrustSourceConfig(argv = [], { sidecarDir = __dirname } = {}) {
+  const cli = parseCliArgs(argv);
+  if (cli.testTrustSourceDir || cli.testProvisionerInstallDir) {
+    return cli;
+  }
+  const fbPath = path.join(sidecarDir, 'test-trust-source.json');
+  const fb = readJsonSafe(fbPath, null);
+  if (fb && typeof fb === 'object' && !Array.isArray(fb)) {
+    const src =
+      typeof fb.testTrustSourceDir === 'string' && fb.testTrustSourceDir.trim()
+        ? fb.testTrustSourceDir.trim()
+        : null;
+    const inst =
+      typeof fb.testProvisionerInstallDir === 'string' && fb.testProvisionerInstallDir.trim()
+        ? fb.testProvisionerInstallDir.trim()
+        : null;
+    if (src || inst) {
+      return { testTrustSourceDir: src, testProvisionerInstallDir: inst };
+    }
+  }
+  return { testTrustSourceDir: null, testProvisionerInstallDir: null };
+}
 
 async function loadSidecarSdk() {
   try {
@@ -217,6 +272,33 @@ export async function startManager(options = {}) {
     useInProcessMutexOnly: Boolean(options.useInProcessMutexOnly),
   });
 
+  const resolvedCliTestCfg = resolveTestTrustSourceConfig(
+    options.argv !== undefined ? options.argv : process.argv.slice(2),
+    { sidecarDir: options.sidecarDir || __dirname }
+  );
+  const testTrustSourceDir =
+    options.testTrustSourceDir !== undefined ? options.testTrustSourceDir : resolvedCliTestCfg.testTrustSourceDir;
+  const testProvisionerInstallDir =
+    options.testProvisionerInstallDir !== undefined
+      ? options.testProvisionerInstallDir
+      : resolvedCliTestCfg.testProvisionerInstallDir;
+
+  const provisionerCatalog =
+    options.provisionerCatalog ||
+    createProvisionerCatalog({
+      dataDir: DATA_DIR,
+      toolsDir: TOOLS_DIR,
+      provisionerDir: options.provisionerDir || path.resolve(__dirname, '..', '..', 'provisioner'),
+      installDir: options.provisionerInstallDir || null,
+      testTrustSourceDir,
+      testProvisionerInstallDir,
+      fetchFn,
+      bumpSeq,
+      isClosed: () => closed,
+      disableAdvisoryFetch: Boolean(options.disableAdvisoryFetch),
+      testOnlyTrustSource: Boolean(options.testOnlyTrustSource),
+    });
+
   const scanner = createScanner({
     dataDir: DATA_DIR,
     psDir: PS_DIR,
@@ -225,6 +307,7 @@ export async function startManager(options = {}) {
     probeSystemOpt: options.probeSystem,
     detectCcacheInfoOpt: options.detectCcacheInfo,
     resolveProcessStartTimesOpt: options.resolveProcessStartTimes,
+    provisionerCatalog,
   });
 
   const installer = createInstaller({
@@ -237,6 +320,7 @@ export async function startManager(options = {}) {
     setJobProgress,
     bumpSeq,
     isClosed: () => closed,
+    provisionerCatalog,
   });
 
   const elevatedClient = createElevatedClient({
@@ -256,23 +340,41 @@ export async function startManager(options = {}) {
     refreshExplorerVolumeOpt: options.refreshExplorerVolume,
     skipExplorerRefresh: Boolean(options.skipExplorerRefresh),
     probeProvisionerMutexOpt: options.probeProvisionerMutex,
+    provisionerCatalog,
+    sidecarVersion: options.sidecarVersion || PKG_VERSION,
+    expectedProtocol: options.expectedProtocol || EXPECTED_PROTOCOL,
+    testTrustSourceDir,
+    testProvisionerInstallDir,
   });
 
-  function assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest }) {
+  function assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest, advisoryState = null }) {
     const sys = scanner.getCachedSystemProbe() || createDefaultSystemProbe();
     const installedVer = sys.aimToolkit?.version || config.volume.aimVersion || null;
     const installed = Boolean(sys.aimToolkit?.installed);
+    const effectiveCatalog = provisionerCatalog.getEffectiveCatalog();
+    const authoritativeCatalog = provisionerCatalog.loadAuthoritativeCatalog();
+    const pinnedVer = effectiveCatalog?.defaultVersion || null;
+    const pinnedRelease = pinnedVer ? effectiveCatalog?.releases?.[pinnedVer] || null : null;
+
     let updateTargetVersion = null;
     let updateTargetPinned = false;
     let updateAvailable = false;
-    if (installed && installedVer && PINNED_AIM_RELEASE.version > installedVer) {
-      updateTargetVersion = PINNED_AIM_RELEASE.version;
+    let updateRequiresCatalogSync = false;
+    if (installed && installedVer && pinnedVer && pinnedVer > installedVer) {
+      updateTargetVersion = pinnedVer;
       updateTargetPinned = true;
       updateAvailable = true;
+      const authRel = authoritativeCatalog?.releases?.[pinnedVer] || null;
+      updateRequiresCatalogSync = Boolean(
+        pinnedRelease && (!authRel || authRel.archiveSha256 !== pinnedRelease.archiveSha256)
+      );
     } else if (installed && installedVer && aimLatest?.version && aimLatest.version > installedVer) {
       updateTargetVersion = aimLatest.version;
-      updateTargetPinned = false;
+      const effMatch = findTrustedReleaseByArchiveSha256(effectiveCatalog, aimLatest.sha256);
+      const authMatch = findTrustedReleaseByArchiveSha256(authoritativeCatalog, aimLatest.sha256);
+      updateTargetPinned = Boolean(effMatch);
       updateAvailable = true;
+      updateRequiresCatalogSync = Boolean(effMatch && !authMatch);
     }
 
     const detectedAimDisks = (sys.aimDisks || []).map((d) => ({
@@ -290,24 +392,33 @@ export async function startManager(options = {}) {
 
     const latestVer = aimLatest?.version || null;
     const pinnedUpstreamMismatch = Boolean(
-      latestVer === PINNED_AIM_RELEASE.version &&
-        ((aimLatest?.sha256 && aimLatest.sha256 !== PINNED_AIM_RELEASE.sha256) ||
-          (aimLatest?.bytes !== null && aimLatest?.bytes !== undefined && aimLatest.bytes !== PINNED_AIM_RELEASE.bytes))
+      pinnedRelease &&
+        pinnedVer &&
+        latestVer === pinnedVer &&
+        ((aimLatest?.sha256 && aimLatest.sha256.toLowerCase() !== pinnedRelease.archiveSha256) ||
+          (aimLatest?.bytes !== null && aimLatest?.bytes !== undefined && aimLatest.bytes !== pinnedRelease.bytes))
     );
+    const pluginUpdateAdvisory = computePluginUpdateAdvisory({
+      currentVersion: options.sidecarVersion || PKG_VERSION,
+      advisoryLatestTag: advisoryState?.latestTag || null,
+      advisorySchemaVersion: advisoryState?.schemaVersion ?? null,
+    });
 
     return {
       seq: stateSeq,
       config,
+      pluginUpdateAdvisory,
       prerequisites: {
         elevatedExec,
         aimToolkit: {
           ...sys.aimToolkit,
           installedVersion: installedVer,
-          pinnedVersion: PINNED_AIM_RELEASE.version,
+          pinnedVersion: pinnedVer,
           latestVersion: latestVer,
           pinnedUpstreamMismatch,
           updateTargetVersion,
           updateTargetPinned,
+          updateRequiresCatalogSync,
           updateAvailable,
           trust: sys.aimToolkit?.trust || null,
         },
@@ -337,6 +448,7 @@ export async function startManager(options = {}) {
       elevatedExec,
       ccacheInfo,
       aimLatest: installer.getCachedAimLatest(),
+      advisoryState: provisionerCatalog.getCachedAdvisory(),
     });
   }
 
@@ -356,8 +468,11 @@ export async function startManager(options = {}) {
       });
       if (scanRes?.config) config = scanRes.config;
     }
-    const aimLatest = await installer.checkAimLatestRelease({ allowNetwork });
-    return assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest });
+    const [aimLatest, advisoryState] = await Promise.all([
+      installer.checkAimLatestRelease({ allowNetwork }),
+      provisionerCatalog.checkAdvisoryCatalog({ allowNetwork }),
+    ]);
+    return assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest, advisoryState });
   }
 
   function scheduleBackgroundRefresh() {
@@ -463,6 +578,7 @@ export async function startManager(options = {}) {
     scanner,
     installer,
     elevatedClient,
+    provisionerCatalog,
     buildStateSnapshot,
     setJobProgress,
     clearActiveUiJob,
@@ -537,6 +653,7 @@ export async function startManager(options = {}) {
       await backgroundRefreshPromise.catch(() => {});
     }
     await installer.waitAimCheck();
+    await provisionerCatalog.waitAdvisoryCheck();
 
     try {
       const rt = readJsonSafe(RUNTIME_PATH, null);

@@ -11,7 +11,6 @@ import {
   stripBom,
 } from './fsSafe.mjs';
 import { computeRamRoot, PLUGIN_NAME_RE } from './config.mjs';
-import { PINNED_AIM_INSTALLED_FILES, PINNED_AIM_RELEASE } from './installer.mjs';
 import { scanLocks } from './locks.mjs';
 
 function createEmptyScan() {
@@ -63,6 +62,7 @@ export function createScanner({
   probeSystemOpt = null,
   detectCcacheInfoOpt = null,
   resolveProcessStartTimesOpt = null,
+  provisionerCatalog = null,
 }) {
   let cachedSystemProbe = null;
   let cachedCcacheInfo = null;
@@ -77,12 +77,15 @@ export function createScanner({
     } else if (process.platform !== 'win32') {
       res = createDefaultSystemProbe();
     } else {
+      const modPaths = provisionerCatalog?.resolveReadOnlyModulePaths?.();
       res = await runPowerShellJson(
         'detect-env.ps1',
-        {
-          pinnedAimVersion: PINNED_AIM_RELEASE.version,
-          pinnedAimInstalledFiles: PINNED_AIM_INSTALLED_FILES,
-        },
+        modPaths
+          ? {
+              readOnlyLibDir: modPaths.readOnlyLibDir,
+              authoritativeCatalogPath: modPaths.authoritativeCatalogPath,
+            }
+          : {},
         { psDir, dataDir, timeoutMs: 25000 }
       );
     }

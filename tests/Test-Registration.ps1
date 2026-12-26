@@ -59,12 +59,14 @@ try {
         $copyDir = Join-Path $testRoot "copy_mirror_target"
         & $registerScript -PluginRoot $copyDir | Out-Null
 
-        # Seed stale files and preserved runtime files in tools/ and sidecars/manager/
+        # Seed stale files and preserved runtime files in tools/, tools/lib-readonly/, and sidecars/manager/
         $staleTopFile = Join-Path $copyDir "tools\stale_obsolete.ps1"
         $staleNestedDir = Join-Path $copyDir "tools\stale_subdir"
+        $staleReadOnlyFile = Join-Path $copyDir "tools\lib-readonly\stale_readonly.ps1"
         [System.IO.Directory]::CreateDirectory($staleNestedDir) | Out-Null
         [System.IO.File]::WriteAllText($staleTopFile, "# stale", $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $staleNestedDir "old.txt"), "old", $utf8NoBom)
+        [System.IO.File]::WriteAllText($staleReadOnlyFile, "# stale readonly", $utf8NoBom)
 
         $mgrDir = Join-Path $copyDir "sidecars\manager"
         $runtimeJson = Join-Path $mgrDir "runtime.json"
@@ -80,14 +82,33 @@ try {
 
         Assert-True (-not [System.IO.File]::Exists($staleTopFile)) "Stale file in tools/ must be pruned"
         Assert-True (-not [System.IO.Directory]::Exists($staleNestedDir)) "Stale subdir in tools/ must be pruned"
+        Assert-True (-not [System.IO.File]::Exists($staleReadOnlyFile)) "Stale file in tools/lib-readonly/ must be pruned"
         Assert-True (-not [System.IO.File]::Exists($staleMgrFile)) "Stale file in sidecars/manager/ must be pruned"
         Assert-True (-not [System.IO.File]::Exists($staleLegacyAppJs)) "Retired sidecars/manager/app.js must be pruned"
         Assert-True ([System.IO.File]::Exists($runtimeJson)) "runtime.json must be preserved across mirror sync"
         Assert-True ([System.IO.File]::Exists($logFile)) "*.log must be preserved across mirror sync"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "sidecar.json"))) "sidecar.json must exist"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "main.mjs"))) "Copy mode must mirror sidecar main.mjs"
+        Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "provisionerCatalog.mjs"))) "Copy mode must mirror sidecar provisionerCatalog.mjs"
         foreach ($uiRel in @("ui\state.js", "ui\dock.js", "ui\modals.js", "ui\settings.js", "ui\render.js", "ui\events.js")) {
             Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir $uiRel))) "Copy mode must mirror sidecar $uiRel"
+        }
+
+        $roDir = Join-Path $copyDir "tools\lib-readonly"
+        $expectedRoFiles = @("AimDiscovery.ps1", "AimReadOnlyCommon.ps1", "AimTrust.ps1", "trusted-aim-releases.json")
+        $actualRoFiles = @(Get-ChildItem -LiteralPath $roDir -File -Force | Sort-Object Name | ForEach-Object { $_.Name })
+        Assert-Equal ($actualRoFiles -join ",") ($expectedRoFiles -join ",") "tools/lib-readonly/ must survive tools/ pruning with exact 4 files"
+        foreach ($excludedRel in @(
+            "tools\Elevated-AimProvisioner.ps1",
+            "tools\lib-readonly\Elevated-AimProvisioner.ps1",
+            "tools\lib-readonly\AimCommon.ps1",
+            "tools\lib-readonly\AimInstaller.ps1",
+            "tools\lib-readonly\AimVolume.ps1",
+            "tools\lib-readonly\AimSelfUpdate.ps1",
+            "tools\lib-readonly\manifest-meta.json",
+            "provisioner"
+        )) {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir $excludedRel))) "Production bundle must exclude High-IL artifact '$excludedRel'"
         }
 
         $sidecarCfg = [System.IO.File]::ReadAllText((Join-Path $mgrDir "sidecar.json"), $utf8NoBom) | ConvertFrom-Json
@@ -169,6 +190,86 @@ try {
         $res = Invoke-InProcessPowerShell -ScriptText $childCmd -EnvOverrides @{ USERPROFILE = $fakeHome }
         Assert-Equal $res.ExitCode 0 "Generated shim must not leak prior LASTEXITCODE=9 ($($res.Output))"
         Assert-True ($res.Output -match 'MOCK_OK') "Expected MOCK_OK from mocked target ($($res.Output))"
+    }
+
+    Assert-Test "5. -TestOnlyTrustSource guards, sidecar.json args wiring & cleanup on re-register" {
+        # 5a. Fails without -LinkSource
+        $noLinkDir = Join-Path $testRoot "test_only_nolink"
+        $threwNoLink = $false
+        try {
+            & $registerScript -PluginRoot $noLinkDir -TestOnlyTrustSource 2>$null | Out-Null
+        }
+        catch {
+            $threwNoLink = $true
+        }
+        Assert-True $threwNoLink "Register-Plugin.ps1 must fail when -TestOnlyTrustSource is passed without -LinkSource"
+
+        # 5b. Fails when PluginRoot equals repo root ($sameLocation)
+        $sameLocDir = Join-Path $testRoot "same_loc_repo"
+        [System.IO.Directory]::CreateDirectory($sameLocDir) | Out-Null
+        $sameLocScript = Join-Path $sameLocDir "Register-Plugin.ps1"
+        [System.IO.File]::Copy($registerScript, $sameLocScript, $true)
+        $threwSameLoc = $false
+        try {
+            & $sameLocScript -PluginRoot $sameLocDir -LinkSource -TestOnlyTrustSource 2>$null | Out-Null
+        }
+        catch {
+            $threwSameLoc = $true
+        }
+        Assert-True $threwSameLoc "Register-Plugin.ps1 must fail when -TestOnlyTrustSource is passed with PluginRoot == repo root"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $sameLocDir "sidecars\manager\sidecar.json"))) "Refused sameLocation -TestOnlyTrustSource must not write sidecar.json"
+
+        # 5c. -LinkSource -TestOnlyTrustSource writes sidecar.json args with zero CRB_TEST_* in env
+        $testOnlyDir = Join-Path $testRoot "link_test_only_target"
+        & $registerScript -PluginRoot $testOnlyDir -LinkSource -TestOnlyTrustSource | Out-Null
+
+        $mgrDir = Join-Path $testOnlyDir "sidecars\manager"
+        $sidecarPath = Join-Path $mgrDir "sidecar.json"
+        $sidecarCfg = [System.IO.File]::ReadAllText($sidecarPath, $utf8NoBom) | ConvertFrom-Json
+        $normRepoRoot = $repoRoot -replace '\\', '/'
+        $argsList = @($sidecarCfg.args | ForEach-Object { [string]$_ })
+        Assert-Equal $argsList[0] "$normRepoRoot/sidecars/manager/main.mjs" "args[0] must point to repo main.mjs"
+
+        $trustIdx = [Array]::IndexOf($argsList, "--test-trust-source-dir")
+        Assert-True ($trustIdx -ge 1 -and ($trustIdx + 1) -lt $argsList.Count) "sidecar.json args must include --test-trust-source-dir <path>"
+        $expectedTrustDir = [System.IO.Path]::GetFullPath((Join-Path $repoRoot "provisioner")).TrimEnd('\')
+        $actualTrustDir = [System.IO.Path]::GetFullPath(($argsList[$trustIdx + 1] -replace '/', '\')).TrimEnd('\')
+        Assert-Equal $actualTrustDir $expectedTrustDir "--test-trust-source-dir must point to repo provisioner/"
+
+        $instIdx = [Array]::IndexOf($argsList, "--test-provisioner-install-dir")
+        Assert-True ($instIdx -ge 1 -and ($instIdx + 1) -lt $argsList.Count) "sidecar.json args must include --test-provisioner-install-dir <path>"
+        $expectedInstDir = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "CachedRamBuild-Test")).TrimEnd('\')
+        $actualInstDir = [System.IO.Path]::GetFullPath(($argsList[$instIdx + 1] -replace '/', '\')).TrimEnd('\')
+        Assert-Equal $actualInstDir $expectedInstDir "--test-provisioner-install-dir must point to expanded LOCALAPPDATA\CachedRamBuild-Test"
+
+        $crbTestEnvKeys = @($sidecarCfg.env.PSObject.Properties | Where-Object { $_.Name -like 'CRB_TEST_*' })
+        Assert-Equal $crbTestEnvKeys.Count 0 "sidecar.json env must contain zero CRB_TEST_* keys"
+
+        # 5d. Re-register with -LinkSource (no -TestOnlyTrustSource) cleans args and deletes test-trust-source.json
+        $fallbackJsonPath = Join-Path $mgrDir "test-trust-source.json"
+        [System.IO.File]::WriteAllText($fallbackJsonPath, '{"testTrustSourceDir":"stale"}', $utf8NoBom)
+        & $registerScript -PluginRoot $testOnlyDir -LinkSource | Out-Null
+
+        Assert-True (-not [System.IO.File]::Exists($fallbackJsonPath)) "Re-registering in -LinkSource mode without -TestOnlyTrustSource must delete test-trust-source.json"
+        $cfgAfterLink = [System.IO.File]::ReadAllText($sidecarPath, $utf8NoBom) | ConvertFrom-Json
+        $argsAfterLink = @($cfgAfterLink.args | ForEach-Object { [string]$_ })
+        Assert-Equal $argsAfterLink.Count 1 "Link re-register without -TestOnlyTrustSource must remove test args"
+        Assert-Equal $argsAfterLink[0] "$normRepoRoot/sidecars/manager/main.mjs" "Link re-register args[0] must remain repo main.mjs"
+        $crbTestEnvAfterLink = @($cfgAfterLink.env.PSObject.Properties | Where-Object { $_.Name -like 'CRB_TEST_*' })
+        Assert-Equal $crbTestEnvAfterLink.Count 0 "Link re-register env must contain zero CRB_TEST_* keys"
+
+        # 5e. Re-register in copy mode (no -LinkSource, no -TestOnlyTrustSource) cleans args and deletes test-trust-source.json
+        & $registerScript -PluginRoot $testOnlyDir -LinkSource -TestOnlyTrustSource | Out-Null
+        [System.IO.File]::WriteAllText($fallbackJsonPath, '{"testTrustSourceDir":"stale"}', $utf8NoBom)
+        & $registerScript -PluginRoot $testOnlyDir | Out-Null
+
+        Assert-True (-not [System.IO.File]::Exists($fallbackJsonPath)) "Re-registering in copy mode without -TestOnlyTrustSource must delete test-trust-source.json"
+        $cfgAfterCopy = [System.IO.File]::ReadAllText($sidecarPath, $utf8NoBom) | ConvertFrom-Json
+        $argsAfterCopy = @($cfgAfterCopy.args | ForEach-Object { [string]$_ })
+        Assert-Equal $argsAfterCopy.Count 1 "Copy re-register without -TestOnlyTrustSource must remove test args"
+        Assert-Equal $argsAfterCopy[0] "main.mjs" "Copy re-register args[0] must be main.mjs"
+        $crbTestEnvAfterCopy = @($cfgAfterCopy.env.PSObject.Properties | Where-Object { $_.Name -like 'CRB_TEST_*' })
+        Assert-Equal $crbTestEnvAfterCopy.Count 0 "Copy re-register env must contain zero CRB_TEST_* keys"
     }
 }
 finally {

@@ -1697,3 +1697,184 @@ test('13. R6 DOM & UI harness: #btn-browse-local-aim scoped to #inst-local-aim, 
   });
   assert.equal(h.getEl('btn-browse-local-aim').disabled, true, '#btn-browse-local-aim must be disabled when viewLocked');
 });
+
+test('14. v3.0.0 UI contract: zero hardcoded 20260420, empty pinnedVer guard, advisory AIM row, zero extra Settings buttons & #plugin-update-banner', async () => {
+  // 14a. Static HTML & UI script source checks (index.html, ui/render.js, ui/settings.js)
+  const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
+  const renderJs = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'ui', 'render.js'), 'utf8');
+  const settingsJs = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'ui', 'settings.js'), 'utf8');
+
+  for (const [label, src] of [
+    ['sidecars/manager/index.html', indexHtml],
+    ['sidecars/manager/ui/render.js', renderJs],
+    ['sidecars/manager/ui/settings.js', settingsJs],
+  ]) {
+    assert.equal(src.includes('20260420'), false, `${label} must not contain hardcoded literal '20260420'`);
+  }
+
+  const dom = parseHtmlDom(indexHtml);
+  const mainEl = dom.getById('main-scroll');
+  const dormantEl = dom.getById('view-dormant');
+  const bannerDom = dom.getById('plugin-update-banner');
+  assert.ok(mainEl && dormantEl && bannerDom, 'index.html must define #main-scroll, #view-dormant, and #plugin-update-banner');
+  assert.equal(bannerDom.isDescendantOf(mainEl), true, '#plugin-update-banner must live inside #main-scroll');
+  assert.equal(bannerDom.classes.has('hidden'), true, '#plugin-update-banner must be hidden by default');
+  assert.equal(mainEl.children[0].id, 'plugin-update-banner', '#plugin-update-banner must appear right before #view-dormant inside #main-scroll');
+  assert.equal(mainEl.children[1].id, 'view-dormant', '#view-dormant must immediately follow #plugin-update-banner inside #main-scroll');
+
+  const aimSourceOpt0 = dom.getById('inst-aim-source').children.find((c) => c.tag === 'option' && c.attrs.value === 'pinned');
+  assert.ok(aimSourceOpt0, '#inst-aim-source must define initial pinned option');
+  assert.equal(aimSourceOpt0.innerHtml().includes('20260420'), false, 'Initial #inst-aim-source pinned option must not hardcode 20260420');
+
+  const settingsView = dom.getById('view-settings');
+  const settingsButtons = dom.findAll((n) => n.tag === 'button' && n.isDescendantOf(settingsView)).map((b) => b.id);
+  assert.deepEqual(
+    settingsButtons,
+    ['btn-settings-back', 'btn-take-over', 'btn-clear-pooled-deps', 'btn-settings-update-aim', 'btn-uninstall'],
+    '#view-settings must not add any extra catalog or provisioner update button'
+  );
+
+  // 14b. Empty pinnedVersion guard in Dormant & Settings
+  const hEmpty = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'dormant',
+        ownershipMode: 'managed',
+        volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: { installed: false, pinnedVersion: '', latestVersion: '20260701' },
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      detectedAimDisks: [],
+      freeDriveLetters: ['R'],
+      recommendedDriveLetter: 'R',
+      scan: { mounted: false, builds: [], plugins: [] },
+    },
+  });
+
+  const pinnedOptText = hEmpty.getEl('inst-aim-source').children[0].textContent;
+  assert.equal(/Verified\s+v\s/i.test(pinnedOptText), false, `Empty pinnedVer must never render "Verified v (Recommended)" (got: ${pinnedOptText})`);
+  assert.equal(pinnedOptText.includes('20260420'), false, `Empty pinnedVer must not fall back to 20260420 (got: ${pinnedOptText})`);
+  assert.match(pinnedOptText, /Verified.*Recommended/i);
+
+  hEmpty.getEl('inst-aim-source').value = 'latest';
+  await hEmpty.getEl('inst-aim-source').dispatch('change');
+  const latestWarnText = hEmpty.getEl('inst-aim-source-warning').textContent;
+  assert.equal(/verified\s+v\s/i.test(latestWarnText), false, `Latest warning must not render empty "verified v " (got: ${latestWarnText})`);
+  assert.equal(latestWarnText.includes('20260420'), false, `Latest warning must not fall back to 20260420 (got: ${latestWarnText})`);
+
+  // 14c. Advisory verified upgrade in existing Settings row & empty pinnedVersion in Settings unpinned callout
+  const hAdv = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'active',
+        ownershipMode: 'managed',
+        volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: {
+          installed: true,
+          installedVersion: '20260420',
+          pinnedVersion: '20260701',
+          latestVersion: '20260701',
+          updateTargetVersion: '20260701',
+          updateTargetPinned: true,
+          updateRequiresCatalogSync: true,
+          updateAvailable: true,
+        },
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      otherAimDisksCount: 0,
+      freeDriveLetters: ['R'],
+      scan: { totalBytes: 1000, usedBytes: 100, freeBytes: 900, buildsBytes: 0, cachesBytes: 100, compilerCacheBytes: 100, pioLibdepsBytes: 0, tempBytes: 0, pluginsBytes: 0, otherBytes: 0, builds: [], plugins: [], orphanCount: 0 },
+    },
+  });
+
+  await hAdv.getEl('btn-settings').dispatch('click');
+  assert.equal(hAdv.getEl('settings-aim-update-row').classList.contains('hidden'), false);
+  assert.equal(hAdv.getEl('set-update-unpinned-wrap').classList.contains('hidden'), true);
+  assert.match(hAdv.getEl('settings-aim-update-note').textContent, /20260420.*20260701.*verified/i);
+
+  // Unpinned Settings callout with empty pinnedVersion must not fall back to v20260420
+  await hAdv.pushStream({
+    ...hAdv.getSnap(),
+    seq: 2,
+    prerequisites: {
+      ...hAdv.getSnap().prerequisites,
+      aimToolkit: {
+        installed: true,
+        installedVersion: '20260420',
+        pinnedVersion: '',
+        latestVersion: '20260801',
+        updateTargetVersion: '20260801',
+        updateTargetPinned: false,
+        updateAvailable: true,
+      },
+    },
+  });
+  assert.equal(hAdv.getEl('set-update-unpinned-wrap').classList.contains('hidden'), false);
+  const unpinnedCallout = hAdv.getEl('set-update-unpinned-callout').textContent;
+  assert.equal(unpinnedCallout.includes('v20260420'), false, `Settings unpinned callout must not hardcode v20260420 (got: ${unpinnedCallout})`);
+  assert.match(unpinnedCallout, /v20260801/);
+
+  // 14d. #plugin-update-banner rendering for compatible & incompatible-schema advisories
+  const bannerEl = hAdv.getEl('plugin-update-banner');
+  assert.equal(bannerEl.classList.contains('hidden'), true, '#plugin-update-banner must stay hidden without pluginUpdateAdvisory');
+
+  await hAdv.pushStream({
+    ...hAdv.getSnap(),
+    seq: 3,
+    pluginUpdateAdvisory: {
+      available: true,
+      latestTag: 'v4.0.0',
+      currentVersion: '3.0.0',
+      schemaCompatible: true,
+    },
+  });
+  assert.equal(bannerEl.classList.contains('hidden'), false, '#plugin-update-banner must show when pluginUpdateAdvisory.available is true');
+  assert.match(bannerEl.textContent, /v4\.0\.0/);
+  assert.match(bannerEl.textContent, /v3\.0\.0/);
+  assert.match(bannerEl.textContent, /catalog/i);
+  assert.equal(bannerEl.classList.contains('warn'), false, 'Compatible-schema banner must not escalate to warn');
+  assert.equal(bannerEl.classList.contains('error'), false, 'Compatible-schema banner must not escalate to error');
+
+  await hAdv.pushStream({
+    ...hAdv.getSnap(),
+    seq: 4,
+    pluginUpdateAdvisory: {
+      available: true,
+      latestTag: 'v5.0.0',
+      currentVersion: '3.0.0',
+      schemaCompatible: false,
+    },
+  });
+  assert.equal(bannerEl.classList.contains('hidden'), false);
+  assert.match(bannerEl.textContent, /v5\.0\.0/);
+  assert.match(bannerEl.textContent, /newer catalog format/i);
+  assert.equal(
+    bannerEl.classList.contains('warn') || bannerEl.classList.contains('error'),
+    true,
+    'Incompatible-schema banner must use escalated warn/error styling'
+  );
+
+  await hAdv.pushStream({
+    ...hAdv.getSnap(),
+    seq: 5,
+    pluginUpdateAdvisory: {
+      available: false,
+      latestTag: null,
+      currentVersion: '3.0.0',
+      schemaCompatible: true,
+    },
+  });
+  assert.equal(bannerEl.classList.contains('hidden'), true, '#plugin-update-banner must hide when pluginUpdateAdvisory.available becomes false');
+});

@@ -1,5 +1,4 @@
 import { badRequest, conflictError, validateTrustResolutionParams } from '../config.mjs';
-import { PINNED_AIM_RELEASE } from '../installer.mjs';
 
 export function buildAffectedDisksSummary(sys, cfg = null, scan = null, actionName = '') {
   const activeLetter = cfg?.volume?.driveLetter ? String(cfg.volume.driveLetter).toUpperCase() : null;
@@ -64,12 +63,14 @@ function makeTrustCurrentOption({ label, description, discouraged = false, isDef
   };
 }
 
-function makeCleanReinstallPinnedOption() {
+function makeCleanReinstallPinnedOption(pinnedVersion = null) {
+  const verLabel = pinnedVersion ? `v${pinnedVersion}` : 'verified release';
+  const btnLabel = pinnedVersion ? `v${pinnedVersion}` : 'Verified';
   return {
     id: 'clean_reinstall_pinned',
-    label: `Clean reinstall v${PINNED_AIM_RELEASE.version} (Recommended)`,
+    label: `Clean reinstall ${verLabel} (Recommended)`,
     description: 'Replaces AIM Toolkit using a freshly downloaded verified installer without running local files.',
-    submitButtonLabel: `Clean Reinstall v${PINNED_AIM_RELEASE.version}`,
+    submitButtonLabel: `Clean Reinstall ${btnLabel}`,
     buttonVariant: 'danger',
     destructive: true,
     discouraged: false,
@@ -126,11 +127,12 @@ function buildTrustResolutionOptions({
   includeLatest = false,
   cleanUseLatest = false,
   latestVersion = null,
+  pinnedVersion = null,
 }) {
   const cleanOptions = isUninstall
     ? [makeCleanUninstallOption({ useLatest: cleanUseLatest, latestVersion })]
     : [
-        ...(includePinned ? [makeCleanReinstallPinnedOption()] : []),
+        ...(includePinned ? [makeCleanReinstallPinnedOption(pinnedVersion)] : []),
         ...(includeLatest ? [makeCleanReinstallLatestOption({ latestVersion })] : []),
       ];
   const trustOption = trustSpec ? makeTrustCurrentOption(trustSpec) : null;
@@ -151,10 +153,15 @@ export function buildTrustResolutionPlan({
   aimLatest = null,
   affectedDisks = [],
   actionName = '',
+  catalog = null,
 }) {
   const isUninstall = actionName === 'uninstall';
   const installedVer = trust?.installedVersion || null;
-  const pinnedVer = PINNED_AIM_RELEASE.version;
+  const pinnedVer = catalog?.defaultVersion || null;
+  const installedInCatalog = Boolean(
+    installedVer && catalog?.releases && Object.prototype.hasOwnProperty.call(catalog.releases, installedVer)
+  );
+  const isKnownTrustedVersion = Boolean(installedVer && (installedVer === pinnedVer || installedInCatalog));
   const latestVer = aimLatest?.version || null;
   const hasDifferentLatest = Boolean(latestVer && latestVer !== pinnedVer);
   const hasMountedDisks = affectedDisks.some((d) => d.mounted);
@@ -187,14 +194,15 @@ export function buildTrustResolutionPlan({
       includePinned: true,
       includeLatest: hasDifferentLatest,
       latestVersion: latestVer,
+      pinnedVersion: pinnedVer,
     });
-  } else if (installedVer === pinnedVer) {
+  } else if (isKnownTrustedVersion) {
     if (upstreamCheck?.pinnedUpstreamChanged === true) {
       scenario = 'pinned_upstream_changed';
       const isUnrecorded = trust?.status === 'unrecorded';
       if (isUnrecorded) {
         severity = 'warn';
-        headline = `AIM Toolkit v${pinnedVer} changed on SourceForge and is not yet trusted here.`;
+        headline = `AIM Toolkit v${installedVer} changed on SourceForge and is not yet trusted here.`;
         detail =
           'Our verified copy no longer matches SourceForge. Trust your installed copy or reinstall the latest release.';
         if (Array.isArray(upstreamCheck.changedFilesVsUpstream)) {
@@ -214,10 +222,11 @@ export function buildTrustResolutionPlan({
           includeLatest: true,
           cleanUseLatest: true,
           latestVersion: latestVer,
+          pinnedVersion: pinnedVer,
         });
       } else {
         severity = 'error';
-        headline = `Installed AIM Toolkit v${pinnedVer} changed locally, and v${pinnedVer} also changed on SourceForge.`;
+        headline = `Installed AIM Toolkit v${installedVer} changed locally, and v${installedVer} also changed on SourceForge.`;
         detail = 'Our verified copy is no longer available on SourceForge. Clean reinstalling the latest release is recommended.';
         optionPlan = buildTrustResolutionOptions({
           isUninstall,
@@ -231,16 +240,17 @@ export function buildTrustResolutionPlan({
           includeLatest: true,
           cleanUseLatest: true,
           latestVersion: latestVer,
+          pinnedVersion: pinnedVer,
         });
       }
     } else {
       scenario = 'pinned_mismatch_upstream_unchanged';
       severity = 'error';
-      headline = `Installed AIM Toolkit files do not match official v${pinnedVer}.`;
+      headline = `Installed AIM Toolkit files do not match official v${installedVer}.`;
       detail =
         upstreamCheck?.status === 'pinned_unchanged'
-          ? `SourceForge still serves the original v${pinnedVer}, so local files were unexpectedly modified or corrupted.`
-          : `Local files do not match the official v${pinnedVer} release and may have been modified or corrupted.`;
+          ? `SourceForge still serves the original v${installedVer}, so local files were unexpectedly modified or corrupted.`
+          : `Local files do not match the official v${installedVer} release and may have been modified or corrupted.`;
       optionPlan = buildTrustResolutionOptions({
         isUninstall,
         trustFirst: false,
@@ -248,13 +258,16 @@ export function buildTrustResolutionPlan({
         includePinned: true,
         includeLatest: hasDifferentLatest,
         latestVersion: latestVer,
+        pinnedVersion: pinnedVer,
       });
     }
   } else if (upstreamCheck?.status === 'matched') {
     scenario = 'other_version_upstream_matched';
     severity = 'warn';
     headline = `Installed AIM Toolkit v${installedVer} matches the official SourceForge release.`;
-    detail = `v${installedVer} is different from our verified release (v${pinnedVer}), but every file matches SourceForge and has valid driver signatures.`;
+    detail = pinnedVer
+      ? `v${installedVer} is different from our verified release (v${pinnedVer}), but every file matches SourceForge and has valid driver signatures.`
+      : `v${installedVer} matches SourceForge and has valid driver signatures.`;
     optionPlan = buildTrustResolutionOptions({
       isUninstall,
       trustFirst: true,
@@ -268,6 +281,7 @@ export function buildTrustResolutionPlan({
       includePinned: true,
       includeLatest: hasDifferentLatest,
       latestVersion: latestVer,
+      pinnedVersion: pinnedVer,
     });
   } else if (upstreamCheck?.status === 'mismatched') {
     scenario = 'other_version_upstream_mismatched';
@@ -284,6 +298,7 @@ export function buildTrustResolutionPlan({
       includePinned: true,
       includeLatest: hasDifferentLatest,
       latestVersion: latestVer,
+      pinnedVersion: pinnedVer,
     });
   } else {
     scenario = 'other_version_unavailable';
@@ -294,7 +309,9 @@ export function buildTrustResolutionPlan({
       ? `Installed AIM Toolkit (${verText}) is not trusted yet and could not be checked on SourceForge.`
       : `Installed AIM Toolkit files changed (${trust?.recordedVersion || '?'} \u2192 ${installedVer || '?'}).`;
     detail = isUnrecorded
-      ? `Could not download ${verText} from SourceForge to check it. Trust your installed copy or clean reinstall v${pinnedVer}.`
+      ? pinnedVer
+        ? `Could not download ${verText} from SourceForge to check it. Trust your installed copy or clean reinstall v${pinnedVer}.`
+        : `Could not download ${verText} from SourceForge to check it. Trust your installed copy or clean reinstall a verified release.`
       : 'Installed files differ from the saved checksums. Review the changed files before continuing.';
     optionPlan = buildTrustResolutionOptions({
       isUninstall,
@@ -312,6 +329,7 @@ export function buildTrustResolutionPlan({
       includePinned: true,
       includeLatest: hasDifferentLatest,
       latestVersion: latestVer,
+      pinnedVersion: pinnedVer,
     });
   }
 
@@ -337,8 +355,10 @@ export function buildPinnedUnavailablePlan({
   affectedDisks = [],
   alreadyInstalled = false,
   actionName = '',
+  pinnedVer = null,
+  catalog = null,
 }) {
-  const pinnedVer = PINNED_AIM_RELEASE.version;
+  const resolvedPinnedVer = pinnedVer || catalog?.defaultVersion || null;
   const latestVer = aimLatest?.version || null;
   const latestLabel = latestVer ? `v${latestVer}` : 'latest release';
   const options = [];
@@ -363,10 +383,12 @@ export function buildPinnedUnavailablePlan({
   return {
     scenario: 'pinned_unavailable',
     severity: 'warn',
-    headline: `Verified AIM Toolkit v${pinnedVer} is no longer available on SourceForge.`,
+    headline: resolvedPinnedVer
+      ? `Verified AIM Toolkit v${resolvedPinnedVer} is no longer available on SourceForge.`
+      : 'Verified AIM Toolkit release is no longer available on SourceForge.',
     detail: 'The download was removed or modified upstream.',
     installedVersion: null,
-    pinnedVersion: pinnedVer,
+    pinnedVersion: resolvedPinnedVer,
     latestVersion: latestVer,
     upstreamStatus: 'pinned_unavailable',
     defaultOption,
@@ -389,6 +411,7 @@ export async function preflightInstalledAimTrust(scanner, rawPayload = {}, ctx =
   const {
     installer = null,
     configStore = null,
+    provisionerCatalog = null,
     actionName = '',
     jobAction = '',
     setJobProgress = null,
@@ -531,12 +554,18 @@ export async function preflightInstalledAimTrust(scanner, rawPayload = {}, ctx =
     }
   }
 
+  const catalog =
+    actionName === 'uninstall'
+      ? provisionerCatalog?.loadAuthoritativeCatalog?.() || installer?.getAuthoritativeCatalog?.() || null
+      : provisionerCatalog?.getEffectiveCatalog?.() || installer?.getEffectiveCatalog?.() || null;
+
   const resolutionPlan = buildTrustResolutionPlan({
     trust,
     upstreamCheck,
     aimLatest,
     affectedDisks,
     actionName,
+    catalog,
   });
 
   let msg;

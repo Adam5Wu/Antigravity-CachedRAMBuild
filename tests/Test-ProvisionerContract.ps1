@@ -1,11 +1,13 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Non-elevated contract & security test of tools/Elevated-AimProvisioner.ps1,
-    covering AST High-IL contract, -File parameter binding, strict input/path/ZipSlip/SHA-256 validation,
-    pinned AIM binary hashes, admin-only staging ACLs, CAB post-extract guards, Defender volume checks,
-    ShellHWDetection start-type preservation, complete <Letter>_* registry schema, multi-disk guard,
-    reboot detection, provisioner active mutex, and M5 alignment guards.
+    Non-elevated contract & security test of provisioner/Elevated-AimProvisioner.ps1 and provisioner/lib/*.ps1,
+    covering modular High-IL AST contract, self-verification prelude, -Switch=true @p wire format,
+    strict input/path/ZipSlip/SHA-256 validation, multi-version trusted-aim-releases.json catalog,
+    admin-only staging ACLs, CAB post-extract guards, Defender volume checks, ShellHWDetection
+    start-type preservation, complete <Letter>_* registry schema, multi-disk guard, reboot detection,
+    provisioner active mutex (-TestOnlyTrustSource), and AimSelfUpdate.ps1 (loopback HTTP mock,
+    locked-down redirect allowlist, unified SelfUpdate, InstallSelf, Remove-InstalledProvisionerDir).
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param()
@@ -14,7 +16,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$provPath = Join-Path $repoRoot "tools\Elevated-AimProvisioner.ps1"
+$provDir = Join-Path $repoRoot "provisioner"
+$provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 $psExe = Join-Path $PSHOME "powershell.exe"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
@@ -22,12 +25,23 @@ $psExe = Join-Path $PSHOME "powershell.exe"
 . (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
 Initialize-CrbTestCounters
 
+$script:IsCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
 function Invoke-ProvisionerCli {
-    param([string[]]$CliArgs)
+    param(
+        [string[]]$CliArgs,
+        [string]$TargetPath = $provPath,
+        [switch]$NoTestOnlyTrustSource
+    )
+    $effectiveArgs = New-Object System.Collections.Generic.List[string]
+    if (-not $NoTestOnlyTrustSource) {
+        $effectiveArgs.Add('-TestOnlyTrustSource')
+    }
+    foreach ($a in @($CliArgs)) { $effectiveArgs.Add([string]$a) }
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $provPath @CliArgs 2>&1 | Out-String -Width 4096)
+        $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $TargetPath @($effectiveArgs.ToArray()) 2>&1 | Out-String -Width 4096)
         $ec = $LASTEXITCODE
     }
     finally {
@@ -36,15 +50,342 @@ function Invoke-ProvisionerCli {
     return [pscustomobject]@{ ExitCode = $ec; Output = $out }
 }
 
+function Invoke-TestProvisionerCliInProcess {
+    param(
+        [string[]]$CliArgs,
+        [string]$TargetPath = $provPath
+    )
+    $effectiveArgs = New-Object System.Collections.Generic.List[string]
+    foreach ($a in @($CliArgs)) { $effectiveArgs.Add([string]$a) }
+    $effectiveArgs.Add('-TestOnlyTrustSource')
+    return Invoke-ProvisionerCliInProcess -ProvisionerPath $TargetPath -CliArgs @($effectiveArgs.ToArray())
+}
+
 function Invoke-ProvisionerDotSourcedChild {
     param([string]$BodyScript)
     $fullScript = @"
 `$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-. '$($provPath.Replace("'", "''"))'
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
 $BodyScript
 "@
     return Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText $fullScript
+}
+
+function New-SyntheticProvisionerDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$DestinationDir,
+        [Parameter(Mandatory = $false)][hashtable]$MetaOverride = $null,
+        [Parameter(Mandatory = $false)][object]$CatalogOverride = $null,
+        [Parameter(Mandatory = $false)][switch]$WriteProvisionerJson
+    )
+
+    if (-not [System.IO.Directory]::Exists($DestinationDir)) {
+        [void][System.IO.Directory]::CreateDirectory($DestinationDir)
+    }
+    $libDst = Join-Path $DestinationDir "lib"
+    if (-not [System.IO.Directory]::Exists($libDst)) {
+        [void][System.IO.Directory]::CreateDirectory($libDst)
+    }
+
+    [System.IO.File]::WriteAllBytes((Join-Path $DestinationDir "Elevated-AimProvisioner.ps1"), [System.IO.File]::ReadAllBytes($provPath))
+    foreach ($libFile in (Get-ChildItem -LiteralPath (Join-Path $provDir "lib") -Filter "*.ps1" -File)) {
+        [System.IO.File]::WriteAllBytes((Join-Path $libDst $libFile.Name), [System.IO.File]::ReadAllBytes($libFile.FullName))
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    if ($null -ne $MetaOverride) {
+        $metaText = ($MetaOverride | ConvertTo-Json -Depth 4) + "`n"
+        [System.IO.File]::WriteAllText((Join-Path $DestinationDir "manifest-meta.json"), $metaText, $utf8NoBom)
+    }
+    else {
+        [System.IO.File]::WriteAllBytes((Join-Path $DestinationDir "manifest-meta.json"), [System.IO.File]::ReadAllBytes((Join-Path $provDir "manifest-meta.json")))
+    }
+
+    if ($null -ne $CatalogOverride) {
+        $catText = if ($CatalogOverride -is [string]) { $CatalogOverride } else { ($CatalogOverride | ConvertTo-Json -Depth 8) + "`n" }
+        [System.IO.File]::WriteAllText((Join-Path $DestinationDir "trusted-aim-releases.json"), $catText, $utf8NoBom)
+    }
+    else {
+        [System.IO.File]::WriteAllBytes((Join-Path $DestinationDir "trusted-aim-releases.json"), [System.IO.File]::ReadAllBytes((Join-Path $provDir "trusted-aim-releases.json")))
+    }
+
+    if ($WriteProvisionerJson) {
+        $metaObj = ([System.IO.File]::ReadAllText((Join-Path $DestinationDir "manifest-meta.json"), $utf8NoBom)) | ConvertFrom-Json
+        $catObj = ([System.IO.File]::ReadAllText((Join-Path $DestinationDir "trusted-aim-releases.json"), $utf8NoBom)) | ConvertFrom-Json
+        $catVer = if ($null -ne $catObj.PSObject.Properties['catalogVersion']) { [int]$catObj.catalogVersion } else { 1 }
+        $relPaths = @(
+            'Elevated-AimProvisioner.ps1',
+            'lib/AimCommon.ps1',
+            'lib/AimDiscovery.ps1',
+            'lib/AimInstaller.ps1',
+            'lib/AimReadOnlyCommon.ps1',
+            'lib/AimSelfUpdate.ps1',
+            'lib/AimTrust.ps1',
+            'lib/AimVolume.ps1',
+            'manifest-meta.json',
+            'trusted-aim-releases.json'
+        ) | Sort-Object
+        $filesMap = [ordered]@{}
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            foreach ($rp in $relPaths) {
+                $bytes = [System.IO.File]::ReadAllBytes((Join-Path $DestinationDir ($rp -replace '/', '\')))
+                $filesMap[$rp] = ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToUpperInvariant()
+            }
+        }
+        finally {
+            $sha.Dispose()
+        }
+        $pj = [ordered]@{
+            protocol       = [int]$metaObj.protocol
+            version        = [string]$metaObj.version
+            releaseTag     = [string]$metaObj.releaseTag
+            catalogVersion = $catVer
+            installedAtUtc = '2026-12-26T00:00:00Z'
+            files          = $filesMap
+        }
+        [System.IO.File]::WriteAllText((Join-Path $DestinationDir "provisioner.json"), (($pj | ConvertTo-Json -Depth 4) + "`n"), $utf8NoBom)
+    }
+}
+
+function New-SyntheticProvisionerZipBytes {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Meta,
+        [Parameter(Mandatory = $false)][object]$CatalogOverride = $null,
+        [Parameter(Mandatory = $false)][string[]]$OmitFiles = @(),
+        [Parameter(Mandatory = $false)][string]$ExtraEntryName = '',
+        [Parameter(Mandatory = $false)][string]$ExtraEntryContent = 'extra'
+    )
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+    $relPaths = @(
+        'Elevated-AimProvisioner.ps1',
+        'lib/AimCommon.ps1',
+        'lib/AimDiscovery.ps1',
+        'lib/AimInstaller.ps1',
+        'lib/AimReadOnlyCommon.ps1',
+        'lib/AimSelfUpdate.ps1',
+        'lib/AimTrust.ps1',
+        'lib/AimVolume.ps1',
+        'manifest-meta.json',
+        'trusted-aim-releases.json'
+    ) | Sort-Object
+
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        $arch = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            foreach ($rp in $relPaths) {
+                if ($OmitFiles -contains $rp) { continue }
+                $bytes = if ($rp -eq 'manifest-meta.json') {
+                    $utf8NoBom.GetBytes((($Meta | ConvertTo-Json -Depth 4) + "`n"))
+                }
+                elseif ($rp -eq 'trusted-aim-releases.json' -and ($null -ne $CatalogOverride)) {
+                    $txt = if ($CatalogOverride -is [string]) { $CatalogOverride } else { ($CatalogOverride | ConvertTo-Json -Depth 8) + "`n" }
+                    $utf8NoBom.GetBytes($txt)
+                }
+                else {
+                    [System.IO.File]::ReadAllBytes((Join-Path $provDir ($rp -replace '/', '\')))
+                }
+                $entry = $arch.CreateEntry($rp, [System.IO.Compression.CompressionLevel]::Optimal)
+                $es = $entry.Open()
+                try { $es.Write($bytes, 0, $bytes.Length) } finally { $es.Dispose() }
+            }
+            if (-not [string]::IsNullOrEmpty($ExtraEntryName)) {
+                $eb = $utf8NoBom.GetBytes($ExtraEntryContent)
+                $ee = $arch.CreateEntry($ExtraEntryName, [System.IO.Compression.CompressionLevel]::Optimal)
+                $ees = $ee.Open()
+                try { $ees.Write($eb, 0, $eb.Length) } finally { $ees.Dispose() }
+            }
+        }
+        finally {
+            $arch.Dispose()
+        }
+        return $ms.ToArray()
+    }
+    finally {
+        $ms.Dispose()
+    }
+}
+
+function Start-LoopbackMockGitHubServer {
+    $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $tcp.Start()
+    $port = $tcp.LocalEndpoint.Port
+    $tcp.Stop()
+
+    $prefix = "http://127.0.0.1:${port}/"
+    $routes = [hashtable]::Synchronized(@{})
+    $requests = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+    $readyEvent = New-Object System.Threading.ManualResetEventSlim($false)
+    $startupError = [hashtable]::Synchronized(@{ Error = $null })
+
+    $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::UseNewThread
+    $rs.Open()
+    $rs.SessionStateProxy.SetVariable('MockPrefix', $prefix)
+    $rs.SessionStateProxy.SetVariable('MockRoutes', $routes)
+    $rs.SessionStateProxy.SetVariable('MockRequests', $requests)
+    $rs.SessionStateProxy.SetVariable('MockReadyEvent', $readyEvent)
+    $rs.SessionStateProxy.SetVariable('MockStartupError', $startupError)
+
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript(@'
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add($MockPrefix)
+try {
+    $listener.Start()
+}
+catch {
+    $MockStartupError['Error'] = $_.Exception.Message
+    $MockReadyEvent.Set()
+    return
+}
+$MockRoutes['__Listener'] = $listener
+$MockReadyEvent.Set()
+
+try {
+    while ($listener.IsListening) {
+        $ctx = $null
+        try {
+            $ctx = $listener.GetContext()
+        }
+        catch {
+            break
+        }
+        if ($null -eq $ctx) { break }
+        try {
+            $req = $ctx.Request
+            $resp = $ctx.Response
+            $key = "$($req.HttpMethod.ToUpperInvariant()) $($req.RawUrl)"
+            $MockRequests.Enqueue($key)
+
+            $handler = $null
+            if ($MockRoutes.ContainsKey($key)) {
+                $handler = $MockRoutes[$key]
+            }
+            elseif ($MockRoutes.ContainsKey($req.RawUrl)) {
+                $handler = $MockRoutes[$req.RawUrl]
+            }
+
+            if ($null -eq $handler) {
+                $resp.StatusCode = 404
+                $resp.ContentLength64 = 0
+                $resp.Close()
+                continue
+            }
+
+            $resp.StatusCode = [int]$handler.StatusCode
+            if ($null -ne $handler.Headers) {
+                foreach ($hk in $handler.Headers.Keys) {
+                    $resp.AddHeader([string]$hk, [string]$handler.Headers[$hk])
+                }
+            }
+            $bodyBytes = if ($null -ne $handler.Body) { [byte[]]$handler.Body } else { [byte[]]@() }
+            if ($req.HttpMethod.Equals('HEAD', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $resp.ContentLength64 = $bodyBytes.Length
+                $resp.Close()
+            }
+            else {
+                $resp.ContentLength64 = $bodyBytes.Length
+                if ($bodyBytes.Length -gt 0) {
+                    $resp.OutputStream.Write($bodyBytes, 0, $bodyBytes.Length)
+                }
+                $resp.Close()
+            }
+        }
+        catch {
+            try { $ctx.Response.Abort() } catch {}
+        }
+    }
+}
+finally {
+    try { $listener.Close() } catch {}
+}
+'@)
+    $asyncHandle = $ps.BeginInvoke()
+    if (-not $readyEvent.Wait(10000)) {
+        try { $ps.Stop() } catch {}
+        try { $ps.Dispose() } catch {}
+        try { $rs.Close(); $rs.Dispose() } catch {}
+        throw "Timed out starting loopback mock HTTP server."
+    }
+    if ($null -ne $startupError['Error']) {
+        try { $ps.Dispose() } catch {}
+        try { $rs.Close(); $rs.Dispose() } catch {}
+        throw "Failed starting loopback mock HTTP server: $($startupError['Error'])"
+    }
+
+    return [pscustomobject]@{
+        BaseUrl      = "http://127.0.0.1:${port}/Adam5Wu/Antigravity-CachedRAMBuild"
+        Origin       = "http://127.0.0.1:${port}"
+        Port         = $port
+        Routes       = $routes
+        Requests     = $requests
+        Runspace     = $rs
+        PowerShell   = $ps
+        AsyncHandle  = $asyncHandle
+        ReadyEvent   = $readyEvent
+    }
+}
+
+function Stop-LoopbackMockGitHubServer {
+    param([pscustomobject]$Server)
+    if ($null -eq $Server) { return }
+    try {
+        if ($Server.Routes.ContainsKey('__Listener') -and $null -ne $Server.Routes['__Listener']) {
+            $Server.Routes['__Listener'].Stop()
+            $Server.Routes['__Listener'].Close()
+        }
+    }
+    catch {}
+    try { $Server.PowerShell.EndInvoke($Server.AsyncHandle) | Out-Null } catch {}
+    try { $Server.PowerShell.Dispose() } catch {}
+    try { $Server.Runspace.Close(); $Server.Runspace.Dispose() } catch {}
+    try { $Server.ReadyEvent.Dispose() } catch {}
+}
+
+function Set-MockReleaseRoutes {
+    param(
+        [pscustomobject]$Server,
+        [string]$Tag,
+        [byte[]]$ZipBytes,
+        [byte[]]$CatalogBytes,
+        [string]$ZipShaOverride = '',
+        [string]$CatalogShaOverride = ''
+    )
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $zipSha = if (-not [string]::IsNullOrEmpty($ZipShaOverride)) {
+            $ZipShaOverride
+        }
+        else {
+            ([System.BitConverter]::ToString($sha.ComputeHash($ZipBytes)) -replace '-', '').ToLowerInvariant()
+        }
+        $catSha = if (-not [string]::IsNullOrEmpty($CatalogShaOverride)) {
+            $CatalogShaOverride
+        }
+        else {
+            ([System.BitConverter]::ToString($sha.ComputeHash($CatalogBytes)) -replace '-', '').ToLowerInvariant()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $sumsBytes = $utf8NoBom.GetBytes("${zipSha}  CRB-Provisioner.zip`n${catSha}  trusted-aim-releases.json`n")
+
+    $dlBase = "/Adam5Wu/Antigravity-CachedRAMBuild/releases/download/${Tag}"
+    $Server.Routes["GET ${dlBase}/SHA256SUMS.txt"] = [pscustomobject]@{ StatusCode = 200; Headers = @{ 'Content-Type' = 'text/plain' }; Body = $sumsBytes }
+    $Server.Routes["GET ${dlBase}/CRB-Provisioner.zip"] = [pscustomobject]@{ StatusCode = 200; Headers = @{ 'Content-Type' = 'application/zip' }; Body = $ZipBytes }
+    $Server.Routes["GET ${dlBase}/trusted-aim-releases.json"] = [pscustomobject]@{ StatusCode = 200; Headers = @{ 'Content-Type' = 'application/json' }; Body = $CatalogBytes }
 }
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_" + [Guid]::NewGuid().ToString("N"))
@@ -53,22 +394,250 @@ $testStageBase = Join-Path $testRoot "test_stage_base"
 [System.IO.Directory]::CreateDirectory($testStageBase) | Out-Null
 $script:substDrive = ''
 $script:substMapped = $false
+$origPsLoc = (Get-Location).ProviderPath
+$origEnvCwd = [System.Environment]::CurrentDirectory
 
 try {
-    Assert-Test "1. Self-contained High-IL contract (zero relative dot-sourcing, zero [bool] params, exit code, expand.exe)" {
-        $src = [System.IO.File]::ReadAllText($provPath)
-        Assert-True ($src -notmatch '(?m)^\s*\.\s+(?:\$PSScriptRoot|\.\\)') "Provisioner must not relative dot-source"
-        Assert-True ($src -match 'exit\s+\$exitCode') "Provisioner must terminate with explicit exit `$exitCode"
-        Assert-True ($src -match "Get-System32ToolPath\s+-ToolName\s+'expand\.exe'") "Provisioner must use System32 expand.exe"
-        Assert-True ($src -notmatch 'extrac32') "Provisioner must never use extrac32"
+    Assert-Test "1. Modular High-IL contract (zero [bool] params, -Switch=true @p splatting, zero Add-Type in SelfUpdate, zero -AllowDowngrade, expand.exe)" {
+        $allProvPs1 = @($provPath) + @(Get-ChildItem -LiteralPath (Join-Path $provDir "lib") -Filter "*.ps1" -File | ForEach-Object { $_.FullName })
+        Assert-Equal $allProvPs1.Count 8 "Expected Elevated-AimProvisioner.ps1 + 7 lib/*.ps1 files"
 
-        $tokens = $null
-        $parseErrs = $null
-        $ast = [System.Management.Automation.Language.Parser]::ParseFile($provPath, [ref]$tokens, [ref]$parseErrs)
-        Assert-Equal $parseErrs.Count 0 "Provisioner AST parse errors"
-        foreach ($p in $ast.ParamBlock.Parameters) {
+        $combinedSrc = New-Object System.Text.StringBuilder
+        foreach ($ps1Path in $allProvPs1) {
+            $tokens = $null
+            $parseErrs = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($ps1Path, [ref]$tokens, [ref]$parseErrs)
+            Assert-Equal $parseErrs.Count 0 "AST parse errors in '$ps1Path'"
+            $text = [System.IO.File]::ReadAllText($ps1Path)
+            [void]$combinedSrc.AppendLine($text)
+            Assert-True ($text -notmatch 'extrac32') "Provisioner file '$ps1Path' must never use extrac32"
+            Assert-True ($text -notmatch 'AllowDowngrade') "Provisioner file '$ps1Path' must never define or reference -AllowDowngrade"
+        }
+
+        $entrySrc = [System.IO.File]::ReadAllText($provPath)
+        Assert-True ($entrySrc -match 'exit\s+\$exitCode') "Provisioner must terminate with explicit exit `$exitCode"
+        $instSrc = [System.IO.File]::ReadAllText((Join-Path $provDir "lib\AimInstaller.ps1"))
+        Assert-True ($instSrc -match "Get-System32ToolPath\s+-ToolName\s+'expand\.exe'") "AimInstaller.ps1 must use System32 expand.exe"
+        $trustSrc = [System.IO.File]::ReadAllText((Join-Path $provDir "lib\AimTrust.ps1"))
+        Assert-True ($trustSrc -match "Get-System32ToolPath\s+-ToolName\s+'expand\.exe'") "AimTrust.ps1 must use System32 expand.exe"
+
+        # Zero Add-Type calls in AimSelfUpdate.ps1 (prevents AppDomain type leakage across major versions)
+        $selfUpTokens = $null
+        $selfUpErrs = $null
+        $selfUpAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $provDir "lib\AimSelfUpdate.ps1"), [ref]$selfUpTokens, [ref]$selfUpErrs)
+        $addTypeCmds = @($selfUpAst.FindAll({ param($node) ($node -is [System.Management.Automation.Language.CommandAst]) -and ($node.GetCommandName() -eq 'Add-Type') }, $true))
+        Assert-Equal $addTypeCmds.Count 0 "AimSelfUpdate.ps1 must contain zero Add-Type calls"
+
+        # Zero [bool] parameters on Elevated-AimProvisioner.ps1
+        $entryTokens = $null
+        $entryErrs = $null
+        $entryAst = [System.Management.Automation.Language.Parser]::ParseFile($provPath, [ref]$entryTokens, [ref]$entryErrs)
+        Assert-Equal $entryErrs.Count 0 "Entrypoint AST parse errors"
+        foreach ($p in $entryAst.ParamBlock.Parameters) {
             $typeText = $p.StaticType.FullName
             Assert-True ($typeText -ne 'System.Boolean') "Parameter '$($p.Name.VariablePath.UserPath)' uses forbidden [bool] type"
+        }
+
+        # Verify -Switch=true @p trampoline binding + leading-'-' value pairs via powershell.exe -File
+        $trampolineScript = Join-Path $testRoot "test_trampoline.ps1"
+        $escapedEntry = $provPath.Replace("'", "''")
+        $trampContent = @"
+`$ErrorActionPreference = 'Stop'
+`$global:LASTEXITCODE = 0
+`$p = @{}
+for (`$i = 0; `$i -lt `$args.Count; `$i++) {
+    if (`$args[`$i] -match '^-([A-Za-z0-9]+)=(true|false)`$') {
+        `$p[`$Matches[1]] = (`$Matches[2] -eq 'true')
+    }
+    elseif (`$args[`$i] -match '^-([A-Za-z0-9]+)`$' -and (`$i + 1) -lt `$args.Count) {
+        `$p[`$Matches[1]] = `$args[++`$i]
+    }
+    else {
+        throw "Invalid arg token: `$(`$args[`$i])"
+    }
+}
+& '$escapedEntry' @p
+exit `$LASTEXITCODE
+"@
+        [System.IO.File]::WriteAllText($trampolineScript, $trampContent, [System.Text.UTF8Encoding]::new($true))
+
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $trOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $trampolineScript -Action InspectAimCab -CabPath (Join-Path $testRoot "missing.cab") -AsJson=true -TestOnlyTrustSource=true 2>&1 | Out-String)
+            $trEc = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $prevEap }
+        Assert-Equal $trEc 0 "-Switch=true @p trampoline InspectAimCab failed: $trOut"
+        $trJson = $trOut.Trim() | ConvertFrom-Json
+        Assert-Equal ([bool]$trJson.ok) $false "Expected InspectAimCab JSON with ok=false"
+
+        # Leading-'-' string value (-Label "-Action") must NOT be misparsed as a switch
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $trLeadOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $trampolineScript -Action SetVolumeLabel -DriveLetter C -Label "-Action" -TestOnlyTrustSource=true 2>&1 | Out-String)
+            $trLeadEc = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $prevEap }
+        Assert-Equal $trLeadEc 1 "Expected Drive C failure after binding -Label '-Action'"
+        Assert-True ($trLeadOut -match 'system drive C: is strictly forbidden') "Expected C: error (not arg parse failure): $trLeadOut"
+    }
+
+    Assert-Test "1b. Self-verification prelude (admin-gated positive, negative ACL/ADS/tamper/extra/reparse/dot-source/%ProgramFiles%)" {
+        # 1b-1. Positive real admin-owned directory passes self-check WITHOUT -TestOnlyTrustSource (gated on Administrator role)
+        if ($script:IsCurrentAdmin) {
+            $adminDir = Join-Path $testRoot "admin_selfcheck_ok"
+            New-SyntheticProvisionerDir -DestinationDir $adminDir -WriteProvisionerJson
+            $adminAcl = New-Object System.Security.AccessControl.DirectorySecurity
+            $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+            $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+            $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+            $inh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+            $prop = [System.Security.AccessControl.PropagationFlags]::None
+            $adminAcl.SetOwner($adminSid)
+            $adminAcl.SetAccessRuleProtection($true, $false)
+            $adminAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))
+            $adminAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))
+            $adminAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inh, $prop, [System.Security.AccessControl.AccessControlType]::Allow)))
+            [System.IO.Directory]::SetAccessControl($adminDir, $adminAcl)
+
+            $adminProv = Join-Path $adminDir "Elevated-AimProvisioner.ps1"
+            $rAdminPos = Invoke-ProvisionerCli -TargetPath $adminProv -NoTestOnlyTrustSource -CliArgs @("-Action", "InspectAimCab", "-CabPath", (Join-Path $testRoot "absent.cab"), "-AsJson")
+            Assert-Equal $rAdminPos.ExitCode 0 "Elevated real admin-owned directory self-check failed: $($rAdminPos.Output)"
+            $rAdminJson = $rAdminPos.Output.Trim() | ConvertFrom-Json
+            Assert-Equal ([bool]$rAdminJson.ok) $false "Expected InspectAimCab JSON output on positive admin self-check"
+
+            # On routine runs (non-InstallSelf, non-TestOnlyTrustSource), :Zone.Identifier ADS must be rejected
+            $zFile = Join-Path $adminDir "lib\AimReadOnlyCommon.ps1"
+            Set-Content -LiteralPath $zFile -Stream "Zone.Identifier" -Value "[ZoneTransfer]`r`nZoneId=3"
+            $rZoneRoutine = Invoke-ProvisionerCli -TargetPath $adminProv -NoTestOnlyTrustSource -CliArgs @("-Action", "InspectAimCab", "-CabPath", (Join-Path $testRoot "absent.cab"), "-AsJson")
+            Assert-Equal $rZoneRoutine.ExitCode 1 "Routine run with :Zone.Identifier ADS must fail self-check"
+            Assert-True ($rZoneRoutine.Output -match "alternate data stream 'Zone\.Identifier'") "Expected Zone.Identifier rejection: $($rZoneRoutine.Output)"
+            Remove-Item -LiteralPath $zFile -Stream "Zone.Identifier" -Force
+
+            # Missing provisioner.json must fail routine self-check
+            $pjBackup = [System.IO.File]::ReadAllBytes((Join-Path $adminDir "provisioner.json"))
+            Remove-Item -LiteralPath (Join-Path $adminDir "provisioner.json") -Force
+            $rMissingPj = Invoke-ProvisionerCli -TargetPath $adminProv -NoTestOnlyTrustSource -CliArgs @("-Action", "InspectAimCab", "-CabPath", (Join-Path $testRoot "absent.cab"), "-AsJson")
+            Assert-Equal $rMissingPj.ExitCode 1 "Missing provisioner.json must fail routine self-check"
+            Assert-True ($rMissingPj.Output -match "Missing integrity manifest 'provisioner\.json'") "Expected missing provisioner.json error: $($rMissingPj.Output)"
+            [System.IO.File]::WriteAllBytes((Join-Path $adminDir "provisioner.json"), $pjBackup)
+        }
+
+        # 1b-2. Unconditional negative tests (unprotected root ACL, non-admin owner/write ACE, ADS, tampered/missing provisioner.json, modified lib, extra file, reparse, dot-source, %ProgramFiles%)
+        $negDir = Join-Path $testRoot "neg_selfcheck"
+        New-SyntheticProvisionerDir -DestinationDir $negDir -WriteProvisionerJson
+        $negProv = Join-Path $negDir "Elevated-AimProvisioner.ps1"
+
+        # Unprotected root ACL (AreAccessRulesProtected = $false) rejected without -TestOnlyTrustSource
+        $rUnprot = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText "& '$($negProv.Replace("'", "''"))' -Action InspectAimCab -CabPath 'C:\missing.cab' -AsJson"
+        Assert-Equal $rUnprot.ExitCode 1 "Unprotected root ACL must fail self-check"
+        Assert-True ($rUnprot.Output -match 'AreAccessRulesProtected=true') "Expected protected ACL error: $($rUnprot.Output)"
+
+        # Protected ACL with non-admin owner / non-admin write ACE rejected without -TestOnlyTrustSource
+        $protUserDir = Join-Path $testRoot "neg_prot_nonadmin"
+        New-SyntheticProvisionerDir -DestinationDir $protUserDir -WriteProvisionerJson
+        $curIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $nonAdminAcl = New-Object System.Security.AccessControl.DirectorySecurity
+        $nonAdminAcl.SetAccessRuleProtection($true, $false)
+        $nonAdminAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curIdentity, [System.Security.AccessControl.FileSystemRights]::FullControl, ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit), [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+        [System.IO.Directory]::SetAccessControl($protUserDir, $nonAdminAcl)
+        $protUserProv = Join-Path $protUserDir "Elevated-AimProvisioner.ps1"
+        $rNonAdm = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText "& '$($protUserProv.Replace("'", "''"))' -Action InspectAimCab -CabPath 'C:\missing.cab' -AsJson"
+        Assert-Equal $rNonAdm.ExitCode 1 "Protected non-admin directory must fail self-check"
+        Assert-True ($rNonAdm.Output -match 'not owned by Administrators or SYSTEM|disallowed write access') "Expected non-admin owner/ACE error: $($rNonAdm.Output)"
+
+        # Dot-source refusal without -TestOnlyTrustSource
+        $rDotNoFlag = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText ". '$($negProv.Replace("'", "''"))'"
+        Assert-Equal $rDotNoFlag.ExitCode 1 "Dot-source without -TestOnlyTrustSource must fail self-check"
+        Assert-True ($rDotNoFlag.Output -match 'AreAccessRulesProtected=true') "Dot-source without -TestOnlyTrustSource must enforce ACL self-check: $($rDotNoFlag.Output)"
+
+        # %ProgramFiles% refusal under -TestOnlyTrustSource (SelfUpdate, InstallSelf, Prelude RootDir, Remove-InstalledProvisionerDir)
+        $pfSub = Join-Path $env:ProgramFiles "CachedRamBuild"
+        $rPfSelfUp = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "SelfUpdate", "-MaxProtocol", "1", "-InstallDir", $pfSub)
+        Assert-Equal $rPfSelfUp.ExitCode 1 "SelfUpdate targeting %ProgramFiles% under -TestOnlyTrustSource must fail"
+        Assert-True ($rPfSelfUp.Output -match 'Refusing Program Files -InstallDir') "Unexpected ProgramFiles SelfUpdate msg: $($rPfSelfUp.Output)"
+
+        $rPfInstSelf = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "InstallSelf", "-InstallDir", $pfSub)
+        Assert-Equal $rPfInstSelf.ExitCode 1 "InstallSelf targeting %ProgramFiles% under -TestOnlyTrustSource must fail"
+        Assert-True ($rPfInstSelf.Output -match 'Refusing Program Files -InstallDir') "Unexpected ProgramFiles InstallSelf msg: $($rPfInstSelf.Output)"
+
+        $rPfRoot = Invoke-ProvisionerDotSourcedChild @"
+`$threw = `$false
+try {
+    Invoke-ProvisionerSelfCheckPrelude -RootDir '$($pfSub.Replace("'", "''"))' -ActionName 'Mount' -IsDotSourced:`$false -IsTestOnly:`$true -TargetInstallDir '' -LocalSrcPath ''
+} catch { `$threw = `$_.Exception.Message -match 'Refusing Program Files provisioner root' }
+if (-not `$threw) { throw 'Expected ProgramFiles root refusal' }
+`$threwRem = `$false
+try {
+    Remove-InstalledProvisionerDir -InstallDir '$($pfSub.Replace("'", "''"))' -TestOnlyTrustSource
+} catch { `$threwRem = `$_.Exception.Message -match 'Refusing Remove-InstalledProvisionerDir on Program Files' }
+if (-not `$threwRem) { throw 'Expected Remove-InstalledProvisionerDir ProgramFiles refusal' }
+Write-Output 'PF_REFUSAL_OK'
+"@
+        Assert-Equal $rPfRoot.ExitCode 0 "ProgramFiles refusal child failed: $($rPfRoot.Output)"
+        Assert-True ($rPfRoot.Output -match 'PF_REFUSAL_OK') "Expected PF_REFUSAL_OK"
+
+        # Modified lib/*.ps1 SHA-256 mismatch caught by provisioner.json check
+        $modDir = Join-Path $testRoot "neg_mod_lib"
+        New-SyntheticProvisionerDir -DestinationDir $modDir -WriteProvisionerJson
+        $modLib = Join-Path $modDir "lib\AimReadOnlyCommon.ps1"
+        [System.IO.File]::AppendAllText($modLib, "`n# tampered`n")
+        $rMod = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $modDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        Assert-Equal $rMod.ExitCode 1 "Modified lib/*.ps1 must fail provisioner.json integrity check"
+        Assert-True ($rMod.Output -match "Integrity check failed for 'lib/AimReadOnlyCommon\.ps1'") "Unexpected modified lib msg: $($rMod.Output)"
+
+        # Tampered provisioner.json (missing entry / count mismatch)
+        $tamperDir = Join-Path $testRoot "neg_tamper_pj"
+        New-SyntheticProvisionerDir -DestinationDir $tamperDir -WriteProvisionerJson
+        [System.IO.File]::WriteAllText((Join-Path $tamperDir "provisioner.json"), '{"protocol":1,"version":"3.0.0","releaseTag":"v3.0.0","catalogVersion":1,"files":{"Elevated-AimProvisioner.ps1":"AAAA"}}')
+        $rTamper = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $tamperDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        Assert-Equal $rTamper.ExitCode 1 "Tampered provisioner.json must fail self-check"
+        Assert-True ($rTamper.Output -match 'provisioner\.json files count mismatch') "Unexpected tampered provisioner.json msg: $($rTamper.Output)"
+
+        # Unexpected extra .ps1 / .json file rejected
+        $extraDir = Join-Path $testRoot "neg_extra_file"
+        New-SyntheticProvisionerDir -DestinationDir $extraDir -WriteProvisionerJson
+        [System.IO.File]::WriteAllText((Join-Path $extraDir "lib\rogue.ps1"), "# evil")
+        $rExtra = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $extraDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        Assert-Equal $rExtra.ExitCode 1 "Unexpected extra .ps1 file must fail self-check"
+        Assert-True ($rExtra.Output -match "Unexpected script/JSON file.*lib/rogue\.ps1") "Unexpected extra file msg: $($rExtra.Output)"
+        Remove-Item -LiteralPath (Join-Path $extraDir "lib\rogue.ps1") -Force
+
+        [System.IO.File]::WriteAllText((Join-Path $extraDir "rogue.json"), "{}")
+        $rExtraJson = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $extraDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        Assert-Equal $rExtraJson.ExitCode 1 "Unexpected extra .json file must fail self-check"
+        Assert-True ($rExtraJson.Output -match "Unexpected script/JSON file.*rogue\.json") "Unexpected extra json msg: $($rExtraJson.Output)"
+
+        # Non-:Zone.Identifier ADS detected via Get-Item -Stream * (and prove File.Exists(:Zone.Identifier) is false while Get-Item -Stream * detects it)
+        $adsDir = Join-Path $testRoot "neg_ads"
+        New-SyntheticProvisionerDir -DestinationDir $adsDir -WriteProvisionerJson
+        $adsTarget = Join-Path $adsDir "lib\AimTrust.ps1"
+        Set-Content -LiteralPath $adsTarget -Stream "Zone.Identifier" -Value "[ZoneTransfer]`r`nZoneId=3"
+        Assert-Equal ([System.IO.File]::Exists($adsTarget + ':Zone.Identifier')) $false "mscorlib File.Exists(:Zone.Identifier) returns False (proving why Get-Item -Stream * is required)"
+        Assert-True ((@(Get-Item -LiteralPath $adsTarget -Stream * | Where-Object { $_.Stream -eq 'Zone.Identifier' })).Count -eq 1) "Get-Item -Stream * must detect Zone.Identifier"
+        Remove-Item -LiteralPath $adsTarget -Stream "Zone.Identifier" -Force
+
+        Set-Content -LiteralPath $adsTarget -Stream "evilstream" -Value "payload"
+        $rAds = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $adsDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        Assert-Equal $rAds.ExitCode 1 "Non-Zone.Identifier ADS must fail self-check even under -TestOnlyTrustSource"
+        Assert-True ($rAds.Output -match "Unexpected alternate data stream 'evilstream'") "Unexpected ADS msg: $($rAds.Output)"
+
+        # Reparse point (junction for lib\ and ancestor junction) rejected
+        $repDir = Join-Path $testRoot "neg_reparse"
+        New-SyntheticProvisionerDir -DestinationDir $repDir -WriteProvisionerJson
+        $repRealLib = Join-Path $testRoot "neg_reparse_real_lib"
+        Move-Item -LiteralPath (Join-Path $repDir "lib") -Destination $repRealLib
+        $null = & cmd /c mklink /J "`"$(Join-Path $repDir 'lib')`"" "`"$repRealLib`""
+        Assert-Equal $LASTEXITCODE 0 "mklink /J failed"
+        try {
+            $rRepLib = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $repDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+            Assert-Equal $rRepLib.ExitCode 1 "Junction lib\ must fail self-check"
+            Assert-True ($rRepLib.Output -match 'ReparsePoint detected') "Expected ReparsePoint detected: $($rRepLib.Output)"
+        }
+        finally {
+            [System.IO.Directory]::Delete((Join-Path $repDir "lib"), $false)
         }
     }
 
@@ -89,8 +658,8 @@ try {
         Assert-True ($r4.ExitCode -ne 0) "Invalid -Dynamic 2 must fail"
     }
 
-    # Dot-source Elevated-AimProvisioner.ps1 (dot-source guard skips Invoke-ProvisionerMain)
-    . $provPath
+    # Dot-source Elevated-AimProvisioner.ps1 with -TestOnlyTrustSource
+    . $provPath -TestOnlyTrustSource
     $origAssertAdminOnlyStagingBase = (Get-Item -LiteralPath "Function:\Assert-AdminOnlyStagingBase").ScriptBlock
 
     Assert-Test "3. Strict input, security, NTFS reparse path chain, ZipSlip & SHA-256 validation" {
@@ -110,7 +679,7 @@ try {
         foreach ($badSid in @("", "   ", "S-1-5-18", "bad", "S-1-5-21-abc", "S-1-12-1-abc", "S-1-12-2-123")) {
             Assert-Throws { Assert-ValidUserSid -Sid $badSid } "" "SID '$badSid' must throw"
         }
-        $rEmptySid = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Install", "-DriveLetter", "W")
+        $rEmptySid = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", "W")
         Assert-Equal $rEmptySid.ExitCode 1 "Empty -UserSid CLI must exit 1"
         Assert-True ($rEmptySid.Output -match 'Invalid -UserSid') "Empty -UserSid CLI must report Invalid -UserSid: $($rEmptySid.Output)"
 
@@ -231,12 +800,10 @@ try {
         $otherCim = @(Get-OtherAimDisks -ExcludeDriveLetter 'R' -RegistrySnapshot @{} -AimListOutput "" -CimVirtualDisks @([pscustomobject]@{ DeviceID = '\\.\PHYSICALDRIVE2'; PNPDeviceID = 'VEN_ARSENAL&PROD_VIRTUAL'; DriveLetters = @('S') }) -RamDynCommandLines @())
         Assert-True ((@($otherCim | Where-Object { $_.DriveLetter -eq 'S' })).Count -ge 1) "Expected S finding from CIM"
 
-        # Stripping executable path avoids false match on C:\Program Files\...
         $otherProc = @(Get-OtherAimDisks -ExcludeDriveLetter 'R' -RegistrySnapshot @{} -AimListOutput "" -CimVirtualDisks @() -RamDynCommandLines @('"C:\Program Files\AIM Toolkit\RamDyn.exe" S:'))
         Assert-Equal $otherProc.Count 1 "Expected exact 1 finding (S, not C)"
         Assert-Equal $otherProc[0].DriveLetter 'S' "Expected S from RamDyn.exe command line"
 
-        # Backing/image path on another drive before target R: must NOT trigger otherAimDisks finding
         $backingSelf = @(Get-OtherAimDisks -ExcludeDriveLetter 'R' -RegistrySnapshot @{} -AimListOutput "" -CimVirtualDisks @() -RamDynCommandLines @('"D:\Program Files\AIM\RamDyn.exe" "C:\Temp\backing.img" R:'))
         Assert-Equal $backingSelf.Count 0 "Backing image path before R: must not yield false finding"
 
@@ -246,7 +813,6 @@ try {
 
         Assert-True (Test-CommandLineMatchesDrive -CommandLine '"D:\Tools\RamDyn.exe" R:' -DriveLetter 'R') "Matches R:"
 
-        # Regression: two-step aim_ll.exe -l -> -l -u <hex> enumeration feeds Get-AimListDisks & Test-ActiveAimVolume
         $twoStepAimDir = Join-Path $testRoot "fake_aim_twostep"
         [System.IO.Directory]::CreateDirectory($twoStepAimDir) | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $twoStepAimDir 'aim_ll.exe'), 'MZ-fake')
@@ -287,7 +853,6 @@ if ((@(`$otherListFindings | Where-Object { `$_.Source -eq 'AimLlDevice' })).Cou
 if (-not (Test-ActiveAimVolume -DriveLetter 'R')) {
     throw 'Test-ActiveAimVolume must return true for R when aim_ll -l -u and CIM both report R'
 }
-# Verify Test-AimRebootRequired queries Get-Service when -PhdskmntStatus is omitted (no [string]=null coercion bug)
 function Get-Service { param([string]`$Name='', [string]`$ErrorAction='') return [pscustomobject]@{ Status = 'Running' } }
 if (Test-AimRebootRequired -MountSucceeded:`$false -PendingFileRenameOperations @() -PhdskmntPnpErrorCodes @()) {
     throw 'Test-AimRebootRequired must return false when mocked phdskmnt service is Running'
@@ -319,15 +884,14 @@ Write-Output 'TWO_STEP_AIMLL_OK'
 
         Invoke-WithProvisionerMutexTestLock {
             # 6a. -UpdateOnly parameter validation & optional -DriveLetter
-            $rNonInstall = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", $substDrive, "-UpdateOnly")
+            $rNonInstall = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", $substDrive, "-UpdateOnly")
             Assert-Equal $rNonInstall.ExitCode 1 "-UpdateOnly with -Action Mount must fail"
             Assert-True ($rNonInstall.Output -match '-UpdateOnly can only be used with -Action Install') "Unexpected -UpdateOnly non-Install msg: $($rNonInstall.Output)"
 
-            $rNoInstaller = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UpdateOnly")
+            $rNoInstaller = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UpdateOnly")
             Assert-Equal $rNoInstaller.ExitCode 1 "-UpdateOnly without -InstallerPath must fail"
             Assert-True ($rNoInstaller.Output -match '-InstallerPath and -ExpectedSha256 are required when -UpdateOnly') "Unexpected -UpdateOnly missing installer msg: $($rNoInstaller.Output)"
 
-            # -UpdateOnly without -DriveLetter reaches Expand-VerifiedAimPackage cleanly (no Invalid -DriveLetter)
             $rUpdateNoDrive = Invoke-ProvisionerDotSourcedChild @"
 function Assert-AdminOnlyStagingBase { return '$testStageBase' }
 `$Action = 'Install'
@@ -347,7 +911,7 @@ Write-Output 'UPDATE_NO_DRIVE_OK'
             Assert-True ($rUpdateNoDrive.Output -match 'UPDATE_NO_DRIVE_OK') "Expected UPDATE_NO_DRIVE_OK"
 
             # 6b. Fresh Install fails on occupied subst drive, whereas Install -UpdateOnly bypasses occupied-drive check
-            $rFreshOcc = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
+            $rFreshOcc = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
             Assert-Equal $rFreshOcc.ExitCode 1 "Fresh Install on occupied drive must fail"
             Assert-True ($rFreshOcc.Output -match 'already occupied') "Fresh Install must report already occupied: $($rFreshOcc.Output)"
 
@@ -370,7 +934,7 @@ Write-Output 'UPDATE_OCC_OK'
             Assert-True ($rUpdateOcc.Output -match 'UPDATE_OCC_OK') "Expected UPDATE_OCC_OK"
 
             # 6c. Rebuild validates inputs and package BEFORE calling Invoke-DismountAimVolume
-            $rRebuildCli = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Rebuild", "-DriveLetter", $substDrive, "-OldDriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
+            $rRebuildCli = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Rebuild", "-DriveLetter", $substDrive, "-OldDriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
             Assert-Equal $rRebuildCli.ExitCode 1 "Rebuild non-elevated CLI must exit 1"
             Assert-True ($rRebuildCli.Output -notmatch 'STATUS=UNMOUNTED') "Rebuild must abort BEFORE dismounting old drive"
 
@@ -401,7 +965,7 @@ Write-Output 'REBUILD_ORDER_OK'
             Assert-True ($rbRes.Output -match 'REBUILD_ORDER_OK') "Expected REBUILD_ORDER_OK"
 
             # 6d. UninstallAll validates mismatched -DriveLetter/-OldDriveLetter and cleans up AIMtkRD on -UninstallDriver:$false with 0 disks
-            $rUninstMismatch = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "UninstallAll", "-DriveLetter", "W", "-OldDriveLetter", "Z")
+            $rUninstMismatch = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "UninstallAll", "-DriveLetter", "W", "-OldDriveLetter", "Z")
             Assert-Equal $rUninstMismatch.ExitCode 1 "UninstallAll mismatch must fail"
             Assert-True ($rUninstMismatch.Output -match 'Ambiguous UninstallAll target') "Expected Ambiguous UninstallAll target: $($rUninstMismatch.Output)"
 
@@ -435,12 +999,16 @@ Write-Output 'UNINSTALL_GUARD_OK'
         }
     }
 
-    Assert-Test "7. Pinned 20260420 archive contract, v1.3.0 parameter validation matrix & removal of v1.2.0 symbols" {
-        Assert-Equal $script:PinnedAimVersion '20260420' "PinnedAimVersion must be 20260420"
-        Assert-Equal $script:PinnedAimInstallerSha256 '83B88E533DD10917EE38E6B2DE3181C7DABB830C9AFC76CEA366DDC662BBC400' "PinnedAimInstallerSha256 mismatch"
-        Assert-True (-not (Test-Path 'Variable:\PinnedAimBinaryHashes')) "v1.2.0 PinnedAimBinaryHashes must be removed"
-        Assert-True (-not (Test-Path 'Function:\Assert-PinnedAimBinary')) "v1.2.0 Assert-PinnedAimBinary must be removed"
-        Assert-True (-not (Test-Path 'Function:\Assert-AimToolkitInstalled')) "v1.2.0 Assert-AimToolkitInstalled must be removed"
+    Assert-Test "7. Trusted catalog 20260420 default contract, v1.3.0 parameter validation matrix & removal of legacy symbols" {
+        $defRel = Get-DefaultTrustedAimRelease
+        Assert-Equal $defRel.version '20260420' "Default catalog release must be 20260420"
+        Assert-Equal $defRel.archiveSha256 '83B88E533DD10917EE38E6B2DE3181C7DABB830C9AFC76CEA366DDC662BBC400' "Default archiveSha256 mismatch"
+        foreach ($oldVar in @('PinnedAimVersion', 'PinnedAimInstallerSha256', 'PinnedAimInstalledFiles', 'PinnedAimManifestSha256', 'PinnedAimBinaryHashes')) {
+            Assert-True (-not (Test-Path "Variable:\$oldVar")) "Legacy variable '$oldVar' must be removed"
+        }
+        foreach ($oldFn in @('Assert-PinnedAimBinary', 'Assert-AimToolkitInstalled', 'Test-SnapshotMatchesPinnedAim')) {
+            Assert-True (-not (Test-Path "Function:\$oldFn")) "Legacy function '$oldFn' must be removed"
+        }
 
         $src = [System.IO.File]::ReadAllText($provPath)
         Assert-True ($src -notmatch 'AllowUnpinnedAimVersion') "v1.2.0 -AllowUnpinnedAimVersion parameter must be removed"
@@ -450,36 +1018,31 @@ Write-Output 'UNINSTALL_GUARD_OK'
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
         $otherDigest = ("a" * 64)
 
-        # -AllowUnpinnedInstaller requires -InstallerPath
-        $rUnpinNoPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-AllowUnpinnedInstaller")
+        $rUnpinNoPath = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-AllowUnpinnedInstaller")
         Assert-Equal $rUnpinNoPath.ExitCode 1 "-AllowUnpinnedInstaller without -InstallerPath must fail"
         Assert-True ($rUnpinNoPath.Output -match '-AllowUnpinnedInstaller can only be used when -InstallerPath is provided') "Unexpected error: $($rUnpinNoPath.Output)"
 
-        # -RefreshTrustedAimHashes cannot be used with -InstallerPath
-        $rRefWithPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Install", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
+        $rRefWithPath = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
         Assert-Equal $rRefWithPath.ExitCode 1 "-RefreshTrustedAimHashes with -InstallerPath must fail"
         Assert-True ($rRefWithPath.Output -match '-RefreshTrustedAimHashes cannot be used together with -InstallerPath') "Unexpected error: $($rRefWithPath.Output)"
 
-        # -RefreshTrustedAimHashes requires 64-hex -ExpectedInstalledDigest
-        $rRefNoDig = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes")
+        $rRefNoDig = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes")
         Assert-Equal $rRefNoDig.ExitCode 1 "-RefreshTrustedAimHashes without -ExpectedInstalledDigest must fail"
         Assert-True ($rRefNoDig.Output -match '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest') "Unexpected error: $($rRefNoDig.Output)"
 
-        $rRefBadDig = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", "not-64-hex")
+        $rRefBadDig = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", "not-64-hex")
         Assert-Equal $rRefBadDig.ExitCode 1 "-RefreshTrustedAimHashes with malformed -ExpectedInstalledDigest must fail"
         Assert-True ($rRefBadDig.Output -match '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest') "Unexpected error: $($rRefBadDig.Output)"
 
-        # -ExpectedInstalledDigest without -RefreshTrustedAimHashes must fail
-        $rDigOnly = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-ExpectedInstalledDigest", $otherDigest)
+        $rDigOnly = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-ExpectedInstalledDigest", $otherDigest)
         Assert-Equal $rDigOnly.ExitCode 1 "-ExpectedInstalledDigest without -RefreshTrustedAimHashes must fail"
         Assert-True ($rDigOnly.Output -match '-ExpectedInstalledDigest was provided without -RefreshTrustedAimHashes') "Unexpected error: $($rDigOnly.Output)"
 
-        # -RefreshTrustedAimHashes rejected on signed-only actions (Unmount, SetDefenderExclusion, UninstallAll -UninstallDriver:$false)
         foreach ($badActArgs in @(
             @("-Action", "Unmount", "-DriveLetter", "W", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest),
             @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
         )) {
-            $rSignedOnly = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs $badActArgs
+            $rSignedOnly = Invoke-TestProvisionerCliInProcess -CliArgs $badActArgs
             Assert-Equal $rSignedOnly.ExitCode 1 "Signed-only action with -RefreshTrustedAimHashes must fail ($($badActArgs -join ' '))"
             Assert-True ($rSignedOnly.Output -match '-RefreshTrustedAimHashes cannot be used with action') "Unexpected signed-only error: $($rSignedOnly.Output)"
         }
@@ -503,12 +1066,30 @@ Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
         Assert-True ($rUninstFalseRef.Output -match 'UNINSTALL_FALSE_REFRESH_REJECTED_OK') "Expected UNINSTALL_FALSE_REFRESH_REJECTED_OK"
     }
 
-    Assert-Test "8. Real Assert-AdminOnlyStagingBase, hash-after-stage TOCTOU, Assert-SafeExtractedTree & synthetic zip->cab extraction" {
+    Assert-Test "8. Ancestor-aware Assert-AdminOnlyStagingBase, hash-after-stage TOCTOU, Assert-SafeExtractedTree & multi-version catalog zip->cab" {
         # 8a. Real Assert-AdminOnlyStagingBase rejects user-writable temp and reparse points
         $userTempDir = Join-Path $testRoot "user_writable_stage"
         [System.IO.Directory]::CreateDirectory($userTempDir) | Out-Null
         Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $userTempDir) $false "User-writable temp must fail Test-AdminOnlyDirectoryAcl"
         Assert-Throws { Assert-AdminOnlyStagingBase -CandidatePath $userTempDir -NoFallback } "not admin-only" "Assert-AdminOnlyStagingBase -NoFallback must reject user-writable temp"
+
+        # GenericRead (0x80000000 / -2147483648) ACE must never throw UInt32 overflow in Test-AdminOnlyDirectoryAcl
+        $genReadDir = Join-Path $testRoot "generic_read_acl"
+        [System.IO.Directory]::CreateDirectory($genReadDir) | Out-Null
+        $icaclsExe = Join-Path $env:SystemRoot "System32\icacls.exe"
+        $icOut = (& $icaclsExe $genReadDir /grant "*S-1-5-32-545:(OI)(CI)(GR)" /grant "*S-1-5-18:(OI)(CI)(GR)" 2>&1 | Out-String)
+        Assert-Equal $LASTEXITCODE 0 "icacls (GR) grant failed: $icOut"
+        $grRulesCheck = @([System.IO.Directory]::GetAccessControl($genReadDir).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { ([int]$_.FileSystemRights) -eq -2147483648 })
+        Assert-True ($grRulesCheck.Count -ge 1) "Expected GenericRead (-2147483648) ACE on '$genReadDir'"
+        Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $genReadDir) $false "GenericRead (0x80000000) on non-admin dir must return false without UInt32 overflow"
+        if ($script:IsCurrentAdmin) {
+            $icOutAdm = (& $icaclsExe $genReadDir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-32-545:(OI)(CI)(GR)" 2>&1 | Out-String)
+            Assert-Equal $LASTEXITCODE 0 "icacls admin+GR failed: $icOutAdm"
+            $admGrAcl = [System.IO.Directory]::GetAccessControl($genReadDir)
+            $admGrAcl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+            [System.IO.Directory]::SetAccessControl($genReadDir, $admGrAcl)
+            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $genReadDir) $true "Admin-owned dir with Users GenericRead (0x80000000) ACE must pass without UInt32 overflow"
+        }
 
         $juncStageTarget = Join-Path $testRoot "stage_junc_target"
         $juncStageLink = Join-Path $testRoot "stage_junc_link"
@@ -516,9 +1097,38 @@ Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
         $null = & cmd /c mklink /J "`"$juncStageLink`"" "`"$juncStageTarget`""
         try {
             Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $juncStageLink) $false "ReparsePoint must fail Test-AdminOnlyDirectoryAcl"
+            Assert-Throws { Assert-AdminOnlyStagingBase -CandidatePath $userTempDir -FallbackPath $juncStageLink } "ReparsePoint" "Fallback reparse point must throw"
         }
         finally {
             [System.IO.Directory]::Delete($juncStageLink, $false)
+        }
+
+        if ($script:IsCurrentAdmin) {
+            # Verify ancestor-aware Test-AdminOnlyDirectoryAcl + hardened parent+child fallback
+            $admBase = Join-Path $testRoot "adm_ancestor_parent"
+            $admChild = Join-Path $admBase "child_run"
+            [System.IO.Directory]::CreateDirectory($admChild) | Out-Null
+            $admAcl = New-Object System.Security.AccessControl.DirectorySecurity
+            $admSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+            $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+            $inh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+            $admAcl.SetOwner($admSid)
+            $admAcl.SetAccessRuleProtection($true, $false)
+            $admAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+            $admAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+            [System.IO.Directory]::SetAccessControl($admBase, $admAcl)
+            # Re-create child so it inherits from $admBase (AreAccessRulesProtected = $false on child)
+            [System.IO.Directory]::Delete($admChild, $false)
+            [System.IO.Directory]::CreateDirectory($admChild) | Out-Null
+            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $admChild) $true "Inheriting child under protected admin-only parent must pass ancestor-aware Test-AdminOnlyDirectoryAcl"
+            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $admChild -RequireDirectProtection) $false "-RequireDirectProtection must reject inheriting child"
+            Assert-Equal (Assert-AdminOnlyStagingBase -CandidatePath $admChild -NoFallback) $admChild "Assert-AdminOnlyStagingBase must accept inheriting child under protected admin-only parent"
+
+            $fbCustom = Join-Path $testRoot "adm_fb_parent\stage"
+            $fbRes = Assert-AdminOnlyStagingBase -CandidatePath $userTempDir -FallbackPath $fbCustom
+            Assert-Equal $fbRes $fbCustom "Hardened parent+child fallback returned unexpected path"
+            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path (Split-Path -Parent $fbCustom) -RequireDirectProtection) $true "Fallback parent must have direct protection"
+            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $fbCustom -RequireDirectProtection) $true "Fallback child must have direct protection"
         }
 
         # 8b. Assert-SafeExtractedTree rejects ReparsePoint and unexpected ADS on config.exe
@@ -599,8 +1209,6 @@ Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
         }
         $synthSha = (Get-FileSha256Hex -FilePath $synthZip).ToLowerInvariant()
 
-        # Verify hash-after-stage order: copy happens to $stageDir\installer.zip and only staged file is hashed;
-        # positive path extracts files.cab with expand.exe and cleans up with Remove-StagingDirsSafe.
         $extractChild = Invoke-ProvisionerDotSourcedChild @"
 function Assert-AdminOnlyStagingBase { return '$testStageBase' }
 function Test-AimAuthenticodeSubject { param([string]`$FilePath, [string]`$ExpectedCommonName) }
@@ -621,7 +1229,6 @@ try {
 }
 if (-not `$failedUnpinned) { throw 'Expected AIM_UNPINNED_INSTALLER for non-pinned archive' }
 
-# Verify archive was hashed ONLY after copying into stagingBase (never re-opened at source path)
 `$zipHashes = @(`$script:hashedPaths | Where-Object { `$_.EndsWith('installer.zip') })
 if (`$zipHashes.Count -ne 1 -or (-not `$zipHashes[0].StartsWith('$testStageBase', [System.StringComparison]::OrdinalIgnoreCase))) {
     throw "Expected single hash on staged installer.zip inside '$testStageBase', got: `$(`$script:hashedPaths -join '; ')"
@@ -642,11 +1249,33 @@ if ([System.IO.Directory]::Exists(`$staged.StageDir) -or [System.IO.Directory]::
     throw 'Remove-StagingDirsSafe did not clean up staging dirs'
 }
 
-# 3. When archive matches PinnedAimInstallerSha256, Expand-VerifiedAimPackage passes WITHOUT -AllowUnpinnedInstaller
-`$script:PinnedAimInstallerSha256 = '$synthSha'.ToUpperInvariant()
-`$stagedPin = Expand-VerifiedAimPackage -InstallerPath '$synthZip' -ExpectedSha256 '$synthSha'
+# 3. Synthetic multi-version catalog injection: non-default release 20260501 matches $synthSha without -AllowUnpinnedInstaller
+`$baseDef = Get-DefaultTrustedAimRelease
+`$synthFilesMap = @{}
+foreach (`$k in `$baseDef.installedFiles.Keys) { `$synthFilesMap[`$k] = `$baseDef.installedFiles[`$k] }
+`$synthCat = ConvertTo-NormalizedTrustedAimCatalog -RawCatalog @{
+    schemaVersion  = 1
+    catalogVersion = 2
+    defaultVersion = '20260420'
+    releases       = @{
+        '20260420' = @{
+            url            = `$baseDef.url
+            bytes          = `$baseDef.bytes
+            archiveSha256  = `$baseDef.archiveSha256
+            installedFiles = `$synthFilesMap
+        }
+        '20260501' = @{
+            url            = 'https://downloads.sourceforge.net/project/aim-toolkit/20260501/AIMtk.zip'
+            bytes          = 123456
+            archiveSha256  = '$synthSha'
+            installedFiles = `$synthFilesMap
+        }
+    }
+}
+`$stagedPin = Expand-VerifiedAimPackage -InstallerPath '$synthZip' -ExpectedSha256 '$synthSha' -Catalog `$synthCat
 try {
     if (`$stagedPin.ArchiveSha256 -ne '$synthSha'.ToUpperInvariant()) { throw 'ArchiveSha256 mismatch on pinned pass' }
+    if (-not `$stagedPin.IsPinned -or `$stagedPin.MatchedRelease.version -ne '20260501') { throw 'Expected MatchedRelease 20260501' }
 } finally {
     Remove-StagingDirsSafe -StagedPackage `$stagedPin
 }
@@ -657,7 +1286,6 @@ Write-Output 'SYNTH_EXTRACT_OK'
     }
 
     Assert-Test "9. Defender drive check, ShellHWDetection start-type preservation, Format-NativeProcessArgument, HKCU reg CRUD & Provisioner mutex" {
-        # 9a. Set-DefenderPathExclusion refuses non-AIM drives
         $defChild = Invoke-ProvisionerDotSourcedChild @"
 function Test-ActiveAimVolume { param([string]`$DriveLetter) return `$false }
 function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter) return `$false }
@@ -673,7 +1301,6 @@ Write-Output 'DEFENDER_GUARD_OK'
         Assert-Equal $defChild.ExitCode 0 "Defender guard child failed: $($defChild.Output)"
         Assert-True ($defChild.Output -match 'DEFENDER_GUARD_OK') "Expected DEFENDER_GUARD_OK"
 
-        # 9b. Format-NativeProcessArgument edge cases
         Assert-Equal (Format-NativeProcessArgument -Argument "") '""' "Empty arg quoting"
         Assert-Equal (Format-NativeProcessArgument -Argument "plain") "plain" "Plain arg"
         Assert-Equal (Format-NativeProcessArgument -Argument "hello world") '"hello world"' "Space arg"
@@ -682,7 +1309,6 @@ Write-Output 'DEFENDER_GUARD_OK'
         Assert-Equal (Format-NativeProcessArgument -Argument 'a\"b') '"a\\\"b"' "Backslash before quote"
         Assert-Equal (Format-NativeProcessArguments -Arguments @("p", "", "a b")) 'p "" "a b"' "Joined args"
 
-        # 9c. Write-AimDriveRegistryKeys / Remove-AimDriveRegistryKeys & ShellHWDetection against throwaway HKCU key
         $hkcuBase = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
         $hkcuAimSub = "$hkcuBase\AIM-tk"
         $hkcuShwSub = "$hkcuBase\ShellHWDetection"
@@ -702,13 +1328,11 @@ Write-Output 'DEFENDER_GUARD_OK'
                 if ($null -ne $hkcuAimKey) { $hkcuAimKey.Close() }
             }
 
-            # ShellHWDetection start-type preservation (auto=2, demand=3, disabled=4)
             $shwKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcuShwSub, $true)
             $shwKey.SetValue('Start', 4, [Microsoft.Win32.RegistryValueKind]::DWord)
             $shwKey.Close()
             $savedDisabled = Save-ShellHWDetectionOriginalStart -RegistryHive CurrentUser -AimRegistrySubKey $hkcuAimSub -ShellHwServiceSubKey $hkcuShwSub
             Assert-Equal $savedDisabled 4 "Saved disabled start type"
-            # Change Start to 3 (demand) and call Save again -> must NOT overwrite saved 4
             $shwKey2 = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcuShwSub, $true)
             $shwKey2.SetValue('Start', 3, [Microsoft.Win32.RegistryValueKind]::DWord)
             $shwKey2.Close()
@@ -722,7 +1346,6 @@ Write-Output 'DEFENDER_GUARD_OK'
             Assert-Equal ([int]$shwCheckDis.GetValue('Start', -1)) 4 "HKCU Start must be restored to 4"
             $shwCheckDis.Close()
 
-            # Auto (2) case
             $shwKey3 = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcuShwSub, $true)
             $shwKey3.SetValue('Start', 2, [Microsoft.Win32.RegistryValueKind]::DWord)
             $shwKey3.Close()
@@ -743,7 +1366,6 @@ Write-Output 'DEFENDER_GUARD_OK'
             $localFallbackMutex = $null
             try {
                 if ($mHandle.Name -like 'Global\*') {
-                    # Non-elevated child cannot reopen Global\ ACL created with Synchronize-only UserSid and falls back to Local\
                     $localCreated = $false
                     $localFallbackMutex = New-Object System.Threading.Mutex($true, "Local\$($script:ProvisionerActiveMutexName)", [ref]$localCreated)
                 }
@@ -763,6 +1385,26 @@ Write-Output 'MUTEX_BUSY_OK'
 "@
                 Assert-Equal $secondRes.ExitCode 0 "Concurrent provisioner mutex probe failed: $($secondRes.Output)"
                 Assert-True ($secondRes.Output -match 'MUTEX_BUSY_OK') "Expected MUTEX_BUSY_OK"
+
+                # Explicit -TestOnlyTrustSource mutex is isolated to Local\...-Test and never collides with production mutex
+                $mTestHandle = Enter-ProvisionerActiveMutex -UserSid $curSid -TestOnlyTrustSource
+                try {
+                    Assert-Equal $mTestHandle.Name "Local\$($script:ProvisionerActiveMutexName)-Test" "Expected isolated -TestOnlyTrustSource mutex name"
+                    $secondTestRes = Invoke-ProvisionerDotSourcedChild @"
+try {
+    Enter-ProvisionerActiveMutex -UserSid '$curSid' -TestOnlyTrustSource | Out-Null
+    throw 'SECOND_TEST_MUTEX_SHOULD_FAIL'
+} catch {
+    if (`$_.Exception.Message -notmatch 'already active') { throw "Unexpected error: `$(`$_.Exception.Message)" }
+}
+Write-Output 'TEST_MUTEX_BUSY_OK'
+"@
+                    Assert-Equal $secondTestRes.ExitCode 0 "Concurrent -TestOnlyTrustSource mutex probe failed: $($secondTestRes.Output)"
+                    Assert-True ($secondTestRes.Output -match 'TEST_MUTEX_BUSY_OK') "Expected TEST_MUTEX_BUSY_OK"
+                }
+                finally {
+                    Exit-ProvisionerActiveMutex -Handle $mTestHandle
+                }
             }
             finally {
                 if ($null -ne $localFallbackMutex) {
@@ -777,7 +1419,6 @@ Write-Output 'MUTEX_BUSY_OK'
             $probeFree = $probeFreeRes.Output | ConvertFrom-Json
             Assert-Equal ([bool]$probeFree.held) $false "probe-provisioner-mutex.ps1 must report held=false after release"
 
-            # After release, re-acquire succeeds
             $mHandle2 = Enter-ProvisionerActiveMutex -UserSid $curSid
             Exit-ProvisionerActiveMutex -Handle $mHandle2
         }
@@ -801,7 +1442,6 @@ Write-Output 'MUTEX_BUSY_OK'
         Assert-True ($snap.Files.ContainsKey('driver:phdskmnt.sys')) "Entry key must include driver:phdskmnt.sys"
         Assert-True ($snap.ManifestSha256 -match '^[0-9A-F]{64}$') "ManifestSha256 must be uppercase 64-hex"
 
-        # Verify canonical digest matches independent LF-joined SHA-256 calculation
         $keysSorted = [string[]]@($snap.Files.Keys)
         [System.Array]::Sort($keysSorted, [System.StringComparer]::Ordinal)
         $canonStr = (($keysSorted | ForEach-Object { "$_=$($snap.Files[$_])" }) -join "`n")
@@ -817,12 +1457,10 @@ Write-Output 'MUTEX_BUSY_OK'
         $hkcuTrustSub = "$hkcuTrustBase\TrustedAimDigests"
         $lowerArchSha = "abcd" * 16
         try {
-            # Invalid TrustSource must be rejected by ValidateSet
             Assert-Throws {
                 Write-TrustedAimDigests -Snapshot $snap -DisplayVersion '20260420' -TrustSource 'local-install' -InstallerSha256 $lowerArchSha -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
             } "" "Invalid TrustSource outside 3-value enum must throw"
 
-            # pinned-install -> uppercase InstallerSha256 & Files subkey populated
             Write-TrustedAimDigests -Snapshot $snap -DisplayVersion '20260420' -TrustSource 'pinned-install' -InstallerSha256 $lowerArchSha -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
             $rec1 = Read-TrustedAimDigests -RegistryHive CurrentUser -RegistrySubKey $hkcuTrustSub
             Assert-True ($null -ne $rec1) "Read-TrustedAimDigests returned null"
@@ -833,7 +1471,6 @@ Write-Output 'MUTEX_BUSY_OK'
             Assert-Equal $rec1.ManifestSha256 $snap.ManifestSha256 "Recorded ManifestSha256 mismatch"
             Assert-Equal $rec1.Files.Count 7 "Files subkey count mismatch"
 
-            # Add an extra file, write 'unpinned-install', then remove it and write 'refreshed' -> stale Files entry must be purged & InstallerSha256 cleared
             $extraDll = Join-Path $aimFakeDir "extra_plugin.dll"
             [System.IO.File]::WriteAllText($extraDll, "extra")
             $snapExtra = Get-InstalledAimBinarySnapshot -AimInstallDir $aimFakeDir -DriverPath $drvFile
@@ -869,7 +1506,6 @@ Write-Output 'MUTEX_BUSY_OK'
         }
         [System.IO.File]::WriteAllText($drvInstFile, "signed-driver")
 
-        # Real Test-InstalledAimAuthenticode must fail closed on unsigned synthetic files (even before HKLM check)
         Assert-Throws {
             Assert-InstalledAimTrusted -AimInstallDir $aimInstDir -DriverPath $drvInstFile -SkipServiceCheck -RefreshTrustedAimHashes -ExpectedInstalledDigest ("0" * 64)
         } "Authenticode" "Real Assert-InstalledAimTrusted must fail closed on unsigned signed-binaries even with -RefreshTrustedAimHashes"
@@ -896,14 +1532,12 @@ function Test-AimAuthenticodeSubject {
 `$subKey = '$hkcuTrustSub2'
 `$uninstKey = '$hkcuUninstSub2'
 
-# 1. unrecorded -> AIM_TRUST_UNRECORDED
 `$threwUnrec = `$false
 try {
     Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
 } catch { `$threwUnrec = `$_.Exception.Message -match 'AIM_TRUST_UNRECORDED' }
 if (-not `$threwUnrec) { throw 'Expected AIM_TRUST_UNRECORDED' }
 
-# 2. Refresh with mismatched ExpectedInstalledDigest -> AIM_TRUST_DIGEST_MISMATCH
 `$snap0 = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
 `$threwMismatch = `$false
 try {
@@ -911,17 +1545,14 @@ try {
 } catch { `$threwMismatch = `$_.Exception.Message -match 'AIM_TRUST_DIGEST_MISMATCH' }
 if (-not `$threwMismatch) { throw 'Expected AIM_TRUST_DIGEST_MISMATCH' }
 
-# 3. Refresh with matching ExpectedInstalledDigest -> writes TrustSource='refreshed' and passes
 Assert-InstalledAimTrusted -RefreshTrustedAimHashes -ExpectedInstalledDigest `$snap0.ManifestSha256 -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
 `$rec = Read-TrustedAimDigests -RegistryHive `$hive -RegistrySubKey `$subKey
 if (`$null -eq `$rec -or `$rec.TrustSource -ne 'refreshed' -or `$rec.DisplayVersion -ne '20260420' -or `$rec.InstallerSha256 -ne '') {
     throw 'Refresh did not write expected HKCU TrustedAimDigests record'
 }
 
-# 4. verified -> passes silently
 Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$subKey -UninstallSubKey `$uninstKey -SkipServiceCheck
 
-# 5. drifted (modified RamDyn.exe) -> AIM_TRUST_DRIFTED
 [System.IO.File]::WriteAllText((Join-Path `$aimDir 'RamDyn.exe'), 'modified-ramdyn')
 `$threwMod = `$false
 try {
@@ -929,7 +1560,6 @@ try {
 } catch { `$threwMod = `$_.Exception.Message -match 'AIM_TRUST_DRIFTED.*modified:ramdyn\.exe' }
 if (-not `$threwMod) { throw 'Expected AIM_TRUST_DRIFTED for modified RamDyn.exe' }
 
-# 6. drifted (added evil.dll) -> AIM_TRUST_DRIFTED
 `$evilDll = Join-Path `$aimDir 'evil.dll'
 [System.IO.File]::WriteAllText(`$evilDll, 'planted-dll')
 `$threwAdd = `$false
@@ -939,7 +1569,6 @@ try {
 if (-not `$threwAdd) { throw 'Expected AIM_TRUST_DRIFTED for added evil.dll' }
 Remove-Item -LiteralPath `$evilDll -Force
 
-# 7. drifted (removed extra recorded file) -> AIM_TRUST_DRIFTED removed:...
 `$extraExe = Join-Path `$aimDir 'AIMtk-Dlg.exe'
 [System.IO.File]::WriteAllText(`$extraExe, 'dlg')
 `$snapWithExtra = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
@@ -951,7 +1580,6 @@ try {
 } catch { `$threwRem = `$_.Exception.Message -match 'AIM_TRUST_DRIFTED.*removed:aimtk-dlg\.exe' }
 if (-not `$threwRem) { throw 'Expected AIM_TRUST_DRIFTED for removed aimtk-dlg.exe' }
 
-# 8. signature_invalid NEVER bypassable even with -RefreshTrustedAimHashes and matching digest
 `$snapNow = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
 `$script:failSigFor = 'aim_ll.exe'
 `$threwSig = `$false
@@ -995,11 +1623,9 @@ function Test-AimAuthenticodeSubject {
 `$aimDir = '$aimEscDir'
 `$drvFile = '$drvEscFile'
 
-# Modify unsigned RamDyn.exe & omit HKLM TrustedAimDigests completely -> Test-AimLlSigned still passes
 [System.IO.File]::WriteAllText((Join-Path `$aimDir 'RamDyn.exe'), 'drifted-unsigned-ramdyn')
 Test-AimLlSigned -AimInstallDir `$aimDir -DriverPath `$drvFile -SkipServiceCheck
 
-# Action wiring: Unmount, SetDefenderExclusion, and UninstallAll -UninstallDriver:false invoke Test-AimLlSigned (NOT Assert-InstalledAimTrusted)
 `$origTestAimLlSigned = (Get-Item Function:\Test-AimLlSigned).ScriptBlock
 `$script:signedCalls = 0
 function Test-AimLlSigned { `$script:signedCalls++ }
@@ -1028,7 +1654,6 @@ if ((Invoke-ProvisionerMain -BoundParams @{}) -ne 0) { throw 'Unmount failed und
 if ((Invoke-ProvisionerMain -BoundParams @{ UninstallDriver = `$false }) -ne 0) { throw 'UninstallAll -UninstallDriver:false failed under unsigned drift' }
 if (`$script:signedCalls -lt 3) { throw "Expected Test-AimLlSigned to run on all 3 signed-only actions (got `$script:signedCalls)" }
 
-# Verify Test-AimLlSigned itself still fails closed when aim_ll.exe fails Authenticode
 Set-Item -Path Function:\Test-AimLlSigned -Value `$origTestAimLlSigned
 `$script:failSigFor = 'aim_ll.exe'
 `$threwAimLl = `$false
@@ -1044,35 +1669,63 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
         Assert-True ($escChild.Output -match 'SIGNED_ONLY_ESCAPE_OK') "Expected SIGNED_ONLY_ESCAPE_OK"
     }
 
-    Assert-Test "13. Pinned 10-file manifest auto-seed, post-install pinned check, -CleanReinstall validation & staged teardown" {
-        Assert-Equal $script:PinnedAimInstalledFiles.Count 10 "PinnedAimInstalledFiles must have 10 entries"
-        Assert-True ($script:PinnedAimManifestSha256 -match '^[0-9A-F]{64}$') "PinnedAimManifestSha256 must be uppercase 64-hex"
-        Assert-Equal $script:PinnedAimManifestSha256 (Get-CanonicalAimManifestSha256 -Files $script:PinnedAimInstalledFiles) "PinnedAimManifestSha256 must match canonical digest"
+    Assert-Test "13. Multi-version catalog auto-seed (matched version/sha), post-install matched check, -CleanReinstall & staged teardown" {
+        $defCatRel = Get-DefaultTrustedAimRelease
+        Assert-Equal $defCatRel.installedFiles.Count 10 "Default release installedFiles must have 10 entries"
+        Assert-True ($defCatRel.manifestSha256 -match '^[0-9A-F]{64}$') "manifestSha256 must be uppercase 64-hex"
+        Assert-Equal $defCatRel.manifestSha256 (Get-CanonicalAimManifestSha256 -Files $defCatRel.installedFiles) "manifestSha256 must match canonical digest"
+
+        # Verify ConvertTo-NormalizedTrustedAimCatalog normalizes lowercase keys/uppercase values and rejects bad catalogs
+        $normCat = ConvertTo-NormalizedTrustedAimCatalog -RawCatalog @{
+            schemaVersion  = 1
+            catalogVersion = 3
+            defaultVersion = '20260420'
+            releases       = @{
+                '20260420' = @{
+                    url            = 'https://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip'
+                    bytes          = 100
+                    archiveSha256  = ('ab' * 32)
+                    installedFiles = @{
+                        'AIM_LL.EXE'          = ('cd' * 32)
+                        'aim_cli.exe'         = ('ef' * 32)
+                        'aimapi.dll'          = ('11' * 32)
+                        'config.exe'          = ('22' * 32)
+                        'RamDiskUI.exe'       = ('33' * 32)
+                        'RamDyn.exe'          = ('44' * 32)
+                        'driver:phdskmnt.sys' = ('55' * 32)
+                    }
+                }
+            }
+        }
+        Assert-Equal $normCat.releases['20260420'].archiveSha256 (('AB' * 32)) "archiveSha256 must normalize uppercase in AimTrust"
+        Assert-True ($normCat.releases['20260420'].installedFiles.ContainsKey('aim_ll.exe')) "installedFiles keys must normalize lowercase"
+        Assert-Equal $normCat.releases['20260420'].installedFiles['aim_ll.exe'] (('CD' * 32)) "installedFiles values must normalize uppercase"
+
+        Assert-Throws { ConvertTo-NormalizedTrustedAimCatalog -RawCatalog @{ schemaVersion = 2; catalogVersion = 1; defaultVersion = '20260420'; releases = @{} } } "schemaVersion" "Must reject schemaVersion != 1"
+        Assert-Throws { ConvertTo-NormalizedTrustedAimCatalog -RawCatalog @{ schemaVersion = 1; catalogVersion = 1; defaultVersion = '20260420'; releases = @{ '20260420' = @{ url = 'https://evil.com/x.zip'; bytes = 1; archiveSha256 = ('a'*64); installedFiles = @{} } } } } "sourceforge" "Must reject non-SourceForge URL"
 
         $dummyPkg = Join-Path $testRoot "clean_reinstall_dummy.zip"
         [System.IO.File]::WriteAllText($dummyPkg, "dummy-clean-pkg")
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
 
-        # -CleanReinstall parameter validation matrix
-        $rCrNoPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-CleanReinstall")
+        $rCrNoPath = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-CleanReinstall")
         Assert-Equal $rCrNoPath.ExitCode 1 "-CleanReinstall without -InstallerPath must fail"
         Assert-True ($rCrNoPath.Output -match '-InstallerPath and -ExpectedSha256 are required when -CleanReinstall') "Unexpected msg: $($rCrNoPath.Output)"
 
-        $rCrUnmount = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Unmount", "-DriveLetter", "W", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        $rCrUnmount = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Unmount", "-DriveLetter", "W", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
         Assert-Equal $rCrUnmount.ExitCode 1 "-CleanReinstall on Unmount must fail"
         Assert-True ($rCrUnmount.Output -match '-CleanReinstall cannot be used with action') "Unexpected msg: $($rCrUnmount.Output)"
 
-        $rCrDef = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        $rCrDef = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
         Assert-Equal $rCrDef.ExitCode 1 "-CleanReinstall on SetDefenderExclusion must fail"
 
-        $rMountInstNoClean = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        $rMountInstNoClean = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
         Assert-Equal $rMountInstNoClean.ExitCode 1 "-InstallerPath on Mount without -CleanReinstall must fail"
         Assert-True ($rMountInstNoClean.Output -match 'Mount/UninstallAll with -CleanReinstall') "Unexpected msg: $($rMountInstNoClean.Output)"
 
-        $rCrWithRef = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", ("a" * 64))
+        $rCrWithRef = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", ("a" * 64))
         Assert-Equal $rCrWithRef.ExitCode 1 "-CleanReinstall combined with -RefreshTrustedAimHashes must fail"
 
-        # Clear-DirectoryContentsReparseSafe preserves junction target and refuses reparse-point root
         $purgeRoot = Join-Path $testRoot "purge_root"
         $purgeSub = Join-Path $purgeRoot "sub"
         $outsideKeep = Join-Path $testRoot "outside_keep"
@@ -1099,7 +1752,6 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
             [System.IO.Directory]::Delete($reparseRoot, $false)
         }
 
-        # Auto-seed HKCU TrustedAimDigests when unrecorded AND exact pinned match, vs drifted staying un-seeded
         $aimSeedDir = Join-Path $testRoot "fake_aim_autoseed"
         $drvSeedDir = Join-Path $testRoot "fake_drivers_autoseed"
         [System.IO.Directory]::CreateDirectory($aimSeedDir) | Out-Null
@@ -1112,10 +1764,6 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
 
         $hkcuSeed = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
         try {
-            $uninstSeed = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$hkcuSeed\Uninstall", $true)
-            $uninstSeed.SetValue('DisplayVersion', '20260420', [Microsoft.Win32.RegistryValueKind]::String)
-            $uninstSeed.Close()
-
             $testFreeLtr = @(Get-FreeTestDriveLetters -Count 1 -ExcludeLetters @($script:substDrive))[0]
             $seedChild = Invoke-ProvisionerDotSourcedChild @"
 function Test-AimAuthenticodeSubject { param([string]`$FilePath, [string]`$ExpectedCommonName) }
@@ -1125,14 +1773,38 @@ function Test-AimAuthenticodeSubject { param([string]`$FilePath, [string]`$Expec
 `$trustSub = '$hkcuSeed\TrustedAimDigests'
 `$uninstSub = '$hkcuSeed\Uninstall'
 `$snap = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
-`$script:PinnedAimInstalledFiles = `$snap.Files
-`$script:PinnedAimManifestSha256 = `$snap.ManifestSha256
 
-# Unrecorded + exact pinned match -> auto-seeds silently with TrustSource='pinned-install'
-`$outLines = Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -SkipServiceCheck
+# Build multi-version synthetic catalog where defaultVersion is 20260701 (different hashes) and historical 20260501 matches `$snap
+`$otherFiles = @{}
+foreach (`$k in `$snap.Files.Keys) { `$otherFiles[`$k] = ('1' * 64) }
+`$synthMultiCat = ConvertTo-NormalizedTrustedAimCatalog -RawCatalog @{
+    schemaVersion  = 1
+    catalogVersion = 5
+    defaultVersion = '20260701'
+    releases       = @{
+        '20260701' = @{
+            url            = 'https://downloads.sourceforge.net/project/aim-toolkit/20260701/AIMtk.zip'
+            bytes          = 999999
+            archiveSha256  = ('A' * 64)
+            installedFiles = `$otherFiles
+        }
+        '20260501' = @{
+            url            = 'https://downloads.sourceforge.net/project/aim-toolkit/20260501/AIMtk.zip'
+            bytes          = 888888
+            archiveSha256  = ('B' * 64)
+            installedFiles = `$snap.Files
+        }
+    }
+}
+
+# Unrecorded + exact match to non-default 20260501 (and no Uninstall DisplayVersion) -> auto-seeds with matchedRelease.version & archiveSha256
+`$outLines = Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -Catalog `$synthMultiCat -SkipServiceCheck
 `$rec = Read-TrustedAimDigests -RegistryHive `$hive -RegistrySubKey `$trustSub
 if (`$null -eq `$rec -or `$rec.TrustSource -ne 'pinned-install' -or `$rec.ManifestSha256 -ne `$snap.ManifestSha256) {
     throw 'Auto-seed did not populate pinned-install HKCU trust record'
+}
+if (`$rec.DisplayVersion -ne '20260501' -or `$rec.InstallerSha256 -ne ('B' * 64)) {
+    throw "Auto-seed must record matchedRelease.version ('20260501') and archiveSha256 ('B'*64), got DisplayVersion='`$(`$rec.DisplayVersion)' InstallerSha256='`$(`$rec.InstallerSha256)'"
 }
 
 # Remove record, tamper one binary -> must throw AIM_TRUST_UNRECORDED (never auto-seed mismatch)
@@ -1140,11 +1812,10 @@ Remove-TrustedAimDigests -RegistryHive `$hive -RegistrySubKey `$trustSub
 [System.IO.File]::WriteAllText((Join-Path `$aimDir 'RamDyn.exe'), 'tampered')
 `$threwBad = `$false
 try {
-    Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -SkipServiceCheck
+    Assert-InstalledAimTrusted -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -Catalog `$synthMultiCat -SkipServiceCheck
 } catch { `$threwBad = `$_.Exception.Message -match 'AIM_TRUST_UNRECORDED' }
 if (-not `$threwBad) { throw 'Mismatched unrecorded install must throw AIM_TRUST_UNRECORDED' }
 
-# Staged clean teardown preserves external AIM-tk keys under -PreserveExternalAimConfig, deletes all under false
 `$stageExt = Join-Path '$testRoot' 'staged_teardown_ext'
 [System.IO.Directory]::CreateDirectory(`$stageExt) | Out-Null
 [System.IO.File]::WriteAllText((Join-Path `$stageExt 'aim_ll.exe'), 'MZ-staged')
@@ -1193,7 +1864,6 @@ Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInsta
 `$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
 if (`$null -ne `$ak2) { `$ak2.Close(); throw 'Full clean teardown must remove AIM-tk key' }
 
-# Verify staged teardown dismounts both drive-lettered (000000 -> -d -m <free>:) and drive-letterless (000001 -> -d -u 000001) units
 `$testFreeLtr = '$testFreeLtr'
 function Get-CimInstance { param([string]`$ClassName='', [string]`$Filter='', [string]`$ErrorAction='') return @() }
 `$script:dismountArgs = New-Object System.Collections.Generic.List[string]
@@ -1223,8 +1893,6 @@ if (`$script:dismountArgs -notcontains '-d -u 000001') {
     throw ("Expected -d -u 000001 in staged teardown dismount args, got: " + (`$script:dismountArgs -join ', '))
 }
 
-# Verify Invoke-AimActionUninstallAll with -CleanReinstall calls Expand-VerifiedAimPackage BEFORE Get-OtherAimDisks
-# and passes staged aim_ll.exe -l output via -AimListOutput (never executing on-disk aim_ll.exe)
 `$script:callOrder = New-Object System.Collections.Generic.List[string]
 `$script:sawStagedAimList = `$false
 `$script:nativeCalls.Clear()
@@ -1252,7 +1920,7 @@ function Test-AimRebootRequired { param([bool]`$MountSucceeded=`$false) return `
 `$DriveLetter = ''
 `$OldDriveLetter = 'R'
 `$UninstallDriver = `$true
-`$rcUninst = Invoke-AimActionUninstallAll -ScExe 'sc.exe' -BoundParams @{ UninstallDriver = `$true }
+`$rcUninst = Invoke-AimActionUninstallAll -ScExe 'sc.exe' -BoundParams @{ UninstallDriver = `$true } -TestOnlyTrustSource
 if (`$rcUninst -ne 0) { throw "Invoke-AimActionUninstallAll clean teardown returned `$rcUninst" }
 if (`$script:callOrder.Count -lt 3 -or `$script:callOrder[0] -ne 'Expand' -or `$script:callOrder[1] -ne 'GetOther' -or `$script:callOrder[2] -ne 'Teardown') {
     throw ("Unexpected UninstallAll clean call order: " + (`$script:callOrder -join ' -> '))
@@ -1327,6 +1995,21 @@ foreach (`$reqFlag in @('/fullsilent', '/ramdiskui:1', '/mountimg:1', '/shortcut
         throw "Invoke-VerifiedAimInstaller missing required config.exe flag '`$reqFlag' (got: `$(`$script:capturedCfgArgs -join ' '))"
     }
 }
+
+# Post-install mismatch against matched release fails closed with AIM_PINNED_POST_INSTALL_MISMATCH
+`$matchedMockRel = [pscustomobject]@{
+    version        = '20260501'
+    archiveSha256  = ('C' * 64)
+    installedFiles = @{ 'aim_ll.exe' = ('9' * 64) }
+    manifestSha256 = ('8' * 64)
+}
+`$cfgPkgPinned = [pscustomobject]@{ StageDir = `$cfgPkgDir; ExtractDir = `$cfgPkgDir; ConfigExe = (Join-Path `$cfgPkgDir 'config.exe'); ArchiveSha256 = ('C' * 64); MatchedRelease = `$matchedMockRel }
+[System.IO.Directory]::CreateDirectory(`$cfgPkgDir) | Out-Null
+`$threwPostMis = `$false
+try {
+    Invoke-VerifiedAimInstaller -StagedPackage `$cfgPkgPinned -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -UninstallSubKey `$uninstSub
+} catch { `$threwPostMis = `$_.Exception.Message -match 'AIM_PINNED_POST_INSTALL_MISMATCH' }
+if (-not `$threwPostMis) { throw 'Expected AIM_PINNED_POST_INSTALL_MISMATCH when post-install snapshot mismatches matchedRelease' }
 Write-Output 'RETRY_AND_FLAGS_OK'
 "@
             Assert-Equal $retryAndFlagsChild.ExitCode 0 "Retry and component flags child failed: $($retryAndFlagsChild.Output)"
@@ -1338,7 +2021,6 @@ Write-Output 'RETRY_AND_FLAGS_OK'
     }
 
     Assert-Test "14. R2 Clean Uninstall pnputil fallback (localized), sc delete phdskmnt, empty dir cleanup & *.old PFRO filter" {
-        # 14a. Get-PhdskmntOemInfNames parses Chinese/localized pnputil /enum-drivers output
         $zhPnputilOut = @"
 Microsoft PnP 工具
 
@@ -1362,7 +2044,6 @@ Microsoft PnP 工具
         Assert-Equal $parsedOems[0] 'oem42.inf' "Expected oem42.inf"
         Assert-Equal (@(Get-PhdskmntOemInfNames -PnputilOutput '')).Count 0 "Empty pnputil output yields empty array"
 
-        # 14b. Test-PfroHasAimRebootTrigger & Test-AimRebootRequired *.old PFRO filtering
         Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('*1\??\C:\Program Files\AIM Toolkit\RamDyn.old', '')) $false "RamDyn.old + empty dst must be ignored"
         Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Program Files\AIM Toolkit\RamDiskUI.old', '')) $false "Any *.old + empty dst in AIM Toolkit must be ignored"
         Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Program Files\AIM Toolkit\RamDyn.old', '', '\??\C:\Temp\x.tmp', '')) $false "Multiple benign pairs must be ignored"
@@ -1373,7 +2054,6 @@ Microsoft PnP 工具
         Assert-Equal (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations @('\??\C:\Program Files\AIM Toolkit\RamDyn.old')) $true "Odd trailing element must trigger conservatively"
         Assert-Equal (Test-AimRebootRequired -MountSucceeded:$true -PendingFileRenameOperations @('*1\??\C:\Program Files\AIM Toolkit\RamDyn.old', '')) $false "Test-AimRebootRequired ignores RamDyn.old delete pair"
 
-        # 14c. Invoke-StagedCleanAimTeardown: pnputil fallback on --uninstall exit 3, sc delete phdskmnt, empty dir removal vs preserve
         $r2Hkcu = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
         try {
             $r2Child = Invoke-ProvisionerDotSourcedChild @"
@@ -1433,7 +2113,6 @@ Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -Preserve
 if (-not [System.IO.Directory]::Exists(`$aimDirPreserve)) { throw 'AimInstallDir directory must remain when -PreserveExternalAimConfig:true' }
 if (([System.IO.Directory]::GetFileSystemEntries(`$aimDirPreserve)).Count -ne 0) { throw 'AimInstallDir contents must be cleared' }
 
-# Also verify pnputil runs unconditionally even when phdskmnt service is already absent
 `$script:pnpDeletes.Clear()
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
 Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$false -AimInstallDir `$aimDirPreserve -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0
@@ -1454,17 +2133,15 @@ Write-Output 'R2_CLEAN_UNINSTALL_OK'
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
         $dig64 = ("a" * 64)
 
-        # 15a. CLI parameter rejections for SetVolumeLabel & MoveDriveLetter
-        $rLblRef = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $dig64)
+        $rLblRef = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $dig64)
         Assert-Equal $rLblRef.ExitCode 1 "SetVolumeLabel must reject -RefreshTrustedAimHashes"
-        $rLblInst = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        $rLblInst = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
         Assert-Equal $rLblInst.ExitCode 1 "SetVolumeLabel must reject -InstallerPath"
-        $rMoveSame = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
+        $rMoveSame = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
         Assert-Equal $rMoveSame.ExitCode 1 "MoveDriveLetter with same Old/New drive letter must fail"
-        $rMoveBadTmp = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "Y", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "..\escape")
+        $rMoveBadTmp = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "Y", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "..\escape")
         Assert-Equal $rMoveBadTmp.ExitCode 1 "MoveDriveLetter must reject unsafe -TempRelPath"
 
-        # 15b. SetVolumeLabel signed-only, unmanaged rejection, mounted Set-Volume & HKCU label sync + MoveDriveLetter guards
         $r3SecondBacking = Join-Path $testRoot "r3_second_subst"
         [System.IO.Directory]::CreateDirectory($r3SecondBacking) | Out-Null
         $r3SecondDrive = ''
@@ -1500,7 +2177,6 @@ function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter, `$RegistryH
 function Set-Volume { param([string]`$DriveLetter, [string]`$NewFileSystemLabel, [string]`$ErrorAction='') `$script:setVolCalled = `$true }
 `$DriveLetter = 'R'
 `$Label = 'NEWLBL'
-# Unmounted managed drive skips Set-Volume if drive root absent, updates registry
 `$rcLbl = Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub
 if (`$rcLbl -ne 0) { throw "SetVolumeLabel returned `$rcLbl" }
 `$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
@@ -1509,14 +2185,12 @@ if (`$ak2.GetValue('R_Label') -ne 'NEWLBL' -or `$ak2.GetValue('Label') -ne 'NEWL
 }
 `$ak2.Close()
 
-# Mounted subst drive invokes Set-Volume
 `$DriveLetter = '$($script:substDrive)'
 `$Label = 'MOUNTED_LBL'
 function Test-ActiveAimVolume { param([string]`$DriveLetter) return (`$DriveLetter -eq '$($script:substDrive)') }
 `$rcLbl2 = Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub
 if (-not `$script:setVolCalled) { throw 'SetVolumeLabel did not call Set-Volume for mounted drive' }
 
-# 15c. Real Invoke-MountAimVolume -SkipPreMountChecks keeps Ensure-AimTkRdService active & emits REBOOT_REQUIRED even with -SuppressStatusLine
 `$script:ensureSvcCalls = 0
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) throw 'MUST_SKIP_HEADROOM' }
 function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') throw 'MUST_SKIP_TRUST' }
@@ -1533,7 +2207,6 @@ if (`$rcRealSkip -ne 0 -or `$script:ensureSvcCalls -ne 1) {
     throw "Real Invoke-MountAimVolume -SkipPreMountChecks failed (rc=`$rcRealSkip, ensureSvc=`$script:ensureSvcCalls)"
 }
 
-# 15d. MoveDriveLetter REBOOT_REQUIRED guard, single Assert-InstalledAimTrusted call, single STATUS=OK on success & zero STATUS=OK on rollback
 `$script:robocopyCalls = New-Object System.Collections.Generic.List[string]
 `$script:dismountCalls = New-Object System.Collections.Generic.List[string]
 `$script:trustCalls = 0
@@ -1569,7 +2242,6 @@ if (`$script:trustCalls -ne 1) {
     throw "MoveDriveLetter REBOOT_REQUIRED must call Assert-InstalledAimTrusted exactly once (got `$script:trustCalls)"
 }
 
-# MoveDriveLetter success emits exactly one STATUS=OK and calls Assert-InstalledAimTrusted exactly once
 `$oldSubstDrive = '$($script:substDrive)'
 `$newTargetDrive = '$r3SecondDrive'
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
@@ -1586,7 +2258,6 @@ if (`$script:trustCalls -ne 1) {
     throw "MoveDriveLetter success must call Assert-InstalledAimTrusted exactly once (got `$script:trustCalls)"
 }
 
-# MoveDriveLetter robocopy failure rolls back NewDriveLetter, preserves OldDriveLetter & emits zero STATUS=OK
 function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@()) throw 'ROBOCOPY_FAIL' }
 `$DriveLetter = `$newTargetDrive
 `$OldDriveLetter = `$oldSubstDrive
@@ -1598,7 +2269,6 @@ if (-not `$threwRc -or (`$script:dismountCalls -notcontains `$newTargetDrive) -o
     throw "MoveDriveLetter robocopy failure must rollback `$newTargetDrive and preserve `$oldSubstDrive (dismounts: `$(`$script:dismountCalls -join ','))"
 }
 
-# MoveDriveLetter dismount OldUpper failure rolls back NewUpper & emits zero STATUS=OK
 function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$false }
 function Invoke-DismountAimVolume {
     param([string]`$DriveLetter, [switch]`$Force)
@@ -1634,7 +2304,6 @@ Write-Output 'R3_PROVISIONER_OK'
     }
 
     Assert-Test "16. R4 Unified Migration (Assert-SafeOptionalTempRelPath, Test-VolumeHasUserData, Assert-SafeOnDiskStagingDir, TempRamDisk/OnDisk & STAGED_DATA_PRESERVED)" {
-        # 16a. Assert-SafeOptionalTempRelPath
         Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath '') '' "Empty TempRelPath"
         Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath 'temp') 'temp' "Simple temp"
         Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath 'rambuild/temp') 'rambuild\temp' "Normalized slash"
@@ -1642,7 +2311,6 @@ Write-Output 'R3_PROVISIONER_OK'
             Assert-Throws { Assert-SafeOptionalTempRelPath -TempRelPath $badRel } "" "TempRelPath '$badRel' must throw"
         }
 
-        # 16b. Test-VolumeHasUserData on subst drive
         $substRoot = "$($script:substDrive):\"
         $subTmp = Join-Path $substRoot "rambuild\temp"
         $subBuilds = Join-Path $substRoot "rambuild\builds"
@@ -1656,7 +2324,6 @@ Write-Output 'R3_PROVISIONER_OK'
         Assert-Equal (Test-VolumeHasUserData -DriveLetter $script:substDrive -TempRelPath 'rambuild\temp') $true "Even 0-byte user file outside TempRelPath must yield true"
         Remove-Item -LiteralPath $userFile -Force
 
-        # 16c. Assert-SafeOnDiskStagingDir
         $validLeaf = Join-Path $testRoot "nonexistent_leaf\staging"
         $stVal = Assert-SafeOnDiskStagingDir -StagingDir $validLeaf -OldDriveLetter 'R' -NewDriveLetter 'S'
         Assert-Equal $stVal.DeepestExisting $testRoot "DeepestExisting mismatch"
@@ -1666,20 +2333,18 @@ Write-Output 'R3_PROVISIONER_OK'
         Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir "$($script:substDrive):\stg" -OldDriveLetter $script:substDrive } "" "StagingDir resolving to OldDriveLetter must throw"
         Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir "$($script:substDrive):\stg" -NewDriveLetter $script:substDrive } "" "StagingDir resolving to NewDriveLetter must throw"
 
-        # 16d. CLI rejection of TempRamDisk with -InstallerPath / non-Rebuild actions
         $dummyPkg = Join-Path $testRoot "r4_dummy.zip"
         [System.IO.File]::WriteAllText($dummyPkg, "zip")
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
-        $rTmpWithInst = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Rebuild", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "TempRamDisk", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        $rTmpWithInst = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Rebuild", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "TempRamDisk", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
         Assert-Equal $rTmpWithInst.ExitCode 1 "TempRamDisk with -InstallerPath must fail"
         Assert-True ($rTmpWithInst.Output -match 'TempRamDisk cannot be used when -InstallerPath') "Unexpected TempRamDisk error: $($rTmpWithInst.Output)"
 
-        $rNonRebMode = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "OnDisk")
+        $rNonRebMode = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "OnDisk")
         Assert-Equal $rNonRebMode.ExitCode 1 "-MigrationMode on Mount must fail"
-        $rNonRebTmp = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "temp")
+        $rNonRebTmp = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "temp")
         Assert-Equal $rNonRebTmp.ExitCode 1 "-TempRelPath on Mount must fail"
 
-        # 16e. Invoke-AimActionRebuild TempRamDisk flow + Step 4 REBOOT_REQUIRED guard (skips Step 5 robocopy, emits STAGED_DATA_PRESERVED) + Step 1 TempRamDisk guards
         $r4SpareDrive = @(Get-FreeTestDriveLetters -Count 1 -ExcludeLetters @($script:substDrive))[0]
         $r4Child = Invoke-ProvisionerDotSourcedChild @"
 `$oldDrv = '$($script:substDrive)'
@@ -1745,7 +2410,6 @@ if ((`$script:steps -join '|') -ne `$expectedOrder) {
     throw "Unexpected TempRamDisk 4-step sequence: `$(`$script:steps -join '|')"
 }
 
-# Step 4 REBOOT_REQUIRED guard: never run Step 5 robocopy, preserve OnDisk staging for non-installer rebuild
 `$stgBase = Join-Path '$testRoot' 'r4_ondisk_stg'
 [System.IO.Directory]::CreateDirectory(`$stgBase) | Out-Null
 `$script:steps.Clear()
@@ -1769,7 +2433,6 @@ if (-not [System.IO.Directory]::Exists((Join-Path `$stgBase 'run1'))) {
     throw 'Non-installer OnDisk staging dir must be preserved on Step 4 REBOOT_REQUIRED'
 }
 
-# 16f. Step 1 TempRamDisk REBOOT_REQUIRED and mount throw both clean up tempLetter registry keys without dismounting OldDriveLetter
 `$tempSpare = '$r4SpareDrive'
 function Get-SpareTempDriveLetter { param([string[]]`$ExcludeLetters=@()) return `$tempSpare }
 `$MigrationMode = 'TempRamDisk'
@@ -1855,7 +2518,6 @@ function Get-AimLlFullListOutput { param([string]`$AimLlPath) return '' }
 function Get-CimAimDisks { param([string]`$ExcludeDriveUpper='') return @() }
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
 
-# 17a. Active RamDyn.exe with -DismountOtherAimDisks:false aborts BEFORE Step 3 and preserves staged data
 `$script:installerRan = `$false
 function Invoke-VerifiedAimInstaller { param([pscustomobject]`$StagedPackage) `$script:installerRan = `$true }
 function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @([pscustomobject]@{ Source = 'RamDynProcess'; DriveLetter = 'T'; Detail = 'RamDyn T:' }) }
@@ -1882,8 +2544,6 @@ try {
 }
 if (-not `$threwOther -or `$script:installerRan) { throw 'Must abort before Step 3 and preserve staged data when other RamDyn.exe remains' }
 
-# 17b. Zombie unit 000002 dismounted via -d -u 000002; user-mode-only (Test-AimDriverBinaryChanged=false) skips Invoke-StagedCleanAimTeardown
-# Keep real Get-AimListDisks unstubbed so AimLlDevice from drive-letterless unit 000002 proves it no longer blocks zombie cleanup.
 `$script:zombieDismounts = New-Object System.Collections.Generic.List[string]
 `$script:teardownCalls = 0
 `$script:unitListPass = 0
@@ -1916,7 +2576,6 @@ if (`$rcUserMode -ne 0 -or (`$script:zombieDismounts -notcontains '000002') -or 
     throw "User-mode upgrade failed (rc=`$rcUserMode, zombies=`$(`$script:zombieDismounts -join ','), teardown=`$script:teardownCalls, inst=`$script:installerRan)"
 }
 
-# 17c. Driver-changing upgrade + Step 3 REBOOT_REQUIRED calls Invoke-StagedCleanAimTeardown and deletes OnDisk runStagingDir
 `$script:teardownCalls = 0
 `$script:unitListPass = 0
 function Get-AimLlFullListOutput { param([string]`$AimLlPath) return '' }
@@ -1938,8 +2597,601 @@ Write-Output 'R5_UPGRADE_OK'
         Assert-Equal $r5Child.ExitCode 0 "R5 child failed: $($r5Child.Output)"
         Assert-True ($r5Child.Output -match 'R5_UPGRADE_OK') "Expected R5_UPGRADE_OK"
     }
+
+    Assert-Test "18. AimSelfUpdate.ps1 locked-down HTTPS allowlist, 308/relative redirects, 302->/releases, tag regex & SHA256SUMS.txt" {
+        # 18a. URI allowlist & mock URL guard without -TestOnlyTrustSource
+        foreach ($okUri in @(
+            'https://github.com/Adam5Wu/Antigravity-CachedRAMBuild/releases/latest',
+            'https://objects.githubusercontent.com/github-production-release-asset/123',
+            'https://release-assets.githubusercontent.com/github-production-release-asset/456'
+        )) {
+            Assert-AllowedDownloadUri -Uri ([System.Uri]$okUri)
+        }
+        foreach ($badUri in @(
+            'http://github.com/Adam5Wu/Antigravity-CachedRAMBuild',
+            'https://github.com:8443/Adam5Wu/Antigravity-CachedRAMBuild',
+            'https://api.github.com/repos/Adam5Wu/Antigravity-CachedRAMBuild',
+            'https://evil.example.com/CRB-Provisioner.zip',
+            'http://127.0.0.1:8080/releases/latest'
+        )) {
+            Assert-Throws { Assert-AllowedDownloadUri -Uri ([System.Uri]$badUri) } "" "Disallowed URI '$badUri' must throw without -TestOnlyTrustSource"
+        }
+        Assert-Throws {
+            Invoke-LockedGitHubDownload -RelativePath 'releases/latest' -MockGitHubBaseUrl 'http://127.0.0.1:1234/Adam5Wu/Antigravity-CachedRAMBuild'
+        } "strictly forbidden without -TestOnlyTrustSource" "MockGitHubBaseUrl must be rejected without -TestOnlyTrustSource"
+
+        # 18b. Strict tag regex (-rc.N strictly gated on -TestOnlyTrustSource)
+        Assert-Equal (Test-ValidReleaseTag -Tag 'v3.0.0') $true "v3.0.0 valid"
+        Assert-Equal (Test-ValidReleaseTag -Tag 'v12.34.567') $true "Multi-digit semver valid"
+        Assert-Equal (Test-ValidReleaseTag -Tag 'v3.0.0-rc.1') $false "-rc.1 invalid in production"
+        Assert-Equal (Test-ValidReleaseTag -Tag 'v3.0.0-rc.1' -TestOnlyTrustSource) $true "-rc.1 valid with -TestOnlyTrustSource"
+        Assert-Equal (Test-ValidReleaseTag -Tag '3.0.0') $false "Missing v prefix invalid"
+        Assert-Equal (Test-ValidReleaseTag -Tag 'v3.0.0/../../evil') $false "Traversal tag invalid"
+
+        # 18c. Loopback HttpListener redirect/tag/SHA256SUMS tests
+        $srv = Start-LoopbackMockGitHubServer
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            # 308 Permanent Redirect + relative Location chain
+            $srv.Routes["GET /Adam5Wu/Antigravity-CachedRAMBuild/step1"] = [pscustomobject]@{
+                StatusCode = 308
+                Headers    = @{ Location = 'step2/target.txt' }
+                Body       = [byte[]]@()
+            }
+            $srv.Routes["GET /Adam5Wu/Antigravity-CachedRAMBuild/step2/target.txt"] = [pscustomobject]@{
+                StatusCode = 302
+                Headers    = @{ Location = '/final/payload.txt' }
+                Body       = [byte[]]@()
+            }
+            $srv.Routes["GET /final/payload.txt"] = [pscustomobject]@{
+                StatusCode = 200
+                Headers    = @{ 'Content-Type' = 'text/plain' }
+                Body       = $utf8NoBom.GetBytes('HELLO_308')
+            }
+            $dl308 = Invoke-LockedGitHubDownload -RelativePath 'step1' -Method 'GET' -TestOnlyTrustSource -MockGitHubBaseUrl $srv.BaseUrl
+            Assert-Equal $dl308.StatusCode 200 "308 + relative Location must succeed"
+            Assert-Equal ($utf8NoBom.GetString($dl308.Bytes)) 'HELLO_308' "Payload mismatch after 308"
+
+            # Redirect to disallowed external host or HTTP downgrade fails closed
+            $srv.Routes["GET /Adam5Wu/Antigravity-CachedRAMBuild/evil_host"] = [pscustomobject]@{
+                StatusCode = 302
+                Headers    = @{ Location = 'https://evil.example.com/payload.zip' }
+                Body       = [byte[]]@()
+            }
+            Assert-Throws {
+                Invoke-LockedGitHubDownload -RelativePath 'evil_host' -TestOnlyTrustSource -MockGitHubBaseUrl $srv.BaseUrl
+            } "not in GitHub allowlist" "Redirect to disallowed host must throw"
+
+            $srv.Routes["GET /Adam5Wu/Antigravity-CachedRAMBuild/http_downgrade"] = [pscustomobject]@{
+                StatusCode = 301
+                Headers    = @{ Location = 'http://github.com/Adam5Wu/Antigravity-CachedRAMBuild' }
+                Body       = [byte[]]@()
+            }
+            Assert-Throws {
+                Invoke-LockedGitHubDownload -RelativePath 'http_downgrade' -TestOnlyTrustSource -MockGitHubBaseUrl $srv.BaseUrl
+            } "HTTPS is required" "HTTP downgrade redirect must throw"
+
+            # Max 5 redirect hops exceeded
+            for ($h = 0; $h -le 6; $h++) {
+                $srv.Routes["GET /Adam5Wu/Antigravity-CachedRAMBuild/loop$h"] = [pscustomobject]@{
+                    StatusCode = 302
+                    Headers    = @{ Location = "/Adam5Wu/Antigravity-CachedRAMBuild/loop$($h + 1)" }
+                    Body       = [byte[]]@()
+                }
+            }
+            Assert-Throws {
+                Invoke-LockedGitHubDownload -RelativePath 'loop0' -TestOnlyTrustSource -MockGitHubBaseUrl $srv.BaseUrl
+            } "Exceeded maximum redirect hops" "Excessive redirect hops must throw"
+
+            # Resolve-LatestGitHubReleaseTag: 302 -> .../releases returns $null ("no release yet")
+            $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                StatusCode = 302
+                Headers    = @{ Location = "$($srv.BaseUrl)/releases" }
+                Body       = [byte[]]@()
+            }
+            Assert-Equal (Resolve-LatestGitHubReleaseTag -TestOnlyTrustSource -MockGitHubBaseUrl $srv.BaseUrl) $null "302 -> .../releases must return null cleanly"
+
+            # Resolve-LatestGitHubReleaseTag: 302 -> .../releases/tag/v3.10.2 returns v3.10.2
+            $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                StatusCode = 302
+                Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.10.2" }
+                Body       = [byte[]]@()
+            }
+            Assert-Equal (Resolve-LatestGitHubReleaseTag -TestOnlyTrustSource -MockGitHubBaseUrl $srv.BaseUrl) 'v3.10.2' "Must resolve multi-digit tag"
+
+            # SHA256SUMS.txt mismatch fail-closed
+            $zip301 = New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.1'; releaseTag = 'v3.0.1' }
+            $catBytes = [System.IO.File]::ReadAllBytes((Join-Path $provDir "trusted-aim-releases.json"))
+            Set-MockReleaseRoutes -Server $srv -Tag 'v3.0.1' -ZipBytes $zip301 -CatalogBytes $catBytes -ZipShaOverride ('f' * 64)
+            Assert-Throws {
+                Get-VerifiedReleaseSumsAndBytes -Tag 'v3.0.1' -AssetName 'CRB-Provisioner.zip' -TimeoutMs 10000 -TestOnlyTrustSource -MockGitHubBaseUrl $srv.BaseUrl
+            } "SHA-256 mismatch" "SHA256SUMS.txt mismatch must fail closed"
+        }
+        finally {
+            Stop-LoopbackMockGitHubServer -Server $srv
+        }
+    }
+
+    Assert-Test "19. Unified SelfUpdate state machine (1-step fast path, floor+catalog-only, protocol alignment, downgrade refusal, rollback, -BestEffort)" {
+        $srv = Start-LoopbackMockGitHubServer
+        try {
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                $baseCatObj = ([System.IO.File]::ReadAllText((Join-Path $provDir "trusted-aim-releases.json"), $utf8NoBom)) | ConvertFrom-Json
+
+                $makeCatBytes = {
+                    param([int]$SchemaVer, [int]$CatVer)
+                    $def = $baseCatObj.releases.($baseCatObj.defaultVersion)
+                    $obj = [ordered]@{
+                        schemaVersion  = $SchemaVer
+                        catalogVersion = $CatVer
+                        defaultVersion = $baseCatObj.defaultVersion
+                        releases       = [ordered]@{
+                            $baseCatObj.defaultVersion = $def
+                        }
+                    }
+                    return $utf8NoBom.GetBytes((($obj | ConvertTo-Json -Depth 8) + "`n"))
+                }
+
+                $catV1Bytes = & $makeCatBytes 1 1
+                $catV2Bytes = & $makeCatBytes 1 2
+                $catV3Bytes = & $makeCatBytes 1 3
+                $catSchema2Bytes = & $makeCatBytes 2 4
+
+                $zipV300 = New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' } -CatalogOverride ($utf8NoBom.GetString($catV1Bytes))
+                $zipV301 = New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.1'; releaseTag = 'v3.0.1' } -CatalogOverride ($utf8NoBom.GetString($catV2Bytes))
+                $zipV302 = New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.2'; releaseTag = 'v3.0.2' } -CatalogOverride ($utf8NoBom.GetString($catV2Bytes))
+                $zipV400 = New-SyntheticProvisionerZipBytes -Meta @{ protocol = 2; version = '4.0.0'; releaseTag = 'v4.0.0' } -CatalogOverride ($utf8NoBom.GetString($catV3Bytes))
+
+                Set-MockReleaseRoutes -Server $srv -Tag 'v3.0.0' -ZipBytes $zipV300 -CatalogBytes $catV1Bytes
+                Set-MockReleaseRoutes -Server $srv -Tag 'v3.0.1' -ZipBytes $zipV301 -CatalogBytes $catV2Bytes
+                Set-MockReleaseRoutes -Server $srv -Tag 'v3.0.2' -ZipBytes $zipV302 -CatalogBytes $catV2Bytes
+                Set-MockReleaseRoutes -Server $srv -Tag 'v4.0.0' -ZipBytes $zipV400 -CatalogBytes $catV3Bytes
+
+                $instDir = Join-Path $testRoot "selfupdate_inst"
+                # Seed initial v3.0.0 (protocol 1, catalogVersion 1) via InstallSelf
+                $src300Dir = Join-Path $testRoot "src_v300"
+                New-SyntheticProvisionerDir -DestinationDir $src300Dir -MetaOverride @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' } -CatalogOverride ($utf8NoBom.GetString($catV1Bytes))
+                $rcSeed = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src300Dir -ReleaseTag 'v3.0.0' -TestOnlyTrustSource
+                Assert-Equal $rcSeed 0 "Initial v3.0.0 InstallSelf failed"
+
+                # 19a. 1-step fast path: /releases/latest = v3.0.1 -> STATUS=SYNC_OK + full CLI end-to-end check
+                $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                    StatusCode = 302
+                    Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.0.1" }
+                    Body       = [byte[]]@()
+                }
+                $cliFast = Invoke-InProcessPowerShell -CaptureConsoleStreams -EnvOverrides @{ CRB_TEST_GITHUB_BASE_URL = $srv.BaseUrl } -ScriptText @"
+& '$psExe' -NoProfile -ExecutionPolicy Bypass -File '$((Join-Path $instDir 'Elevated-AimProvisioner.ps1').Replace("'", "''"))' -Action SelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource
+exit `$LASTEXITCODE
+"@
+                Assert-Equal $cliFast.ExitCode 0 "CLI fast-path SelfUpdate failed: $($cliFast.Output)"
+                Assert-True ($cliFast.Output -match 'STATUS=SYNC_OK') "Expected STATUS=SYNC_OK: $($cliFast.Output)"
+                $pj1 = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
+                Assert-Equal $pj1.version '3.0.1' "Fast-path must upgrade to 3.0.1"
+                Assert-Equal $pj1.catalogVersion 2 "Fast-path must update catalogVersion to 2"
+
+                # 19b. Up-to-date path: installed v3.0.1 == /releases/latest v3.0.1
+                $resUpToDate = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resUpToDate.ExitCode 0 "Up-to-date SelfUpdate failed: $($resUpToDate.Output)"
+                Assert-True ($resUpToDate.Output -match 'STATUS=SYNC_UP_TO_DATE') "Expected STATUS=SYNC_UP_TO_DATE: $($resUpToDate.Output)"
+
+                # 19c. Floor + smart catalog-only path: installed v3.0.0, -TargetTag v3.0.1, /releases/latest = v4.0.0 (protocol 2, catalogVersion 3)
+                Remove-InstalledProvisionerDir -InstallDir $instDir -TestOnlyTrustSource
+                $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src300Dir -ReleaseTag 'v3.0.0' -TestOnlyTrustSource
+                $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                    StatusCode = 302
+                    Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v4.0.0" }
+                    Body       = [byte[]]@()
+                }
+                $resFloor = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resFloor.ExitCode 0 "Floor+catalog-only SelfUpdate failed: $($resFloor.Output)"
+                Assert-True ($resFloor.Output -match 'STATUS=SYNC_CATALOG_ONLY_OK') "Expected STATUS=SYNC_CATALOG_ONLY_OK: $($resFloor.Output)"
+                $pjFloor = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
+                Assert-Equal $pjFloor.protocol 1 "Floor path must keep protocol=1"
+                Assert-Equal $pjFloor.version '3.0.1' "Floor path must install TargetTag v3.0.1"
+                Assert-Equal $pjFloor.catalogVersion 3 "Smart catalog-only must adopt catalogVersion=3"
+                $catFloorSha = Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")
+                Assert-Equal $pjFloor.files['trusted-aim-releases.json'] $catFloorSha "provisioner.json must update trusted-aim-releases.json hash"
+                # Self-check must still pass on updated dir!
+                $rPostCatCheck = Invoke-ProvisionerCli -TargetPath (Join-Path $instDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+                Assert-Equal $rPostCatCheck.ExitCode 0 "Self-check after smart catalog-only failed: $($rPostCatCheck.Output)"
+
+                # 19d. Autonomous protocol > MaxProtocol alignment via -AllowProtocolAlignment (v4.0.0 proto 2 -> v3.0.1 proto 1 + catVer 3)
+                $src400Dir = Join-Path $testRoot "src_v400"
+                New-SyntheticProvisionerDir -DestinationDir $src400Dir -MetaOverride @{ protocol = 2; version = '4.0.0'; releaseTag = 'v4.0.0' } -CatalogOverride ($utf8NoBom.GetString($catV3Bytes))
+                $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src400Dir -ReleaseTag 'v4.0.0' -TestOnlyTrustSource
+                $pj400 = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
+                Assert-Equal $pj400.protocol 2 "Expected protocol=2 installed before alignment"
+
+                $resAlign = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resAlign.ExitCode 0 "Autonomous protocol alignment SelfUpdate failed: $($resAlign.Output)"
+                Assert-True ($resAlign.Output -match 'STATUS=SYNC_CATALOG_ONLY_OK|STATUS=SYNC_OK') "Expected alignment status: $($resAlign.Output)"
+                $pjAligned = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
+                Assert-Equal $pjAligned.protocol 1 "Aligned install must have protocol=1"
+                Assert-Equal $pjAligned.version '3.0.1' "Aligned install must be v3.0.1"
+                Assert-Equal $pjAligned.catalogVersion 3 "Aligned install must preserve catalogVersion=3"
+
+                # 19e. Same-protocol downgrade hard-refusal (v3.0.2 installed, /releases/latest = v3.0.1 proto 1) EVEN with -BestEffort
+                $src302Dir = Join-Path $testRoot "src_v302"
+                New-SyntheticProvisionerDir -DestinationDir $src302Dir -MetaOverride @{ protocol = 1; version = '3.0.2'; releaseTag = 'v3.0.2' } -CatalogOverride ($utf8NoBom.GetString($catV2Bytes))
+                $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src302Dir -ReleaseTag 'v3.0.2' -TestOnlyTrustSource
+                $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                    StatusCode = 302
+                    Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.0.1" }
+                    Body       = [byte[]]@()
+                }
+                $resDown = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resDown.ExitCode 1 "Same-protocol downgrade must fail closed even with -BestEffort"
+                Assert-True ($resDown.Output -match 'Refusing same-protocol version downgrade') "Expected downgrade refusal: $($resDown.Output)"
+
+                # 19f. Incompatible schemaVersion=2 on cross-major /releases/latest: -BestEffort skips cleanly leaving disk untouched; mandatory throws
+                $zipV400BadSchema = New-SyntheticProvisionerZipBytes -Meta @{ protocol = 2; version = '4.0.0'; releaseTag = 'v4.0.0' } -CatalogOverride ($utf8NoBom.GetString($catSchema2Bytes))
+                Set-MockReleaseRoutes -Server $srv -Tag 'v4.0.0' -ZipBytes $zipV400BadSchema -CatalogBytes $catSchema2Bytes
+                $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                    StatusCode = 302
+                    Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v4.0.0" }
+                    Body       = [byte[]]@()
+                }
+                $beforeCatSha = Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")
+                $resBadSchemaBest = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resBadSchemaBest.ExitCode 0 "-BestEffort incompatible schema must exit 0: $($resBadSchemaBest.Output)"
+                Assert-True ($resBadSchemaBest.Output -match 'STATUS=SYNC_SKIPPED_INCOMPATIBLE_SCHEMA') "Expected SYNC_SKIPPED_INCOMPATIBLE_SCHEMA: $($resBadSchemaBest.Output)"
+                Assert-Equal (Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")) $beforeCatSha "Disk must remain untouched on incompatible schema"
+
+                $resBadSchemaMand = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resBadSchemaMand.ExitCode 1 "Mandatory incompatible schema must fail closed"
+
+                # 19i. Step (1) -> Step (2) fallthrough: /releases/latest = v3.0.0 == installed v3.0.0, -TargetTag v3.0.1 -> falls through to Step (2) and installs v3.0.1
+                Remove-InstalledProvisionerDir -InstallDir $instDir -TestOnlyTrustSource
+                $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src300Dir -ReleaseTag 'v3.0.0' -TestOnlyTrustSource
+                $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                    StatusCode = 302
+                    Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.0.0" }
+                    Body       = [byte[]]@()
+                }
+                $resFallthrough = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resFallthrough.ExitCode 0 "Step (1)->(2) fallthrough failed: $($resFallthrough.Output)"
+                Assert-True ($resFallthrough.Output -match 'STATUS=SYNC_OK') "Expected STATUS=SYNC_OK on Step (1)->(2) fallthrough (not SYNC_UP_TO_DATE): $($resFallthrough.Output)"
+                Assert-True ($resFallthrough.Output -notmatch 'STATUS=SYNC_UP_TO_DATE') "Must not emit STATUS=SYNC_UP_TO_DATE when installed < TargetTag"
+                $pjFall = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
+                Assert-Equal $pjFall.version '3.0.1' "Step (2) fallthrough must install TargetTag v3.0.1"
+
+                # 19j. Step (2) alignment (v4.0.0 protocol 2 schemaVersion 2 -> v3.0.0 protocol 1) + Step (3) schemaVersion 2 warning (mandatory exits 0 on alignment; fails closed on repeat)
+                $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src400Dir -ReleaseTag 'v4.0.0' -TestOnlyTrustSource
+                [System.IO.File]::WriteAllBytes((Join-Path $instDir "trusted-aim-releases.json"), $catSchema2Bytes)
+                $pj400Raw = ([System.IO.File]::ReadAllText((Join-Path $instDir "provisioner.json"), $utf8NoBom)) | ConvertFrom-Json
+                $pj400Raw.files.'trusted-aim-releases.json' = Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")
+                [System.IO.File]::WriteAllText((Join-Path $instDir "provisioner.json"), (($pj400Raw | ConvertTo-Json -Depth 4) + "`n"), $utf8NoBom)
+
+                $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                    StatusCode = 302
+                    Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v4.0.0" }
+                    Body       = [byte[]]@()
+                }
+                $resAlignSchema2 = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.0' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resAlignSchema2.ExitCode 0 "Mandatory Step (2) alignment with Step (3) schemaVersion 2 must exit 0: $($resAlignSchema2.Output)"
+                Assert-True ($resAlignSchema2.Output -match 'STATUS=SYNC_OK') "Expected STATUS=SYNC_OK after Step (2) alignment: $($resAlignSchema2.Output)"
+                Assert-True ($resAlignSchema2.Output -match 'WARNING:.*incompatible') "Expected incompatible schema warning when alignment succeeded: $($resAlignSchema2.Output)"
+                $pjAlignedS2 = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
+                Assert-Equal $pjAlignedS2.protocol 1 "Aligned install must be protocol 1"
+                Assert-Equal $pjAlignedS2.version '3.0.0' "Aligned install must be v3.0.0"
+                $alignedCatObj = ([System.IO.File]::ReadAllText((Join-Path $instDir "trusted-aim-releases.json"), $utf8NoBom)) | ConvertFrom-Json
+                Assert-Equal ([int]$alignedCatObj.schemaVersion) 1 "Aligned install must restore schemaVersion 1 catalog"
+
+                # Subsequent mandatory SelfUpdate (now $didAlignment = $false) must fail closed on schemaVersion 2
+                $resRepeatSchema2 = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.0' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resRepeatSchema2.ExitCode 1 "Repeat mandatory SelfUpdate without alignment must fail closed on schemaVersion 2"
+                Assert-True ($resRepeatSchema2.Output -match "unsupported schemaVersion '2'") "Expected unsupported schemaVersion '2' error: $($resRepeatSchema2.Output)"
+
+                # 19g. Smart catalog-only rollback + .tmp.<guid> cleanup when provisioner.json swap fails
+                $origCatBytes = [System.IO.File]::ReadAllBytes((Join-Path $instDir "trusted-aim-releases.json"))
+                $pjLockStream = [System.IO.File]::Open((Join-Path $instDir "provisioner.json"), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                try {
+                    Assert-Throws {
+                        Invoke-SmartCatalogOnlyUpdate -InstallDir $instDir -CatalogBytes $catV3Bytes -InstalledMeta (Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource) -NewCatalogVersion 3
+                    } "" "Locked provisioner.json must fail Invoke-SmartCatalogOnlyUpdate"
+                }
+                finally {
+                    $pjLockStream.Dispose()
+                }
+                $afterRollbackBytes = [System.IO.File]::ReadAllBytes((Join-Path $instDir "trusted-aim-releases.json"))
+                Assert-Equal (Get-BytesSha256Hex -Bytes $afterRollbackBytes) (Get-BytesSha256Hex -Bytes $origCatBytes) "trusted-aim-releases.json must be rolled back on provisioner.json swap failure"
+                $leftoverTmps = @(Get-ChildItem -LiteralPath $instDir -Force | Where-Object { $_.Name -match '\.(tmp|bak)\.' })
+                Assert-Equal $leftoverTmps.Count 0 "Zero .tmp.<guid> or .bak.<guid> files may remain after rollback"
+
+                # 19h. Integrity fail-closed under -BestEffort vs offline skip
+                Set-MockReleaseRoutes -Server $srv -Tag 'v3.0.3' -ZipBytes $zipV302 -CatalogBytes $catV3Bytes -ZipShaOverride ('e' * 64)
+                $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
+                    StatusCode = 302
+                    Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.0.3" }
+                    Body       = [byte[]]@()
+                }
+                $resCorruptBest = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
+"@
+                Assert-Equal $resCorruptBest.ExitCode 1 "SHA-256 mismatch MUST fail closed even with -BestEffort"
+                Assert-True ($resCorruptBest.Output -match 'SHA-256 mismatch') "Expected SHA-256 mismatch: $($resCorruptBest.Output)"
+
+                # Stop server -> offline
+                Stop-LoopbackMockGitHubServer -Server $srv
+                $deadUrl = $srv.BaseUrl
+                $srv = $null
+
+                $resOfflineBest = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$deadUrl'
+"@
+                Assert-Equal $resOfflineBest.ExitCode 0 "-BestEffort offline must exit 0: $($resOfflineBest.Output)"
+                Assert-True ($resOfflineBest.Output -match 'STATUS=SYNC_SKIPPED_OFFLINE') "Expected STATUS=SYNC_SKIPPED_OFFLINE: $($resOfflineBest.Output)"
+
+                $resOfflineMand = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
+. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
+Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$deadUrl'
+"@
+                Assert-Equal $resOfflineMand.ExitCode 1 "Mandatory offline SelfUpdate must fail"
+        }
+        finally {
+            if ($null -ne $srv) {
+                Stop-LoopbackMockGitHubServer -Server $srv
+            }
+        }
+    }
+
+    Assert-Test "20. InstallSelf (-ReleaseTag parity, ZipSlip/10-file/-LocalSourcePath, :Zone.Identifier stripping, ACL+DATA copy, CWD unlock) & Remove-InstalledProvisionerDir" {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $catText = [System.IO.File]::ReadAllText((Join-Path $provDir "trusted-aim-releases.json"), $utf8NoBom)
+
+            # 20a. -LocalSourcePath <zip> validation: ZipSlip, extra 11th file, missing file, non-Zone.Identifier ADS, and :Zone.Identifier stripping
+            $instDir = Join-Path $testRoot "installself_zip_target"
+            $zipOk = Join-Path $testRoot "prov_v300.zip"
+            [System.IO.File]::WriteAllBytes($zipOk, (New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' }))
+            Set-Content -LiteralPath $zipOk -Stream "Zone.Identifier" -Value "[ZoneTransfer]`r`nZoneId=3"
+
+            # ReleaseTag mismatch rejected
+            Assert-Throws {
+                Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipOk -ReleaseTag 'v3.0.9' -TestOnlyTrustSource
+            } "ReleaseTag parity mismatch" "Mismatched -ReleaseTag must throw"
+
+            # Non-:Zone.Identifier ADS on zip rejected
+            Set-Content -LiteralPath $zipOk -Stream "badads" -Value "evil"
+            Assert-Throws {
+                Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipOk -ReleaseTag 'v3.0.0' -TestOnlyTrustSource
+            } "unexpected alternate data stream" "Non-Zone.Identifier ADS on zip must throw"
+            Remove-Item -LiteralPath $zipOk -Stream "badads" -Force
+
+            # Valid zip carrying :Zone.Identifier succeeds and strips :Zone.Identifier in $instDir
+            $rcZipOk = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipOk -ReleaseTag 'v3.0.0' -TestOnlyTrustSource
+            Assert-Equal $rcZipOk 0 "InstallSelf from :Zone.Identifier zip failed"
+
+            # Verify hardened protected ACL + Users ReadAndExecute + zero ADS on all installed files
+            $instAcl = [System.IO.Directory]::GetAccessControl($instDir)
+            Assert-Equal $instAcl.AreAccessRulesProtected $true "Installed provisioner dir must have AreAccessRulesProtected=true"
+            $usersRules = @($instAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' })
+            Assert-True ($usersRules.Count -ge 1) "Installed provisioner dir must grant Users ReadAndExecute"
+            foreach ($f in (Get-ChildItem -LiteralPath $instDir -Recurse -File)) {
+                $streams = @(Get-Item -LiteralPath $f.FullName -Stream * | Where-Object { $_.Stream -ne ':$DATA' })
+                Assert-Equal $streams.Count 0 "Installed file '$($f.Name)' must have zero non-DATA streams"
+            }
+
+            # ZipSlip, extra file, missing file
+            $zipSlip = Join-Path $testRoot "prov_zipslip.zip"
+            [System.IO.File]::WriteAllBytes($zipSlip, (New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' } -ExtraEntryName '../evil.ps1'))
+            Assert-Throws { Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipSlip -TestOnlyTrustSource } "ZipSlip" "ZipSlip entry must throw"
+
+            $zipExtra = Join-Path $testRoot "prov_extra.zip"
+            [System.IO.File]::WriteAllBytes($zipExtra, (New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' } -ExtraEntryName 'extra.ps1'))
+            Assert-Throws { Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipExtra -TestOnlyTrustSource } "unexpected entry" "Extra 11th file in zip must throw"
+
+            $zipMissing = Join-Path $testRoot "prov_missing.zip"
+            [System.IO.File]::WriteAllBytes($zipMissing, (New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' } -OmitFiles @('lib/AimSelfUpdate.ps1')))
+            Assert-Throws { Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipMissing -TestOnlyTrustSource } "missing required file" "Missing 10th file in zip must throw"
+
+            # 20b. -LocalSourcePath <dir> with :Zone.Identifier (exempt + stripped) vs non-Zone.Identifier ADS (rejected)
+            $airGapDir = Join-Path $testRoot "airgap_downloads_dir"
+            New-SyntheticProvisionerDir -DestinationDir $airGapDir -MetaOverride @{ protocol = 1; version = '3.0.1'; releaseTag = 'v3.0.1' }
+            $airGapEntry = Join-Path $airGapDir "Elevated-AimProvisioner.ps1"
+            Set-Content -LiteralPath $airGapEntry -Stream "Zone.Identifier" -Value "[ZoneTransfer]`r`nZoneId=3"
+
+            # Air-gapped dir with :Zone.Identifier passes InstallSelf (even with CWD held inside $instDir!)
+            Set-Location -LiteralPath $instDir
+            [System.Environment]::CurrentDirectory = $instDir
+            $rcAirGap = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $airGapDir -ReleaseTag 'v3.0.1' -TestOnlyTrustSource
+            Assert-Equal $rcAirGap 0 "InstallSelf from air-gapped dir with :Zone.Identifier and CWD inside target failed"
+            Assert-True (-not ((Get-Location).ProviderPath.TrimEnd('\').Equals($instDir.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase))) "Set-Location must move out of InstallDir"
+            Assert-True (-not ([System.Environment]::CurrentDirectory.TrimEnd('\').Equals($instDir.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase))) "Environment.CurrentDirectory must move out of InstallDir"
+            $installedEntryStreams = @(Get-Item -LiteralPath (Join-Path $instDir "Elevated-AimProvisioner.ps1") -Stream * | Where-Object { $_.Stream -ne ':$DATA' })
+            Assert-Equal $installedEntryStreams.Count 0 ":Zone.Identifier must be stripped from installed Elevated-AimProvisioner.ps1"
+
+            Set-Content -LiteralPath $airGapEntry -Stream "notzone" -Value "bad"
+            Assert-Throws {
+                Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $airGapDir -TestOnlyTrustSource
+            } "Unexpected alternate data stream" "Air-gapped dir with non-Zone.Identifier ADS must be rejected"
+            Remove-Item -LiteralPath $airGapEntry -Stream "notzone" -Force
+
+            # 20c. Anti-downgrade enforcement on InstallSelf
+            $src300 = Join-Path $testRoot "inst_v300"
+            New-SyntheticProvisionerDir -DestinationDir $src300 -MetaOverride @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' }
+            Assert-Throws {
+                Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src300 -TestOnlyTrustSource
+            } "same-protocol version downgrade" "Same-protocol version downgrade 3.0.1 -> 3.0.0 must throw"
+
+            # Same-version catalog downgrade rejected
+            $catV5 = ($catText | ConvertFrom-Json)
+            $catV5.catalogVersion = 5
+            $src301Cat5 = Join-Path $testRoot "inst_v301_cat5"
+            New-SyntheticProvisionerDir -DestinationDir $src301Cat5 -MetaOverride @{ protocol = 1; version = '3.0.1'; releaseTag = 'v3.0.1' } -CatalogOverride $catV5
+            $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src301Cat5 -TestOnlyTrustSource
+            Assert-Throws {
+                Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $airGapDir -TestOnlyTrustSource
+            } "same-protocol catalog downgrade" "Same-version catalog downgrade 5 -> 1 must throw"
+
+            # Cross-protocol downgrade (protocol 2 -> 1) requires -AllowProtocolAlignment
+            $srcProto2 = Join-Path $testRoot "inst_v400_p2"
+            New-SyntheticProvisionerDir -DestinationDir $srcProto2 -MetaOverride @{ protocol = 2; version = '4.0.0'; releaseTag = 'v4.0.0' }
+            $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $srcProto2 -TestOnlyTrustSource
+            Assert-Throws {
+                Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src301Cat5 -TestOnlyTrustSource
+            } "without -AllowProtocolAlignment" "Cross-protocol downgrade without -AllowProtocolAlignment must throw"
+            $rcAlignInst = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src301Cat5 -AllowProtocolAlignment -TestOnlyTrustSource
+            Assert-Equal $rcAlignInst 0 "Cross-protocol alignment with -AllowProtocolAlignment failed"
+
+            # 20d. Remove-InstalledProvisionerDir unlocks Win32 CWD + deletes cleanly + handles junctions safely
+            Set-Location -LiteralPath $instDir
+            [System.Environment]::CurrentDirectory = $instDir
+            Remove-InstalledProvisionerDir -InstallDir $instDir -TestOnlyTrustSource
+            Assert-Equal ([System.IO.Directory]::Exists($instDir)) $false "Remove-InstalledProvisionerDir must delete target dir even when CWD was inside it"
+
+            $juncKeepTarget = Join-Path $testRoot "rem_junc_keep"
+            $juncProvDir = Join-Path $testRoot "rem_junc_prov"
+            [System.IO.Directory]::CreateDirectory($juncKeepTarget) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $juncKeepTarget "keep.txt"), "safe")
+            $null = & cmd /c mklink /J "`"$juncProvDir`"" "`"$juncKeepTarget`""
+            Assert-Equal $LASTEXITCODE 0 "mklink /J failed"
+        Remove-InstalledProvisionerDir -InstallDir $juncProvDir -TestOnlyTrustSource
+        Assert-Equal ([System.IO.Directory]::Exists($juncProvDir)) $false "Junction InstallDir must be removed"
+        Assert-Equal ([System.IO.File]::Exists((Join-Path $juncKeepTarget "keep.txt"))) $true "Junction target contents must NOT be deleted"
+    }
+
+    Assert-Test "21. Get-AimTrustInspection & Invoke-InspectAimTrust non-empty AimInstallDir regression (not_installed, unrecorded, verified, drifted, signature_invalid)" {
+        $emptyInspDir = Join-Path $testRoot "insp_empty"
+        [System.IO.Directory]::CreateDirectory($emptyInspDir) | Out-Null
+        $resNotInst = Get-AimTrustInspection -AimInstallDir $emptyInspDir -SkipServiceCheck
+        Assert-Equal $resNotInst.status 'not_installed' "Empty AimInstallDir must report not_installed"
+        Assert-Equal $resNotInst.installedFiles.Count 0 "not_installed must have empty installedFiles"
+
+        $aimInspDir = Join-Path $testRoot "insp_aim_dir"
+        $drvInspDir = Join-Path $testRoot "insp_drv_dir"
+        [System.IO.Directory]::CreateDirectory($aimInspDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($drvInspDir) | Out-Null
+        $drvInspFile = Join-Path $drvInspDir "phdskmnt.sys"
+        foreach ($fName in @('aim_ll.exe', 'aim_cli.exe', 'aimapi.dll', 'RamDiskUI.exe', 'RamDyn.exe', 'config.exe')) {
+            [System.IO.File]::WriteAllText((Join-Path $aimInspDir $fName), "insp-$fName")
+        }
+        [System.IO.File]::WriteAllText($drvInspFile, "insp-driver")
+
+        $hkcuInspBase = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
+        $hkcuInspTrust = "$hkcuInspBase\TrustedAimDigests"
+        $hkcuInspUninst = "$hkcuInspBase\UninstallAim"
+        try {
+            $ukInsp = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($hkcuInspUninst, $true)
+            $ukInsp.SetValue('DisplayVersion', '20260420', [Microsoft.Win32.RegistryValueKind]::String)
+            $ukInsp.Close()
+
+            # Unmocked call on unsigned non-empty AimInstallDir: must return signature_invalid cleanly (no -FileMap ParameterBindingException)
+            $resUnmockedSig = Get-AimTrustInspection -AimInstallDir $aimInspDir -DriverPath $drvInspFile -RegistryHive CurrentUser -RegistrySubKey $hkcuInspTrust -UninstallSubKey $hkcuInspUninst -SkipServiceCheck
+            Assert-Equal $resUnmockedSig.status 'signature_invalid' "Unmocked unsigned files must yield signature_invalid"
+            Assert-True ($resUnmockedSig.signatureErrors.Count -gt 0) "Unmocked signature_invalid must populate signatureErrors"
+            Assert-True ($resUnmockedSig.manifestSha256 -match '^[0-9A-F]{64}$') "Unmocked inspection must compute manifestSha256 cleanly (no -FileMap binding error)"
+            Assert-Equal $resUnmockedSig.installedFiles.Count 7 "Expected 7 installedFiles entries"
+
+            $inspCatPath = Join-Path $testRoot "insp_catalog.json"
+            $inspChild = Invoke-ProvisionerDotSourcedChild @"
+`$script:mockSigErr = `$null
+function Test-AimAuthenticodeSignerNonThrowing {
+    param([string]`$FilePath, [string]`$ExpectedCommonName)
+    return `$script:mockSigErr
+}
+`$script:DefaultAimInstallDir = '$($aimInspDir.Replace("'", "''"))'
+function Resolve-AimDriverPath { param([string]`$DriverPath = '') return '$($drvInspFile.Replace("'", "''"))' }
+function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return [pscustomobject]@{ Name = 'phdskmnt'; Status = 'Running' } }
+
+`$aimDir = '$($aimInspDir.Replace("'", "''"))'
+`$drvFile = '$($drvInspFile.Replace("'", "''"))'
+`$hive = [Microsoft.Win32.RegistryHive]::CurrentUser
+`$trustSub = '$hkcuInspTrust'
+`$uninstSub = '$hkcuInspUninst'
+
+# 1. unrecorded (missing HKCU TrustedAimDigests subkey under Set-StrictMode -Version Latest, non-matching catalog)
+`$rUnrec = Get-AimTrustInspection -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -SkipServiceCheck
+if (`$rUnrec.status -ne 'unrecorded' -or `$rUnrec.needsHklmSeed) {
+    throw "Expected unrecorded with needsHklmSeed=false, got status=`$(`$rUnrec.status) seed=`$(`$rUnrec.needsHklmSeed)"
+}
+
+# 2. verified (pinned-unrecorded via matching catalog) -> Write-TrustedAimDigests -> verified (recorded) & Invoke-InspectAimTrust JSON
+`$snapInsp = Get-InstalledAimBinarySnapshot -AimInstallDir `$aimDir -DriverPath `$drvFile
+`$catPayload = [ordered]@{
+    schemaVersion  = 1
+    catalogVersion = 1
+    defaultVersion = '20260420'
+    releases       = [ordered]@{
+        '20260420' = [ordered]@{
+            url            = 'https://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip'
+            bytes          = 12345
+            archiveSha256  = ('A' * 64)
+            installedFiles = `$snapInsp.Files
+        }
+    }
+}
+[System.IO.File]::WriteAllText('$($inspCatPath.Replace("'", "''"))', ((`$catPayload | ConvertTo-Json -Depth 6) + "`n"), [System.Text.UTF8Encoding]::new(`$false))
+
+`$rPinnedUnrec = Get-AimTrustInspection -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -CatalogPath '$($inspCatPath.Replace("'", "''"))' -SkipServiceCheck
+if (`$rPinnedUnrec.status -ne 'verified' -or `$rPinnedUnrec.trustSource -ne 'pinned-unrecorded' -or (-not `$rPinnedUnrec.needsHklmSeed) -or (-not `$rPinnedUnrec.pinnedMatch)) {
+    throw "Expected verified/pinned-unrecorded/needsHklmSeed=true, got: `$(`$rPinnedUnrec | ConvertTo-Json -Compress)"
+}
+
+Write-TrustedAimDigests -Snapshot `$snapInsp -DisplayVersion '20260420' -TrustSource 'pinned-install' -InstallerSha256 ('A' * 64) -RegistryHive `$hive -RegistrySubKey `$trustSub
+`$rVerRec = Invoke-InspectAimTrust -CatalogPath '$($inspCatPath.Replace("'", "''"))' -RegistryHive `$hive -RegistrySubKey `$trustSub -AsJson
+if (`$rVerRec.status -ne 'verified' -or `$rVerRec.needsHklmSeed -or `$rVerRec.trustSource -ne 'pinned-install' -or `$rVerRec.recordedVersion -ne '20260420') {
+    throw "Expected recorded verified from Invoke-InspectAimTrust, got: `$(`$rVerRec | ConvertTo-Json -Compress)"
+}
+
+# 3. drifted (modify RamDyn.exe)
+[System.IO.File]::WriteAllText((Join-Path `$aimDir 'RamDyn.exe'), 'insp-drifted-ramdyn')
+`$rDrifted = Get-AimTrustInspection -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -CatalogPath '$($inspCatPath.Replace("'", "''"))' -SkipServiceCheck
+if (`$rDrifted.status -ne 'drifted' -or @(`$rDrifted.changedFiles | Where-Object { `$_.name -eq 'ramdyn.exe' -and `$_.kind -eq 'modified' }).Count -ne 1) {
+    throw "Expected drifted with modified ramdyn.exe, got: `$(`$rDrifted | ConvertTo-Json -Compress)"
+}
+
+# 4. signature_invalid (mocked Test-AimAuthenticodeSignerNonThrowing error)
+`$script:mockSigErr = 'Authenticode signature verification failed (mock).'
+`$rMockSig = Get-AimTrustInspection -AimInstallDir `$aimDir -DriverPath `$drvFile -RegistryHive `$hive -RegistrySubKey `$trustSub -UninstallSubKey `$uninstSub -CatalogPath '$($inspCatPath.Replace("'", "''"))' -SkipServiceCheck
+if (`$rMockSig.status -ne 'signature_invalid' -or `$rMockSig.signatureErrors.Count -lt 1) {
+    throw "Expected signature_invalid with signatureErrors, got: `$(`$rMockSig | ConvertTo-Json -Compress)"
+}
+Write-Output 'INSPECT_AIM_TRUST_ALL_OK'
+"@
+            Assert-Equal $inspChild.ExitCode 0 "Get-AimTrustInspection child failed: $($inspChild.Output)"
+            Assert-True ($inspChild.Output -match 'INSPECT_AIM_TRUST_ALL_OK') "Expected INSPECT_AIM_TRUST_ALL_OK"
+            # Verify Invoke-InspectAimTrust -AsJson emitted valid JSON line
+            $jsonLines = @($inspChild.Output -split "`r?`n" | Where-Object { $_ -match '^\{.*"status":"verified".*\}$' })
+            Assert-Equal $jsonLines.Count 1 "Expected Invoke-InspectAimTrust -AsJson to emit verified JSON line"
+        }
+        finally {
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuInspBase, $false) } catch {}
+        }
+    }
 }
 finally {
+    try { Set-Location -LiteralPath $origPsLoc } catch {}
+    try { [System.Environment]::CurrentDirectory = $origEnvCwd } catch {}
     if ($script:substMapped) {
         Remove-TestSubstDrive -DriveLetter $script:substDrive
     }

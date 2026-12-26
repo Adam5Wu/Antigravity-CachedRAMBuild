@@ -180,73 +180,118 @@ function Write-TextFileAtomicUtf8NoBom {
     }
 }
 
-function Test-CrbAuthenticodeSigner {
-    param(
-        [Parameter(Mandatory = $true, Position = 0)]
-        [string]$FilePath,
-
-        [Parameter(Mandatory = $true, Position = 1)]
-        [string]$ExpectedCn
-    )
-
-    $sig = Get-AuthenticodeSignature -LiteralPath $FilePath -ErrorAction Stop
-    if ($null -eq $sig -or $sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-        $stStr = if ($null -ne $sig) { [string]$sig.Status } else { 'Null' }
-        return "Authenticode signature invalid for '${FilePath}' (Status=${stStr})."
-    }
-    if ($null -eq $sig.SignerCertificate -or [string]::IsNullOrWhiteSpace($sig.SignerCertificate.Subject)) {
-        return "Authenticode signature for '${FilePath}' is missing SignerCertificate Subject."
-    }
-    $escapedCn = [regex]::Escape($ExpectedCn)
-    $subj = [string]$sig.SignerCertificate.Subject
-    if ($subj -notmatch "(?i)(?:^|,\s*)CN=`"?${escapedCn}`"?(?:,|$)") {
-        return "Authenticode signer mismatch for '${FilePath}': expected CN='${ExpectedCn}', got '${subj}'."
-    }
-    return $null
-}
-
-function Get-CrbFileSha256Hex {
-    param(
-        [Parameter(Mandatory = $true, Position = 0)]
-        [string]$FilePath
-    )
-
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $fs = $null
+function Test-CrbNoReparseChain {
+    param([string]$TargetPath)
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) { return $false }
     try {
-        $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-        $hashBytes = $sha.ComputeHash($fs)
-        return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
+        $full = [System.IO.Path]::GetFullPath($TargetPath)
+        if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
+        $root = [System.IO.Path]::GetPathRoot($full)
+        $cur = $full
+        while (-not [string]::IsNullOrEmpty($cur)) {
+            if ([System.IO.Directory]::Exists($cur) -or [System.IO.File]::Exists($cur)) {
+                if (([System.IO.File]::GetAttributes($cur) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return $false
+                }
+            }
+            if ($cur.Equals($root, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $cur.Equals($root.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+                break
+            }
+            $p = [System.IO.Directory]::GetParent($cur)
+            if ($null -eq $p) { break }
+            $cur = $p.FullName
+        }
+        return $true
     }
-    finally {
-        if ($null -ne $fs) { $fs.Dispose() }
-        $sha.Dispose()
+    catch {
+        return $false
     }
 }
 
-function Get-CrbManifestSha256Hex {
+function Test-CrbCatalogSchemaV1 {
+    param([string]$CatalogPath)
+    if ([string]::IsNullOrWhiteSpace($CatalogPath) -or (-not [System.IO.File]::Exists($CatalogPath))) { return $false }
+    if (-not (Test-CrbNoReparseChain -TargetPath $CatalogPath)) { return $false }
+    try {
+        $raw = [System.IO.File]::ReadAllText($CatalogPath, [System.Text.Encoding]::UTF8)
+        $obj = $raw | ConvertFrom-Json
+        if ($null -eq $obj) { return $false }
+        $sv = 0
+        return [int]::TryParse([string]$obj.schemaVersion, [ref]$sv) -and ($sv -eq 1)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Resolve-CrbReadOnlyProvisionerPaths {
     param(
-        [Parameter(Mandatory = $true, Position = 0)]
-        [System.Collections.IDictionary]$FileMap
+        [Parameter(Mandatory = $false)]
+        [string]$ReadOnlyLibDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$AuthoritativeCatalogPath = ''
     )
 
-    $sortedKeys = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($k in $FileMap.Keys) { $sortedKeys.Add([string]$k) }
-    $sortedKeys.Sort([System.StringComparer]::Ordinal)
+    $reqMods = @('AimReadOnlyCommon.ps1', 'AimDiscovery.ps1', 'AimTrust.ps1')
+    $testLibDir = {
+        param([string]$Dir)
+        if ([string]::IsNullOrWhiteSpace($Dir) -or (-not [System.IO.Directory]::Exists($Dir))) { return $false }
+        if (-not (Test-CrbNoReparseChain -TargetPath $Dir)) { return $false }
+        foreach ($m in $reqMods) {
+            $mp = [System.IO.Path]::Combine($Dir, $m)
+            if (-not [System.IO.File]::Exists($mp)) { return $false }
+            if (([System.IO.File]::GetAttributes($mp) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        }
+        return $true
+    }
 
-    $manifestLines = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($k in $sortedKeys) {
-        $manifestLines.Add("${k}=$($FileMap[$k])")
+    $pluginRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+    $tier1Root = [System.IO.Path]::Combine([System.Environment]::GetFolderPath('ProgramFiles'), 'CachedRamBuild')
+    $tier1Lib = [System.IO.Path]::Combine($tier1Root, 'lib')
+    $tier1Cat = [System.IO.Path]::Combine($tier1Root, 'trusted-aim-releases.json')
+    $tier2Dir = [System.IO.Path]::Combine($pluginRoot, 'tools\lib-readonly')
+    $tier2Cat = [System.IO.Path]::Combine($tier2Dir, 'trusted-aim-releases.json')
+    $tier3Root = [System.IO.Path]::Combine($pluginRoot, 'provisioner')
+    $tier3Lib = [System.IO.Path]::Combine($tier3Root, 'lib')
+    $tier3Cat = [System.IO.Path]::Combine($tier3Root, 'trusted-aim-releases.json')
+
+    $resolvedLib = ''
+    $resolvedCat = ''
+
+    if ((-not [string]::IsNullOrWhiteSpace($ReadOnlyLibDir)) -and (& $testLibDir $ReadOnlyLibDir)) {
+        $resolvedLib = [System.IO.Path]::GetFullPath($ReadOnlyLibDir)
     }
-    $canonicalText = ($manifestLines.ToArray() -join "`n")
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $canonicalBytes = $utf8NoBom.GetBytes($canonicalText)
-    $mSha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $mHashBytes = $mSha.ComputeHash($canonicalBytes)
-        return ([System.BitConverter]::ToString($mHashBytes) -replace '-', '').ToUpperInvariant()
+    if ((-not [string]::IsNullOrWhiteSpace($AuthoritativeCatalogPath)) -and (Test-CrbCatalogSchemaV1 -CatalogPath $AuthoritativeCatalogPath)) {
+        $resolvedCat = [System.IO.Path]::GetFullPath($AuthoritativeCatalogPath)
     }
-    finally {
-        $mSha.Dispose()
+
+    if ([string]::IsNullOrEmpty($resolvedLib) -or [string]::IsNullOrEmpty($resolvedCat)) {
+        $tier1Ok = (& $testLibDir $tier1Lib) -and (Test-CrbCatalogSchemaV1 -CatalogPath $tier1Cat)
+        if ($tier1Ok) {
+            if ([string]::IsNullOrEmpty($resolvedLib)) { $resolvedLib = $tier1Lib }
+            if ([string]::IsNullOrEmpty($resolvedCat)) { $resolvedCat = $tier1Cat }
+        }
+        else {
+            $tier2Ok = (& $testLibDir $tier2Dir) -and (Test-CrbCatalogSchemaV1 -CatalogPath $tier2Cat)
+            if ($tier2Ok) {
+                if ([string]::IsNullOrEmpty($resolvedLib)) { $resolvedLib = $tier2Dir }
+                if ([string]::IsNullOrEmpty($resolvedCat)) { $resolvedCat = $tier2Cat }
+            }
+            else {
+                if ([string]::IsNullOrEmpty($resolvedLib) -and (& $testLibDir $tier3Lib)) { $resolvedLib = $tier3Lib }
+                if ([string]::IsNullOrEmpty($resolvedCat) -and (Test-CrbCatalogSchemaV1 -CatalogPath $tier3Cat)) { $resolvedCat = $tier3Cat }
+            }
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($resolvedLib)) {
+        throw 'Unable to locate dual-mode AIM read-only modules across Tier 1/2/3.'
+    }
+
+    return [pscustomobject]@{
+        ReadOnlyLibDir           = $resolvedLib
+        AuthoritativeCatalogPath = $resolvedCat
     }
 }

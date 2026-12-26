@@ -15,6 +15,7 @@ export function createUninstallActions({
   scanner,
   installer,
   elevatedClient,
+  provisionerCatalog = null,
   withPendingJob,
   runPsProjectJunctionHelper,
   buildStateSnapshot,
@@ -115,6 +116,7 @@ export function createUninstallActions({
       trustPre = await preflightInstalledAimTrust(scanner, rawPayload, {
         installer,
         configStore,
+        provisionerCatalog,
         actionName: 'uninstall',
         jobAction: 'UninstallAll',
         setJobProgress,
@@ -150,6 +152,7 @@ export function createUninstallActions({
             acquire: isCleanUninstall,
             aimSource: trustPre?.aimSource || 'pinned',
             allowUnpinned: trustPre?.allowUnpinnedInstaller,
+            authoritativeOnly: true,
             affectedDisks: trustPre?.affectedDisks || [],
             alreadyInstalled: true,
             actionName: 'uninstall',
@@ -185,7 +188,13 @@ export function createUninstallActions({
                 })
               : buildElevatedReason(baseReason);
 
-            const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs);
+            const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs, {
+              actionName: 'uninstall',
+              uninstallDriver: Boolean(uninstallDriver),
+              requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
+              bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
+              targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
+            });
             assertElevatedOk(elevRes, { onError: setLastErrorBanner });
 
             await detachAllProjects(ramRoot, provAction);

@@ -683,6 +683,24 @@ code, pre, .mono {
   border-color: color-mix(in srgb, var(--crb-info) 40%, transparent);
 }
 
+.plugin-update-banner {
+  flex-shrink: 0;
+  line-height: 1.4;
+}
+
+.plugin-update-banner.is-compatible {
+  background: color-mix(in srgb, var(--crb-info) 11%, transparent);
+  border-color: color-mix(in srgb, var(--crb-info) 42%, transparent);
+  color: var(--crb-fg);
+}
+
+.plugin-update-banner.is-incompatible-schema {
+  background: color-mix(in srgb, var(--crb-warning) 15%, transparent);
+  border-color: color-mix(in srgb, var(--crb-warning) 55%, transparent);
+  color: var(--crb-fg);
+  font-weight: 500;
+}
+
 .prereq-list {
   display: flex;
   flex-direction: column;

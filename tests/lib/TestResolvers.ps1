@@ -51,10 +51,16 @@ function Resolve-AgyNodeCommand {
     if ([System.IO.File]::Exists($fallback)) {
         return $fallback
     }
+    foreach ($nodeCmdName in @("node.exe", "node")) {
+        $nodeCmd = Get-Command $nodeCmdName -ErrorAction SilentlyContinue
+        if ($null -ne $nodeCmd -and (-not [string]::IsNullOrWhiteSpace($nodeCmd.Source)) -and [System.IO.File]::Exists($nodeCmd.Source)) {
+            return $nodeCmd.Source
+        }
+    }
     if ($Optional) {
         return $null
     }
-    throw "agy-node.cmd was not found on PATH or at '$fallback' (set AGY_NODE_PATH to override)."
+    throw "Neither agy-node.cmd nor node was found on PATH or at '$fallback' (set AGY_NODE_PATH to override)."
 }
 
 function Resolve-SidecarLoaderUri {
