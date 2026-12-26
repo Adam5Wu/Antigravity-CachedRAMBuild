@@ -1091,14 +1091,23 @@ Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
         Assert-True ($grRulesCheck.Count -ge 1) "Expected GenericRead (-2147483648) ACE on '$genReadDir'"
         Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $genReadDir) $false "GenericRead (0x80000000) on non-admin dir must return false without UInt32 overflow"
         if ($script:IsCurrentAdmin) {
-            $icOutAdm = (& $icaclsExe $genReadDir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-32-545:(OI)(CI)(GR)" 2>&1 | Out-String)
-            Assert-Equal $LASTEXITCODE 0 "icacls admin+GR failed: $icOutAdm"
-            $admGrAcl = [System.IO.Directory]::GetAccessControl($genReadDir, [System.Security.AccessControl.AccessControlSections]::Owner)
-            $admGrAcl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+            # Replace DACL wholesale first so any materialized CREATOR OWNER ACE from %TEMP% is stripped
+            $admGrAcl = New-Object System.Security.AccessControl.DirectorySecurity
+            $admGrSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+            $sysGrSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+            $grInh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+            $admGrAcl.SetOwner($admGrSid)
+            $admGrAcl.SetAccessRuleProtection($true, $false)
+            $admGrAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysGrSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $grInh, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+            $admGrAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admGrSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $grInh, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
             [System.IO.Directory]::SetAccessControl($genReadDir, $admGrAcl)
+            $icOutAdm = (& $icaclsExe $genReadDir /grant "*S-1-5-32-545:(OI)(CI)(GR)" 2>&1 | Out-String)
+            Assert-Equal $LASTEXITCODE 0 "icacls admin+GR failed: $icOutAdm"
             $grDiagAcl = [System.IO.Directory]::GetAccessControl($genReadDir, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
             $grDiagOwner = $grDiagAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
             $grDiagRules = (@($grDiagAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { "$($_.IdentityReference.Value):$($_.AccessControlType):0x$((([int64][int]$_.FileSystemRights) -band 0xFFFFFFFFL).ToString('X8'))" }) -join ',')
+            $grAdmCheck = @($grDiagAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { ([int]$_.FileSystemRights) -eq -2147483648 })
+            Assert-True ($grAdmCheck.Count -ge 1) "Expected GenericRead (-2147483648) ACE after admin reset (rules=$grDiagRules)"
             Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $genReadDir) $true "Admin-owned dir with Users GenericRead (0x80000000) ACE must pass without UInt32 overflow (owner=$grDiagOwner protected=$($grDiagAcl.AreAccessRulesProtected) noReparse=$(Test-PathHierarchyNoReparsePoint -Path $genReadDir) rules=$grDiagRules)"
         }
 
