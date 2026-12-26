@@ -117,11 +117,15 @@ Write-Output 'PRIORITY_OK'
         # Test-RamDiskAvailable must succeed on steady-state (RX + AD without CreateFiles) directories
         $adOnlyDir = Join-Path $testRoot "steady_ad_rx_probe"
         [System.IO.Directory]::CreateDirectory($adOnlyDir) | Out-Null
-        $icaclsExe = Join-Path $env:SystemRoot "System32\icacls.exe"
+        $curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
         try {
-            $curAcct = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-            $icRes = (& $icaclsExe $adOnlyDir /inheritance:r /grant "${curAcct}:(RX,AD)" /grant "*S-1-3-0:(OI)(CI)(IO)F" 2>&1 | Out-String)
-            Assert-Equal $LASTEXITCODE 0 "icacls (RX,AD) setup failed: $icRes"
+            $adAcl = New-Object System.Security.AccessControl.DirectorySecurity
+            $coSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-3-0')
+            $coInh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+            $adAcl.SetAccessRuleProtection($true, $false)
+            $adAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curSid, ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [System.Security.AccessControl.FileSystemRights]::CreateDirectories), [System.Security.AccessControl.AccessControlType]::Allow)))
+            $adAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($coSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $coInh, [System.Security.AccessControl.PropagationFlags]::InheritOnly, [System.Security.AccessControl.AccessControlType]::Allow)))
+            [System.IO.Directory]::SetAccessControl($adOnlyDir, $adAcl)
             $fileWriteDenied = $false
             try {
                 [System.IO.File]::WriteAllBytes((Join-Path $adOnlyDir "should_fail.tmp"), [byte[]]@())
@@ -133,8 +137,13 @@ Write-Output 'PRIORITY_OK'
             Assert-Equal (Test-RamDiskAvailable -RamDiskRoot $adOnlyDir -CheckWritable $true) $true "Test-RamDiskAvailable must probe via directory creation under (RX,AD) steady-state ACL"
         }
         finally {
-            $curAcctRestore = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-            $null = & $icaclsExe $adOnlyDir /grant "${curAcctRestore}:(OI)(CI)F" 2>&1
+            try {
+                $restoreAcl = New-Object System.Security.AccessControl.DirectorySecurity
+                $restoreInh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+                $restoreAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $restoreInh, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
+                [System.IO.Directory]::SetAccessControl($adOnlyDir, $restoreAcl)
+            }
+            catch {}
             Remove-Item -LiteralPath $adOnlyDir -Recurse -Force -ErrorAction SilentlyContinue
         }
 
@@ -290,6 +299,9 @@ print("PY_ADAPTER_OK")
     Assert-Test "4. PlatformIO libdeps pool & dangling-junction healing (offline via .depshash-cache.json)" {
         $ramRoot = "${ramDrive}:\"
         $pioIni = Join-Path $projRoot "platformio.ini"
+        if (-not [System.IO.File]::Exists($pioIni)) {
+            [System.IO.File]::WriteAllText($pioIni, "[env:esp01]`nboard = esp01_1m`n")
+        }
         $iniFi = New-Object System.IO.FileInfo($pioIni)
         $ctx = Get-ProjectRamContext -Path $projRoot
         $ramBuildRoot = Get-ProjectRamBuildRoot -ProjectKey $ctx.ProjectKey -RamDiskRoot $ramRoot
