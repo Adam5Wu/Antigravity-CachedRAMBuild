@@ -66,6 +66,7 @@ function Invoke-ProvisionerDotSourcedChild {
     $fullScript = @"
 `$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+Add-Type -AssemblyName System.ServiceProcess
 . '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
 $BodyScript
 "@
@@ -1092,10 +1093,13 @@ Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
         if ($script:IsCurrentAdmin) {
             $icOutAdm = (& $icaclsExe $genReadDir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-32-545:(OI)(CI)(GR)" 2>&1 | Out-String)
             Assert-Equal $LASTEXITCODE 0 "icacls admin+GR failed: $icOutAdm"
-            $admGrAcl = [System.IO.Directory]::GetAccessControl($genReadDir)
+            $admGrAcl = [System.IO.Directory]::GetAccessControl($genReadDir, [System.Security.AccessControl.AccessControlSections]::Owner)
             $admGrAcl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
             [System.IO.Directory]::SetAccessControl($genReadDir, $admGrAcl)
-            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $genReadDir) $true "Admin-owned dir with Users GenericRead (0x80000000) ACE must pass without UInt32 overflow"
+            $grDiagAcl = [System.IO.Directory]::GetAccessControl($genReadDir, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
+            $grDiagOwner = $grDiagAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+            $grDiagRules = (@($grDiagAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { "$($_.IdentityReference.Value):$($_.AccessControlType):0x$((([int64][int]$_.FileSystemRights) -band 0xFFFFFFFFL).ToString('X8'))" }) -join ',')
+            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $genReadDir) $true "Admin-owned dir with Users GenericRead (0x80000000) ACE must pass without UInt32 overflow (owner=$grDiagOwner protected=$($grDiagAcl.AreAccessRulesProtected) noReparse=$(Test-PathHierarchyNoReparsePoint -Path $genReadDir) rules=$grDiagRules)"
         }
 
         $juncStageTarget = Join-Path $testRoot "stage_junc_target"
@@ -1629,6 +1633,7 @@ function Test-AimAuthenticodeSubject {
 }
 `$aimDir = '$aimEscDir'
 `$drvFile = '$drvEscFile'
+`$script:DefaultAimInstallDir = `$aimDir
 
 [System.IO.File]::WriteAllText((Join-Path `$aimDir 'RamDyn.exe'), 'drifted-unsigned-ramdyn')
 Test-AimLlSigned -AimInstallDir `$aimDir -DriverPath `$drvFile -SkipServiceCheck
@@ -1637,6 +1642,7 @@ Test-AimLlSigned -AimInstallDir `$aimDir -DriverPath `$drvFile -SkipServiceCheck
 `$script:signedCalls = 0
 function Test-AimLlSigned { `$script:signedCalls++ }
 function Assert-InstalledAimTrusted { throw 'TRUST_SHOULD_NOT_BE_CALLED_FOR_SIGNED_ONLY' }
+function Invoke-NativeProcess { param([string]`$FilePath, [string[]]`$Arguments, [int]`$TimeoutMs) return [pscustomobject]@{ ExitCode = 1; StdOut = ''; StdErr = '' } }
 function Test-ActiveAimVolume { param([string]`$DriveLetter) return `$true }
 function Set-DefenderPathExclusion { param([string]`$DriveLetter, [switch]`$Enable, [switch]`$NonFatal, [switch]`$AllowRegisteredAim) return `$true }
 function Get-OtherAimDisks { param([string]`$ExcludeDriveLetter) return @() }
