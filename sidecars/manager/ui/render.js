@@ -442,6 +442,8 @@
     for (const b of builds) {
       const row = document.createElement('div');
       row.className = 'item-row';
+      if (b.projectKey) row.setAttribute('data-project-key', String(b.projectKey));
+      row.setAttribute('data-orphan', b.isOrphan ? 'true' : 'false');
 
       const main = document.createElement('div');
       main.className = 'item-main';
