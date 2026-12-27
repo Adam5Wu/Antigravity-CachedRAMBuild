@@ -151,6 +151,15 @@ $allUnits = @(
         CiSafe     = $false
     },
     [pscustomobject]@{
+        Name       = "BrowserUi"
+        Kind       = "mjs"
+        Group      = "ManagerSidecar"
+        Path       = Join-Path $testsDir "Test-BrowserUi.mjs"
+        Weight     = 30
+        DriveQuota = 0
+        CiSafe     = $true
+    },
+    [pscustomobject]@{
         Name       = "SidecarSecurity"
         Kind       = "mjs"
         Group      = "ManagerSidecar"
@@ -259,9 +268,32 @@ foreach ($u in $orderedSelected) {
 
 $agyNode = $null
 $loaderUri = $null
+$browserExe = $null
+$repoRoot = Split-Path -Parent $PSScriptRoot
 if ((-not $missingStop) -and (@($runnableUnits | Where-Object { $_.Kind -eq "mjs" })).Count -gt 0) {
-    $agyNode = Resolve-AgyNodeCommand
-    $loaderUri = Resolve-SidecarLoaderUri
+    $agyNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+    $loaderUri = Resolve-SidecarSdkLoaderOrMockUri -RepoRoot $repoRoot -ForceMock:$CiOnly
+}
+if ((-not $missingStop) -and (@($runnableUnits | Where-Object { $_.Name -eq "BrowserUi" })).Count -gt 0) {
+    $browserExe = Resolve-ChromiumCommand -Optional
+    if ([string]::IsNullOrWhiteSpace($browserExe)) {
+        if ($CiOnly -or $env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') {
+            throw "No Chromium/Chrome/Edge executable found for BrowserUi in CI."
+        }
+        Write-Host "[SKIP] BrowserUi: no local Chromium/Chrome/Edge executable found." -ForegroundColor Yellow
+        $results.Add([pscustomobject]@{
+            Name        = "BrowserUi"
+            Status      = "SKIP"
+            Duration    = "0.00s"
+            DurationSec = 0.0
+            ExitCode    = 0
+            Weight      = 30
+        })
+        $runnableUnits = New-Object 'System.Collections.Generic.List[object]' ([object[]]@($runnableUnits | Where-Object { $_.Name -ne "BrowserUi" }))
+    }
+    else {
+        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_TEST_BROWSER", $browserExe, "Process")
+    }
 }
 
 $savedPsModuleCache = [Environment]::GetEnvironmentVariable("PSModuleAnalysisCachePath", "Process")
