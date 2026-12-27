@@ -3,7 +3,7 @@ import path from 'node:path';
 import { readJsonSafe, runPowerShellJson, stripBom } from './fsSafe.mjs';
 import { PLUGIN_NAME_RE } from './config.mjs';
 
-const NEW_LOCK_NAME_RE = /^(\d+)-(\d+)-(build|shell)-([0-9a-f]{8})\.json$/i;
+const NEW_LOCK_NAME_RE = /^(\d+)-(\d+)-(build|shell|test)-([0-9a-f]{8})\.json$/i;
 const LEGACY_LOCK_NAME_RE = /^(\d+)-(\d+)\.json$/;
 
 export function isPidAliveBasic(pid) {
@@ -26,6 +26,9 @@ export function extractLockMetadataFromFile(filePath, fileName) {
   let command = '';
   let plugin = null;
   let reason = '';
+  let project = null;
+  let userKey = null;
+  let runDir = null;
   let parsedOk = false;
 
   const fnNewMatch = fileName.match(NEW_LOCK_NAME_RE);
@@ -56,6 +59,9 @@ export function extractLockMetadataFromFile(filePath, fileName) {
           if (typeof parsed.command === 'string') command = parsed.command;
           if (typeof parsed.plugin === 'string') plugin = parsed.plugin;
           if (typeof parsed.reason === 'string') reason = parsed.reason;
+          if (typeof parsed.project === 'string' && parsed.project.trim()) project = parsed.project.trim();
+          if (typeof parsed.userKey === 'string' && parsed.userKey.trim()) userKey = parsed.userKey.trim();
+          if (typeof parsed.runDir === 'string' && parsed.runDir.trim()) runDir = parsed.runDir.trim();
           parsedOk = true;
         }
       }
@@ -88,6 +94,9 @@ export function extractLockMetadataFromFile(filePath, fileName) {
     command,
     plugin,
     reason,
+    project,
+    userKey,
+    runDir,
   };
 }
 
@@ -146,7 +155,7 @@ function readLockDirFiles(locksDir, baseMeta) {
   }
   const out = [];
   for (const f of files) {
-    if (!f.isFile() || !f.name.endsWith('.json') || f.name.includes('.tmp.')) continue;
+    if (!f.isFile() || !f.name.toLowerCase().endsWith('.json') || f.name.includes('.tmp.')) continue;
     const info = extractLockMetadataFromFile(path.join(locksDir, f.name), f.name);
     out.push({ ...info, ...baseMeta });
   }
@@ -163,12 +172,14 @@ function isBuildProjectOrphan(ramBuildRoot, projectKey, projectsStore) {
 function collectLockCandidates(ramRoot, { scope = 'volume', targetKey = null, readProjectsSync = null } = {}) {
   const buildLockFiles = [];
   const pluginLockFiles = [];
+  const testLockFiles = [];
   if (!ramRoot || !fs.existsSync(ramRoot)) {
-    return { buildLockFiles, pluginLockFiles };
+    return { buildLockFiles, pluginLockFiles, testLockFiles };
   }
 
   const scanBuildLocks = scope === 'volume' || scope === 'builds' || scope === 'orphans' || scope === 'project';
   const scanPluginLocks = scope === 'volume' || scope === 'plugin';
+  const scanTestLocks = scope === 'volume' || scope === 'tests';
 
   if (scanBuildLocks) {
     if (scope === 'project' && targetKey) {
@@ -226,23 +237,43 @@ function collectLockCandidates(ramRoot, { scope = 'volume', targetKey = null, re
     }
   }
 
-  return { buildLockFiles, pluginLockFiles };
+  if (scanTestLocks) {
+    const testsDir = path.join(ramRoot, 'tests');
+    const testLocksDir = path.join(testsDir, '.locks');
+    try {
+      const stTests = fs.existsSync(testsDir) ? fs.lstatSync(testsDir) : null;
+      const stLocks =
+        stTests && !stTests.isSymbolicLink() && fs.existsSync(testLocksDir) ? fs.lstatSync(testLocksDir) : null;
+      if (stLocks && !stLocks.isSymbolicLink() && stLocks.isDirectory()) {
+        testLockFiles.push(...readLockDirFiles(testLocksDir, { scope: 'test' }));
+      }
+    } catch {}
+  }
+
+  return { buildLockFiles, pluginLockFiles, testLockFiles };
 }
 
 async function evaluateLockCandidates(allFiles, opts = {}) {
   const buildLocksByKey = new Map();
   const pluginLocksByName = new Map();
+  const testLocks = [];
   const allLiveLocks = [];
   const deadLocks = [];
+  let hasUnresolvedTestLocks = false;
 
   if (allFiles.length === 0) {
-    return { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks };
+    return { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, deadLocks, hasUnresolvedTestLocks };
   }
 
   const candidatePids = [];
   const aliveCandidates = [];
   for (const item of allFiles) {
-    if (!item.parseable) continue; // NEVER auto-prune unparseable files
+    if (!item.parseable) {
+      if (item.scope === 'test') {
+        hasUnresolvedTestLocks = true;
+      }
+      continue; // NEVER auto-prune unparseable files
+    }
     if (!isPidAliveBasic(item.pid)) {
       deadLocks.push(item);
       continue;
@@ -252,7 +283,7 @@ async function evaluateLockCandidates(allFiles, opts = {}) {
   }
 
   if (aliveCandidates.length === 0) {
-    return { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks };
+    return { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, deadLocks, hasUnresolvedTestLocks };
   }
 
   if (typeof opts.onVerifyPids === 'function') {
@@ -270,35 +301,36 @@ async function evaluateLockCandidates(allFiles, opts = {}) {
       if (item.scope === 'build') {
         if (!buildLocksByKey.has(item.projectKey)) buildLocksByKey.set(item.projectKey, []);
         buildLocksByKey.get(item.projectKey).push(liveEntry);
-      } else {
+      } else if (item.scope === 'plugin') {
         if (!pluginLocksByName.has(item.pluginName)) pluginLocksByName.set(item.pluginName, []);
         pluginLocksByName.get(item.pluginName).push(liveEntry);
+      } else if (item.scope === 'test') {
+        testLocks.push(liveEntry);
+        if (!liveEntry.runDir) {
+          hasUnresolvedTestLocks = true;
+        }
       }
     } else {
       deadLocks.push(item);
     }
   }
 
-  return { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks };
+  return { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, deadLocks, hasUnresolvedTestLocks };
 }
 
 // Pure read-only lock scan — NEVER deletes files on disk.
 export async function scanLocks(ramRoot, opts = {}) {
-  const { buildLockFiles, pluginLockFiles } = collectLockCandidates(ramRoot, opts);
-  const { buildLocksByKey, pluginLocksByName, allLiveLocks } = await evaluateLockCandidates(
-    [...buildLockFiles, ...pluginLockFiles],
-    opts
-  );
-  return { buildLocksByKey, pluginLocksByName, allLiveLocks };
+  const { buildLockFiles, pluginLockFiles, testLockFiles } = collectLockCandidates(ramRoot, opts);
+  const { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, hasUnresolvedTestLocks } =
+    await evaluateLockCandidates([...buildLockFiles, ...pluginLockFiles, ...testLockFiles], opts);
+  return { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, hasUnresolvedTestLocks };
 }
 
 // Explicit mutating lock pruning — deletes only confirmed-dead/recycled parseable locks, never AccessDenied or unparseable files.
 export async function pruneDeadLocks(ramRoot, opts = {}) {
-  const { buildLockFiles, pluginLockFiles } = collectLockCandidates(ramRoot, opts);
-  const { buildLocksByKey, pluginLocksByName, allLiveLocks, deadLocks } = await evaluateLockCandidates(
-    [...buildLockFiles, ...pluginLockFiles],
-    opts
-  );
+  const { buildLockFiles, pluginLockFiles, testLockFiles } = collectLockCandidates(ramRoot, opts);
+  const { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, deadLocks, hasUnresolvedTestLocks } =
+    await evaluateLockCandidates([...buildLockFiles, ...pluginLockFiles, ...testLockFiles], opts);
   let pruned = 0;
   for (const dead of deadLocks) {
     try {
@@ -306,11 +338,16 @@ export async function pruneDeadLocks(ramRoot, opts = {}) {
       pruned++;
     } catch {}
   }
-  return { buildLocksByKey, pluginLocksByName, allLiveLocks, pruned };
+  return { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, hasUnresolvedTestLocks, pruned };
 }
 
 export function formatLockConflict(lock, verb = 'complete operation') {
-  const holder = lock.scope === 'plugin' ? `plugin '${lock.pluginName}'` : `build '${lock.projectKey}'`;
+  const holder =
+    lock.scope === 'plugin'
+      ? `plugin '${lock.pluginName}'`
+      : lock.scope === 'test'
+        ? `test run '${lock.project || 'test'}'`
+        : `build '${lock.projectKey}'`;
   const kindPart = lock.kind ? ` (${lock.kind})` : '';
   const unverifiedPart = lock.unverified ? ' [unverified: access denied]' : '';
   return `Cannot ${verb}: blocked by active lock held by ${holder} (PID ${lock.pid}${kindPart})${unverifiedPart}.`;

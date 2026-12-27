@@ -20,7 +20,7 @@ A policy-agnostic Google Antigravity Sidecar Plugin that provisions and manages 
 - **Zero-UAC Adoption**: Automatically detects pre-existing AIM virtual disks and adopts them with zero UAC prompts and zero wipes, preserving unrelated directories via a configurable root subfolder.
 - **Admin-Protected High-IL Provisioner**: Elevated actions run through `C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1` (bootstrapped and self-updated over locked-down HTTPS + SHA-256 verification) using compact `@p` trampolines through Elevated Execution. High-IL provisioner modules are excluded from installed user plugin bundles.
 - **Multi-Version Trusted Catalog**: Verified AIM Toolkit releases and file digests are tracked in `trusted-aim-releases.json` as the single Source of Truth, backed by unconditional Authenticode checks and an admin-only HKLM manifest store.
-- **Multi-User Isolation & Smart Migration**: Newly mounted volumes stay admin-only until restore completes, then enforce per-user temp directories (`<RamRoot>\temp\<userKey>`) and steady-state ACL drift monitoring. Settings changes route through 3 impact tiers: instant on-volume updates, single-UAC in-place label or drive-letter moves, and data-preserving TempRamDisk or ProgramData OnDisk rebuilds.
+- **Multi-User Isolation & Smart Migration**: Newly mounted volumes stay admin-only until restore completes, then enforce per-user temp and ephemeral test directories (`<RamRoot>\temp\<userKey>`, `<RamRoot>\tests\<userKey>`) and steady-state ACL drift monitoring. Settings changes route through 3 impact tiers: instant on-volume updates, single-UAC in-place label or drive-letter moves, and data-preserving TempRamDisk or ProgramData OnDisk rebuilds.
 
 See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), and [Consumer Contract](docs/CONSUMER_CONTRACT.md) for internals and schemas.
 
@@ -88,18 +88,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Elevated-AimProvisione
 ## Usage
 
 1. Open [Cached RAM Build](sidecar://cached-ram-build/manager/) in Antigravity to adopt an existing AIM volume or install and mount a managed RAMDisk.
-2. Wrap builds from any project directory, Git clone, or linked Git worktree using `Invoke-CachedBuild.ps1`:
+2. Wrap builds from any project directory, Git clone, or linked Git worktree using `Invoke-CachedBuild.ps1`, or run isolated tests against `<RamRoot>\tests\` using `Invoke-CachedTest.ps1`:
 
 ```powershell
 $tools = "$HOME\.gemini\config\plugins\cached-ram-build\tools"
 & "$tools\Invoke-CachedBuild.ps1" -- pio run
-& "$tools\Manage-BuildRamDisk.ps1"
+& "$tools\Invoke-CachedTest.ps1" -- pytest
+& "$tools\Manage-BuildRamDisk.ps1" -Status
 ```
 
 ### Auxiliary Side Pane UI
 
 - **Dormant & Adoption**: Displays prerequisite readiness (Elevated Execution, AIM Toolkit, ccache), detected AIM disks for zero-UAC adoption, and a Dormant Advanced source selector (defaulting to the pinned catalog release, conditional Latest upstream option, or local archive picker).
-- **Active Dashboard**: Shows lstat usage bars, live ccache statistics, active builds and plugin consumers protected by lock files, one-click orphan pruning, two-click guarded cache clearing, and steady-state ACL drift or plugin update banners.
+- **Active Dashboard**: Shows lstat usage bars (including Test Runs), live ccache statistics, active builds, test runs, and plugin consumers protected by lock files, one-click orphan pruning, two-click guarded cache clearing, and steady-state ACL drift or plugin update banners.
 - **Settings, Rebuild & Trust**: Provides 3-tier smart diffing with a sticky action dock, TempRamDisk or ProgramData OnDisk migration during rebuilds, zero-reboot active AIM Toolkit updates, and a unified trust resolution dialog.
 
 ### CLI Wrappers & Key Flags
@@ -107,8 +108,9 @@ $tools = "$HOME\.gemini\config\plugins\cached-ram-build\tools"
 | Script | Key Flags | Purpose |
 |---|---|---|
 | `Invoke-CachedBuild.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowSsdFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-Stats`, `-SkipMemWarmup`, `-MemWarmupTriggerMB`, `-MemWarmupTargetMB`, `-RamDiskRoot`, `-BuildLockTimeoutSec`, `-- <cmd>` | Runs a command inside the RAMDisk build environment, managing build junctions, per-project mutexes, per-user temp directories, pooled ccache, and versioned PlatformIO libdeps. |
+| `Invoke-CachedTest.ps1` | `-ProjectName`, `-MinFreeMB`, `-NoRamTemp`, `-RamDiskRoot`, `-- <cmd>` | Runs any test command inside an isolated `<RamRoot>\tests\` scratch directory with per-process lock protection and fixed-disk temp preservation, falling back cleanly to system temp when unavailable. |
 | `Enter-BuildEnv.ps1` | Same project/cache flags (must be dot-sourced) | Enters an isolated interactive shell session with `Exit-BuildEnv` and a `[RAM:<displayId>]` prompt without leaking StrictMode or helpers globally. |
-| `Manage-BuildRamDisk.ps1` | Default status, `-Attach`, `-Migrate`, `-Prune`, `-Detach`, `-ProjectPath`, `-BuildDirs`, `-RamDiskRoot`, `-SearchRoots`, `-PassThru` | Read-only status inspection by default; attaches/heals junctions, migrates SSD build folders, prunes unlocked orphans, or safely detaches junctions. |
+| `Manage-BuildRamDisk.ps1` | `-Status` (default), `-Attach`, `-Migrate`, `-Prune`, `-Detach`, `-ProjectPath`, `-BuildDirs`, `-RamDiskRoot`, `-SearchRoots`, `-PassThru` | Read-only status inspection by default (reporting builds, cache, plugins, temp, `TestsMB`, and active build/test locks); attaches/heals junctions, migrates SSD build folders, prunes unlocked orphans, or safely detaches junctions. |
 
 Projects are keyed at depth 2: linked Git worktrees map to `<safeRepo>\<safeWtId>` (`-hash8` suffix on collisions), while standard Git clones and plain folders map to `_projects\<name>-<hash8>`.
 
@@ -126,7 +128,8 @@ State files reside under the Antigravity app data root (defaulting to `$HOME\.ge
 |---|---|
 | `ANTIGRAVITY_APP_DATA_DIR` | Overrides the base Antigravity app data directory holding plugin state (`config.json`, `projects.json`, `runtime.json`, `advisory-catalog.json`). |
 | `CACHED_RAM_BUILD_DATA_DIR` | Direct data-directory override reserved for automated test harnesses (`ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). |
-| `TEMP`, `TMP`, `CCACHE_TEMPDIR` | Redirected per-user onto `<RamRoot>\temp\<userKey>` and `<RamRoot>\temp\<userKey>\ccache` during active builds. |
+| `TEMP`, `TMP`, `CCACHE_TEMPDIR` | Redirected per-user onto `<RamRoot>\temp\<userKey>` and `<RamRoot>\temp\<userKey>\ccache` during active builds, or `<RamRoot>\tests\<userKey>\<runDir>` during `Invoke-CachedTest.ps1` test runs. |
+| `CRB_TEST_FIXED_TEMP_DIR`, `AGY_TEST_FIXED_TEMP_DIR`, `AGY_TEST_RAM_SCRATCH_ACTIVE` | Preserved fixed-disk temp root and re-entrancy guard exported during active RAMDisk test scratch runs. |
 | `CCACHE_DIR`, `CCACHE_MAXSIZE`, `CRB_CCACHE_EXE`, `SCCACHE_DIR`, `GOCACHE`, `RUSTC_WRAPPER`, `PLATFORMIO_EXTRA_SCRIPTS` | Build cache environment overrides injected automatically unless `-NoCache` is passed or ccache is disabled. |
 
 External plugins and wrappers integrate against [Consumer Contract](docs/CONSUMER_CONTRACT.md) (check-after-publish plugin lock files, `/ipc/notify` notifications, and `_RamBuildCommon.ps1` aliases).
@@ -159,7 +162,7 @@ The test suite runs non-elevated using throwaway `subst` drives, temporary direc
 ## Troubleshooting
 
 - **Active state blocked or unmounted**: Open [Cached RAM Build](sidecar://cached-ram-build/manager/) to remount or finish a pending post-reboot mount, or pass `-AllowSsdFallback` only with user consent.
-- **409 Conflict / active lock**: Wait for running builds, exit active `Enter-BuildEnv.ps1` shells (`Exit-BuildEnv`), or stop plugin consumers; never manually delete `.build-locks` files.
+- **409 Conflict / active lock**: Wait for running builds, test runs, exit active `Enter-BuildEnv.ps1` shells (`Exit-BuildEnv`), or stop plugin consumers; never manually delete `.build-locks` or `tests\.locks` files.
 - **ACL drift warning banner**: If multi-user steady-state ACL verification reports drift on `R:\`, run Rebuild or Remount from the side panel to re-apply hardened permissions.
 - **Trust prompt or signature errors**: Use the sidecar Trust modal (Clean Reinstall, Clean Uninstall, or Trust after verifying changes; Authenticode failures are never bypassable).
 - **Elevation failures (`1223` / `1201` / `1207`)**: Exit `1223` indicates user cancellation at UAC; `1201` indicates request cancellation and `1207` indicates process termination in [Elevated Execution](sidecar://elevated-exec/broker/). Do not auto-retry denied prompts.

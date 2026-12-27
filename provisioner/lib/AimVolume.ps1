@@ -40,6 +40,26 @@ $script:AimUnprefixedDiskValueNames = @(
 # Volume Data, Migration Staging, Robocopy & Commit Headroom Helpers
 # ==============================================================================
 
+function Get-CrbTestsRelPathFromTempRelPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = ''
+    )
+
+    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    if ([string]::IsNullOrWhiteSpace($relTemp)) {
+        return 'tests'
+    }
+    $parentSeg = [System.IO.Path]::GetDirectoryName($relTemp)
+    if ([string]::IsNullOrWhiteSpace($parentSeg)) {
+        return 'tests'
+    }
+    return [System.IO.Path]::Combine($parentSeg, 'tests')
+}
+
 function Test-VolumeHasUserData {
     [CmdletBinding()]
     param(
@@ -54,6 +74,7 @@ function Test-VolumeHasUserData {
 
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    $testsRelPath = Get-CrbTestsRelPathFromTempRelPath -TempRelPath $relTemp
     $rootPath = "${upper}:\"
     if (-not [System.IO.Directory]::Exists($rootPath)) {
         return $false
@@ -65,6 +86,7 @@ function Test-VolumeHasUserData {
     if (-not [string]::IsNullOrWhiteSpace($relTemp)) {
         [void]$excludedDirs.Add("${upper}:\${relTemp}")
     }
+    [void]$excludedDirs.Add("${upper}:\${testsRelPath}")
 
     $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
     $stack.Push((New-Object System.IO.DirectoryInfo($rootPath)))
@@ -294,8 +316,20 @@ function Set-CrbDirectorySteadyStateAcl {
         [string]$Path,
 
         [Parameter(Mandatory = $false)]
+        [ValidateSet('Standard', 'PrivateUserParent', 'SharedLocksDir')]
+        [string]$DirectoryRole = 'Standard',
+
+        [Parameter(Mandatory = $false)]
         [switch]$IsTempDir
     )
+
+    $effectiveRole = $DirectoryRole
+    if ($IsTempDir) {
+        if ($PSBoundParameters.ContainsKey('DirectoryRole') -and $DirectoryRole -ne 'PrivateUserParent') {
+            throw "Conflicting parameters: -IsTempDir cannot be combined with -DirectoryRole '${DirectoryRole}'."
+        }
+        $effectiveRole = 'PrivateUserParent'
+    }
 
     $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
@@ -316,8 +350,18 @@ function Set-CrbDirectorySteadyStateAcl {
     $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
     $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
     $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($creatorSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propIo, $allow)))
-    if ($IsTempDir) {
-        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::CreateDirectories, $inhNone, $propNone, $allow)))
+    if ($effectiveRole -eq 'PrivateUserParent') {
+        $privateUserRights = (
+            [System.Security.AccessControl.FileSystemRights]::CreateDirectories -bor
+            [System.Security.AccessControl.FileSystemRights]::Traverse -bor
+            [System.Security.AccessControl.FileSystemRights]::ReadAttributes -bor
+            [System.Security.AccessControl.FileSystemRights]::ReadPermissions
+        )
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, $privateUserRights, $inhNone, $propNone, $allow)))
+    }
+    elseif ($effectiveRole -eq 'SharedLocksDir') {
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhOiCi, $propNone, $allow)))
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::CreateFiles, $inhNone, $propNone, $allow)))
     }
     else {
         $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhOiCi, $propNone, $allow)))
@@ -374,7 +418,21 @@ function Set-RamDiskSteadyStateAcl {
         [void][System.IO.Directory]::CreateDirectory($tempTarget)
     }
     Assert-PathNotReparsePoint -Path $tempTarget -ExpectDirectory -Context 'RAMDisk temp directory'
-    Set-CrbDirectorySteadyStateAcl -Path $tempTarget -IsTempDir
+    Set-CrbDirectorySteadyStateAcl -Path $tempTarget -DirectoryRole 'PrivateUserParent'
+
+    $testsTarget = [System.IO.Path]::Combine($baseLayoutRoot, 'tests')
+    if (-not [System.IO.Directory]::Exists($testsTarget)) {
+        [void][System.IO.Directory]::CreateDirectory($testsTarget)
+    }
+    Assert-PathNotReparsePoint -Path $testsTarget -ExpectDirectory -Context 'RAMDisk tests directory'
+    Set-CrbDirectorySteadyStateAcl -Path $testsTarget -DirectoryRole 'PrivateUserParent'
+
+    $testsLocksTarget = [System.IO.Path]::Combine($testsTarget, '.locks')
+    if (-not [System.IO.Directory]::Exists($testsLocksTarget)) {
+        [void][System.IO.Directory]::CreateDirectory($testsLocksTarget)
+    }
+    Assert-PathNotReparsePoint -Path $testsLocksTarget -ExpectDirectory -Context 'RAMDisk tests\.locks directory'
+    Set-CrbDirectorySteadyStateAcl -Path $testsLocksTarget -DirectoryRole 'SharedLocksDir'
 }
 
 function Grant-OnDiskStagingRecoveryAccess {
@@ -1514,11 +1572,19 @@ function Get-VolumeMigrationExcludeDirs {
         [string]$TempRelPath = ''
     )
 
+    $upper = Assert-ValidDriveLetter -Letter $OldDriveUpper -ParameterName 'OldDriveUpper'
+    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    $testsRelPath = Get-CrbTestsRelPathFromTempRelPath -TempRelPath $relTemp
+
     $xdList = New-Object System.Collections.Generic.List[string]
     $xdList.Add('System Volume Information')
     $xdList.Add('$RECYCLE.BIN')
-    if (-not [string]::IsNullOrWhiteSpace($TempRelPath)) {
-        $xdList.Add("${OldDriveUpper}:\${TempRelPath}")
+    if (-not [string]::IsNullOrWhiteSpace($relTemp)) {
+        $xdList.Add("${upper}:\${relTemp}")
+    }
+    $testsFull = "${upper}:\${testsRelPath}"
+    if (-not ($xdList -contains $testsFull)) {
+        $xdList.Add($testsFull)
     }
     return @($xdList.ToArray())
 }

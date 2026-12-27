@@ -636,7 +636,7 @@ function Send-CrbIpcNotify {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [ValidateSet("build-start", "build-end", "shell-start", "shell-end", "plugin-lock-change", "projects-change")]
+        [ValidateSet("build-start", "build-end", "shell-start", "shell-end", "plugin-lock-change", "test-lock-change", "projects-change")]
         [string]$EventName,
 
         [Parameter(Mandatory = $false)]

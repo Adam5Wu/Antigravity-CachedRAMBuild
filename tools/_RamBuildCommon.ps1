@@ -10,7 +10,8 @@ foreach ($_crbMod in @(
     "CrbJunctions.ps1",
     "CrbLocks.ps1",
     "CrbCcache.ps1",
-    "CrbBuildEnv.ps1"
+    "CrbBuildEnv.ps1",
+    "CrbTestEnv.ps1"
 )) {
     . (Join-Path $_crbLibDir $_crbMod)
 }

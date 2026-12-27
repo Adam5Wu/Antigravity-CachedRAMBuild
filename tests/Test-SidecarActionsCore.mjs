@@ -9,6 +9,7 @@ import {
   withSubstAllocationLock,
   allocateSubstDrive,
   removeSubst,
+  spawnTestSleeper,
   createIsolatedFixture,
   readJunctionTarget,
   seedProjectJunctionFixture,
@@ -16,12 +17,17 @@ import {
 } from './lib/sidecarFixture.mjs';
 import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
+import { getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
 import { pruneDeadLocks } from '../sidecars/manager/locks.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { preflightInstalledAimTrust } from '../sidecars/manager/actions/trustPreflight.mjs';
 import { createProvisionerCatalog } from '../sidecars/manager/provisionerCatalog.mjs';
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
-test('1. Dormant startup, elevatedExec status, multi-disk & legacy adoption discovery + take-over', async () => {
+registerOrderedTests(test, [
+  {
+    name: '1. Dormant startup, elevatedExec status, multi-disk & legacy adoption discovery + take-over',
+    fn: async () => {
   const fx = await createIsolatedFixture({ useInProcessMutexOnly: true });
   try {
     const configPath = path.join(fx.handle.dataDir, 'config.json');
@@ -102,9 +108,12 @@ test('1. Dormant startup, elevatedExec status, multi-disk & legacy adoption disc
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pendingPostRebootMount on REBOOT_REQUIRED', async () => {
+  {
+    name: '2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pendingPostRebootMount on REBOOT_REQUIRED',
+    fn: async () => {
   let relinkCalls = 0;
   const fx = await createIsolatedFixture({
     runPsProjectJunctionHelper: async (mode, argsObj, ctx) => {
@@ -247,9 +256,12 @@ test('2. 3-tier settings smart diff, rootSubfolder migration, rebuild tier & pen
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('3. Lifecycle recovery, elevated-exec codes, uninstall guard & managed unmount ordering (UAC 1223 preserves junctions)', async () => {
+  {
+    name: '3. Lifecycle recovery, elevated-exec codes, uninstall guard & managed unmount ordering (UAC 1223 preserves junctions)',
+    fn: async () => {
   const fx = await createIsolatedFixture({
     runPsProjectJunctionHelper: nodeProjectJunctionHelper,
   });
@@ -374,9 +386,12 @@ test('3. Lifecycle recovery, elevated-exec codes, uninstall guard & managed unmo
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('4. Mocked real-volume-root EPERM regression test for adopt & MoveRootSubfolder', async (t) => {
+  {
+    name: '4. Mocked real-volume-root EPERM regression test for adopt & MoveRootSubfolder',
+    fn: async (t) => {
   const fx = await createIsolatedFixture();
   try {
     fs.mkdirSync(path.join(`${fx.ramDrive}:\\`, 'builds', 'RootProj', 'wt1', '.pio'), { recursive: true });
@@ -411,9 +426,12 @@ test('4. Mocked real-volume-root EPERM regression test for adopt & MoveRootSubfo
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-pooled-deps preserve NTFS junction targets', async () => {
+  {
+    name: '5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-pooled-deps preserve NTFS junction targets',
+    fn: async () => {
   const fx = await createIsolatedFixture({
     runPsProjectJunctionHelper: (mode, argsObj, ctx) =>
       mode === 'clean-dangling-libdeps' ? ctx.defaultRun() : nodeProjectJunctionHelper(mode, argsObj, ctx),
@@ -516,9 +534,12 @@ test('5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-p
     process.env.PATH = savedPath;
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('6. MoveRootSubfolder self-nesting 400, non-empty dest 409, dangling junctions & same-volume rollback', async (t) => {
+  {
+    name: '6. MoveRootSubfolder self-nesting 400, non-empty dest 409, dangling junctions & same-volume rollback',
+    fn: async (t) => {
   const fx = await createIsolatedFixture();
   try {
     const ramRoot = `${fx.ramDrive}:\\`;
@@ -607,9 +628,12 @@ test('6. MoveRootSubfolder self-nesting 400, non-empty dest 409, dangling juncti
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('7. Backend activeUiJob tracking for Unmount and SetDefenderExclusion', async () => {
+  {
+    name: '7. Backend activeUiJob tracking for Unmount and SetDefenderExclusion',
+    fn: async () => {
   const fxJob = await createIsolatedFixture();
   try {
     fs.writeFileSync(
@@ -676,9 +700,12 @@ test('7. Backend activeUiJob tracking for Unmount and SetDefenderExclusion', asy
   } finally {
     await fxJob.cleanup();
   }
-});
+    },
+  },
 
-test('8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriveLetter & relinks on finish-post-reboot-mount', async () => {
+  {
+    name: '8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriveLetter & relinks on finish-post-reboot-mount',
+    fn: async () => {
   const fx = await createIsolatedFixture({ mountSubst: true, runPsProjectJunctionHelper: nodeProjectJunctionHelper });
   const d1 = fx.ramDrive;
   let d2 = null;
@@ -759,9 +786,12 @@ test('8. Rebuild changing driveLetter with REBOOT_REQUIRED persists previousDriv
     if (d2Subst && d2) removeSubst(d2);
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle, batched detach-project, cleanup/disconnect finalization & unnumbered progress', async (t) => {
+  {
+    name: '11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle, batched detach-project, cleanup/disconnect finalization & unnumbered progress',
+    fn: async (t) => {
   const digestA = 'A'.repeat(64);
   const digestB = 'B'.repeat(64);
   const verifiedTrust = {
@@ -1162,9 +1192,12 @@ test('11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle,
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('16. R6 POST /api/browse-aim-installer serialization (409 busy), cancel/select & independence from actionInFlight', async () => {
+  {
+    name: '16. R6 POST /api/browse-aim-installer serialization (409 busy), cancel/select & independence from actionInFlight',
+    fn: async () => {
   let browseHandlerImpl = async () => ({ ok: true, cancelled: true, path: null });
   const fx = await createIsolatedFixture({
     mountSubst: false,
@@ -1226,9 +1259,12 @@ test('16. R6 POST /api/browse-aim-installer serialization (409 busy), cancel/sel
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('17. v3.0.0 bootstrap vs skip_teardown trampolines, close() awaits waitAdvisoryCheck & CRB_PS_ARGS_B64 detect-env.ps1 resolution', async () => {
+  {
+    name: '17. v3.0.0 bootstrap vs skip_teardown trampolines, close() awaits waitAdvisoryCheck & CRB_PS_ARGS_B64 detect-env.ps1 resolution',
+    fn: async () => {
   // 17a. Uninstalled provisioner -> bootstrap trampoline + banner
   const fxBoot = await createIsolatedFixture({ installedProvisioner: false, mountSubst: false });
   try {
@@ -1366,4 +1402,205 @@ test('17. v3.0.0 bootstrap vs skip_teardown trampolines, close() awaits waitAdvi
   } finally {
     await fxPs.cleanup();
   }
-});
+    },
+  },
+
+  {
+    name: '18. tests/ facility: clearCaches selective & fail-closed pruning, 409 volume-op blocking, settings.mjs overlap/move & test-lock-change IPC',
+    fn: async () => {
+      let sleeper = null;
+      let injectAccessDenied = false;
+      let fx = null;
+      try {
+        sleeper = await spawnTestSleeper(60);
+        const liveFt = sleeper.startFileTimeUtc;
+        const verifiedTrust = {
+          status: 'verified',
+          installedVersion: '20260420',
+          recordedVersion: '20260420',
+          manifestSha256: 'A'.repeat(64),
+          recordedManifestSha256: 'A'.repeat(64),
+          signatureErrors: [],
+          changedFiles: [],
+        };
+
+        fx = await createIsolatedFixture({
+          mountSubst: true,
+          resolveProcessStartTimes: async (pids) => {
+            const m = new Map();
+            for (const p of pids) {
+              if (p === sleeper.pid) {
+                m.set(p, injectAccessDenied ? { alive: true, unverified: true, startFileTimeUtc: null } : liveFt);
+              }
+            }
+            return m;
+          },
+        });
+
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const cfgPath = path.join(fx.handle.dataDir, 'config.json');
+        fs.writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+          })
+        );
+        fx.setProbeState({
+          aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: verifiedTrust },
+          aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+          defenderAvailable: false,
+          freeDriveLetters: [],
+          recommendedDriveLetter: fx.ramDrive,
+        });
+
+        // 18a. Pre-upgrade volume without tests\<userKey>: clearCaches() must never create missing tests\<userKey>
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        assert.equal(fs.existsSync(userTestsDir), false);
+        assert.equal((await fx.apiPost('/api/action', { action: 'clear-caches' })).status, 200);
+        assert.equal(fs.existsSync(userTestsDir), false, 'clearCaches() must not create missing tests/<userKey> on pre-upgrade volumes');
+
+        // 18b. Selective pruning under tests\<userKey>\: preserves live-locked runDir and other users, prunes dead runs & dead locks
+        const userKey = getCurrentCrbUserKey();
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(testLocksDir, { recursive: true });
+        const liveRunDir = path.join(userTestsDir, 'ProjTests-20261227-live1');
+        const deadRunDir = path.join(userTestsDir, 'ProjTests-20261227-dead1');
+        const otherUserRunFile = path.join(ramRoot, 'tests', 'other_user_9999', 'other-run', 'keep.tmp');
+        fs.mkdirSync(liveRunDir, { recursive: true });
+        fs.mkdirSync(deadRunDir, { recursive: true });
+        fs.mkdirSync(path.dirname(otherUserRunFile), { recursive: true });
+        fs.writeFileSync(path.join(liveRunDir, 'keep.tmp'), 'live');
+        fs.writeFileSync(path.join(deadRunDir, 'prune.tmp'), 'dead');
+        fs.writeFileSync(otherUserRunFile, 'other');
+
+        const liveTestLock = path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-aabbccdd.json`);
+        const deadTestLock = path.join(testLocksDir, '999999-111111111111111111-test-11223344.json');
+        fs.writeFileSync(
+          liveTestLock,
+          JSON.stringify({
+            pid: sleeper.pid,
+            startFileTimeUtc: liveFt,
+            kind: 'test',
+            nonce: 'aabbccdd',
+            project: 'ProjTests',
+            userKey,
+            runDir: 'ProjTests-20261227-live1',
+          })
+        );
+        fs.writeFileSync(
+          deadTestLock,
+          JSON.stringify({
+            pid: 999999,
+            startFileTimeUtc: '111111111111111111',
+            kind: 'test',
+            nonce: '11223344',
+            project: 'ProjTests',
+            userKey,
+            runDir: 'ProjTests-20261227-dead1',
+          })
+        );
+
+        const rClearSel = await fx.apiPost('/api/action', { action: 'clear-caches' });
+        assert.equal(rClearSel.status, 200);
+        assert.equal(fs.existsSync(liveTestLock), true, 'Live test lock must be preserved');
+        assert.equal(fs.existsSync(deadTestLock), false, 'Dead test lock must be pruned');
+        assert.equal(fs.existsSync(path.join(liveRunDir, 'keep.tmp')), true, 'Live-locked runDir must be preserved');
+        assert.equal(fs.existsSync(deadRunDir), false, 'Dead unlocked runDir must be deleted');
+        assert.equal(fs.existsSync(otherUserRunFile), true, 'Other user test dir must never be touched');
+
+        // 18c. 409 blocking on Unmount, Rebuild, MoveRootSubfolder & Uninstall while live/unverified test lock exists
+        for (const adMode of [false, true]) {
+          injectAccessDenied = adMode;
+          fx.elevRequests.length = 0;
+          const rUnmBlk = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
+          assert.equal(rUnmBlk.status, 409);
+          assert.match(rUnmBlk.json.error, /test run 'ProjTests'/);
+          if (adMode) assert.match(rUnmBlk.json.error, /\[unverified: access denied\]/);
+
+          const rRebBlk = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 8 }, confirmRebuild: true });
+          assert.equal(rRebBlk.status, 409);
+
+          const rMoveBlk = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'moved' } });
+          assert.equal(rMoveBlk.status, 409);
+
+          const rUniBlk = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: true });
+          assert.equal(rUniBlk.status, 409);
+          assert.equal(fx.elevRequests.length, 0, 'Blocked volume ops must never invoke elevated provisioner');
+        }
+        injectAccessDenied = false;
+
+        // 18d. clearCaches() fail-closed when hasUnresolvedTestLocks === true (unparseable .json and fallback runDir===null)
+        fs.rmSync(liveTestLock, { force: true });
+        const unlockedKeepDir = path.join(userTestsDir, 'ProjTests-20261227-keep-unresolved');
+        fs.mkdirSync(unlockedKeepDir, { recursive: true });
+        fs.writeFileSync(path.join(unlockedKeepDir, 'keep-me.tmp'), 'hold');
+        const userTempFile = path.join(getCrbUserTempDir(ramRoot), 'temp.tmp');
+        fs.mkdirSync(path.dirname(userTempFile), { recursive: true });
+        fs.writeFileSync(userTempFile, 't');
+        const sccFile = path.join(ramRoot, 'cache', 'sccache', 's.bin');
+        fs.mkdirSync(path.dirname(sccFile), { recursive: true });
+        fs.writeFileSync(sccFile, 's');
+
+        const junkTestLock = path.join(testLocksDir, 'corrupt-test-lock.json');
+        fs.writeFileSync(junkTestLock, '{not valid json', 'utf8');
+        const rClearUnres1 = await fx.apiPost('/api/action', { action: 'clear-caches' });
+        assert.equal(rClearUnres1.status, 200);
+        assert.equal(fs.existsSync(sccFile), false, 'Compiler cache must still be cleared');
+        assert.equal(fs.existsSync(userTempFile), false, 'User temp must still be cleared');
+        assert.equal(fs.existsSync(junkTestLock), true, 'Unparseable test lock must not be deleted');
+        assert.equal(fs.existsSync(path.join(unlockedKeepDir, 'keep-me.tmp')), true, 'tests/<userKey> must fail closed on unparseable lock');
+
+        fs.rmSync(junkTestLock, { force: true });
+        const fallbackLiveLock = path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-eeff0011.json`);
+        fs.writeFileSync(fallbackLiveLock, '{corrupt', 'utf8');
+        const rClearUnres2 = await fx.apiPost('/api/action', { action: 'clear-caches' });
+        assert.equal(rClearUnres2.status, 200);
+        assert.equal(fs.existsSync(path.join(unlockedKeepDir, 'keep-me.tmp')), true, 'tests/<userKey> must fail closed when live lock has runDir===null');
+
+        // Remove fallback test lock so MoveRootSubfolder tests can proceed cleanly
+        fs.rmSync(fallbackLiveLock, { force: true });
+
+        // 18e. ipc.mjs 'test-lock-change' event handling wakes /api/stream
+        const curSeq = (await fx.apiPost('/api/state')).json.seq;
+        const streamP = fx.apiPost('/api/stream', { sinceSeq: curSeq, waitMs: 5000 });
+        await new Promise((r) => setTimeout(r, 60));
+        const ipcRes = await fx.ipcNotify({ event: 'test-lock-change', project: 'ProjTests', state: 'active' });
+        assert.equal(ipcRes.status, 200);
+        assert.equal(ipcRes.json.ok, true);
+        const streamRes = await streamP;
+        assert.equal(streamRes.status, 200);
+        assert.equal(streamRes.json.changed, true);
+        assert.ok(streamRes.json.seq > curSeq);
+
+        // 18f. settings.mjs OVERLAP_SUBDIRS vs MANAGED_SUBDIRS exclusion of tests
+        assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'sub1' } })).status, 200);
+        const rOverlapTests = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'sub1\\tests\\nested' } });
+        assert.equal(rOverlapTests.status, 400, 'validateSubfolderNoOverlap must reject overlapping tests subdir');
+        assert.match(rOverlapTests.json.error, /overlap/i);
+
+        const sub1BuildFile = path.join(ramRoot, 'sub1', 'builds', 'R', 'wt', 'f.txt');
+        const sub1TestFile = path.join(ramRoot, 'sub1', 'tests', userKey, 'old-run', 'old.tmp');
+        fs.mkdirSync(path.dirname(sub1BuildFile), { recursive: true });
+        fs.mkdirSync(path.dirname(sub1TestFile), { recursive: true });
+        fs.writeFileSync(sub1BuildFile, 'build-ok');
+        fs.writeFileSync(sub1TestFile, 'ephemeral-old-test');
+
+        const rMoveSub2 = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'sub2' } });
+        assert.equal(rMoveSub2.status, 200);
+        assert.equal(fs.readFileSync(path.join(ramRoot, 'sub2', 'builds', 'R', 'wt', 'f.txt'), 'utf8'), 'build-ok');
+        assert.equal(fs.existsSync(path.join(ramRoot, 'sub2', 'tests', userKey, 'old-run', 'old.tmp')), false, 'moveSubfoldersOnVolume must exclude tests');
+        assert.equal(fs.existsSync(sub1TestFile), true, 'Old sub1/tests must not be moved by moveSubfoldersOnVolume');
+        assert.equal(fs.existsSync(path.join(ramRoot, 'sub2', 'tests', '.locks')), true, 'ensureRamRootLayout must provision new sub2/tests/.locks');
+        assert.equal(fs.existsSync(path.join(ramRoot, 'sub2', 'tests', userKey)), true, 'ensureRamRootLayout must provision new sub2/tests/<userKey>');
+      } finally {
+        sleeper?.kill();
+        if (fx) await fx.cleanup();
+      }
+    },
+  },
+], { salt: 'crb-sidecar-actions-core' });

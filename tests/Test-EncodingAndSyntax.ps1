@@ -32,7 +32,8 @@ $ps1Files = @($allFiles | Where-Object { $_.Extension.ToLowerInvariant() -in @('
 $noBomExtensions = @('.json', '.mjs', '.js', '.html', '.css', '.py', '.md', '.svg', '.yml', '.yaml')
 $noBomFiles = @($allFiles | Where-Object { $noBomExtensions -contains $_.Extension.ToLowerInvariant() })
 
-Assert-Test "PS1 UTF-8 BOM + strict UTF-8 + PowerShell 5.1 AST parse ($($ps1Files.Count) files)" {
+try {
+    Assert-Test "PS1 UTF-8 BOM + strict UTF-8 + PowerShell 5.1 AST parse ($($ps1Files.Count) files)" {
     if ($ps1Files.Count -lt 10) {
         throw "Expected at least 10 .ps1 files, found $($ps1Files.Count)."
     }
@@ -186,6 +187,11 @@ Assert-Test "Python py_compile check (zero __pycache__ left in repo)" {
     finally {
         Remove-Item -LiteralPath $tempPycDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+    Invoke-RegisteredCrbTests -Salt 'EncodingAndSyntax'
+}
+finally {
 }
 
 Complete-CrbTestSuite -SuiteName "Encoding & Syntax"

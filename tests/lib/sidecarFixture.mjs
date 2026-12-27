@@ -215,7 +215,12 @@ export function getProcessStartFileTimeUtc(pid) {
 }
 
 export async function withTestFileLock(lockName, fn, { timeoutMs = 30000, staleMs = 60000 } = {}) {
-  const lockPath = path.join(os.tmpdir(), `${lockName}.lock`);
+  const lockDir =
+    (process.env.AGY_TEST_FIXED_TEMP_DIR || '').trim() ||
+    (process.env.CRB_TEST_FIXED_TEMP_DIR || '').trim() ||
+    os.tmpdir();
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, `${lockName}.lock`);
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
   while (true) {

@@ -427,7 +427,7 @@ function Resolve-SafeRootSubfolder {
     }
 
     $segments = $norm.Split('\')
-    if ($segments[0] -imatch '^(?:builds|cache|temp|plugins)$') {
+    if ($segments[0] -imatch '^(?:builds|cache|temp|plugins|tests)$') {
         throw "Invalid rootSubfolder '$RootSubfolder': '$($segments[0])' is a reserved top-level RAMDisk folder name."
     }
 
@@ -680,7 +680,28 @@ function Initialize-RamDiskBaseLayout {
         throw "RAMDisk root '$normRoot' is not mounted or not writable."
     }
 
+    if (-not (Test-Path -LiteralPath "Function:\Get-CrbUserTestsDir")) {
+        $testEnvLib = Join-CrbPath $PSScriptRoot "CrbTestEnv.ps1"
+        if ([System.IO.File]::Exists($testEnvLib)) {
+            . $testEnvLib
+        }
+    }
+
     $userTempDir = Get-CrbUserTempDir -RamDiskRoot $normRoot
+    $userTestsDir = if (Test-Path -LiteralPath "Function:\Get-CrbUserTestsDir") {
+        Get-CrbUserTestsDir -RamDiskRoot $normRoot
+    }
+    else {
+        Join-CrbPath (Join-CrbPath $normRoot "tests") (Get-SanitizedCrbUserKey)
+    }
+    $sharedTempDir = Join-CrbPath $normRoot "temp"
+    $testsDir = Join-CrbPath $normRoot "tests"
+    $testLocksDir = Join-CrbPath $testsDir ".locks"
+    $hardenedSharedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$hardenedSharedDirs.Add($sharedTempDir)
+    [void]$hardenedSharedDirs.Add($testsDir)
+    [void]$hardenedSharedDirs.Add($testLocksDir)
+
     $dirs = @(
         (Join-CrbPath $normRoot "builds"),
         (Join-CrbPath $normRoot "cache"),
@@ -690,14 +711,25 @@ function Initialize-RamDiskBaseLayout {
         (Join-CrbPath $normRoot "cache\deps"),
         (Join-CrbPath $normRoot "cache\deps\pio-libdeps"),
         (Join-CrbPath $normRoot "plugins"),
-        (Join-CrbPath $normRoot "temp"),
+        $sharedTempDir,
         $userTempDir,
-        (Join-CrbPath $userTempDir "ccache")
+        (Join-CrbPath $userTempDir "ccache"),
+        $testsDir,
+        $testLocksDir,
+        $userTestsDir
     )
 
     foreach ($d in $dirs) {
-        if (-not [System.IO.Directory]::Exists($d)) {
-            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        $isHardenedShared = $hardenedSharedDirs.Contains($d)
+        try {
+            if (-not [System.IO.Directory]::Exists($d)) {
+                [System.IO.Directory]::CreateDirectory($d) | Out-Null
+            }
+        }
+        catch [System.UnauthorizedAccessException] {
+            if (-not $isHardenedShared) {
+                throw
+            }
         }
     }
 

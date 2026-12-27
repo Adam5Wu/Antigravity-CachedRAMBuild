@@ -50,6 +50,15 @@ function Assert-NoUtf8Bom {
 }
 
 try {
+    $outDir1 = Join-Path $testRoot "out1"
+    $outDir2 = Join-Path $testRoot "out2"
+    Assert-True ([System.IO.File]::Exists($buildScript)) "Missing scripts/Build-ProvisionerRelease.ps1"
+    $global:LASTEXITCODE = 0
+    & $buildScript -OutputDir $outDir1 | Out-Null
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        throw "Build-ProvisionerRelease.ps1 preamble run exited with $LASTEXITCODE"
+    }
+
     Assert-Test "1. Version parity across plugin.json, package.json, and provisioner/manifest-meta.json" {
         $pluginJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "plugin.json"), $utf8Strict)) | ConvertFrom-Json
         $pkgJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "sidecars\manager\package.json"), $utf8Strict)) | ConvertFrom-Json
@@ -64,16 +73,9 @@ try {
         Assert-True ($null -ne $metaJson.protocol -and [int]$metaJson.protocol -ge 1) "manifest-meta.json.protocol must be >= 1"
     }
 
-    $outDir1 = Join-Path $testRoot "out1"
-    $outDir2 = Join-Path $testRoot "out2"
-
     Assert-Test "2. Build-ProvisionerRelease.ps1 produces exact artifacts and deterministic output" {
-        Assert-True ([System.IO.File]::Exists($buildScript)) "Missing scripts/Build-ProvisionerRelease.ps1"
-
-        $global:LASTEXITCODE = 0
-        & $buildScript -OutputDir $outDir1 | Out-Null
-        if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-            throw "Build-ProvisionerRelease.ps1 first run exited with $LASTEXITCODE"
+        if (Test-Path -LiteralPath $outDir2) {
+            Remove-Item -LiteralPath $outDir2 -Recurse -Force -ErrorAction SilentlyContinue
         }
 
         Start-Sleep -Milliseconds 1100
@@ -189,6 +191,8 @@ try {
         }
         Assert-True ($seenFiles.ContainsKey("CRB-Provisioner.zip") -and $seenFiles.ContainsKey("trusted-aim-releases.json")) "SHA256SUMS.txt must list both CRB-Provisioner.zip and trusted-aim-releases.json"
     }
+
+    Invoke-RegisteredCrbTests -Salt 'BuildProvisionerRelease'
 }
 finally {
     if (Test-Path -LiteralPath $testRoot) {

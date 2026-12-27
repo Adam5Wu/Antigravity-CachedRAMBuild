@@ -63,11 +63,13 @@ if (-not $sameLocation) {
     $requiredSourceRelPaths.Add('tools\_RamBuildCommon.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\_BuildEnvCommon.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\Invoke-CachedBuild.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('tools\Invoke-CachedTest.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\Enter-BuildEnv.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\Manage-BuildRamDisk.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\pio_build_cache.py') | Out-Null
     $requiredSourceRelPaths.Add('tools\lib\CrbCore.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\lib\CrbPioDeps.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('tools\lib\CrbTestEnv.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\ps\SafeDelete.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\ps\Mirror-PluginFiles.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\sidecarBootstrap.mjs') | Out-Null
@@ -267,7 +269,9 @@ if (-not $sameLocation) {
                 'plugin.json',
                 'assets\logo.svg',
                 'tools\Invoke-CachedBuild.ps1',
+                'tools\Invoke-CachedTest.ps1',
                 'tools\lib\CrbCore.ps1',
+                'tools\lib\CrbTestEnv.ps1',
                 'tools\lib-readonly\AimReadOnlyCommon.ps1',
                 'tools\lib-readonly\AimDiscovery.ps1',
                 'tools\lib-readonly\AimTrust.ps1',
@@ -283,6 +287,7 @@ if (-not $sameLocation) {
             ) `
             -ForbiddenRelPaths @(
                 'provisioner',
+                'shared\test',
                 'tools\Elevated-AimProvisioner.ps1',
                 'tools\lib-readonly\Elevated-AimProvisioner.ps1',
                 'tools\lib-readonly\AimCommon.ps1',

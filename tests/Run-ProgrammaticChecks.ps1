@@ -28,6 +28,16 @@ param(
     [switch]$QuietPass,
 
     [Parameter(Mandatory = $false)]
+    [ValidateSet('shuffle', 'reverse', 'canonical')]
+    [string]$Order = 'shuffle',
+
+    [Parameter(Mandatory = $false)]
+    [Nullable[int]]$OrderSeed = $null,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$NoRamTemp,
+
+    [Parameter(Mandatory = $false)]
     [switch]$FailFast
 )
 
@@ -93,7 +103,7 @@ $allUnits = @(
         Group      = ""
         Path       = Join-Path $testsDir "Test-CrossPluginSynergy.ps1"
         Weight     = 80
-        DriveQuota = 1
+        DriveQuota = 2
         CiSafe     = $false
     },
     [pscustomobject]@{
@@ -156,7 +166,7 @@ $allUnits = @(
         Group      = "ManagerSidecar"
         Path       = Join-Path $testsDir "Test-BrowserUi.mjs"
         Weight     = 30
-        DriveQuota = 0
+        DriveQuota = 1
         CiSafe     = $true
     },
     [pscustomobject]@{
@@ -239,72 +249,94 @@ if ($selectedUnits.Count -eq 0) {
     throw "No test suites matched -Only filter ($($Only -join ', '))."
 }
 
-$orderedSelected = @($selectedUnits | Sort-Object -Property Weight -Descending)
+$savedPsModuleCache = [Environment]::GetEnvironmentVariable("PSModuleAnalysisCachePath", "Process")
+$savedDrivePool = [Environment]::GetEnvironmentVariable("CRB_TEST_DRIVE_POOL", "Process")
+$savedTestOrder = [Environment]::GetEnvironmentVariable("AGY_TEST_ORDER", "Process")
+$savedTestSeed = [Environment]::GetEnvironmentVariable("AGY_TEST_SEED", "Process")
+$savedTestBrowser = [Environment]::GetEnvironmentVariable("ANTIGRAVITY_TEST_BROWSER", "Process")
+
 $results = New-Object 'System.Collections.Generic.List[object]'
 $runnableUnits = New-Object 'System.Collections.Generic.List[object]'
 $anyFailed = $false
 $missingStop = $false
-
-foreach ($u in $orderedSelected) {
-    if (-not [System.IO.File]::Exists($u.Path)) {
-        Write-Host ("[FAIL] Missing test file: {0}" -f $u.Path) -ForegroundColor Red
-        $results.Add([pscustomobject]@{
-            Name        = $u.Name
-            Status      = "MISSING"
-            Duration    = "0.00s"
-            DurationSec = 0.0
-            ExitCode    = 1
-            Weight      = $u.Weight
-        })
-        $anyFailed = $true
-        if ($FailFast) {
-            $missingStop = $true
-            break
-        }
-        continue
-    }
-    $runnableUnits.Add($u)
-}
-
-$agyNode = $null
-$loaderUri = $null
-$browserExe = $null
-$repoRoot = Split-Path -Parent $PSScriptRoot
-if ((-not $missingStop) -and (@($runnableUnits | Where-Object { $_.Kind -eq "mjs" })).Count -gt 0) {
-    $agyNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback
-    $loaderUri = Resolve-SidecarSdkLoaderOrMockUri -RepoRoot $repoRoot -ForceMock:$CiOnly
-}
-if ((-not $missingStop) -and (@($runnableUnits | Where-Object { $_.Name -eq "BrowserUi" })).Count -gt 0) {
-    $browserExe = Resolve-ChromiumCommand -Optional
-    if ([string]::IsNullOrWhiteSpace($browserExe)) {
-        if ($CiOnly -or $env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') {
-            throw "No Chromium/Chrome/Edge executable found for BrowserUi in CI."
-        }
-        Write-Host "[SKIP] BrowserUi: no local Chromium/Chrome/Edge executable found." -ForegroundColor Yellow
-        $results.Add([pscustomobject]@{
-            Name        = "BrowserUi"
-            Status      = "SKIP"
-            Duration    = "0.00s"
-            DurationSec = 0.0
-            ExitCode    = 0
-            Weight      = 30
-        })
-        $runnableUnits = New-Object 'System.Collections.Generic.List[object]' ([object[]]@($runnableUnits | Where-Object { $_.Name -ne "BrowserUi" }))
-    }
-    else {
-        [Environment]::SetEnvironmentVariable("ANTIGRAVITY_TEST_BROWSER", $browserExe, "Process")
-    }
-}
-
-$savedPsModuleCache = [Environment]::GetEnvironmentVariable("PSModuleAnalysisCachePath", "Process")
-$savedDrivePool = [Environment]::GetEnvironmentVariable("CRB_TEST_DRIVE_POOL", "Process")
-
+$orderCfg = $null
+$ramScratchHandle = $null
 $tempLogPaths = New-Object 'System.Collections.Generic.List[string]'
 $slotCachePaths = New-Object 'System.Collections.Generic.List[string]'
 $runningWorkers = New-Object 'System.Collections.Generic.List[object]'
 $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
 
 try {
+    $orderCfg = Resolve-TestOrderConfig `
+        -Order $Order `
+        -OrderExplicit:($PSBoundParameters.ContainsKey('Order')) `
+        -OrderSeed $OrderSeed `
+        -SeedExplicit:($PSBoundParameters.ContainsKey('OrderSeed')) `
+        -Quiet:$QuietPass
+
+    $ramScratchHandle = Enter-TestRamScratch `
+        -ProjectName 'Antigravity-CachedRAMBuild' `
+        -NoRamTemp:($NoRamTemp -or $CiOnly) `
+        -Quiet:$QuietPass
+
+    $orderedSelected = if ($Serial) {
+        @(Get-OrderedTestItems -Items ($selectedUnits.ToArray()) -Mode $orderCfg.Mode -Seed $orderCfg.Seed -Salt 'crb-outer')
+    }
+    else {
+        @($selectedUnits | Sort-Object -Property Weight -Descending)
+    }
+
+    foreach ($u in $orderedSelected) {
+        if (-not [System.IO.File]::Exists($u.Path)) {
+            Write-Host ("[FAIL] Missing test file: {0}" -f $u.Path) -ForegroundColor Red
+            $results.Add([pscustomobject]@{
+                Name        = $u.Name
+                Status      = "MISSING"
+                Duration    = "0.00s"
+                DurationSec = 0.0
+                ExitCode    = 1
+                Weight      = $u.Weight
+            })
+            $anyFailed = $true
+            if ($FailFast) {
+                $missingStop = $true
+                break
+            }
+            continue
+        }
+        $runnableUnits.Add($u)
+    }
+
+    $agyNode = $null
+    $loaderUri = $null
+    $browserExe = $null
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    if ((-not $missingStop) -and (@($runnableUnits | Where-Object { $_.Kind -eq "mjs" })).Count -gt 0) {
+        $agyNode = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+        $loaderUri = Resolve-SidecarSdkLoaderOrMockUri -RepoRoot $repoRoot -ForceMock:$CiOnly
+    }
+    if ((-not $missingStop) -and (@($runnableUnits | Where-Object { $_.Name -eq "BrowserUi" })).Count -gt 0) {
+        $browserExe = Resolve-ChromiumCommand -Optional
+        if ([string]::IsNullOrWhiteSpace($browserExe)) {
+            if ($CiOnly -or $env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') {
+                throw "No Chromium/Chrome/Edge executable found for BrowserUi in CI."
+            }
+            Write-Host "[SKIP] BrowserUi: no local Chromium/Chrome/Edge executable found." -ForegroundColor Yellow
+            $results.Add([pscustomobject]@{
+                Name        = "BrowserUi"
+                Status      = "SKIP"
+                Duration    = "0.00s"
+                DurationSec = 0.0
+                ExitCode    = 0
+                Weight      = 30
+            })
+            $runnableUnits = New-Object 'System.Collections.Generic.List[object]' ([object[]]@($runnableUnits | Where-Object { $_.Name -ne "BrowserUi" }))
+        }
+        else {
+            [Environment]::SetEnvironmentVariable("ANTIGRAVITY_TEST_BROWSER", $browserExe, "Process")
+        }
+    }
+
     # Clear inherited CRB_TEST_DRIVE_POOL before dot-sourcing/probing upfront drive letters.
     [Environment]::SetEnvironmentVariable("CRB_TEST_DRIVE_POOL", $null, "Process")
     . $concurrencyLibPath
@@ -496,6 +528,8 @@ try {
                     $psi.CreateNoWindow = $true
                     $psi.WorkingDirectory = $testsDir
                     $psi.EnvironmentVariables["PSModuleAnalysisCachePath"] = $slotCachePaths[$slotId]
+                    $psi.EnvironmentVariables["AGY_TEST_ORDER"] = $orderCfg.Mode
+                    $psi.EnvironmentVariables["AGY_TEST_SEED"] = [string]$orderCfg.Seed
                     if ($leasedDrives.Count -gt 0) {
                         $psi.EnvironmentVariables["CRB_TEST_DRIVE_POOL"] = ($leasedDrives -join ",")
                     }
@@ -664,6 +698,13 @@ finally {
 
     [Environment]::SetEnvironmentVariable("PSModuleAnalysisCachePath", $savedPsModuleCache, "Process")
     [Environment]::SetEnvironmentVariable("CRB_TEST_DRIVE_POOL", $savedDrivePool, "Process")
+    [Environment]::SetEnvironmentVariable("AGY_TEST_ORDER", $savedTestOrder, "Process")
+    [Environment]::SetEnvironmentVariable("AGY_TEST_SEED", $savedTestSeed, "Process")
+    [Environment]::SetEnvironmentVariable("ANTIGRAVITY_TEST_BROWSER", $savedTestBrowser, "Process")
+
+    if ($null -ne $ramScratchHandle) {
+        Exit-TestRamScratch -Handle $ramScratchHandle -Quiet:$QuietPass
+    }
 }
 
 $wallSec = $overallSw.Elapsed.TotalSeconds
@@ -677,6 +718,9 @@ Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Cyan
 Write-Host ("  Programmatic Checks Summary (Wall: {0:N2}s, Sum: {1:N2}s, Speedup: {2:N2}x)" -f $wallSec, $sumSuiteSec, $speedup) -ForegroundColor Cyan
 Write-Host "========================================================================" -ForegroundColor Cyan
+if ($anyFailed -and $null -ne $orderCfg) {
+    Write-Host ("[ORDER] Mode={0} Seed={1} (replay: {2})" -f $orderCfg.Mode, $orderCfg.Seed, $orderCfg.ReplayArgs) -ForegroundColor Cyan
+}
 
 $perfRows = @(
     foreach ($r in $results) {
@@ -693,12 +737,16 @@ $perfRows = @(
         }
     }
 )
+$effOrderMode = if ($null -ne $orderCfg) { $orderCfg.Mode } else { $Order.ToLowerInvariant() }
+$effOrderSeed = if ($null -ne $orderCfg) { $orderCfg.Seed } else { $OrderSeed }
 $null = Write-PerfBudgetSummary `
     -Results $perfRows `
     -TotalBudgetSeconds 180.0 `
     -SuiteBudgetSeconds 30.0 `
     -TotalElapsedSeconds $wallSec `
     -JsonReport $JsonReport `
+    -OrderMode $effOrderMode `
+    -OrderSeed $effOrderSeed `
     -QuietPass:$QuietPass
 
 if ($anyFailed) {

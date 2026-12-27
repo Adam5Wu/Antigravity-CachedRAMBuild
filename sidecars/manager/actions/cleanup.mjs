@@ -5,6 +5,8 @@ import {
   computeRamRoot,
   conflictError,
   getCrbUserTempDir,
+  getCrbUserTestsDir,
+  getCurrentCrbUserKey,
   syncCcacheConf,
   validatePluginName,
   validateProjectKey,
@@ -16,9 +18,12 @@ import {
   readJsonSafe,
   runExe,
 } from '../fsSafe.mjs';
+import { pruneDeadLocks } from '../locks.mjs';
 
 export function createCleanupActions({
   dataDir,
+  psDir,
+  resolveProcessStartTimes = null,
   configStore,
   scanner,
   withPendingJob,
@@ -233,6 +238,43 @@ export function createCleanupActions({
         const userTempDir = getCrbUserTempDir(ramRoot);
         clearUserTempSubtreeSafe(userTempDir, { excludeNames: ['ccache'] });
         clearUserTempSubtreeSafe(path.join(userTempDir, 'ccache'), { deleteFile: true });
+
+        // Prune dead test locks and unlocked test run directories under tests\<userKey>\ (never creating missing tests\<userKey>)
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        if (fs.existsSync(userTestsDir)) {
+          const { testLocks, hasUnresolvedTestLocks } = await pruneDeadLocks(ramRoot, {
+            scope: 'tests',
+            psDir,
+            dataDir,
+            resolveProcessStartTimes,
+          });
+          if (!hasUnresolvedTestLocks) {
+            const currentUserKey = getCurrentCrbUserKey().toLowerCase();
+            const lockedRunDirs = new Set();
+            for (const tl of testLocks) {
+              if (tl.runDir && (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)) {
+                lockedRunDirs.add(String(tl.runDir).toLowerCase());
+              }
+            }
+            try {
+              const stTests = fs.lstatSync(userTestsDir);
+              if (!stTests.isSymbolicLink() && stTests.isDirectory()) {
+                const entries = fs.readdirSync(userTestsDir, { withFileTypes: true });
+                for (const ent of entries) {
+                  if (ent.isSymbolicLink() || !ent.isDirectory()) continue;
+                  if (lockedRunDirs.has(ent.name.toLowerCase())) continue;
+                  try {
+                    deleteDirectorySafe(path.join(userTestsDir, ent.name));
+                  } catch (err) {
+                    if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
+                  }
+                }
+              }
+            } catch (err) {
+              if (err?.code !== 'ENOENT' && err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
+            }
+          }
+        }
 
         return finalizeCleanupJob('ClearCaches');
       }

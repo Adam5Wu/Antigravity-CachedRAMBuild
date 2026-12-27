@@ -90,6 +90,9 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "sidecar.json"))) "sidecar.json must exist"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "main.mjs"))) "Copy mode must mirror sidecar main.mjs"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "provisionerCatalog.mjs"))) "Copy mode must mirror sidecar provisionerCatalog.mjs"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "tools\Invoke-CachedTest.ps1"))) "Copy mode must bundle tools/Invoke-CachedTest.ps1"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "tools\lib\CrbTestEnv.ps1"))) "Copy mode must bundle tools/lib/CrbTestEnv.ps1"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir "shared\test"))) "Copy mode must exclude dev-only shared/test"
         foreach ($uiRel in @("ui\state.js", "ui\dock.js", "ui\modals.js", "ui\settings.js", "ui\render.js", "ui\events.js")) {
             Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir $uiRel))) "Copy mode must mirror sidecar $uiRel"
         }
@@ -266,6 +269,8 @@ try {
         $crbTestEnvAfterCopy = @($cfgAfterCopy.env.PSObject.Properties | Where-Object { $_.Name -like 'CRB_TEST_*' })
         Assert-Equal $crbTestEnvAfterCopy.Count 0 "Copy re-register env must contain zero CRB_TEST_* keys"
     }
+
+    Invoke-RegisteredCrbTests -Salt 'Registration'
 }
 finally {
     if (Test-Path -LiteralPath $testRoot) {

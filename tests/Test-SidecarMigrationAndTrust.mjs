@@ -31,13 +31,17 @@ import {
 } from '../sidecars/manager/provisionerCatalog.mjs';
 import { buildAffectedDisksSummary, buildTrustResolutionPlan } from '../sidecars/manager/actions/trustPreflight.mjs';
 import { seedSyntheticProvisionerInstall } from './lib/sidecarFixture.mjs';
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 const CANONICAL_CATALOG = normalizeCatalog(
   JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'provisioner', 'trusted-aim-releases.json'), 'utf8'))
 );
 const PINNED_AIM_RELEASE = getDefaultTrustedRelease(CANONICAL_CATALOG);
 
-test('9. preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), refresh escalation, stale digest, signature_invalid & signed-only ops', async () => {
+registerOrderedTests(test, [
+  {
+    name: '9. preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), refresh escalation, stale digest, signature_invalid & signed-only ops',
+    fn: async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
   try {
     const digestA = 'A'.repeat(64);
@@ -251,9 +255,12 @@ test('9. preflightInstalledAimTrust: AIM_TRUST_CONFIRM_REQUIRED (409), refresh e
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanReinstall forwarding across actions', async () => {
+  {
+    name: '10. Clean re-install resolution plans, affectedDisks accuracy & -CleanReinstall forwarding across actions',
+    fn: async () => {
   // 10a. buildAffectedDisksSummary distinguishes managed, persistent external, and ephemeral cim-only disks
   const disks = buildAffectedDisksSummary(
     {
@@ -547,9 +554,12 @@ test('10. Clean re-install resolution plans, affectedDisks accuracy & -CleanRein
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('12. R2 & R4 PowerShell helpers: Test-PfroHasAimRebootTrigger *.old PFRO filter, probe-migration.ps1 & warmup-vm-memory.ps1', async () => {
+  {
+    name: '12. R2 & R4 PowerShell helpers: Test-PfroHasAimRebootTrigger *.old PFRO filter, probe-migration.ps1 & warmup-vm-memory.ps1',
+    fn: async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
   try {
     const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
@@ -571,6 +581,9 @@ test('12. R2 & R4 PowerShell helpers: Test-PfroHasAimRebootTrigger *.old PFRO fi
     fs.mkdirSync(path.join(ramRoot, 'rambuild', 'plugins'), { recursive: true });
     fs.mkdirSync(path.join(ramRoot, 'rambuild', 'temp'), { recursive: true });
     fs.writeFileSync(path.join(ramRoot, 'rambuild', 'temp', 'scratch.tmp'), Buffer.alloc(2048));
+    fs.mkdirSync(path.join(ramRoot, 'rambuild', 'tests', 'user_1001', 'run-1'), { recursive: true });
+    fs.writeFileSync(path.join(ramRoot, 'rambuild', 'tests', 'junk.tmp'), Buffer.alloc(4096));
+    fs.writeFileSync(path.join(ramRoot, 'rambuild', 'tests', 'user_1001', 'run-1', 'artifact.tmp'), Buffer.alloc(4096));
 
     const probeScript = path.join(psDir, 'probe-migration.ps1');
     const warmupScript = path.join(psDir, 'warmup-vm-memory.ps1');
@@ -644,9 +657,12 @@ test('12. R2 & R4 PowerShell helpers: Test-PfroHasAimRebootTrigger *.old PFRO fi
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall, MIGRATION_CONFIRM_REQUIRED, REBOOT_REQUIRED & subfolder)', async () => {
+  {
+    name: '13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall, MIGRATION_CONFIRM_REQUIRED, REBOOT_REQUIRED & subfolder)',
+    fn: async () => {
   const verifiedTrust = {
     status: 'verified',
     installedVersion: '20260420',
@@ -874,9 +890,12 @@ test('13. R3 Tier 2 SetVolumeLabel & direct 1-copy MoveDriveLetter (warmup stall
     if (newSubst && newDrive) removeSubst(newDrive);
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('14. R4 POST /api/migration-plan non-blocking & Rebuild migrationMode + VM warmup', async () => {
+  {
+    name: '14. R4 POST /api/migration-plan non-blocking & Rebuild migrationMode + VM warmup',
+    fn: async () => {
   const verifiedTrust = {
     status: 'verified',
     installedVersion: '20260420',
@@ -1015,9 +1034,12 @@ test('14. R4 POST /api/migration-plan non-blocking & Rebuild migrationMode + VM 
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot vs REBOOT_REQUIRED) & adopted', async () => {
+  {
+    name: '15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot vs REBOOT_REQUIRED) & adopted',
+    fn: async () => {
   const fx = await createIsolatedFixture({
     mountSubst: true,
     runPsProjectJunctionHelper: nodeProjectJunctionHelper,
@@ -1269,9 +1291,12 @@ test('15. R5 update-aim on active managed (0 vs >0 other AIM disks, zero-reboot 
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('16. v3.0.0 Provisioner Sync Plan (5 modes), Tier 2 fallback, pluginUpdateAdvisory, @p wire splat, clean_uninstall auth-only & clean_reinstall_pinned sync', async () => {
+  {
+    name: '16. v3.0.0 Provisioner Sync Plan (5 modes), Tier 2 fallback, pluginUpdateAdvisory, @p wire splat, clean_uninstall auth-only & clean_reinstall_pinned sync',
+    fn: async () => {
   // 16a. computeProvisionerSyncPlan across all 5 modes
   const baseInstalled = { protocol: 1, version: '3.0.0', releaseTag: 'v3.0.0', catalogVersion: 1 };
 
@@ -1560,4 +1585,6 @@ test('16. v3.0.0 Provisioner Sync Plan (5 modes), Tier 2 fallback, pluginUpdateA
   } finally {
     await fxSync.cleanup();
   }
-});
+    },
+  },
+], { salt: 'crb-sidecar-migration-trust' });

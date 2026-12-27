@@ -12,7 +12,7 @@ To preserve backward compatibility for external callers while avoiding monolithi
 
 | File | Responsibility |
 |---|---|
-| _RamBuildCommon.ps1 | Facade loading CrbCore, CrbConfig, CrbProjectKey, CrbJunctions, CrbLocks, CrbCcache, and CrbBuildEnv. |
+| _RamBuildCommon.ps1 | Facade loading CrbCore, CrbConfig, CrbProjectKey, CrbJunctions, CrbLocks, CrbCcache, CrbBuildEnv, and CrbTestEnv. |
 | _BuildEnvCommon.ps1 | Facade ensuring _RamBuildCommon is loaded and adding CrbPioDeps and CrbVmWarmup for build entrypoints. |
 | lib/CrbCore.ps1 | Path helpers, atomic UTF-8 no-BOM writes, mutex helpers, native process quoting, sanitized user keys, and Git runners. |
 | lib/CrbConfig.ps1 | Config and project store normalization, mutex-serialized RMW, active RAM config resolution, writable probe, and subfolder validation. |
@@ -23,9 +23,11 @@ To preserve backward compatibility for external callers while avoiding monolithi
 | lib/CrbPioDeps.ps1 | PlatformIO dependency fingerprinting, atomic versioned libdeps generation pooling, and unreferenced pool GC. |
 | lib/CrbVmWarmup.ps1 | Hyper-V Dynamic Memory balloon warm-up and lightweight/upload command classification. |
 | lib/CrbBuildEnv.ps1 | Environment preparation (`Initialize-ProjectBuildEnv`), per-user temp overrides, git exclude updates, and manual build readme. |
+| lib/CrbTestEnv.ps1 | Ephemeral `<RamRoot>\tests\` scratch lifecycle, publish-then-check test locks, and TOCTOU-safe orphan cleanup. |
 | Invoke-CachedBuild.ps1 | Subprocess-scoped build runner enforcing project serialization, environment overrides, and MSVCRT quote forwarding. |
+| Invoke-CachedTest.ps1 | Generic test runner acquiring isolated `<RamRoot>\tests\` scratch, preserving fixed-disk temp vars, and forwarding native args. |
 | Enter-BuildEnv.ps1 | Interactive dot-sourced shell wrapper using a module closure to avoid global StrictMode or helper leakage. |
-| Manage-BuildRamDisk.ps1 | Maintenance CLI supporting read-only status, attach, SSD-to-RAM migration, orphan pruning, and safe detach. |
+| Manage-BuildRamDisk.ps1 | Maintenance CLI supporting read-only status (including test usage and locks), attach, SSD-to-RAM migration, orphan pruning, and safe detach. |
 | lib-readonly/ | Installed-bundle-only folder holding strictly the 4 read-only fallback files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`). |
 
 ### Modular High-IL & Dual-Mode Provisioner
@@ -54,7 +56,7 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 | main.mjs | Entrypoint wiring stores, catalog, scanner, installer, elevated client, IPC, UI routes, shared dataDir/shutdown helpers, and state assembly. |
 | config.mjs | Config schema defaults, normalization, per-user temp key resolution, delegated `validateRootSubfolder`, field validators, and serialized store writes. |
 | fsSafe.mjs | Reparse-safe deletion via shared module, atomic UTF-8 writes, directory writability probe, lstat byte walk, and Base64 PowerShell runner. |
-| locks.mjs | Build and plugin lock file parser, Win32 liveness filter, dead-lock pruning, and conflict formatter. |
+| locks.mjs | Build, plugin, and test lock file parser, Win32 liveness filter, dead-lock pruning, `hasUnresolvedTestLocks`, and conflict formatter. |
 | scanner.mjs | System environment discovery via Base64-forwarded args, ccache detection, RAMDisk usage scan, and adoption discovery. |
 | installer.mjs | Catalog-backed AIM installer download, CAB inspection bridge, ZipSlip-safe ZIP reader, and ccache installer. |
 | elevatedClient.mjs | Elevated Execution broker client stripping secrets for UI, `@p` trampoline builders, shared IPC streaming, Explorer refresh, and startup reconciliation. |
@@ -207,8 +209,8 @@ stateDiagram-v2
     unmounted --> dormant : uninstall / disconnect / return-to-dormant
 ```
 
-- **Tier 1 MoveRootSubfolder**: Validates non-overlapping paths, renames managed directories (builds, cache, temp, plugins) on the same volume with reverse rollback on error, relinks junctions, and updates config cleanly without UAC.
-- **Tier 2 Label & Unlocked Drive Move**: Label edits update volume label and registry without dismount. Unlocked drive-letter changes mount the new drive, mirror non-temp user data while admin-only, apply steady-state multi-user ACLs, dismount the old drive, and preserve previousDriveLetter when reboot is required.
+- **Tier 1 MoveRootSubfolder**: Validates non-overlapping paths against reserved names (builds, cache, temp, plugins, tests), renames persistent managed directories (builds, cache, temp, plugins) on the same volume with reverse rollback on error, recreates the ephemeral tests layout under the new root, relinks junctions, and updates config cleanly without UAC.
+- **Tier 2 Label & Unlocked Drive Move**: Label edits update volume label and registry without dismount. Unlocked drive-letter changes mount the new drive, mirror non-temp/non-test user data while admin-only, apply steady-state multi-user ACLs, dismount the old drive, and preserve previousDriveLetter when reboot is required.
 - **Tier 3 Data-Preserving Rebuild & Active AIM Update**: Migration probes prefer zero-SSD-wear TempRamDisk staging when virtual memory headroom allows, falling back to admin-only ProgramData OnDisk staging. Active AIM Toolkit updates use OnDisk staging and require zero other AIM units or helper processes before driver swaps.
 
 ---
@@ -216,6 +218,6 @@ stateDiagram-v2
 ## 5. Project Keying, Concurrency & Cache Pooling
 
 1. **Uniform Depth-2 Project Keys**: Linked Git worktrees map to `<safeRepo>\<safeWtId>` (`-hash8` on gitCommonDir/sourcePath collisions), while clones and plain folders map to `_projects\<name>-<hash8>`. Discovery caches Git config build directories per project context.
-2. **Win32 Process Locks & Mutexes**: Lock files record PID and 64-bit Win32 `GetProcessTimes` creation timestamps, failing closed on access denied and never mutating during read-only scans. Centralized mutex names (defined in `CrbCore.ps1`, `AimReadOnlyCommon.ps1`, and `config.mjs`) serialize store RMW updates, per-project builds, dependency generation builds, VM memory warm-up, and active/install provisioner operations.
+2. **Win32 Process Locks & Mutexes**: Lock files record PID and 64-bit Win32 `GetProcessTimes` creation timestamps, failing closed on access denied and never mutating during read-only scans. Test locks under `tests\.locks` block volume-destructive actions when live or access-denied, while unparseable or `runDir`-less test locks set `hasUnresolvedTestLocks` to skip ephemeral run deletion. Centralized mutex names (defined in CrbCore, AimReadOnlyCommon, and config) serialize store RMW updates, per-project builds, dependency generation builds, VM memory warm-up, and active/install provisioner operations.
 3. **Versioned PlatformIO Libdeps Pool**: Generates immutable dependency trees marked `.ready` plus atomic `.active.json` generation pointers so `--RefreshDeps` never breaks concurrent sibling worktree builds; lazy GC prunes unreferenced generations safely.
-4. **Loopback IPC, Long-Polling & UI**: Authenticated `/ipc/notify` debounces filesystem rescans and wakes long-polling `/api/stream` waiters. The UI renders six modular ES scripts using `TwoClickArmController`, floating dock popovers, ACL drift warnings (`#acl-drift-warn`), and plugin update advisories (`#plugin-update-banner`). Tunable debounce, stream timeout, and confirmation intervals are defined directly in `ipc.mjs`, `uiApi.mjs`, and `shared/ui/twoClickArm.js`.
+4. **Loopback IPC, Long-Polling & UI**: Authenticated `/ipc/notify` debounces filesystem rescans (including `test-lock-change`) and wakes long-polling `/api/stream` waiters. The UI renders six modular ES scripts using `TwoClickArmController`, floating dock popovers, a Tests usage bar segment and active test lock badge, ACL drift warnings (`#acl-drift-warn`), and plugin update advisories (`#plugin-update-banner`). Tunable debounce, stream timeout, and confirmation intervals are defined directly in `ipc.mjs`, `uiApi.mjs`, and `shared/ui/twoClickArm.js`.

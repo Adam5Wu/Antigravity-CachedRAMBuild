@@ -7,9 +7,10 @@
     Resolves RamDiskRoot dynamically from config.json (respecting Dormant mode unless -RamDiskRoot is passed)
     and unions tracked projects from projects.json with discovered Git worktrees and mounted <RamRoot>\builds\.
 
-    Default (no action switches — strictly read-only):
-      - Reports RAMDisk state, mount status, free/total space, builds/cache/plugins/temp usage,
-        project junction health (live vs. dangling), live .build-locks\ count, and any orphaned build trees.
+    Default (no action switches or -Status — strictly read-only):
+      - Reports RAMDisk state, mount status, free/total space, builds/cache/plugins/temp/tests usage,
+        project junction health (live vs. dangling), live .build-locks\ count, active tests\.locks\ count,
+        and any orphaned build trees.
 
     -Attach (optionally with -Migrate):
       - Attaches missing build-directory junctions (and heals dangling targets) on active projects,
@@ -38,6 +39,9 @@
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
+    [Parameter(Mandatory = $false)]
+    [switch]$Status,
+
     [Parameter(Mandatory = $false)]
     [switch]$Attach,
 
@@ -81,6 +85,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+if ($Status -and ($Attach -or $Prune -or $Detach -or $Migrate)) {
+    throw "-Status cannot be combined with -Attach, -Migrate, -Prune, or -Detach."
+}
 if ($Migrate -and (-not $Attach)) {
     throw "-Migrate can only be used together with -Attach."
 }
@@ -377,6 +384,8 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
     $cacheMB = 0.0
     $pluginsMB = 0.0
     $tempMB = 0.0
+    $testsMB = 0.0
+    $testLocksCount = 0
 
     if ($mounted) {
         try {
@@ -396,6 +405,10 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
         $pluginsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "plugins")) / 1MB, 1)
         $tempUserPath = Get-CrbUserTempDir -RamDiskRoot $targetRamRoot
         $tempMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path $tempUserPath) / 1MB, 1)
+        $testsUserPath = Get-CrbUserTestsDir -RamDiskRoot $targetRamRoot
+        $testsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path $testsUserPath) / 1MB, 1)
+        # Strictly read-only: NEVER prune during Status
+        $testLocksCount = @(Get-CrbTestLocks -RamDiskRoot $targetRamRoot).Count
     }
 
     $liveJunctions = 0
@@ -451,14 +464,14 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
     elseif ($mounted) {
         $spaceStr = if (($null -ne $freeMB) -and ($null -ne $totalMB)) { "${freeMB} MB free / ${totalMB} MB total" } else { "mounted" }
         Write-Host "==> RAMDisk '$targetRamRoot' status ($spaceStr, state=$($ramCfg.State))" -ForegroundColor Cyan
-        Write-Host "    Usage     : builds=${buildsMB} MB | cache=${cacheMB} MB | plugins=${pluginsMB} MB | temp=${tempMB} MB" -ForegroundColor DarkGray
+        Write-Host "    Usage     : builds=${buildsMB} MB | cache=${cacheMB} MB | plugins=${pluginsMB} MB | temp=${tempMB} MB | tests=${testsMB} MB" -ForegroundColor DarkGray
     }
     else {
         $reason = if (-not [string]::IsNullOrWhiteSpace([string]$ramCfg.BlockingReason)) { $ramCfg.BlockingReason } else { "NOT MOUNTED" }
         Write-Host "==> RAMDisk '$targetRamRoot' status: $reason" -ForegroundColor Yellow
     }
 
-    Write-Host "    Projects  : $($existingProjects.Count) active | junctions: $liveJunctions live, $danglingJunctions dangling | live locks: $liveLocksCount" -ForegroundColor DarkGray
+    Write-Host "    Projects  : $($existingProjects.Count) active | junctions: $liveJunctions live, $danglingJunctions dangling | live locks: $liveLocksCount | test locks: $testLocksCount" -ForegroundColor DarkGray
     if ($orphans.Count -gt 0) {
         Write-Host "    Orphans   : $($orphans.Count) tree(s) (${orphanMB} MB) — run with -Prune to reclaim:" -ForegroundColor Yellow
         foreach ($o in $orphans) {
@@ -485,10 +498,12 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
             CacheMB           = $cacheMB
             PluginsMB         = $pluginsMB
             TempMB            = $tempMB
+            TestsMB           = $testsMB
             ProjectsSeen      = $existingProjects.Count
             LiveJunctions     = $liveJunctions
             DanglingJunctions = $danglingJunctions
             LiveLocks         = $liveLocksCount
+            TestLocks         = $testLocksCount
             OrphanCount       = $orphans.Count
             OrphanMB          = $orphanMB
             OrphanPaths       = @($orphans | ForEach-Object { $_.FullPath })

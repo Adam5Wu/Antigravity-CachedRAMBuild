@@ -1,6 +1,6 @@
 ---
 name: cached-ram-build
-description: Provision and manage a dynamic AIM NTFS RAMDisk, run zero-SSD-wear accelerated builds (Invoke-CachedBuild.ps1 / Enter-BuildEnv.ps1 / Manage-BuildRamDisk.ps1), pool ccache and PlatformIO libdeps, and inspect build/plugin RAMDisk locks in Antigravity on Windows. Activate when configuring a RAMDisk, running accelerated builds, troubleshooting RAMDisk junctions/locks, or opening the Cached RAM Build side panel.
+description: Provision and manage a dynamic AIM NTFS RAMDisk, run zero-SSD-wear accelerated builds and isolated tests (Invoke-CachedBuild.ps1 / Invoke-CachedTest.ps1 / Enter-BuildEnv.ps1 / Manage-BuildRamDisk.ps1), pool ccache and PlatformIO libdeps, and inspect build/test/plugin RAMDisk locks in Antigravity on Windows. Activate when configuring a RAMDisk, running accelerated builds or tests, troubleshooting RAMDisk junctions/locks, or opening the Cached RAM Build side panel.
 ---
 
 # Cached RAM Build (`cached-ram-build`)
@@ -25,7 +25,7 @@ Use clickable sidecar links when directing the user to manage the RAMDisk or app
 3. **Never Run Raw Elevated AIM Commands**: High-IL operations must run through admin-protected `C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1` via Elevated Execution (High-IL scripts are excluded from installed plugin bundles). Never invoke `config.exe`, `aim_ll.exe`, or `Start-Process -Verb RunAs` directly.
 4. **Catalog-Driven Trust & Authenticode**: Authoritative catalog entries in `trusted-aim-releases.json` govern pinned releases and silent auto-seeding, while untrusted background discovery caches prompt High-IL catalog sync before use. Resolve unrecorded or drifted trust states in the side panel trust dialog; Authenticode verification is never bypassable. Dismount, Defender exclusion, and label edits require only signed `aim_ll.exe` Authenticode.
 5. **Never Auto-Retry Cancellations**: If Click-1 or UAC (exit `1223`) is denied, stop and ask the user whether to retry.
-6. **Honor Active Locks**: Never delete, rebuild, unmount, move drive letters, or rename the root subfolder while active build locks or plugin locks exist.
+6. **Honor Active Locks**: Never delete, rebuild, unmount, move drive letters, or rename the root subfolder while active build, test, or plugin locks exist.
 
 ---
 
@@ -33,14 +33,15 @@ Use clickable sidecar links when directing the user to manage the RAMDisk or app
 
 Wrapper scripts live under `<plugin-root>\tools\` (sibling to `skills\cached-ram-build\SKILL.md`, default `$HOME\.gemini\config\plugins\cached-ram-build`).
 
-- **Host-Wrapper Precedence**: If workspace or user rules configure a repository host wrapper (such as `Invoke-ProjectBuild.ps1` in AgentTooling), always prefer it over raw `Invoke-CachedBuild.ps1`.
-- **Agents Use `Invoke-CachedBuild.ps1`**: Each shell command starts a fresh process; use `Invoke-CachedBuild.ps1` (`Enter-BuildEnv.ps1` is for interactive human shells only).
+- **Host-Wrapper Precedence**: If workspace or user rules configure a repository host wrapper (such as `Invoke-ProjectBuild.ps1` or `Invoke-ProjectTest.ps1` in AgentTooling), always prefer it over raw `Invoke-CachedBuild.ps1` or `Invoke-CachedTest.ps1`.
+- **Agents Use `Invoke-CachedBuild.ps1` and `Invoke-CachedTest.ps1`**: Each shell command starts a fresh process; use `Invoke-CachedBuild.ps1` for builds (`Enter-BuildEnv.ps1` is for interactive human shells only) and `Invoke-CachedTest.ps1` to scope test temp directories into `<RamRoot>\tests\` without creating junctions (safe in canonical clones, worktrees, and non-Git folders).
 - **Explicit SSD Fallback**: If active builds fail because the volume is unmounted, rebuilding, or awaiting reboot, ask the user before passing `-AllowSsdFallback`.
 
 ```powershell
 $tools = "<plugin-root>\tools"
 & "$tools\Invoke-CachedBuild.ps1" -- pio run
-& "$tools\Manage-BuildRamDisk.ps1"
+& "$tools\Invoke-CachedTest.ps1" -- pytest
+& "$tools\Manage-BuildRamDisk.ps1" -Status
 ```
 
 Dormant mode passes through to SSD builds; compile-free commands (clean, erase, upload fast-paths) skip Hyper-V warm-up while keeping process locks active. Concurrent builds serialize via `Local\Antigravity-CRB-Build-*`.
@@ -49,10 +50,10 @@ Dormant mode passes through to SSD builds; compile-free commands (clean, erase, 
 
 ## 4. Data Resolution & Diagnostics
 
-1. **Data Directory**: State files (`config.json`, `projects.json`, `runtime.json`) reside under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\` (defaulting to `$HOME\.gemini\antigravity\...`, overridden in tests via `CACHED_RAM_BUILD_DATA_DIR`; `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). User temporary files live under `<RamRoot>\temp\<userKey>\`.
+1. **Data Directory**: State files (`config.json`, `projects.json`, `runtime.json`) reside under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\` (defaulting to `$HOME\.gemini\antigravity\...`, overridden in tests via `CACHED_RAM_BUILD_DATA_DIR`; `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). User temporary and test run directories live under `<RamRoot>\temp\<userKey>\` and `<RamRoot>\tests\<userKey>\`.
 2. **Common Failures**:
    - **Unmounted or Reboot Required**: Direct the user to the side panel for Remount or Finish Mount After Reboot, or ask before `-AllowSsdFallback`.
-   - **Active Lock / 409 Conflict**: Wait for running builds, run `Exit-BuildEnv` in open shells, or stop holding plugin consumers; never remove lock files manually.
+   - **Active Lock / 409 Conflict**: Wait for running builds or tests, run `Exit-BuildEnv` in open shells, or stop holding plugin consumers; never remove lock files manually.
    - **ACL Drift Banner**: If steady-state multi-user ACL verification flags drift on the volume, run Rebuild or Remount from the side panel.
    - **Trust / Signature Errors**: Direct the user to the side panel trust dialog (Clean Reinstall, Clean Uninstall, or Trust where offered).
    - **Bootstrap / Air-Gapped Install**: If Program Files provisioner verification fails, the next elevated action bootstraps over locked-down HTTPS, or an Administrator can install `CRB-Provisioner.zip` manually with `-Action InstallSelf`. Dev testing uses `Register-Plugin.ps1 -LinkSource -TestOnlyTrustSource` targeting `%LOCALAPPDATA%\CachedRamBuild-Test\`.
@@ -62,4 +63,4 @@ Dormant mode passes through to SSD builds; compile-free commands (clean, erase, 
 
 ## 5. RAMDisk-Resident Checkouts Safety Note
 
-Wrappers support projects residing directly on an active RAMDisk, provided source checkouts are never placed inside managed subdirectories (builds, cache, plugins, temp). Clear Caches, Delete, and Prune Orphans wipe managed build/cache trees, temp directories are always wiped across rebuilds or drive-letter moves, and unpushed volatile work on RAMDisk does not survive reboot or power loss.
+Wrappers support projects residing directly on an active RAMDisk, provided source checkouts are never placed inside managed subdirectories (builds, cache, plugins, temp, tests). Clear Caches, Delete, and Prune Orphans wipe managed build, cache, temp, and unlocked test trees, temp and test directories are never preserved across rebuilds or drive-letter moves, and unpushed volatile work on RAMDisk does not survive reboot or power loss.

@@ -30,6 +30,7 @@ $newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
 $completeScript = Join-Path $agentToolingDir "Complete-RepoProject.ps1"
 $removeScript = Join-Path $agentToolingDir "Remove-RepoProject.ps1"
 $protectScript = Join-Path $agentToolingDir "Set-GitHubRepoProtection.ps1"
+$installShimsScript = Join-Path $agentToolingDir "Install-BuildAgentShims.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
@@ -59,11 +60,9 @@ $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_atw_" + [Guid
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
-$substDrive = $null
-$substMapped = $false
 
 try {
-    foreach ($req in @($syncScript, $newScript, $completeScript, $removeScript, $protectScript)) {
+    foreach ($req in @($syncScript, $newScript, $completeScript, $removeScript, $protectScript, $installShimsScript)) {
         if (-not [System.IO.File]::Exists($req)) {
             Write-Host "[SKIP] Optional AgentTooling script not found ('$req'; set AGENT_TOOLING_DIR to enable); skipping AgentToolingWorkflow." -ForegroundColor Yellow
             exit 0
@@ -179,65 +178,81 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $wt1 "kept.txt"))) "-UseExistingBranch must preserve kept.txt commit"
 
         # Test -Ephemeral -CopyEnv with isolated subst RAMDisk
-        $ramBacking = Join-Path $nRoot "ramBacking"
-        $isoAppData = Join-Path $nRoot "appData"
-        [System.IO.Directory]::CreateDirectory($ramBacking) | Out-Null
-        $crbDataDir = Join-Path $isoAppData "sidecar_data\cached-ram-build\manager\data"
-        [System.IO.Directory]::CreateDirectory($crbDataDir) | Out-Null
+        $caseSavedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
+        $caseSubstDrive = $null
+        $caseSubstMapped = $false
+        try {
+            $ramBacking = Join-Path $nRoot "ramBacking"
+            $isoAppData = Join-Path $nRoot "appData"
+            [System.IO.Directory]::CreateDirectory($ramBacking) | Out-Null
+            $crbDataDir = Join-Path $isoAppData "sidecar_data\cached-ram-build\manager\data"
+            [System.IO.Directory]::CreateDirectory($crbDataDir) | Out-Null
 
-        $script:substDrive = New-TestSubstDrive -BackingPath $ramBacking
-        $script:substMapped = $true
+            $caseSubstDrive = New-TestSubstDrive -BackingPath $ramBacking
+            $caseSubstMapped = $true
 
-        $cfgObj = [ordered]@{
-            schemaVersion = 1
-            state         = "active"
-            ownershipMode = "managed"
-            pendingJob    = $null
-            volume        = [ordered]@{ driveLetter = $script:substDrive }
-            build         = [ordered]@{
-                rootSubfolder        = ""
-                ccacheEnabled        = $false
-                vmWarmupEnabled      = $false
-                generateManualReadme = $false
+            $cfgObj = [ordered]@{
+                schemaVersion = 1
+                state         = "active"
+                ownershipMode = "managed"
+                pendingJob    = $null
+                volume        = [ordered]@{ driveLetter = $caseSubstDrive }
+                build         = [ordered]@{
+                    rootSubfolder        = ""
+                    ccacheEnabled        = $false
+                    vmWarmupEnabled      = $false
+                    generateManualReadme = $false
+                }
+            }
+            [System.IO.File]::WriteAllText((Join-Path $crbDataDir "config.json"), (($cfgObj | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+
+            $env:ANTIGRAVITY_APP_DATA_DIR = $isoAppData
+            $wtEph = Join-Path $wsRoot "wt-eph"
+            $resEph = & $newScript -Repo $originBare -Project "wt-eph" -ProjectPath $wtEph -CentralRoot $centralRoot -Ephemeral -CopyEnv
+            Assert-True ([bool]$resEph.Ephemeral) "Expected Ephemeral = true"
+            Assert-Equal ([bool]$resEph.Detached) $false "Expected branched -Ephemeral to have Detached = false"
+            Assert-Equal $resEph.Branch "proj/wt-eph" "Expected branched -Ephemeral on proj/wt-eph"
+            Assert-True ([System.IO.File]::Exists((Join-Path $wtEph ".env.local"))) "-Ephemeral -CopyEnv must copy .env.local into ephemeral worktree"
+            Remove-Item -LiteralPath (Join-Path $wtEph ".env.local") -Force
+            Remove-Item -LiteralPath (Join-Path $centralPath ".env.local") -Force
+
+            # Single-conversation edit -> sync -> complete lifecycle on branched -Ephemeral
+            [System.IO.File]::WriteAllText((Join-Path $wtEph "ephem_fix.txt"), "fix`n", $utf8NoBom)
+            Invoke-GitStrict @("-C", $wtEph, "add", "ephem_fix.txt") | Out-Null
+            Invoke-GitStrict @("-C", $wtEph, "commit", "-m", "ephem fix") | Out-Null
+            & $syncScript -WorktreePath $wtEph | Out-Null
+            $completeOut = & $completeScript -WorktreePath $wtEph -Message "feat: ephemeral branch fix"
+            Assert-True ([bool]$completeOut.Pushed) "Expected branched -Ephemeral completion to push"
+            Assert-True ([bool]$completeOut.CleanedUp) "Expected branched -Ephemeral completion to clean up"
+            Assert-True ($null -eq (Get-Item -LiteralPath $wtEph -Force -ErrorAction SilentlyContinue)) "Workspace junction must be removed after completing -Ephemeral worktree"
+            Assert-True (-not [System.IO.Directory]::Exists($resEph.RamWorktreePath)) "RAMDisk worktree must be removed after completing -Ephemeral worktree"
+            & git -C $centralPath show-ref --verify --quiet "refs/heads/proj/wt-eph"
+            $hasProjRef = ($LASTEXITCODE -eq 0)
+            Assert-True (-not $hasProjRef) "Local proj/wt-eph branch must be deleted after completion"
+            Assert-True ([System.IO.File]::Exists((Join-Path $centralPath "ephem_fix.txt"))) "ephem_fix.txt must be present on central dev after completion"
+
+            # Detached -Ephemeral must be refused by Complete-RepoProject.ps1 and cleaned up via Remove-RepoProject.ps1
+            $wtDet = Join-Path $wsRoot "wt-det"
+            $resDet = & $newScript -Repo $originBare -Project "wt-det" -ProjectPath $wtDet -CentralRoot $centralRoot -Ephemeral -Detached
+            Assert-True ([bool]$resDet.Ephemeral) "Expected Ephemeral = true for -Ephemeral -Detached"
+            Assert-True ([bool]$resDet.Detached) "Expected Detached = true for -Ephemeral -Detached"
+            Assert-Equal $resDet.Branch "(detached)" "Expected Branch = (detached) for -Ephemeral -Detached"
+            Assert-Throws { & $completeScript -WorktreePath $wtDet -Message "nope" } "Refusing to complete detached-HEAD worktree" "Complete-RepoProject must refuse detached-HEAD worktree"
+
+            & $removeScript -WorktreePath $wtDet | Out-Null
+            Assert-True ($null -eq (Get-Item -LiteralPath $wtDet -Force -ErrorAction SilentlyContinue)) "Detached -Ephemeral workspace junction must be removed"
+        }
+        finally {
+            if ($caseSubstMapped) {
+                Remove-TestSubstDrive -DriveLetter $caseSubstDrive
+            }
+            if ($null -eq $caseSavedAppData) {
+                Remove-Item Env:\ANTIGRAVITY_APP_DATA_DIR -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:ANTIGRAVITY_APP_DATA_DIR = $caseSavedAppData
             }
         }
-        [System.IO.File]::WriteAllText((Join-Path $crbDataDir "config.json"), (($cfgObj | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
-
-        $env:ANTIGRAVITY_APP_DATA_DIR = $isoAppData
-        $wtEph = Join-Path $wsRoot "wt-eph"
-        $resEph = & $newScript -Repo $originBare -Project "wt-eph" -ProjectPath $wtEph -CentralRoot $centralRoot -Ephemeral -CopyEnv
-        Assert-True ([bool]$resEph.Ephemeral) "Expected Ephemeral = true"
-        Assert-Equal ([bool]$resEph.Detached) $false "Expected branched -Ephemeral to have Detached = false"
-        Assert-Equal $resEph.Branch "proj/wt-eph" "Expected branched -Ephemeral on proj/wt-eph"
-        Assert-True ([System.IO.File]::Exists((Join-Path $wtEph ".env.local"))) "-Ephemeral -CopyEnv must copy .env.local into ephemeral worktree"
-        Remove-Item -LiteralPath (Join-Path $wtEph ".env.local") -Force
-        Remove-Item -LiteralPath (Join-Path $centralPath ".env.local") -Force
-
-        # Single-conversation edit -> sync -> complete lifecycle on branched -Ephemeral
-        [System.IO.File]::WriteAllText((Join-Path $wtEph "ephem_fix.txt"), "fix`n", $utf8NoBom)
-        Invoke-GitStrict @("-C", $wtEph, "add", "ephem_fix.txt") | Out-Null
-        Invoke-GitStrict @("-C", $wtEph, "commit", "-m", "ephem fix") | Out-Null
-        & $syncScript -WorktreePath $wtEph | Out-Null
-        $completeOut = & $completeScript -WorktreePath $wtEph -Message "feat: ephemeral branch fix"
-        Assert-True ([bool]$completeOut.Pushed) "Expected branched -Ephemeral completion to push"
-        Assert-True ([bool]$completeOut.CleanedUp) "Expected branched -Ephemeral completion to clean up"
-        Assert-True ($null -eq (Get-Item -LiteralPath $wtEph -Force -ErrorAction SilentlyContinue)) "Workspace junction must be removed after completing -Ephemeral worktree"
-        Assert-True (-not [System.IO.Directory]::Exists($resEph.RamWorktreePath)) "RAMDisk worktree must be removed after completing -Ephemeral worktree"
-        & git -C $centralPath show-ref --verify --quiet "refs/heads/proj/wt-eph"
-        $hasProjRef = ($LASTEXITCODE -eq 0)
-        Assert-True (-not $hasProjRef) "Local proj/wt-eph branch must be deleted after completion"
-        Assert-True ([System.IO.File]::Exists((Join-Path $centralPath "ephem_fix.txt"))) "ephem_fix.txt must be present on central dev after completion"
-
-        # Detached -Ephemeral must be refused by Complete-RepoProject.ps1 and cleaned up via Remove-RepoProject.ps1
-        $wtDet = Join-Path $wsRoot "wt-det"
-        $resDet = & $newScript -Repo $originBare -Project "wt-det" -ProjectPath $wtDet -CentralRoot $centralRoot -Ephemeral -Detached
-        Assert-True ([bool]$resDet.Ephemeral) "Expected Ephemeral = true for -Ephemeral -Detached"
-        Assert-True ([bool]$resDet.Detached) "Expected Detached = true for -Ephemeral -Detached"
-        Assert-Equal $resDet.Branch "(detached)" "Expected Branch = (detached) for -Ephemeral -Detached"
-        Assert-Throws { & $completeScript -WorktreePath $wtDet -Message "nope" } "Refusing to complete detached-HEAD worktree" "Complete-RepoProject must refuse detached-HEAD worktree"
-
-        & $removeScript -WorktreePath $wtDet | Out-Null
-        Assert-True ($null -eq (Get-Item -LiteralPath $wtDet -Force -ErrorAction SilentlyContinue)) "Detached -Ephemeral workspace junction must be removed"
         & $removeScript -WorktreePath $wt2 | Out-Null
         & $removeScript -WorktreePath $wt1 | Out-Null
     }
@@ -385,11 +400,76 @@ Write-Output 'PROTECT_MOCK_OK'
         Assert-Equal $rulesetJson.name "Protected Default Branch" "Ruleset name mismatch"
         Assert-True (@($rulesetJson.rules | ForEach-Object { $_.type }) -contains "required_signatures") "Missing required_signatures rule"
     }
+
+    Assert-Test "4. Install-BuildAgentShims.ps1: isolated -AgentToolingDir generates Invoke-ProjectTest.ps1 skipping Assert-CrbShimNotCanonicalRepo" {
+        $shimRoot = Join-Path $testRoot "shim_suite"
+        $isoShimDir = Join-Path $shimRoot "agent_tooling"
+        [System.IO.Directory]::CreateDirectory($isoShimDir) | Out-Null
+
+        & $installShimsScript -AgentToolingDir $isoShimDir | Out-Null
+
+        $buildShimPath = Join-Path $isoShimDir "Invoke-ProjectBuild.ps1"
+        $testShimPath = Join-Path $isoShimDir "Invoke-ProjectTest.ps1"
+        $enterShimPath = Join-Path $isoShimDir "Enter-BuildEnv.ps1"
+        foreach ($shimPath in @($buildShimPath, $testShimPath, $enterShimPath)) {
+            Assert-True ([System.IO.File]::Exists($shimPath)) "Missing generated shim '$shimPath'"
+            $bytes = [System.IO.File]::ReadAllBytes($shimPath)
+            Assert-True ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) "Generated shim '$shimPath' must have UTF-8 BOM"
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($shimPath, [ref]$tokens, [ref]$parseErrors)
+            Assert-True ($null -eq $parseErrors -or $parseErrors.Count -eq 0) "PS 5.1 AST parse error in generated shim '$shimPath'"
+        }
+
+        $buildShimText = [System.IO.File]::ReadAllText($buildShimPath)
+        $testShimText = [System.IO.File]::ReadAllText($testShimPath)
+        Assert-True ($buildShimText -match 'Assert-CrbShimNotCanonicalRepo') "Invoke-ProjectBuild.ps1 must enforce Assert-CrbShimNotCanonicalRepo"
+        Assert-True ($testShimText -notmatch 'Assert-CrbShimNotCanonicalRepo') "Invoke-ProjectTest.ps1 must skip Assert-CrbShimNotCanonicalRepo"
+        Assert-True ($testShimText -match 'Invoke-CachedTest\.ps1') "Invoke-ProjectTest.ps1 must forward to Invoke-CachedTest.ps1"
+        Assert-True ($testShimText -match 'Resolve-CrbShimPluginToolsDir') "Invoke-ProjectTest.ps1 must include Resolve-CrbShimPluginToolsDir marker"
+        foreach ($paramName in @('ProjectName', 'MinFreeMB', 'NoRamTemp', 'RamDiskRoot')) {
+            Assert-True ($testShimText -match "\`$PSBoundParameters\.ContainsKey\('$paramName'\)|\`$$paramName") "Invoke-ProjectTest.ps1 must forward -$paramName"
+        }
+
+        # Overwrite guard refuses non-CRB script without -Force and succeeds with -Force
+        [System.IO.File]::WriteAllText($testShimPath, "# custom script`n", $utf8NoBom)
+        Assert-Throws { & $installShimsScript -AgentToolingDir $isoShimDir | Out-Null } "Refusing to overwrite existing non-CRB script" "Install-BuildAgentShims.ps1 must refuse overwriting foreign Invoke-ProjectTest.ps1 without -Force"
+        & $installShimsScript -AgentToolingDir $isoShimDir -Force | Out-Null
+
+        # Functional forwarding check inside a canonical central repo path (verifying no canonical-repo refusal and full arg forwarding)
+        $fakeHome = Join-Path $shimRoot "fake_home"
+        $fakeTools = Join-Path $fakeHome ".gemini\config\plugins\cached-ram-build\tools"
+        $fakeCanonicalDir = Join-Path $fakeHome "Documents\GitHub\FakeCanonicalRepo"
+        [System.IO.Directory]::CreateDirectory($fakeTools) | Out-Null
+        [System.IO.Directory]::CreateDirectory($fakeCanonicalDir) | Out-Null
+
+        $mockCachedTest = @'
+param(
+    [string]$ProjectName = "",
+    [int]$MinFreeMB = 1024,
+    [switch]$NoRamTemp,
+    [string]$RamDiskRoot = "",
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$Command = @()
+)
+Write-Output "MOCK_TEST_OUT:ProjectName=$ProjectName;MinFreeMB=$MinFreeMB;NoRamTemp=$([bool]$NoRamTemp);RamDiskRoot=$RamDiskRoot;Command=$($Command -join '|')"
+exit 42
+'@
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        [System.IO.File]::WriteAllText((Join-Path $fakeTools "Invoke-CachedTest.ps1"), $mockCachedTest, $utf8Bom)
+
+        $escapedShim = $testShimPath.Replace("'", "''")
+        $fwdRes = Invoke-InProcessPowerShell -EnvOverrides @{ USERPROFILE = $fakeHome } -WorkingDirectory $fakeCanonicalDir -ScriptText @"
+`$ErrorActionPreference = 'Stop'
+& '$escapedShim' -ProjectName 'demo-proj' -MinFreeMB 512 -NoRamTemp -RamDiskRoot 'Q:\' -- pytest -q
+"@
+        Assert-Equal $fwdRes.ExitCode 42 "Invoke-ProjectTest.ps1 must preserve child exit code 42 (output: $($fwdRes.Output))"
+        Assert-True ($fwdRes.Output -match 'MOCK_TEST_OUT:ProjectName=demo-proj;MinFreeMB=512;NoRamTemp=True;RamDiskRoot=Q:\\;Command=--\|pytest\|-q') "Invoke-ProjectTest.ps1 failed to forward args cleanly: $($fwdRes.Output)"
+    }
+
+    Invoke-RegisteredCrbTests -Salt 'AgentToolingWorkflow'
 }
 finally {
-    if ($substMapped) {
-        Remove-TestSubstDrive -DriveLetter $substDrive
-    }
     if ($null -eq $savedAppData) {
         Remove-Item Env:\ANTIGRAVITY_APP_DATA_DIR -ErrorAction SilentlyContinue
     }

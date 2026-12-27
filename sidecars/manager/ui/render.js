@@ -357,8 +357,10 @@
     const buildsB = Number(scan.buildsBytes || 0);
     const cachesB = Number(scan.cachesBytes || 0);
     const pluginsB = Number(scan.pluginsBytes || 0);
+    const testsB = Number(scan.testsBytes || 0);
     const otherB = Number(scan.otherBytes || 0);
     const freeB = Number(scan.freeBytes || 0);
+    const testLocks = Array.isArray(scan.testLocks) ? scan.testLocks : [];
 
     $('usage-summary-text').textContent = `${formatBytesMB(scan.usedBytes)} / ${formatBytesMB(scan.totalBytes)}`;
     const pct = (b) => `${Math.max(0, Math.min(100, (b / total) * 100)).toFixed(2)}%`;
@@ -367,8 +369,28 @@
     $('seg-caches').style.width = pct(cachesB);
     $('seg-plugins').style.width = pct(pluginsB);
     $('seg-plugins').classList.toggle('hidden', pluginsB <= 0);
+    const segTests = $('seg-tests');
+    if (segTests) {
+      segTests.style.width = pct(testsB);
+      segTests.classList.toggle('hidden', testsB <= 0);
+    }
     $('seg-other').style.width = pct(otherB);
     $('seg-other').classList.toggle('hidden', otherB <= 0);
+
+    const testLocksBadge = $('test-locks-badge');
+    if (testLocksBadge) {
+      if (testLocks.length > 0) {
+        testLocksBadge.textContent = testLocks.length === 1 ? '1 test run active' : `${testLocks.length} test runs active`;
+        testLocksBadge.title = testLocks
+          .map((tl) => `${tl.project || 'test'} (PID ${tl.pid || '?'})${tl.unverified ? ' [unverified]' : ''}`)
+          .join('\n');
+        testLocksBadge.classList.remove('hidden');
+      } else {
+        testLocksBadge.textContent = '';
+        testLocksBadge.title = '';
+        testLocksBadge.classList.add('hidden');
+      }
+    }
 
     const legend = $('usage-legend');
     legend.innerHTML = '';
@@ -376,6 +398,7 @@
       { cls: 'builds', label: `Active Builds: ${formatBytesMB(buildsB)}`, show: true },
       { cls: 'caches', label: `Shared Caches: ${formatBytesMB(cachesB)}`, show: true },
       { cls: 'plugins', label: `Plugin Data: ${formatBytesMB(pluginsB)}`, show: pluginsB > 0 },
+      { cls: 'tests', label: `Test Runs: ${formatBytesMB(testsB)}`, show: testsB > 0 || testLocks.length > 0 },
       { cls: 'other', label: `Other / External: ${formatBytesMB(otherB)}`, show: otherB > 0 },
       { cls: 'free', label: `Free: ${formatBytesMB(freeB)}`, show: true },
     ];
@@ -425,7 +448,8 @@
     const builds = scan.builds || [];
     const anyBuildLocked = builds.some((b) => b.locked);
     const compilerTempBytes = Number(scan.compilerCacheBytes || 0) + Number(scan.tempBytes || 0);
-    $('btn-clear-caches').disabled = compilerTempBytes === 0 || anyBuildLocked;
+    const unlockedTestsB = Number(scan.unlockedTestsBytes || 0);
+    $('btn-clear-caches').disabled = (compilerTempBytes === 0 && unlockedTestsB === 0) || anyBuildLocked;
 
     const orphanCount = Number(scan.orphanCount || 0);
     const pruneBtn = $('btn-prune-orphans');

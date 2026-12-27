@@ -211,11 +211,8 @@ $pioProj = Join-Path $testRoot "PioSynergyProj"
 
 $ramDrive = $null
 $script:substMapped = $false
-$mockSerialProc = $null
 $mgrProc = $null
 $mgrInfo = $null
-$streamProc = $null
-$portUrl = $null
 
 try {
     $ramDrive = New-TestSubstDrive -BackingPath $ramBacking
@@ -233,7 +230,7 @@ try {
     Write-SynergyConfig -ConfigPath $crbConfigPath -DriveLetter $ramDrive
     Ensure-RamDiskBaseLayout -RamDiskRoot "${ramDrive}:\" -CcacheMaxSizeMB 1024 | Out-Null
 
-    # 1. Start background Python MockTcpSerialServer
+    # 1. Helper to launch/stop per-case MockTcpSerialServer on a fresh loopback port
     $mockServerScript = @'
 import socket, sys, threading
 class MockTcpSerialServer:
@@ -306,19 +303,45 @@ finally:
 '@
     $mockServerPy = Join-Path $testRoot "mock_rfc2217_server.py"
     [System.IO.File]::WriteAllText($mockServerPy, $mockServerScript)
-    $psiMock = New-Object System.Diagnostics.ProcessStartInfo
-    $psiMock.FileName = $py
-    $psiMock.Arguments = "-B `"$mockServerPy`""
-    $psiMock.UseShellExecute = $false
-    $psiMock.RedirectStandardOutput = $true
-    $psiMock.RedirectStandardInput = $true
-    $psiMock.CreateNoWindow = $true
-    $mockSerialProc = [System.Diagnostics.Process]::Start($psiMock)
-    $portLine = $mockSerialProc.StandardOutput.ReadLine()
-    if (-not $portLine -or $portLine -notmatch '^PORT_URL=(.+)$') {
-        throw "MockTcpSerialServer failed to start: '$portLine'"
+
+    function Start-MockRfc2217Server {
+        $psiMock = New-Object System.Diagnostics.ProcessStartInfo
+        $psiMock.FileName = $py
+        $psiMock.Arguments = "-B `"$mockServerPy`""
+        $psiMock.UseShellExecute = $false
+        $psiMock.RedirectStandardOutput = $true
+        $psiMock.RedirectStandardInput = $true
+        $psiMock.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psiMock)
+        $portLine = $proc.StandardOutput.ReadLine()
+        if (-not $portLine -or $portLine -notmatch '^PORT_URL=(.+)$') {
+            try { if (-not $proc.HasExited) { $proc.Kill() }; $proc.Dispose() } catch {}
+            throw "MockTcpSerialServer failed to start: '$portLine'"
+        }
+        return [pscustomobject]@{
+            Process = $proc
+            PortUrl = $Matches[1].Trim()
+        }
     }
-    $portUrl = $Matches[1].Trim()
+
+    function Stop-MockRfc2217Server {
+        param([object]$Server)
+        if ($null -eq $Server -or $null -eq $Server.Process) {
+            return
+        }
+        $proc = $Server.Process
+        if (-not $proc.HasExited) {
+            try { $proc.StandardInput.Close() } catch {}
+            if (-not $proc.WaitForExit(2000)) {
+                try {
+                    $proc.Kill()
+                    [void]$proc.WaitForExit(2000)
+                }
+                catch {}
+            }
+        }
+        try { $proc.Dispose() } catch {}
+    }
 
     # 2. Start background cached-ram-build manager sidecar
     $mgrRunnerPath = Join-Path $testRoot "run_mgr.mjs"
@@ -382,15 +405,76 @@ process.stdin.on('end', async () => {
     }
     $webPort = [int]$mgrInfo.webPort
 
-    $mon = $null
+    function Invoke-WithSynergyBroker {
+        param(
+            [switch]$SkipAutoEnsure,
+            [int]$IdleTimeout = 120,
+            [Parameter(Mandatory = $true)]
+            [scriptblock]$Body
+        )
+        $srv = $null
+        $casePortUrl = $null
+        $monObj = $null
+        try {
+            Write-SynergyConfig -ConfigPath $crbConfigPath -DriveLetter $ramDrive -PendingJob $null
+            Ensure-RamDiskBaseLayout -RamDiskRoot "${ramDrive}:\" -CcacheMaxSizeMB 1024 | Out-Null
+
+            $srv = Start-MockRfc2217Server
+            $casePortUrl = $srv.PortUrl
+            if (-not $SkipAutoEnsure) {
+                $monOut = (& $py -B $serialMonitorPy ensure --port $casePortUrl --idle-timeout $IdleTimeout 2>&1 | Out-String)
+                Assert-Equal $LASTEXITCODE 0 "serial_monitor.py ensure failed in Invoke-WithSynergyBroker: $monOut"
+                $monObj = $monOut | ConvertFrom-Json
+            }
+
+            & $Body ([pscustomobject]@{
+                PortUrl = $casePortUrl
+                Monitor = $monObj
+            })
+        }
+        finally {
+            if (-not [string]::IsNullOrWhiteSpace($casePortUrl)) {
+                try { & $py -B $serialMonitorPy stop --port $casePortUrl 2>$null | Out-Null } catch {}
+            }
+            Stop-MockRfc2217Server -Server $srv
+
+            if ([System.IO.Directory]::Exists($pioProj)) {
+                $di = New-Object System.IO.DirectoryInfo($pioProj)
+                foreach ($sub in $di.GetDirectories()) {
+                    if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        [System.IO.Directory]::Delete($sub.FullName, $false)
+                    }
+                }
+                Remove-DirectoryTreeSafe -Path $pioProj
+            }
+            [System.IO.Directory]::CreateDirectory($pioProj) | Out-Null
+
+            $projectsJson = Get-CrbProjectsPath
+            if ([System.IO.File]::Exists($projectsJson)) {
+                [System.IO.File]::Delete($projectsJson)
+            }
+            foreach ($ramCleanupDir in @("${ramDrive}:\plugins\serial-monitor", "${ramDrive}:\builds")) {
+                if (Test-PathEntryExists -Path $ramCleanupDir) {
+                    Remove-DirectoryTreeSafe -Path $ramCleanupDir
+                }
+            }
+            Write-SynergyConfig -ConfigPath $crbConfigPath -DriveLetter $ramDrive -PendingJob $null
+            Ensure-RamDiskBaseLayout -RamDiskRoot "${ramDrive}:\" -CcacheMaxSizeMB 1024 | Out-Null
+        }
+    }
 
     Assert-Test "1. Real RAMDisk log routing, proxy-free /ipc/notify & exact decimal-string .locks\ liveness" {
-        # Prime seq before spawning broker, start /api/stream long-poll in background job
-        $initSnap = Invoke-CrbApi -Port $webPort -Path "/api/state" -Body @{}
-        $sinceSeq = [int]$initSnap.Json.seq
+        Invoke-WithSynergyBroker -SkipAutoEnsure -Body {
+            param($ctx)
+            $casePortUrl = $ctx.PortUrl
+            $streamProc = $null
+            try {
+                # Prime seq before spawning broker, start /api/stream long-poll in background process
+                $initSnap = Invoke-CrbApi -Port $webPort -Path "/api/state" -Body @{}
+                $sinceSeq = [int]$initSnap.Json.seq
 
-        $streamHelperPath = Join-Path $testRoot "wait_stream.mjs"
-        $streamHelperCode = @"
+                $streamHelperPath = Join-Path $testRoot "wait_stream.mjs"
+                $streamHelperCode = @"
 const resp = await fetch('http://127.0.0.1:' + process.argv[2] + '/api/stream', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'synergy-tok' },
@@ -398,57 +482,71 @@ const resp = await fetch('http://127.0.0.1:' + process.argv[2] + '/api/stream', 
 });
 console.log(await resp.text());
 "@
-        [System.IO.File]::WriteAllText($streamHelperPath, $streamHelperCode, $utf8NoBom)
-        $psiStream = New-Object System.Diagnostics.ProcessStartInfo
-        $psiStream.FileName = $agyNode
-        $psiStream.Arguments = "`"$streamHelperPath`" $webPort $sinceSeq"
-        $psiStream.UseShellExecute = $false
-        $psiStream.RedirectStandardOutput = $true
-        $psiStream.CreateNoWindow = $true
-        $streamProc = [System.Diagnostics.Process]::Start($psiStream)
-        Start-Sleep -Milliseconds 150
+                [System.IO.File]::WriteAllText($streamHelperPath, $streamHelperCode, $utf8NoBom)
+                $psiStream = New-Object System.Diagnostics.ProcessStartInfo
+                $psiStream.FileName = $agyNode
+                $psiStream.Arguments = "`"$streamHelperPath`" $webPort $sinceSeq"
+                $psiStream.UseShellExecute = $false
+                $psiStream.RedirectStandardOutput = $true
+                $psiStream.CreateNoWindow = $true
+                $streamProc = [System.Diagnostics.Process]::Start($psiStream)
+                Start-Sleep -Milliseconds 150
 
-        # Set broken HTTP_PROXY to prove proxy-free loopback /ipc/notify
-        $env:HTTP_PROXY = "http://127.0.0.1:9"
-        $env:HTTPS_PROXY = "http://127.0.0.1:9"
-        try {
-            $monOut = (& $py -B $serialMonitorPy ensure --port $portUrl --idle-timeout 300 2>&1 | Out-String)
-            Assert-Equal $LASTEXITCODE 0 "serial_monitor.py ensure failed: $monOut"
-            $script:mon = $monOut | ConvertFrom-Json
+                # Set broken HTTP_PROXY to prove proxy-free loopback /ipc/notify
+                $env:HTTP_PROXY = "http://127.0.0.1:9"
+                $env:HTTPS_PROXY = "http://127.0.0.1:9"
+                try {
+                    $monOut = (& $py -B $serialMonitorPy ensure --port $casePortUrl --idle-timeout 300 2>&1 | Out-String)
+                    Assert-Equal $LASTEXITCODE 0 "serial_monitor.py ensure failed: $monOut"
+                    $mon = $monOut | ConvertFrom-Json
+                }
+                finally {
+                    if ($null -eq $savedHttpProxy) { Remove-Item Env:\HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $savedHttpProxy }
+                    if ($null -eq $savedHttpsProxy) { Remove-Item Env:\HTTPS_PROXY -ErrorAction SilentlyContinue } else { $env:HTTPS_PROXY = $savedHttpsProxy }
+                }
+
+                Assert-Equal $mon.log_storage "ramdisk" "Expected log_storage=ramdisk"
+                Assert-True ($mon.log_file.StartsWith("${ramDrive}:\plugins\serial-monitor\logs\", [System.StringComparison]::OrdinalIgnoreCase)) "log_file path mismatch: $($mon.log_file)"
+                $actualFt = Get-ProcessStartFileTimeUtc -ProcessId ([int]$mon.pid)
+                Assert-Equal ([string]$mon.startFileTimeUtc) $actualFt "startFileTimeUtc must match Get-ProcessStartFileTimeUtc"
+
+                $expectedLockFile = "${ramDrive}:\plugins\serial-monitor\.locks\$($mon.pid)-$($mon.startFileTimeUtc).json"
+                Assert-True ([System.IO.File]::Exists($expectedLockFile)) "Expected lock file missing: $expectedLockFile"
+                $rawLock = [System.IO.File]::ReadAllText($expectedLockFile)
+                Assert-True ($rawLock -match '"startFileTimeUtc"\s*:\s*"\d+"') "Lock file startFileTimeUtc must be decimal string: $rawLock"
+
+                # Stream waiter must wake promptly on plugin-lock-change
+                Assert-True ($streamProc.WaitForExit(5000)) "/api/stream did not wake on plugin-lock-change"
+                $streamJson = $streamProc.StandardOutput.ReadToEnd() | ConvertFrom-Json
+                Assert-True $streamJson.changed "Expected /api/stream changed=true"
+            }
+            finally {
+                if ($null -ne $streamProc) {
+                    if (-not $streamProc.HasExited) {
+                        try { $streamProc.Kill(); [void]$streamProc.WaitForExit(2000) } catch {}
+                    }
+                    try { $streamProc.Dispose() } catch {}
+                }
+            }
         }
-        finally {
-            if ($null -eq $savedHttpProxy) { Remove-Item Env:\HTTP_PROXY -ErrorAction SilentlyContinue } else { $env:HTTP_PROXY = $savedHttpProxy }
-            if ($null -eq $savedHttpsProxy) { Remove-Item Env:\HTTPS_PROXY -ErrorAction SilentlyContinue } else { $env:HTTPS_PROXY = $savedHttpsProxy }
-        }
-
-        Assert-Equal $mon.log_storage "ramdisk" "Expected log_storage=ramdisk"
-        Assert-True ($mon.log_file.StartsWith("${ramDrive}:\plugins\serial-monitor\logs\", [System.StringComparison]::OrdinalIgnoreCase)) "log_file path mismatch: $($mon.log_file)"
-        $actualFt = Get-ProcessStartFileTimeUtc -ProcessId ([int]$mon.pid)
-        Assert-Equal ([string]$mon.startFileTimeUtc) $actualFt "startFileTimeUtc must match Get-ProcessStartFileTimeUtc"
-
-        $expectedLockFile = "${ramDrive}:\plugins\serial-monitor\.locks\$($mon.pid)-$($mon.startFileTimeUtc).json"
-        Assert-True ([System.IO.File]::Exists($expectedLockFile)) "Expected lock file missing: $expectedLockFile"
-        $rawLock = [System.IO.File]::ReadAllText($expectedLockFile)
-        Assert-True ($rawLock -match '"startFileTimeUtc"\s*:\s*"\d+"') "Lock file startFileTimeUtc must be decimal string: $rawLock"
-
-        # Stream waiter must wake promptly on plugin-lock-change
-        Assert-True ($streamProc.WaitForExit(5000)) "/api/stream did not wake on plugin-lock-change"
-        $streamJson = $streamProc.StandardOutput.ReadToEnd() | ConvertFrom-Json
-        Assert-True $streamJson.changed "Expected /api/stream changed=true"
     }
 
     Assert-Test "2. Live dashboard Plugin Data segment, In Use badge & Antigravity-ESPRemoteSerial brokerIpc.mjs / uiApi.mjs" {
-        $s = Invoke-CrbApi -Port $webPort -Path "/api/state" -Body @{}
-        Assert-Equal $s.Status 200 "/api/state status"
-        Assert-True ($s.Json.state.scan.pluginsBytes -gt 0) "Expected pluginsBytes > 0"
-        $smPlug = @($s.Json.state.scan.plugins | Where-Object { $_.pluginName -eq "serial-monitor" })
-        Assert-Equal $smPlug.Count 1 "Expected serial-monitor in scan.plugins"
-        Assert-Equal $smPlug[0].locked $true "Expected serial-monitor locked=true"
-        Assert-Equal ([int]$smPlug[0].locks[0].pid) ([int]$mon.pid) "Plugin lock PID mismatch"
-        Assert-Equal ([string]$smPlug[0].locks[0].startFileTimeUtc) ([string]$mon.startFileTimeUtc) "Plugin lock startFileTimeUtc mismatch"
+        Invoke-WithSynergyBroker -Body {
+            param($ctx)
+            $mon = $ctx.Monitor
+            $s = Invoke-CrbApi -Port $webPort -Path "/api/state" -Body @{}
+            Assert-Equal $s.Status 200 "/api/state status"
+            Assert-True ($s.Json.state.scan.pluginsBytes -gt 0) "Expected pluginsBytes > 0"
+            $smPlug = @($s.Json.state.scan.plugins | Where-Object { $_.pluginName -eq "serial-monitor" })
+            Assert-Equal $smPlug.Count 1 "Expected serial-monitor in scan.plugins"
+            Assert-Equal $smPlug[0].locked $true "Expected serial-monitor locked=true"
+            $matchedLock = @($smPlug[0].locks | Where-Object { [int]$_.pid -eq [int]$mon.pid })
+            Assert-Equal $matchedLock.Count 1 "Plugin lock PID mismatch"
+            Assert-Equal ([string]$matchedLock[0].startFileTimeUtc) ([string]$mon.startFileTimeUtc) "Plugin lock startFileTimeUtc mismatch"
 
-        $inspectEspPath = Join-Path $testRoot "inspect_esp.mjs"
-        $inspectEspCode = @"
+            $inspectEspPath = Join-Path $testRoot "inspect_esp.mjs"
+            $inspectEspCode = @"
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const { listActiveBrokers } = await import(pathToFileURL(process.argv[2]).href);
@@ -467,103 +565,121 @@ try {
 }
 process.exit(0);
 "@
-        [System.IO.File]::WriteAllText($inspectEspPath, $inspectEspCode, $utf8NoBom)
-        $espOut = (& $agyNode "--import=$loaderUri" $inspectEspPath $brokerIpcMjs $uiApiMjs $stateStoreMjs $streamManagerMjs $pathsMjs 2>&1 | Out-String)
-        Assert-Equal $LASTEXITCODE 0 "inspect_esp.mjs failed: $espOut"
-        $espRes = $espOut | ConvertFrom-Json
-        Assert-True ($espRes.brokers.Count -ge 1) "listActiveBrokers returned 0 brokers"
-        Assert-Equal $espRes.brokers[0].log_storage "ramdisk" "listActiveBrokers log_storage"
-        $matchedTarget = @($espRes.targets | Where-Object { $_.broker -and $_.broker.pid -eq $mon.pid })
-        Assert-Equal $matchedTarget.Count 1 "buildMergedTargets missing active broker"
-        Assert-Equal $matchedTarget[0].broker.logStorage "ramdisk" "buildMergedTargets logStorage"
-        Assert-Equal $matchedTarget[0].broker.logFile $mon.log_file "buildMergedTargets logFile"
+            [System.IO.File]::WriteAllText($inspectEspPath, $inspectEspCode, $utf8NoBom)
+            $espOut = (& $agyNode "--import=$loaderUri" $inspectEspPath $brokerIpcMjs $uiApiMjs $stateStoreMjs $streamManagerMjs $pathsMjs 2>&1 | Out-String)
+            Assert-Equal $LASTEXITCODE 0 "inspect_esp.mjs failed: $espOut"
+            $espRes = $espOut | ConvertFrom-Json
+            $matchedBroker = @($espRes.brokers | Where-Object { [int]$_.pid -eq [int]$mon.pid })
+            Assert-Equal $matchedBroker.Count 1 "listActiveBrokers missing case broker"
+            Assert-Equal $matchedBroker[0].log_storage "ramdisk" "listActiveBrokers log_storage"
+            $matchedTarget = @($espRes.targets | Where-Object { $_.broker -and ([int]$_.broker.pid -eq [int]$mon.pid) })
+            Assert-Equal $matchedTarget.Count 1 "buildMergedTargets missing active broker"
+            Assert-Equal $matchedTarget[0].broker.logStorage "ramdisk" "buildMergedTargets logStorage"
+            Assert-Equal $matchedTarget[0].broker.logFile $mon.log_file "buildMergedTargets logFile"
+        }
     }
 
     Assert-Test "3. Hard-lock blocking of Delete / rootSubfolder Move / Rebuild / Uninstall" {
-        $rDel = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "delete-plugin-data"; pluginName = "serial-monitor" }
-        Assert-Equal $rDel.Status 409 "delete-plugin-data must return 409 when locked: $($rDel.Text)"
+        Invoke-WithSynergyBroker -Body {
+            param($ctx)
+            $null = $ctx
+            $rDel = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "delete-plugin-data"; pluginName = "serial-monitor" }
+            Assert-Equal $rDel.Status 409 "delete-plugin-data must return 409 when locked: $($rDel.Text)"
 
-        $rMove = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; build = @{ rootSubfolder = "sub1" } }
-        Assert-Equal $rMove.Status 409 "rootSubfolder move must return 409 when locked: $($rMove.Text)"
-        $cfg1 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
-        Assert-Equal $cfg1.pendingJob $null "pendingJob must be null after rootSubfolder 409 rollback"
+            $rMove = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; build = @{ rootSubfolder = "sub1" } }
+            Assert-Equal $rMove.Status 409 "rootSubfolder move must return 409 when locked: $($rMove.Text)"
+            $cfg1 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
+            Assert-Equal $cfg1.pendingJob $null "pendingJob must be null after rootSubfolder 409 rollback"
 
-        $rReb = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; volume = @{ sizeGB = 8; label = "NEWLBL" }; confirmRebuild = $true }
-        Assert-Equal $rReb.Status 409 "Rebuild must return 409 when locked: $($rReb.Text)"
-        $cfg2 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
-        Assert-Equal $cfg2.pendingJob $null "pendingJob must be null after Rebuild 409 rollback"
+            $rReb = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; volume = @{ sizeGB = 8; label = "NEWLBL" }; confirmRebuild = $true }
+            Assert-Equal $rReb.Status 409 "Rebuild must return 409 when locked: $($rReb.Text)"
+            $cfg2 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
+            Assert-Equal $cfg2.pendingJob $null "pendingJob must be null after Rebuild 409 rollback"
 
-        $rUni = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "uninstall" }
-        Assert-Equal $rUni.Status 409 "Uninstall must return 409 when locked: $($rUni.Text)"
-        $cfg3 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
-        Assert-Equal $cfg3.pendingJob $null "pendingJob must be null after Uninstall 409 rollback"
+            $rUni = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "uninstall" }
+            Assert-Equal $rUni.Status 409 "Uninstall must return 409 when locked: $($rUni.Text)"
+            $cfg3 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
+            Assert-Equal $cfg3.pendingJob $null "pendingJob must be null after Uninstall 409 rollback"
+        }
     }
 
     Assert-Test "4. Clear Caches preservation of plugins\ and ccache.conf" {
-        . (Join-Path $toolsDir "lib\CrbCore.ps1")
-        $userTempDir = Get-CrbUserTempDir -RamDiskRoot "${ramDrive}:\"
-        [System.IO.Directory]::CreateDirectory($userTempDir) | Out-Null
-        $junkTmp = Join-Path $userTempDir "junk.tmp"
-        $otherUserTemp = "${ramDrive}:\temp\other_user_9999\keep.tmp"
-        [System.IO.Directory]::CreateDirectory((Split-Path -Parent $otherUserTemp)) | Out-Null
-        $ccacheBucket = "${ramDrive}:\cache\ccache\0\0"
-        [System.IO.Directory]::CreateDirectory($ccacheBucket) | Out-Null
-        $dummyObj = Join-Path $ccacheBucket "dummy.o"
-        $ccacheConf = "${ramDrive}:\cache\ccache\ccache.conf"
-        [System.IO.File]::WriteAllText($junkTmp, "junk")
-        [System.IO.File]::WriteAllText($otherUserTemp, "other")
-        [System.IO.File]::WriteAllText($dummyObj, "obj")
+        Invoke-WithSynergyBroker -Body {
+            param($ctx)
+            $mon = $ctx.Monitor
+            . (Join-Path $toolsDir "lib\CrbCore.ps1")
+            $userTempDir = Get-CrbUserTempDir -RamDiskRoot "${ramDrive}:\"
+            [System.IO.Directory]::CreateDirectory($userTempDir) | Out-Null
+            $junkTmp = Join-Path $userTempDir "junk.tmp"
+            $otherUserTempDir = "${ramDrive}:\temp\other_user_9999"
+            $otherUserTemp = Join-Path $otherUserTempDir "keep.tmp"
+            [System.IO.Directory]::CreateDirectory($otherUserTempDir) | Out-Null
+            $ccacheBucket = "${ramDrive}:\cache\ccache\0\0"
+            [System.IO.Directory]::CreateDirectory($ccacheBucket) | Out-Null
+            $dummyObj = Join-Path $ccacheBucket "dummy.o"
+            $ccacheConf = "${ramDrive}:\cache\ccache\ccache.conf"
+            [System.IO.File]::WriteAllText($junkTmp, "junk")
+            [System.IO.File]::WriteAllText($otherUserTemp, "other")
+            [System.IO.File]::WriteAllText($dummyObj, "obj")
 
-        $rClear = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "clear-caches" }
-        Assert-Equal $rClear.Status 200 "clear-caches failed"
-        Assert-True (-not [System.IO.File]::Exists($junkTmp)) "temp\<userKey>\junk.tmp must be deleted"
-        Assert-True ([System.IO.File]::Exists($otherUserTemp)) "temp\other_user_9999\keep.tmp must be preserved"
-        Assert-True (-not [System.IO.File]::Exists($dummyObj)) "cache\\ccache\\0\\0\\dummy.o must be deleted"
-        Assert-True ([System.IO.File]::Exists($ccacheConf)) "ccache.conf must be preserved"
-        Assert-True ([System.IO.File]::Exists($mon.log_file)) "plugins\\ log file must be preserved"
-        Assert-True ([System.IO.File]::Exists($mon.ram_lock_file)) "plugins\\ lock file must be preserved"
+            try {
+                $rClear = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "clear-caches" }
+                Assert-Equal $rClear.Status 200 "clear-caches failed"
+                Assert-True (-not [System.IO.File]::Exists($junkTmp)) "temp\<userKey>\junk.tmp must be deleted"
+                Assert-True ([System.IO.File]::Exists($otherUserTemp)) "temp\other_user_9999\keep.tmp must be preserved"
+                Assert-True (-not [System.IO.File]::Exists($dummyObj)) "cache\\ccache\\0\\0\\dummy.o must be deleted"
+                Assert-True ([System.IO.File]::Exists($ccacheConf)) "ccache.conf must be preserved"
+                Assert-True ([System.IO.File]::Exists($mon.log_file)) "plugins\\ log file must be preserved"
+                Assert-True ([System.IO.File]::Exists($mon.ram_lock_file)) "plugins\\ lock file must be preserved"
+            }
+            finally {
+                Remove-DirectoryTreeSafe -Path $otherUserTempDir
+            }
+        }
     }
 
     Assert-Test "5. Check-after-publish pendingJob vs .locks\ race protection (consumer side)" {
-        $null = & $py -B $serialMonitorPy stop --port $portUrl
-        Assert-Equal $LASTEXITCODE 0 "serial_monitor.py stop failed"
+        Invoke-WithSynergyBroker -Body {
+            param($ctx)
+            $casePortUrl = $ctx.PortUrl
+            $null = & $py -B $serialMonitorPy stop --port $casePortUrl
+            Assert-Equal $LASTEXITCODE 0 "serial_monitor.py stop failed"
 
-        $locksRemaining = @(Get-ChildItem -LiteralPath "${ramDrive}:\plugins\serial-monitor\.locks" -Filter "*.json" -ErrorAction SilentlyContinue)
-        Assert-Equal $locksRemaining.Count 0 ".locks\ must be empty after broker stop"
+            $locksRemaining = @(Get-ChildItem -LiteralPath "${ramDrive}:\plugins\serial-monitor\.locks" -Filter "*.json" -ErrorAction SilentlyContinue)
+            Assert-Equal $locksRemaining.Count 0 ".locks\ must be empty after broker stop"
 
-        $rDelOk = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "delete-plugin-data"; pluginName = "serial-monitor" }
-        Assert-Equal $rDelOk.Status 200 "delete-plugin-data must succeed once unlocked"
+            $rDelOk = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "delete-plugin-data"; pluginName = "serial-monitor" }
+            Assert-Equal $rDelOk.Status 200 "delete-plugin-data must succeed once unlocked"
 
-        Write-SynergyConfig -ConfigPath $crbConfigPath -DriveLetter $ramDrive -PendingJob @{
-            requestId         = "r1"
-            action            = "Rebuild"
-            startedAt         = [DateTime]::UtcNow.ToString("o")
-            targetDriveLetter = $ramDrive
+            Write-SynergyConfig -ConfigPath $crbConfigPath -DriveLetter $ramDrive -PendingJob @{
+                requestId         = "r1"
+                action            = "Rebuild"
+                startedAt         = [DateTime]::UtcNow.ToString("o")
+                targetDriveLetter = $ramDrive
+            }
+
+            $diskMonOut = (& $py -B $serialMonitorPy ensure --port $casePortUrl --idle-timeout 30 2>&1 | Out-String)
+            Assert-Equal $LASTEXITCODE 0 "serial_monitor.py ensure with pendingJob failed: $diskMonOut"
+            $diskMon = $diskMonOut | ConvertFrom-Json
+            Assert-Equal $diskMon.log_storage "disk" "Must fall back to disk when pendingJob != null"
+            Assert-True ($diskMon.log_file.StartsWith((Join-Path $tempAppData "sidecar_data\serial-monitor\monitor\data\logs\"), [System.StringComparison]::OrdinalIgnoreCase)) "Disk log path mismatch: $($diskMon.log_file)"
+            Assert-True (-not [System.IO.Directory]::Exists("${ramDrive}:\plugins\serial-monitor")) "Zero files may be created under plugins\serial-monitor when pendingJob != null"
         }
-
-        $diskMonOut = (& $py -B $serialMonitorPy ensure --port $portUrl --idle-timeout 30 2>&1 | Out-String)
-        Assert-Equal $LASTEXITCODE 0 "serial_monitor.py ensure with pendingJob failed: $diskMonOut"
-        $diskMon = $diskMonOut | ConvertFrom-Json
-        Assert-Equal $diskMon.log_storage "disk" "Must fall back to disk when pendingJob != null"
-        Assert-True ($diskMon.log_file.StartsWith((Join-Path $tempAppData "sidecar_data\serial-monitor\monitor\data\logs\"), [System.StringComparison]::OrdinalIgnoreCase)) "Disk log path mismatch: $($diskMon.log_file)"
-        Assert-True (-not [System.IO.Directory]::Exists("${ramDrive}:\plugins\serial-monitor")) "Zero files may be created under plugins\serial-monitor when pendingJob != null"
-
-        $null = & $py -B $serialMonitorPy stop --port $portUrl
-        Write-SynergyConfig -ConfigPath $crbConfigPath -DriveLetter $ramDrive -PendingJob $null
     }
 
     Assert-Test "6. Zero %TEMP% split-brain & flash-only VM warm-up skip under Invoke-CachedBuild / Enter-BuildEnv + UploadPortLease" {
-        [System.IO.File]::WriteAllText((Join-Path $pioProj "platformio.ini"), "[env:esp01]`nboard = esp01_1m`n")
-        [System.IO.File]::WriteAllText((Join-Path $pioProj ".gitignore"), ".pio/`n")
-        $null = & git -C $pioProj init
+        Invoke-WithSynergyBroker -Body {
+            param($ctx)
+            $casePortUrl = $ctx.PortUrl
+            $mon = $ctx.Monitor
+            Assert-Equal $mon.log_storage "ramdisk" "Expected ramdisk broker"
 
-        $ramMonOut = (& $py -B $serialMonitorPy ensure --port $portUrl --idle-timeout 120 2>&1 | Out-String)
-        Assert-Equal $LASTEXITCODE 0 "Restart broker on RAMDisk failed: $ramMonOut"
-        $script:mon = $ramMonOut | ConvertFrom-Json
-        Assert-Equal $mon.log_storage "ramdisk" "Expected ramdisk broker"
+            [System.IO.File]::WriteAllText((Join-Path $pioProj "platformio.ini"), "[env:esp01]`nboard = esp01_1m`n")
+            [System.IO.File]::WriteAllText((Join-Path $pioProj ".gitignore"), ".pio/`n")
+            $null = & git -C $pioProj init
 
-        $leaseCheckScript = Join-Path $testRoot "check_upload_lease.py"
-        $leaseCode = @'
+            $leaseCheckScript = Join-Path $testRoot "check_upload_lease.py"
+            $leaseCode = @'
 import os, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
@@ -578,70 +694,98 @@ finally:
     lease.release()
 print(f"LEASE_OK|TEMP={temp_val}")
 '@
-        [System.IO.File]::WriteAllText($leaseCheckScript, $leaseCode)
+            [System.IO.File]::WriteAllText($leaseCheckScript, $leaseCode)
 
-        $espToolsDir = Join-Path $espRoot "tools"
-        $invokeLeaseScript = "& '$invokeScript' -ProjectPath '$pioProj' -- '$py' -B '$leaseCheckScript' '$espToolsDir' '$portUrl'"
-        $leaseRes = Invoke-PsEncoded -ScriptText $invokeLeaseScript -TimeoutMs 90000
-        $buildOut = $leaseRes.Output
-        $ec = $leaseRes.ExitCode
-        Assert-Equal $ec 0 "Invoke-CachedBuild UploadPortLease failed: $buildOut"
-        Assert-True ($buildOut -match 'LEASE_OK\|TEMP=([A-Za-z]:\\temp\\[^\\\r\n]+)') "Expected per-user redirected TEMP and LEASE_OK: $buildOut"
-        Assert-True ($Matches[1].ToUpperInvariant().StartsWith("${ramDrive}:\TEMP\")) "Redirected TEMP inside Invoke-CachedBuild"
+            $espToolsDir = Join-Path $espRoot "tools"
+            $invokeLeaseScript = "& '$invokeScript' -ProjectPath '$pioProj' -- '$py' -B '$leaseCheckScript' '$espToolsDir' '$casePortUrl'"
+            $leaseRes = Invoke-PsEncoded -ScriptText $invokeLeaseScript -TimeoutMs 90000
+            $buildOut = $leaseRes.Output
+            $ec = $leaseRes.ExitCode
+            Assert-Equal $ec 0 "Invoke-CachedBuild UploadPortLease failed: $buildOut"
+            Assert-True ($buildOut -match 'LEASE_OK\|TEMP=([A-Za-z]:\\temp\\[^\\\r\n]+)') "Expected per-user redirected TEMP and LEASE_OK: $buildOut"
+            Assert-True ($Matches[1].ToUpperInvariant().StartsWith("${ramDrive}:\TEMP\")) "Redirected TEMP inside Invoke-CachedBuild"
 
-        # Enter-BuildEnv sets TEMP=${ramDrive}:\temp\<userKey> and serial_monitor.py status sees exact same broker
-        $shellVerifyCmd = @"
+            # Enter-BuildEnv sets TEMP=${ramDrive}:\temp\<userKey> and serial_monitor.py status sees exact same broker
+            $shellVerifyCmd = @"
 `$ErrorActionPreference = 'Stop'
 . '$enterScript' -ProjectPath '$pioProj'
 if (`$env:TEMP -notlike '${ramDrive}:\temp\*') { throw "Shell TEMP mismatch: `$env:TEMP" }
-`$stOut = (& '$py' -B '$serialMonitorPy' status --port '$portUrl' 2>&1 | Out-String)
+`$stOut = (& '$py' -B '$serialMonitorPy' status --port '$casePortUrl' 2>&1 | Out-String)
 if (`$LASTEXITCODE -ne 0) { throw "status inside shell failed: `$stOut" }
 `$stObj = `$stOut | ConvertFrom-Json
 if ([int]`$stObj.pid -ne $($mon.pid)) { throw "Split-brain broker PID: `$(`$stObj.pid) vs $($mon.pid)" }
 Exit-BuildEnv
 Write-Output 'SHELL_SYNERGY_OK'
 "@
-        $shellRes = Invoke-PsEncoded -ScriptText $shellVerifyCmd -TimeoutMs 90000
-        Assert-Equal $shellRes.ExitCode 0 "Enter-BuildEnv synergy check failed: $($shellRes.Output)"
-        Assert-True ($shellRes.Output -match 'SHELL_SYNERGY_OK') "Expected SHELL_SYNERGY_OK"
+            $shellRes = Invoke-PsEncoded -ScriptText $shellVerifyCmd -TimeoutMs 90000
+            Assert-Equal $shellRes.ExitCode 0 "Enter-BuildEnv synergy check failed: $($shellRes.Output)"
+            Assert-True ($shellRes.Output -match 'SHELL_SYNERGY_OK') "Expected SHELL_SYNERGY_OK"
 
-        # Flash-only lightweight commands skip VM warm-up
-        Assert-True (Test-LightweightBuildCommand -CommandTokens @($py, $pioHelperPy, "--chip", "esp8266", "--port", $portUrl, "flash_id")) "pio_hub4com_rfc2217.py must skip VM warmup"
-        Assert-True (Test-LightweightBuildCommand -CommandTokens @("pio", "run", "--disable-auto-clean", "-t", "upload", "--upload-port", $portUrl)) "pio --disable-auto-clean -t upload must skip VM warmup"
-        Assert-True (Test-LightweightBuildCommand -CommandTokens @("pio", "run", "-t", "nobuild")) "pio -t nobuild must skip VM warmup"
+            # Flash-only lightweight commands skip VM warm-up
+            Assert-True (Test-LightweightBuildCommand -CommandTokens @($py, $pioHelperPy, "--chip", "esp8266", "--port", $casePortUrl, "flash_id")) "pio_hub4com_rfc2217.py must skip VM warmup"
+            Assert-True (Test-LightweightBuildCommand -CommandTokens @("pio", "run", "--disable-auto-clean", "-t", "upload", "--upload-port", $casePortUrl)) "pio --disable-auto-clean -t upload must skip VM warmup"
+            Assert-True (Test-LightweightBuildCommand -CommandTokens @("pio", "run", "-t", "nobuild")) "pio -t nobuild must skip VM warmup"
+        }
     }
 
     Assert-Test "7. Runtime failover (RAM -> Disk) on RAMDisk dismount (subst /d)" {
-        Assert-Equal $mon.log_storage "ramdisk" "Precondition: broker must be on ramdisk"
-        Remove-TestSubstDrive -DriveLetter $ramDrive
-        $script:substMapped = $false
+        $case7Root = Join-Path $testRoot ("case7_failover_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+        $c7AppData = Join-Path $case7Root "appData"
+        $c7RamBacking = Join-Path $case7Root "ramBacking"
+        [System.IO.Directory]::CreateDirectory($c7AppData) | Out-Null
+        [System.IO.Directory]::CreateDirectory($c7RamBacking) | Out-Null
 
-        $failedOver = $false
-        $stObj = $null
-        for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep -Milliseconds 250
-            $stOut = (& $py -B $serialMonitorPy status --port $portUrl 2>&1 | Out-String)
-            if ($LASTEXITCODE -eq 0) {
-                $stObj = $stOut | ConvertFrom-Json
-                if ($stObj.log_storage -eq "disk" -and $null -eq $stObj.ram_lock_file) {
-                    $failedOver = $true
-                    break
+        $c7Drive = $null
+        $c7SubstMapped = $false
+        $c7Srv = $null
+        $c7PortUrl = $null
+        $prevAppDataCase7 = $env:ANTIGRAVITY_APP_DATA_DIR
+
+        try {
+            $c7Drive = New-TestSubstDrive -BackingPath $c7RamBacking -ExcludeLetters @($ramDrive)
+            $c7SubstMapped = $true
+            $env:ANTIGRAVITY_APP_DATA_DIR = $c7AppData
+
+            $c7ConfigPath = Join-Path (Get-CrbDataDir) "config.json"
+            Write-SynergyConfig -ConfigPath $c7ConfigPath -DriveLetter $c7Drive
+            Ensure-RamDiskBaseLayout -RamDiskRoot "${c7Drive}:\" -CcacheMaxSizeMB 1024 | Out-Null
+
+            $c7Srv = Start-MockRfc2217Server
+            $c7PortUrl = $c7Srv.PortUrl
+            $c7MonOut = (& $py -B $serialMonitorPy ensure --port $c7PortUrl --idle-timeout 120 2>&1 | Out-String)
+            Assert-Equal $LASTEXITCODE 0 "Case 7 broker ensure failed: $c7MonOut"
+            $c7Mon = $c7MonOut | ConvertFrom-Json
+            Assert-Equal $c7Mon.log_storage "ramdisk" "Precondition: Case 7 broker must be on ramdisk"
+
+            Remove-TestSubstDrive -DriveLetter $c7Drive
+            $c7SubstMapped = $false
+
+            $failedOver = $false
+            $stObj = $null
+            for ($i = 0; $i -lt 30; $i++) {
+                Start-Sleep -Milliseconds 250
+                $stOut = (& $py -B $serialMonitorPy status --port $c7PortUrl 2>&1 | Out-String)
+                if ($LASTEXITCODE -eq 0) {
+                    $stObj = $stOut | ConvertFrom-Json
+                    if ($stObj.log_storage -eq "disk" -and $null -eq $stObj.ram_lock_file) {
+                        $failedOver = $true
+                        break
+                    }
                 }
             }
-        }
-        Assert-True $failedOver "Broker did not fail over from ramdisk to disk within 7.5s"
-        Assert-True ($stObj.log_file.StartsWith((Join-Path $tempAppData "sidecar_data\serial-monitor\monitor\data\logs\"), [System.StringComparison]::OrdinalIgnoreCase)) "Failover log_file path mismatch: $($stObj.log_file)"
-        Assert-Equal $stObj.ram_lock_file $null "ram_lock_file must be null after failover"
+            Assert-True $failedOver "Broker did not fail over from ramdisk to disk within 7.5s"
+            Assert-True ($stObj.log_file.StartsWith((Join-Path $c7AppData "sidecar_data\serial-monitor\monitor\data\logs\"), [System.StringComparison]::OrdinalIgnoreCase)) "Failover log_file path mismatch: $($stObj.log_file)"
+            Assert-Equal $stObj.ram_lock_file $null "ram_lock_file must be null after failover"
 
-        $fsLog = [System.IO.File]::Open($stObj.log_file, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        $srLog = New-Object System.IO.StreamReader($fsLog)
-        $diskLogText = $srLog.ReadToEnd()
-        $srLog.Close()
-        $fsLog.Close()
-        Assert-True ($diskLogText -match 'RAMDisk log unavailable; failed over to disk log') "Expected failover banner in disk log"
+            $fsLog = [System.IO.File]::Open($stObj.log_file, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $srLog = New-Object System.IO.StreamReader($fsLog)
+            $diskLogText = $srLog.ReadToEnd()
+            $srLog.Close()
+            $fsLog.Close()
+            Assert-True ($diskLogText -match 'RAMDisk log unavailable; failed over to disk log') "Expected failover banner in disk log"
 
-        $checkMergePath = Join-Path $testRoot "check_failover_merge.mjs"
-        $checkMergeCode = @"
+            $checkMergePath = Join-Path $case7Root "check_failover_merge.mjs"
+            $checkMergeCode = @"
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const { buildMergedTargets } = await import(pathToFileURL(process.argv[2]).href);
@@ -658,25 +802,30 @@ try {
 }
 process.exit(0);
 "@
-        [System.IO.File]::WriteAllText($checkMergePath, $checkMergeCode, $utf8NoBom)
-        $mOut = (& $agyNode "--import=$loaderUri" $checkMergePath $uiApiMjs $stateStoreMjs $streamManagerMjs $pathsMjs 2>&1 | Out-String)
-        Assert-Equal $LASTEXITCODE 0 "buildMergedTargets after failover failed: $mOut"
-        $mTargets = $mOut | ConvertFrom-Json
-        $tRow = @($mTargets | Where-Object { $_.broker -and $_.broker.pid -eq $mon.pid })
-        Assert-Equal $tRow.Count 1 "Expected failover broker in buildMergedTargets"
-        Assert-Equal $tRow[0].broker.logStorage "disk" "buildMergedTargets must report logStorage=disk after failover"
+            [System.IO.File]::WriteAllText($checkMergePath, $checkMergeCode, $utf8NoBom)
+            $mOut = (& $agyNode "--import=$loaderUri" $checkMergePath $uiApiMjs $stateStoreMjs $streamManagerMjs $pathsMjs 2>&1 | Out-String)
+            Assert-Equal $LASTEXITCODE 0 "buildMergedTargets after failover failed: $mOut"
+            $mTargets = $mOut | ConvertFrom-Json
+            $tRow = @($mTargets | Where-Object { $_.broker -and ([int]$_.broker.pid -eq [int]$c7Mon.pid) })
+            Assert-Equal $tRow.Count 1 "Expected failover broker in buildMergedTargets"
+            Assert-Equal $tRow[0].broker.logStorage "disk" "buildMergedTargets must report logStorage=disk after failover"
+        }
+        finally {
+            if (-not [string]::IsNullOrWhiteSpace($c7PortUrl)) {
+                try { & $py -B $serialMonitorPy stop --port $c7PortUrl 2>$null | Out-Null } catch {}
+            }
+            Stop-MockRfc2217Server -Server $c7Srv
+            if ($c7SubstMapped) {
+                Remove-TestSubstDrive -DriveLetter $c7Drive
+            }
+            $env:ANTIGRAVITY_APP_DATA_DIR = $prevAppDataCase7
+            Remove-DirectoryTreeSafe -Path $case7Root
+        }
     }
+
+    Invoke-RegisteredCrbTests -Salt 'CrossPluginSynergy'
 }
 finally {
-    if ($portUrl) {
-        try { & $py -B $serialMonitorPy stop --port $portUrl 2>$null | Out-Null } catch {}
-    }
-    if ($null -ne $streamProc -and (-not $streamProc.HasExited)) {
-        try {
-            $streamProc.Kill()
-            [void]$streamProc.WaitForExit(2000)
-        } catch {}
-    }
     if ($null -ne $mgrProc -and (-not $mgrProc.HasExited)) {
         try { $mgrProc.StandardInput.Close() } catch {}
         if (-not $mgrProc.WaitForExit(3000)) {
@@ -694,15 +843,6 @@ finally {
                 [void]$mp.WaitForExit(2000)
             }
         } catch {}
-    }
-    if ($null -ne $mockSerialProc -and (-not $mockSerialProc.HasExited)) {
-        try { $mockSerialProc.StandardInput.Close() } catch {}
-        if (-not $mockSerialProc.WaitForExit(2000)) {
-            try {
-                $mockSerialProc.Kill()
-                [void]$mockSerialProc.WaitForExit(2000)
-            } catch {}
-        }
     }
     if ($script:substMapped) {
         Remove-TestSubstDrive -DriveLetter $ramDrive

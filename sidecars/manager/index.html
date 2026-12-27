@@ -184,12 +184,16 @@
         <div class="card">
           <div class="card-header">
             <span class="card-title">RAMDisk Usage</span>
-            <span id="usage-summary-text" class="mono muted-inline"></span>
+            <div class="card-header-meta">
+              <span id="test-locks-badge" class="summary-badge info hidden"></span>
+              <span id="usage-summary-text" class="mono muted-inline"></span>
+            </div>
           </div>
           <div class="usage-bar" role="img" aria-label="RAMDisk space breakdown">
             <div id="seg-builds" class="usage-seg builds"></div>
             <div id="seg-caches" class="usage-seg caches"></div>
             <div id="seg-plugins" class="usage-seg plugins hidden"></div>
+            <div id="seg-tests" class="usage-seg tests hidden"></div>
             <div id="seg-other" class="usage-seg other hidden"></div>
             <div class="usage-seg free"></div>
           </div>

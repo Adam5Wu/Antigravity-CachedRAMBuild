@@ -58,7 +58,40 @@ function Invoke-TestProvisionerCliInProcess {
     $effectiveArgs = New-Object System.Collections.Generic.List[string]
     foreach ($a in @($CliArgs)) { $effectiveArgs.Add([string]$a) }
     $effectiveArgs.Add('-TestOnlyTrustSource')
-    return Invoke-ProvisionerCliInProcess -ProvisionerPath $TargetPath -CliArgs @($effectiveArgs.ToArray())
+    if ($null -eq $script:cliRunspaceSess) {
+        return Invoke-ProvisionerCliInProcess -ProvisionerPath $TargetPath -CliArgs @($effectiveArgs.ToArray())
+    }
+    $paramMap = @{}
+    $rawArgs = @($effectiveArgs.ToArray())
+    for ($i = 0; $i -lt $rawArgs.Count; $i++) {
+        $tok = [string]$rawArgs[$i]
+        if ($tok -notmatch '^-([A-Za-z][A-Za-z0-9_]*)(?::(.*))?$') {
+            throw "Unsupported CLI argument token '$tok' (expected -Name or -Name:Value)."
+        }
+        $name = $Matches[1]
+        if ($Matches.ContainsKey(2)) {
+            $rawVal = [string]$Matches[2]
+            if ($rawVal -ieq 'true' -or $rawVal -ieq '$true') {
+                $paramMap[$name] = $true
+            }
+            elseif ($rawVal -ieq 'false' -or $rawVal -ieq '$false') {
+                $paramMap[$name] = $false
+            }
+            else {
+                $paramMap[$name] = $rawVal
+            }
+        }
+        elseif (($i + 1 -ge $rawArgs.Count) -or ([string]$rawArgs[$i + 1] -match '^-[A-Za-z]')) {
+            $paramMap[$name] = $true
+        }
+        else {
+            $paramMap[$name] = [string]$rawArgs[$i + 1]
+            $i++
+        }
+    }
+    $escapedPath = $TargetPath.Replace("'", "''")
+    $cliScript = "& '$escapedPath' @CRB_CliParams`nif (-not `$?) { if (`$null -ne `$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; exit 1 }"
+    return Invoke-InRunspaceSession -Session $script:cliRunspaceSess -CaptureConsoleStreams -Variables @{ CRB_CliParams = $paramMap } -ScriptText $cliScript
 }
 
 function Invoke-ProvisionerDotSourcedChild {
@@ -396,16 +429,100 @@ function Set-MockReleaseRoutes {
     $Server.Routes["GET ${dlBase}/trusted-aim-releases.json"] = [pscustomobject]@{ StatusCode = 200; Headers = @{ 'Content-Type' = 'application/json' }; Body = $CatalogBytes }
 }
 
+function Reset-TestDirectoryAclTree {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootPath
+    )
+    if (-not [System.IO.Directory]::Exists($RootPath)) {
+        return
+    }
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $inh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $meRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $me,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        $inh,
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($RootPath)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        try {
+            $attrs = [System.IO.File]::GetAttributes($cur)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                continue
+            }
+            $sec = [System.IO.Directory]::GetAccessControl($cur, [System.Security.AccessControl.AccessControlSections]::Access)
+            $sec.SetAccessRuleProtection($false, $false)
+            foreach ($r in @($sec.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+                [void]$sec.RemoveAccessRule($r)
+            }
+            $sec.AddAccessRule($meRule)
+            [System.IO.Directory]::SetAccessControl($cur, $sec)
+            foreach ($sub in [System.IO.Directory]::GetDirectories($cur)) {
+                $stack.Push($sub)
+            }
+        }
+        catch {}
+    }
+}
+
+function Reset-TestSubstBackingDir {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackingPath
+    )
+    if ([System.IO.Directory]::Exists($BackingPath)) {
+        $entries = [System.IO.Directory]::GetFileSystemEntries($BackingPath)
+        $isProt = ([System.IO.Directory]::GetAccessControl($BackingPath, [System.Security.AccessControl.AccessControlSections]::Access)).AreAccessRulesProtected
+        if ($entries.Count -eq 0 -and (-not $isProt)) {
+            return
+        }
+        Reset-TestDirectoryAclTree -RootPath $BackingPath
+        Get-ChildItem -LiteralPath $BackingPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    else {
+        [void][System.IO.Directory]::CreateDirectory($BackingPath)
+    }
+}
+
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_" + [Guid]::NewGuid().ToString("N"))
 $testStageBase = Join-Path $testRoot "test_stage_base"
+$fixedTempBase = if (-not [string]::IsNullOrWhiteSpace($env:CRB_TEST_FIXED_TEMP_DIR)) {
+    $env:CRB_TEST_FIXED_TEMP_DIR.Trim()
+}
+elseif (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) {
+    $env:AGY_TEST_FIXED_TEMP_DIR.Trim()
+}
+else {
+    [System.IO.Path]::GetTempPath()
+}
+$fixedTempBase = [System.IO.Path]::GetFullPath($fixedTempBase)
+$fixedTestRoot = Join-Path $fixedTempBase ("crb_test_prov_fixed_" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
 [System.IO.Directory]::CreateDirectory($testStageBase) | Out-Null
+[System.IO.Directory]::CreateDirectory($fixedTestRoot) | Out-Null
+$script:substBacking = Join-Path $testRoot "subst_occ"
+[System.IO.Directory]::CreateDirectory($script:substBacking) | Out-Null
 $script:substDrive = ''
 $script:substMapped = $false
+$script:cliRunspaceSess = $null
 $origPsLoc = (Get-Location).ProviderPath
 $origEnvCwd = [System.Environment]::CurrentDirectory
 
+# Dot-source Elevated-AimProvisioner.ps1 with -TestOnlyTrustSource in suite preamble
+. $provPath -TestOnlyTrustSource
+$origAssertAdminOnlyStagingBase = (Get-Item -LiteralPath "Function:\Assert-AdminOnlyStagingBase").ScriptBlock
+
 try {
+    $script:cliRunspaceSess = New-TestRunspaceSession
+    $script:substDrive = New-TestSubstDrive -BackingPath $script:substBacking
+    $script:substMapped = $true
     Assert-Test "1. Modular High-IL contract (zero [bool] params, -Switch=true @p splatting, zero Add-Type in SelfUpdate, zero -AllowDowngrade, expand.exe)" {
         $allProvPs1 = @($provPath) + @(Get-ChildItem -LiteralPath (Join-Path $provDir "lib") -Filter "*.ps1" -File | ForEach-Object { $_.FullName })
         Assert-Equal $allProvPs1.Count 8 "Expected Elevated-AimProvisioner.ps1 + 7 lib/*.ps1 files"
@@ -650,7 +767,7 @@ Write-Output 'PF_REFUSAL_OK'
     }
 
     Assert-Test "2. PowerShell -File string argument binding & invalid arg rejection" {
-        $r1 = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", "C", "-UserSid", "S-1-5-21-1-2-3")
+        $r1 = Invoke-TestProvisionerCliInProcess @("-Action", "Install", "-DriveLetter", "C", "-UserSid", "S-1-5-21-1-2-3")
         Assert-Equal $r1.ExitCode 1 "Drive C must exit 1"
         Assert-True ($r1.Output -match 'system drive C: is strictly forbidden') "Unexpected C: error: $($r1.Output)"
 
@@ -658,17 +775,13 @@ Write-Output 'PF_REFUSAL_OK'
         Assert-Equal $r2.ExitCode 1 "Injection label must exit 1"
         Assert-True ($r2.Output -match 'Invalid -Label') "Unexpected label error: $($r2.Output)"
 
-        $r3 = Invoke-ProvisionerCli @("-DriveLetter", "R", "-Dynamic", "1")
+        $r3 = Invoke-TestProvisionerCliInProcess @("-DriveLetter", "R", "-Dynamic", "1")
         Assert-Equal $r3.ExitCode 1 "Missing -Action must exit 1"
         Assert-True ($r3.Output -match 'Missing required parameter -Action') "Unexpected missing Action output: $($r3.Output)"
 
-        $r4 = Invoke-ProvisionerCli @("-Action", "Install", "-DriveLetter", "R", "-Dynamic", "2")
+        $r4 = Invoke-TestProvisionerCliInProcess @("-Action", "Install", "-DriveLetter", "R", "-Dynamic", "2")
         Assert-True ($r4.ExitCode -ne 0) "Invalid -Dynamic 2 must fail"
     }
-
-    # Dot-source Elevated-AimProvisioner.ps1 with -TestOnlyTrustSource
-    . $provPath -TestOnlyTrustSource
-    $origAssertAdminOnlyStagingBase = (Get-Item -LiteralPath "Function:\Assert-AdminOnlyStagingBase").ScriptBlock
 
     Assert-Test "3. Strict input, security, NTFS reparse path chain, ZipSlip & SHA-256 validation" {
         Assert-Equal (Assert-ValidDriveLetter -Letter "r") "R" "Normalize drive letter"
@@ -881,16 +994,13 @@ Write-Output 'TWO_STEP_AIMLL_OK'
     }
 
     Assert-Test "6. M5 reconciled provisioner guards (-UpdateOnly, Rebuild pre-dismount, UninstallAll)" {
-        $backing = Join-Path $testRoot "subst_occ"
-        [System.IO.Directory]::CreateDirectory($backing) | Out-Null
-        $script:substDrive = New-TestSubstDrive -BackingPath $backing
-        $script:substMapped = $true
         $substDrive = $script:substDrive
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        try {
+            $dummyZip = Join-Path $testRoot "dummy_aim.zip"
+            [System.IO.File]::WriteAllText($dummyZip, "not-a-real-aim-zip")
 
-        $dummyZip = Join-Path $testRoot "dummy_aim.zip"
-        [System.IO.File]::WriteAllText($dummyZip, "not-a-real-aim-zip")
-
-        Invoke-WithProvisionerMutexTestLock {
+            Invoke-WithProvisionerMutexTestLock {
             # 6a. -UpdateOnly parameter validation & optional -DriveLetter
             $rNonInstall = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", $substDrive, "-UpdateOnly")
             Assert-Equal $rNonInstall.ExitCode 1 "-UpdateOnly with -Action Mount must fail"
@@ -1004,6 +1114,10 @@ Write-Output 'UNINSTALL_GUARD_OK'
 "@
             Assert-Equal $unRes.ExitCode 0 "UninstallAll guard child failed: $($unRes.Output)"
             Assert-True ($unRes.Output -match 'UNINSTALL_GUARD_OK') "Expected UNINSTALL_GUARD_OK"
+            }
+        }
+        finally {
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
         }
     }
 
@@ -1389,7 +1503,7 @@ Write-Output 'DEFENDER_GUARD_OK'
                     $localCreated = $false
                     $localFallbackMutex = New-Object System.Threading.Mutex($true, "Local\$($script:ProvisionerActiveMutexName)", [ref]$localCreated)
                 }
-                $probeHeldRes = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText "& '$($probeMutexScript.Replace("'", "''"))'"
+                $probeHeldRes = Invoke-InRunspaceSession -Session $script:cliRunspaceSess -CaptureConsoleStreams -ScriptText "& '$($probeMutexScript.Replace("'", "''"))'"
                 Assert-Equal $probeHeldRes.ExitCode 0 "probe-provisioner-mutex.ps1 failed while held: $($probeHeldRes.Output)"
                 $probeHeld = $probeHeldRes.Output | ConvertFrom-Json
                 Assert-Equal ([bool]$probeHeld.held) $true "probe-provisioner-mutex.ps1 must see held=true while provisioner mutex is held"
@@ -1434,7 +1548,7 @@ Write-Output 'TEST_MUTEX_BUSY_OK'
                 Exit-ProvisionerActiveMutex -Handle $mHandle
             }
 
-            $probeFreeRes = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText "& '$($probeMutexScript.Replace("'", "''"))'"
+            $probeFreeRes = Invoke-InRunspaceSession -Session $script:cliRunspaceSess -CaptureConsoleStreams -ScriptText "& '$($probeMutexScript.Replace("'", "''"))'"
             Assert-Equal $probeFreeRes.ExitCode 0 "probe-provisioner-mutex.ps1 failed after release: $($probeFreeRes.Output)"
             $probeFree = $probeFreeRes.Output | ConvertFrom-Json
             Assert-Equal ([bool]$probeFree.held) $false "probe-provisioner-mutex.ps1 must report held=false after release"
@@ -1619,7 +1733,9 @@ Write-Output 'ASSERT_TRUST_MATRIX_OK'
     }
 
     Assert-Test "12. Test-AimLlSigned signed-only escape hatch (Unmount / SetDefenderExclusion / UninstallDriver:false under unsigned drift)" {
-        $aimEscDir = Join-Path $testRoot "fake_aim_escape"
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        try {
+            $aimEscDir = Join-Path $testRoot "fake_aim_escape"
         $drvEscDir = Join-Path $testRoot "fake_drivers_escape"
         [System.IO.Directory]::CreateDirectory($aimEscDir) | Out-Null
         [System.IO.Directory]::CreateDirectory($drvEscDir) | Out-Null
@@ -1689,10 +1805,16 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
         }
         Assert-Equal $escChild.ExitCode 0 "Signed-only escape hatch child failed: $($escChild.Output)"
         Assert-True ($escChild.Output -match 'SIGNED_ONLY_ESCAPE_OK') "Expected SIGNED_ONLY_ESCAPE_OK"
+        }
+        finally {
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        }
     }
 
     Assert-Test "13. Multi-version catalog auto-seed (matched version/sha), post-install matched check, -CleanReinstall & staged teardown" {
-        $defCatRel = Get-DefaultTrustedAimRelease
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        try {
+            $defCatRel = Get-DefaultTrustedAimRelease
         Assert-Equal $defCatRel.installedFiles.Count 10 "Default release installedFiles must have 10 entries"
         Assert-True ($defCatRel.manifestSha256 -match '^[0-9A-F]{64}$') "manifestSha256 must be uppercase 64-hex"
         Assert-Equal $defCatRel.manifestSha256 (Get-CanonicalAimManifestSha256 -Files $defCatRel.installedFiles) "manifestSha256 must match canonical digest"
@@ -2040,6 +2162,10 @@ Write-Output 'RETRY_AND_FLAGS_OK'
         finally {
             try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuSeed, $false) } catch {}
         }
+        }
+        finally {
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        }
     }
 
     Assert-Test "14. R2 Clean Uninstall pnputil fallback (localized), sc delete phdskmnt, empty dir cleanup & *.old PFRO filter" {
@@ -2150,7 +2276,9 @@ Write-Output 'R2_CLEAN_UNINSTALL_OK'
     }
 
     Assert-Test "15. R3 Provisioner SetVolumeLabel & MoveDriveLetter (REBOOT_REQUIRED guard, robocopy, dismount rollback)" {
-        $dummyPkg = Join-Path $testRoot "r3_dummy.zip"
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        try {
+            $dummyPkg = Join-Path $testRoot "r3_dummy.zip"
         [System.IO.File]::WriteAllText($dummyPkg, "zip")
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
         $dig64 = ("a" * 64)
@@ -2326,10 +2454,16 @@ Write-Output 'R3_PROVISIONER_OK'
             if ($r3SecondMapped) { Remove-TestSubstDrive -DriveLetter $r3SecondDrive }
             try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($r3Hkcu, $false) } catch {}
         }
+        }
+        finally {
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        }
     }
 
     Assert-Test "16. R4 Unified Migration (Assert-SafeOptionalTempRelPath, Test-VolumeHasUserData, Assert-SafeOnDiskStagingDir, TempRamDisk/OnDisk & STAGED_DATA_PRESERVED)" {
-        Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath '') '' "Empty TempRelPath"
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        try {
+            Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath '') '' "Empty TempRelPath"
         Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath 'temp') 'temp' "Simple temp"
         Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath 'rambuild/temp') 'rambuild\temp' "Normalized slash"
         foreach ($badRel in @('\temp', 'temp\', 'C:\temp', '..\temp', 'a/../b', '.', '-temp', 'sub/-temp', 'a|b', "a`0b")) {
@@ -2349,14 +2483,28 @@ Write-Output 'R3_PROVISIONER_OK'
         Assert-Equal (Test-VolumeHasUserData -DriveLetter $script:substDrive -TempRelPath 'rambuild\temp') $true "Even 0-byte user file outside TempRelPath must yield true"
         Remove-Item -LiteralPath $userFile -Force
 
-        $validLeaf = Join-Path $testRoot "nonexistent_leaf\staging"
+        $validLeaf = Join-Path $fixedTestRoot "nonexistent_leaf\staging"
         $stVal = Assert-SafeOnDiskStagingDir -StagingDir $validLeaf -OldDriveLetter 'R' -NewDriveLetter 'S'
-        Assert-Equal $stVal.DeepestExisting $testRoot "DeepestExisting mismatch"
+        Assert-Equal $stVal.DeepestExisting $fixedTestRoot "DeepestExisting mismatch"
         Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir '' } "" "Empty StagingDir must throw"
         Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir '\\server\share\stg' } "" "UNC StagingDir must throw"
         Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir 'C:\a\..\b' } "" "Traversal StagingDir must throw"
         Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir "$($script:substDrive):\stg" -OldDriveLetter $script:substDrive } "" "StagingDir resolving to OldDriveLetter must throw"
         Assert-Throws { Assert-SafeOnDiskStagingDir -StagingDir "$($script:substDrive):\stg" -NewDriveLetter $script:substDrive } "" "StagingDir resolving to NewDriveLetter must throw"
+
+        # Explicitly verify RAMDisk rejection for OnDisk staging (live RAMDisk temp if active, plus mocked CIM Win32_Volume/MSFT_Disk)
+        $testRootDriveLtr = $testRoot.Substring(0, 1).ToUpperInvariant()
+        $fixedRootDriveLtr = $fixedTestRoot.Substring(0, 1).ToUpperInvariant()
+        $testRootDriveInfo = New-Object System.IO.DriveInfo("${testRootDriveLtr}:\")
+        if (($testRootDriveInfo.DriveType -eq [System.IO.DriveType]::Ram) -or
+            (([int]$testRootDriveInfo.DriveType) -eq 6) -or
+            ((-not [string]::IsNullOrWhiteSpace($env:CRB_TEST_FIXED_TEMP_DIR)) -and ($testRootDriveLtr -ne $fixedRootDriveLtr))) {
+            Assert-Throws {
+                Assert-SafeOnDiskStagingDir -StagingDir (Join-Path $testRoot "ram_ondisk_rejected")
+            } "disallowed drive type|Win32_Volume\.DriveType=6|virtual RAMDisk" "OnDisk staging on live RAMDisk must be rejected"
+        }
+
+        $fixedStgProbe = Join-Path $fixedTestRoot "ram_cim_probe"
 
         $dummyPkg = Join-Path $testRoot "r4_dummy.zip"
         [System.IO.File]::WriteAllText($dummyPkg, "zip")
@@ -2372,6 +2520,61 @@ Write-Output 'R3_PROVISIONER_OK'
 
         $r4SpareDrive = @(Get-FreeTestDriveLetters -Count 1 -ExcludeLetters @($script:substDrive))[0]
         $r4Child = Invoke-ProvisionerDotSourcedChild @"
+`$probePath = '$($fixedStgProbe.Replace("'", "''"))'
+`$probeDrive = '$fixedRootDriveLtr'
+`$script:cimMode = 'vol6'
+function Get-CimInstance {
+    param([string]`$Namespace='', [string]`$ClassName='', [string]`$Filter='', [string]`$ErrorAction='')
+    if (`$script:cimMode -eq 'vol6' -and `$ClassName -eq 'Win32_Volume') {
+        return @([pscustomobject]@{ DriveLetter = "`${probeDrive}:"; DriveType = 6 })
+    }
+    if (`$script:cimMode -eq 'msft' -and `$ClassName -eq 'MSFT_Partition') {
+        return @([pscustomobject]@{ DiskNumber = 99 })
+    }
+    if (`$script:cimMode -eq 'msft' -and `$ClassName -eq 'MSFT_Disk') {
+        return @([pscustomobject]@{ FriendlyName = 'Arsenal Virtual Disk'; Model = 'Virtual'; Manufacturer = 'Arsenal' })
+    }
+    return @()
+}
+
+`$threwVol6 = `$false
+try {
+    Assert-SafeOnDiskStagingDir -StagingDir `$probePath | Out-Null
+} catch {
+    `$threwVol6 = `$_.Exception.Message -match 'Win32_Volume\.DriveType=6'
+}
+if (-not `$threwVol6) { throw 'Assert-SafeOnDiskStagingDir must reject Win32_Volume.DriveType=6' }
+
+`$Action = 'Rebuild'
+`$DriveLetter = '$($script:substDrive)'
+`$OldDriveLetter = '$($script:substDrive)'
+`$Label = 'REB'
+`$SizeGB = 4
+`$Dynamic = 1
+`$BlockSizeExp = 17
+`$UserSid = 'S-1-5-21-1-2-3'
+`$MigrationMode = 'OnDisk'
+`$StagingDir = `$probePath
+`$threwRebuildRam = `$false
+try {
+    Invoke-AimActionRebuild -ScExe 'sc.exe' | Out-Null
+} catch {
+    `$threwRebuildRam = `$_.Exception.Message -match 'Win32_Volume\.DriveType=6'
+}
+if (-not `$threwRebuildRam) { throw 'Invoke-AimActionRebuild -MigrationMode OnDisk must reject RAMDisk StagingDir' }
+if ([System.IO.Directory]::Exists(`$probePath)) { throw 'Rejected RAMDisk StagingDir must not be created' }
+
+`$script:cimMode = 'msft'
+`$threwMsft = `$false
+try {
+    Assert-SafeOnDiskStagingDir -StagingDir `$probePath | Out-Null
+} catch {
+    `$threwMsft = `$_.Exception.Message -match 'virtual RAMDisk'
+}
+if (-not `$threwMsft) { throw 'Assert-SafeOnDiskStagingDir must reject Arsenal MSFT_Disk backing disk' }
+function Get-CimInstance { param([string]`$Namespace='', [string]`$ClassName='', [string]`$Filter='', [string]`$ErrorAction='') return @() }
+Write-Output 'RAMDISK_ONDISK_REJECT_OK'
+
 `$oldDrv = '$($script:substDrive)'
 [System.IO.File]::WriteAllText("`${oldDrv}:\keep.txt", 'keep-me')
 `$script:steps = New-Object System.Collections.Generic.List[string]
@@ -2433,12 +2636,13 @@ if (`$script:mountSuppressFlags.Count -ne 2 -or (`$script:mountSuppressFlags -co
     throw "TempRamDisk rebuild must pass -SuppressStatusLine to both Invoke-MountAimVolume calls (got: `$(`$script:mountSuppressFlags -join ','))"
 }
 if (`$script:robocopyExcludes -notcontains "`${oldDrv}:\rambuild\temp") { throw "Expected exact TempRelPath exclusion, got: `$(`$script:robocopyExcludes -join ',')" }
+if (`$script:robocopyExcludes -notcontains "`${oldDrv}:\rambuild\tests") { throw "Expected exact tests exclusion, got: `$(`$script:robocopyExcludes -join ',')" }
 `$expectedOrder = "Mount:`${oldDrv}:CRB_STAGE|Robocopy:`${oldDrv}:\->`${oldDrv}:\|Dismount:`${oldDrv}|Mount:`${oldDrv}:REB|Robocopy:`${oldDrv}:\->`${oldDrv}:\|Dismount:`${oldDrv}"
 if ((`$script:steps -join '|') -ne `$expectedOrder) {
     throw "Unexpected TempRamDisk 4-step sequence: `$(`$script:steps -join '|')"
 }
 
-`$stgBase = Join-Path '$testRoot' 'r4_ondisk_stg'
+`$stgBase = Join-Path '$($fixedTestRoot.Replace("'", "''"))' 'r4_ondisk_stg'
 [System.IO.Directory]::CreateDirectory(`$stgBase) | Out-Null
 `$script:steps.Clear()
 `$script:mountCount = 0
@@ -2501,6 +2705,7 @@ if (`$script:dismountedDrives -contains `$oldDrv) {
 Write-Output 'R4_MIGRATION_OK'
 "@
         Assert-Equal $r4Child.ExitCode 0 "R4 migration child failed: $($r4Child.Output)"
+        Assert-True ($r4Child.Output -match 'RAMDISK_ONDISK_REJECT_OK') "Expected RAMDISK_ONDISK_REJECT_OK"
         Assert-True ($r4Child.Output -match 'R4_MIGRATION_OK') "Expected R4_MIGRATION_OK"
         Assert-True ($r4Child.Output -match 'STAGED_DATA_PRESERVED=') "Expected STAGED_DATA_PRESERVED output marker"
         Assert-True ($r4Child.Output -match '(?s)---TRAM_OK_BEGIN---\r?\n(.*?)\r?\n---TRAM_OK_END---') "Missing TRAM_OK block"
@@ -2508,10 +2713,16 @@ Write-Output 'R4_MIGRATION_OK'
         Assert-Equal $tramStatusLines.Count 1 "TempRamDisk rebuild must emit exactly 1 STATUS=OK line (got $($tramStatusLines.Count): $($Matches[1]))"
         Assert-True ($tramStatusLines[0] -eq "[cached-ram-build] STATUS=OK DRIVE=$($script:substDrive):") "Unexpected TempRamDisk STATUS=OK line: $($tramStatusLines[0])"
         Assert-True ($tramStatusLines[0] -notmatch 'CRB_STAGE') "CRB_STAGE must never emit STATUS=OK"
+        }
+        finally {
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        }
     }
 
     Assert-Test "17. R5 Driver Upgrade Orchestration (Test-AimDriverBinaryChanged, zero-unit/zero-RamDyn, user-mode vs driver-change, REBOOT_REQUIRED cleanup)" {
-        $drvA = Join-Path $testRoot "r5_installed.sys"
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        try {
+            $drvA = Join-Path $testRoot "r5_installed.sys"
         $extDir = Join-Path $testRoot "r5_extract"
         $extDrvDir = Join-Path $extDir "driver\Win10\x64"
         [System.IO.Directory]::CreateDirectory($extDrvDir) | Out-Null
@@ -2528,7 +2739,7 @@ Write-Output 'R4_MIGRATION_OK'
 `$oldDrv = '$($script:substDrive)'
 [System.IO.File]::WriteAllText("`${oldDrv}:\proj_data.txt", 'data')
 `$extDir = '$extDir'
-`$stgBase = Join-Path '$testRoot' 'r5_stg'
+`$stgBase = Join-Path '$($fixedTestRoot.Replace("'", "''"))' 'r5_stg'
 [System.IO.Directory]::CreateDirectory(`$stgBase) | Out-Null
 [System.IO.File]::WriteAllText((Join-Path `$extDir 'aim_ll.exe'), 'MZ-staged')
 
@@ -2610,7 +2821,7 @@ function Get-AimLlFullListOutput { param([string]`$AimLlPath) return '' }
 function Get-AimLlUnitIdList { param([string]`$AimLlPath) return @() }
 function Test-AimDriverBinaryChanged { param([pscustomobject]`$StagedPackage, [string]`$DriverPath='') return `$true }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
-`$stgBaseReb = Join-Path '$testRoot' 'r5_stg_reb'
+`$stgBaseReb = Join-Path '$($fixedTestRoot.Replace("'", "''"))' 'r5_stg_reb'
 [System.IO.Directory]::CreateDirectory(`$stgBaseReb) | Out-Null
 `$StagingDir = `$stgBaseReb
 `$rcDrvReb = Invoke-AimActionRebuild -ScExe 'sc.exe'
@@ -2624,6 +2835,10 @@ Write-Output 'R5_UPGRADE_OK'
 "@
         Assert-Equal $r5Child.ExitCode 0 "R5 child failed: $($r5Child.Output)"
         Assert-True ($r5Child.Output -match 'R5_UPGRADE_OK') "Expected R5_UPGRADE_OK"
+        }
+        finally {
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        }
     }
 
     Assert-Test "18. AimSelfUpdate.ps1 locked-down HTTPS allowlist, 308/relative redirects, 302->/releases, tag regex & SHA256SUMS.txt" {
@@ -2742,7 +2957,9 @@ Write-Output 'R5_UPGRADE_OK'
 
     Assert-Test "19. Unified SelfUpdate state machine (1-step fast path, floor+catalog-only, protocol alignment, downgrade refusal, rollback, -BestEffort)" {
         $srv = Start-LoopbackMockGitHubServer
+        $selfUpSess = New-TestRunspaceSession
         try {
+                $null = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText ". '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource"
                 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
                 $baseCatObj = ([System.IO.File]::ReadAllText((Join-Path $provDir "trusted-aim-releases.json"), $utf8NoBom)) | ConvertFrom-Json
 
@@ -2788,21 +3005,26 @@ Write-Output 'R5_UPGRADE_OK'
                     Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.0.1" }
                     Body       = [byte[]]@()
                 }
-                $cliFast = Invoke-InProcessPowerShell -CaptureConsoleStreams -EnvOverrides @{ CRB_TEST_GITHUB_BASE_URL = $srv.BaseUrl } -ScriptText @"
-& '$psExe' -NoProfile -ExecutionPolicy Bypass -File '$((Join-Path $instDir 'Elevated-AimProvisioner.ps1').Replace("'", "''"))' -Action SelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource
-exit `$LASTEXITCODE
-"@
-                Assert-Equal $cliFast.ExitCode 0 "CLI fast-path SelfUpdate failed: $($cliFast.Output)"
-                Assert-True ($cliFast.Output -match 'STATUS=SYNC_OK') "Expected STATUS=SYNC_OK: $($cliFast.Output)"
+                $prevGhBase = [System.Environment]::GetEnvironmentVariable('CRB_TEST_GITHUB_BASE_URL', 'Process')
+                $prevFastEap = $ErrorActionPreference
+                try {
+                    [System.Environment]::SetEnvironmentVariable('CRB_TEST_GITHUB_BASE_URL', $srv.BaseUrl, 'Process')
+                    $ErrorActionPreference = 'Continue'
+                    $cliFastOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $instDir 'Elevated-AimProvisioner.ps1') -Action SelfUpdate -MaxProtocol 1 -BestEffort -InstallDir $instDir -TestOnlyTrustSource 2>&1 | Out-String)
+                    $cliFastEc = $LASTEXITCODE
+                }
+                finally {
+                    $ErrorActionPreference = $prevFastEap
+                    [System.Environment]::SetEnvironmentVariable('CRB_TEST_GITHUB_BASE_URL', $prevGhBase, 'Process')
+                }
+                Assert-Equal $cliFastEc 0 "CLI fast-path SelfUpdate failed: $cliFastOut"
+                Assert-True ($cliFastOut -match 'STATUS=SYNC_OK') "Expected STATUS=SYNC_OK: $cliFastOut"
                 $pj1 = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
                 Assert-Equal $pj1.version '3.0.1' "Fast-path must upgrade to 3.0.1"
                 Assert-Equal $pj1.catalogVersion 2 "Fast-path must update catalogVersion to 2"
 
                 # 19b. Up-to-date path: installed v3.0.1 == /releases/latest v3.0.1
-                $resUpToDate = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resUpToDate = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resUpToDate.ExitCode 0 "Up-to-date SelfUpdate failed: $($resUpToDate.Output)"
                 Assert-True ($resUpToDate.Output -match 'STATUS=SYNC_UP_TO_DATE') "Expected STATUS=SYNC_UP_TO_DATE: $($resUpToDate.Output)"
 
@@ -2814,10 +3036,7 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Re
                     Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v4.0.0" }
                     Body       = [byte[]]@()
                 }
-                $resFloor = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resFloor = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resFloor.ExitCode 0 "Floor+catalog-only SelfUpdate failed: $($resFloor.Output)"
                 Assert-True ($resFloor.Output -match 'STATUS=SYNC_CATALOG_ONLY_OK') "Expected STATUS=SYNC_CATALOG_ONLY_OK: $($resFloor.Output)"
                 $pjFloor = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
@@ -2827,20 +3046,35 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -BestEffort -Insta
                 $catFloorSha = Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")
                 Assert-Equal $pjFloor.files['trusted-aim-releases.json'] $catFloorSha "provisioner.json must update trusted-aim-releases.json hash"
                 # Self-check must still pass on updated dir!
-                $rPostCatCheck = Invoke-ProvisionerCli -TargetPath (Join-Path $instDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+                $rPostCatCheck = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $instDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
                 Assert-Equal $rPostCatCheck.ExitCode 0 "Self-check after smart catalog-only failed: $($rPostCatCheck.Output)"
 
                 # 19d. Autonomous protocol > MaxProtocol alignment via -AllowProtocolAlignment (v4.0.0 proto 2 -> v3.0.1 proto 1 + catVer 3)
+                # 19a and 19c already exercised external powershell.exe Invoke-StageAndSpawnInstallSelf; run 19d/19i/19j staging via in-runspace InstallSelf
+                $null = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText @'
+function Invoke-StageAndSpawnInstallSelf {
+    param([string]$Tag, [string]$InstallDir, [byte[]]$ZipBytes, [switch]$AllowProtocolAlignment, [switch]$TestOnlyTrustSource)
+    $stageDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'crb_selfup_' + [guid]::NewGuid().ToString('N'))
+    try {
+        $null = Expand-ProvisionerZipBytesToTemp -ZipBytes $ZipBytes -DestinationRoot $stageDir -TestOnlyTrustSource:$TestOnlyTrustSource
+        $rc = Invoke-AimActionInstallSelf -InstallDir $InstallDir -LocalSourcePath $stageDir -ReleaseTag $Tag -AllowProtocolAlignment:$AllowProtocolAlignment -TestOnlyTrustSource:$TestOnlyTrustSource
+        if ($rc -ne 0) { throw "In-runspace InstallSelf for '${Tag}' failed (exit $rc)." }
+    }
+    finally {
+        if ([System.IO.Directory]::Exists($stageDir)) {
+            try { Clear-DirectoryContentsReparseSafe -Path $stageDir; [System.IO.Directory]::Delete($stageDir, $false) }
+            catch { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+'@
                 $src400Dir = Join-Path $testRoot "src_v400"
                 New-SyntheticProvisionerDir -DestinationDir $src400Dir -MetaOverride @{ protocol = 2; version = '4.0.0'; releaseTag = 'v4.0.0' } -CatalogOverride ($utf8NoBom.GetString($catV3Bytes))
                 $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src400Dir -ReleaseTag 'v4.0.0' -TestOnlyTrustSource
                 $pj400 = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
                 Assert-Equal $pj400.protocol 2 "Expected protocol=2 installed before alignment"
 
-                $resAlign = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resAlign = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resAlign.ExitCode 0 "Autonomous protocol alignment SelfUpdate failed: $($resAlign.Output)"
                 Assert-True ($resAlign.Output -match 'STATUS=SYNC_CATALOG_ONLY_OK|STATUS=SYNC_OK') "Expected alignment status: $($resAlign.Output)"
                 $pjAligned = Read-ProvisionerJson -ProvisionerJsonPath (Join-Path $instDir "provisioner.json") -TestOnlyTrustSource
@@ -2857,10 +3091,7 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -InstallDir '$($in
                     Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.0.1" }
                     Body       = [byte[]]@()
                 }
-                $resDown = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resDown = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resDown.ExitCode 1 "Same-protocol downgrade must fail closed even with -BestEffort"
                 Assert-True ($resDown.Output -match 'Refusing same-protocol version downgrade') "Expected downgrade refusal: $($resDown.Output)"
 
@@ -2873,18 +3104,12 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Re
                     Body       = [byte[]]@()
                 }
                 $beforeCatSha = Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")
-                $resBadSchemaBest = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resBadSchemaBest = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resBadSchemaBest.ExitCode 0 "-BestEffort incompatible schema must exit 0: $($resBadSchemaBest.Output)"
                 Assert-True ($resBadSchemaBest.Output -match 'STATUS=SYNC_SKIPPED_INCOMPATIBLE_SCHEMA') "Expected SYNC_SKIPPED_INCOMPATIBLE_SCHEMA: $($resBadSchemaBest.Output)"
                 Assert-Equal (Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")) $beforeCatSha "Disk must remain untouched on incompatible schema"
 
-                $resBadSchemaMand = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resBadSchemaMand = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resBadSchemaMand.ExitCode 1 "Mandatory incompatible schema must fail closed"
 
                 # 19i. Step (1) -> Step (2) fallthrough: /releases/latest = v3.0.0 == installed v3.0.0, -TargetTag v3.0.1 -> falls through to Step (2) and installs v3.0.1
@@ -2895,10 +3120,7 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "
                     Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.0.0" }
                     Body       = [byte[]]@()
                 }
-                $resFallthrough = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resFallthrough = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resFallthrough.ExitCode 0 "Step (1)->(2) fallthrough failed: $($resFallthrough.Output)"
                 Assert-True ($resFallthrough.Output -match 'STATUS=SYNC_OK') "Expected STATUS=SYNC_OK on Step (1)->(2) fallthrough (not SYNC_UP_TO_DATE): $($resFallthrough.Output)"
                 Assert-True ($resFallthrough.Output -notmatch 'STATUS=SYNC_UP_TO_DATE') "Must not emit STATUS=SYNC_UP_TO_DATE when installed < TargetTag"
@@ -2917,10 +3139,7 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.1' -InstallDir '$($in
                     Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v4.0.0" }
                     Body       = [byte[]]@()
                 }
-                $resAlignSchema2 = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.0' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resAlignSchema2 = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.0' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resAlignSchema2.ExitCode 0 "Mandatory Step (2) alignment with Step (3) schemaVersion 2 must exit 0: $($resAlignSchema2.Output)"
                 Assert-True ($resAlignSchema2.Output -match 'STATUS=SYNC_OK') "Expected STATUS=SYNC_OK after Step (2) alignment: $($resAlignSchema2.Output)"
                 Assert-True ($resAlignSchema2.Output -match 'WARNING:.*incompatible') "Expected incompatible schema warning when alignment succeeded: $($resAlignSchema2.Output)"
@@ -2931,10 +3150,7 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.0' -InstallDir '$($in
                 Assert-Equal ([int]$alignedCatObj.schemaVersion) 1 "Aligned install must restore schemaVersion 1 catalog"
 
                 # Subsequent mandatory SelfUpdate (now $didAlignment = $false) must fail closed on schemaVersion 2
-                $resRepeatSchema2 = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.0' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resRepeatSchema2 = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.0' -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resRepeatSchema2.ExitCode 1 "Repeat mandatory SelfUpdate without alignment must fail closed on schemaVersion 2"
                 Assert-True ($resRepeatSchema2.Output -match "unsupported schemaVersion '2'") "Expected unsupported schemaVersion '2' error: $($resRepeatSchema2.Output)"
 
@@ -2961,10 +3177,7 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -TargetTag 'v3.0.0' -InstallDir '$($in
                     Headers    = @{ Location = "$($srv.BaseUrl)/releases/tag/v3.0.3" }
                     Body       = [byte[]]@()
                 }
-                $resCorruptBest = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'
-"@
+                $resCorruptBest = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$($srv.BaseUrl)'"
                 Assert-Equal $resCorruptBest.ExitCode 1 "SHA-256 mismatch MUST fail closed even with -BestEffort"
                 Assert-True ($resCorruptBest.Output -match 'SHA-256 mismatch') "Expected SHA-256 mismatch: $($resCorruptBest.Output)"
 
@@ -2973,20 +3186,15 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Re
                 $deadUrl = $srv.BaseUrl
                 $srv = $null
 
-                $resOfflineBest = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$deadUrl'
-"@
+                $resOfflineBest = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$deadUrl'"
                 Assert-Equal $resOfflineBest.ExitCode 0 "-BestEffort offline must exit 0: $($resOfflineBest.Output)"
                 Assert-True ($resOfflineBest.Output -match 'STATUS=SYNC_SKIPPED_OFFLINE') "Expected STATUS=SYNC_SKIPPED_OFFLINE: $($resOfflineBest.Output)"
 
-                $resOfflineMand = Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText @"
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$deadUrl'
-"@
+                $resOfflineMand = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText "Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "''"))' -TestOnlyTrustSource -MockGitHubBaseUrl '$deadUrl'"
                 Assert-Equal $resOfflineMand.ExitCode 1 "Mandatory offline SelfUpdate must fail"
         }
         finally {
+            Close-TestRunspaceSession -Session $selfUpSess
             if ($null -ne $srv) {
                 Stop-LoopbackMockGitHubServer -Server $srv
             }
@@ -2994,7 +3202,10 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "
     }
 
     Assert-Test "20. InstallSelf (-ReleaseTag parity, ZipSlip/10-file/-LocalSourcePath, :Zone.Identifier stripping, ACL+DATA copy, CWD unlock) & Remove-InstalledProvisionerDir" {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $caseOrigPsLoc = (Get-Location).ProviderPath
+        $caseOrigEnvCwd = [System.Environment]::CurrentDirectory
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $catText = [System.IO.File]::ReadAllText((Join-Path $provDir "trusted-aim-releases.json"), $utf8NoBom)
 
             # 20a. -LocalSourcePath <zip> validation: ZipSlip, extra 11th file, missing file, non-Zone.Identifier ADS, and :Zone.Identifier stripping
@@ -3106,6 +3317,11 @@ Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir '$($instDir.Replace("'", "
         Remove-InstalledProvisionerDir -InstallDir $juncProvDir -TestOnlyTrustSource
         Assert-Equal ([System.IO.Directory]::Exists($juncProvDir)) $false "Junction InstallDir must be removed"
         Assert-Equal ([System.IO.File]::Exists((Join-Path $juncKeepTarget "keep.txt"))) $true "Junction target contents must NOT be deleted"
+        }
+        finally {
+            try { Set-Location -LiteralPath $caseOrigPsLoc } catch {}
+            try { [System.Environment]::CurrentDirectory = $caseOrigEnvCwd } catch {}
+        }
     }
 
     Assert-Test "21. Get-AimTrustInspection & Invoke-InspectAimTrust non-empty AimInstallDir regression (not_installed, unrecorded, verified, drifted, signature_invalid)" {
@@ -3219,9 +3435,16 @@ Write-Output 'INSPECT_AIM_TRUST_ALL_OK'
 
     Assert-Test "22. Amendments A/B/C: admin-only staging ACL, steady-state ACL & drift detection, multi-entry SHA256SUMS.txt" {
         $amTestDir = Join-Path $testRoot "amendments_abc"
-        [System.IO.Directory]::CreateDirectory($amTestDir) | Out-Null
+        $invForeignBacking = Join-Path $amTestDir "inv_foreign_subst"
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        $invForeignMapped = $false
+        $invForeignDrive = ''
+        $t22Sess = New-TestRunspaceSession
+        try {
+            $null = Invoke-InRunspaceSession -Session $t22Sess -CaptureConsoleStreams -ScriptText "Add-Type -AssemblyName System.ServiceProcess; . '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource"
+            [System.IO.Directory]::CreateDirectory($amTestDir) | Out-Null
 
-        $amChild = Invoke-ProvisionerDotSourcedChild @"
+            $amChild = Invoke-InRunspaceSession -Session $t22Sess -CaptureConsoleStreams -ScriptText @"
 `$utf8 = New-Object System.Text.UTF8Encoding(`$false)
 # C: multi-entry SHA256SUMS.txt (plugin zip + provisioner zip + catalog) parses cleanly
 `$zHash = ('a' * 64)
@@ -3253,7 +3476,7 @@ if (`$recSids -notcontains `$testSid) { throw 'Recovery grant must add UserSid a
 # Restore user access before cleanup
 [System.IO.Directory]::SetAccessControl(`$runDir, (New-Object System.Security.AccessControl.DirectorySecurity))
 
-# B: Steady-state ACL layout + drift detection
+# B: Steady-state ACL layout + drift detection (Standard, PrivateUserParent for temp & tests, SharedLocksDir for tests\.locks)
 `$aclRoot = Join-Path '$($amTestDir.Replace("'", "''"))' 'ram_acl_root'
 [System.IO.Directory]::CreateDirectory(`$aclRoot) | Out-Null
 Set-CrbDirectorySteadyStateAcl -Path `$aclRoot
@@ -3266,14 +3489,172 @@ foreach (`$sub in @('builds', 'cache', 'plugins')) {
 [System.IO.Directory]::CreateDirectory(`$tp) | Out-Null
 Set-CrbDirectorySteadyStateAcl -Path `$tp -IsTempDir
 
+`$testsDir = Join-Path `$aclRoot 'tests'
+[System.IO.Directory]::CreateDirectory(`$testsDir) | Out-Null
+Set-CrbDirectorySteadyStateAcl -Path `$testsDir -DirectoryRole 'PrivateUserParent'
+
+`$testsLocksDir = Join-Path `$testsDir '.locks'
+[System.IO.Directory]::CreateDirectory(`$testsLocksDir) | Out-Null
+Set-CrbDirectorySteadyStateAcl -Path `$testsLocksDir -DirectoryRole 'SharedLocksDir'
+
+# Conflicting -IsTempDir + -DirectoryRole 'Standard' must throw
+`$threwConflict = `$false
+try {
+    Set-CrbDirectorySteadyStateAcl -Path `$testsDir -IsTempDir -DirectoryRole 'Standard'
+} catch {
+    `$threwConflict = `$_.Exception.Message -match 'Conflicting parameters'
+}
+if (-not `$threwConflict) { throw 'Expected conflicting -IsTempDir/-DirectoryRole error' }
+
 `$chkOk = Test-RamDiskSteadyStateAcl -RootPath `$aclRoot -RequireLayoutDirs -SkipOwnerCheck
 if (-not `$chkOk.compliant) { throw ("Expected compliant steady-state ACL, got: " + (`$chkOk.reasons -join '; ')) }
 if (`$chkOk.issues.Count -ne 0 -or `$chkOk.reasons.Count -ne 0) { throw 'Expected zero issues and zero reasons on compliant ACL' }
+foreach (`$expectedChecked in @(`$tp, `$testsDir, `$testsLocksDir)) {
+    if (`$chkOk.checkedPaths -notcontains `$expectedChecked) { throw "checkedPaths missing '`$expectedChecked'" }
+}
+
+# Verify PrivateUserParent (temp & tests): exact non-inheritable rights, GetAccessControl(Owner|Access) readability, 0x9L drift & inheritable rejection
+`$inhNone = [System.Security.AccessControl.InheritanceFlags]::None
+`$inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+`$propNone = [System.Security.AccessControl.PropagationFlags]::None
+`$allowType = [System.Security.AccessControl.AccessControlType]::Allow
+`$authSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-11')
+`$expectedPrivateBits = [int64]0x200A4L
+
+foreach (`$privDir in @(`$tp, `$testsDir)) {
+    `$privAcl = [System.IO.Directory]::GetAccessControl(
+        `$privDir,
+        ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access)
+    )
+    `$authRules = @(`$privAcl.GetAccessRules(`$true, `$false, [System.Security.Principal.SecurityIdentifier]) | Where-Object { `$_.IdentityReference.Value -eq 'S-1-5-11' })
+    if (`$authRules.Count -ne 1) { throw "Expected exactly 1 S-1-5-11 ACE on '`$privDir', got `$(`$authRules.Count)" }
+    `$rPriv = ([int64][int]`$authRules[0].FileSystemRights) -band 0xFFFFFFFFL
+    if (`$authRules[0].InheritanceFlags -ne `$inhNone -or `$authRules[0].PropagationFlags -ne `$propNone) {
+        throw "PrivateUserParent S-1-5-11 ACE must be InheritanceFlags::None on '`$privDir'"
+    }
+    if ((`$rPriv -band `$expectedPrivateBits) -ne `$expectedPrivateBits) {
+        throw ("PrivateUserParent missing CreateDirectories|Traverse|ReadAttributes|ReadPermissions on '`$privDir': 0x" + `$rPriv.ToString('X'))
+    }
+    if ((`$rPriv -band [int64]0x9L) -ne 0) {
+        throw ("PrivateUserParent must not grant ListDirectory|ReadExtendedAttributes (0x9) on '`$privDir': 0x" + `$rPriv.ToString('X'))
+    }
+    `$singlePrivReasons = @(Test-CrbSingleSteadyStateAclTarget -TargetPath `$privDir -DirectoryRole 'PrivateUserParent' -SkipOwnerCheck)
+    if (`$singlePrivReasons.Count -ne 0) { throw ("PrivateUserParent audit failed on '`$privDir': " + (`$singlePrivReasons -join '; ')) }
+}
+
+# PrivateUserParent drift: ListDirectory (0x1), ReadExtendedAttributes (0x8), inheritable ACE, missing ReadPermissions (0x20000)
+foreach (`$badBit in @([System.Security.AccessControl.FileSystemRights]::ListDirectory, [System.Security.AccessControl.FileSystemRights]::ReadExtendedAttributes)) {
+    `$dPriv = [System.IO.Directory]::GetAccessControl(`$testsDir)
+    `$dPriv.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$authSid, `$badBit, `$inhNone, `$propNone, `$allowType)))
+    [System.IO.Directory]::SetAccessControl(`$testsDir, `$dPriv)
+    `$rBad = @(Test-CrbSingleSteadyStateAclTarget -TargetPath `$testsDir -DirectoryRole 'PrivateUserParent' -SkipOwnerCheck)
+    if (`$rBad.Count -eq 0 -or (`$rBad -join ';') -notmatch 'list/read-extended-attributes') {
+        throw "Expected 0x9L drift rejection for `$badBit on tests/ (got: `$(`$rBad -join '; '))"
+    }
+    Set-CrbDirectorySteadyStateAcl -Path `$testsDir -DirectoryRole 'PrivateUserParent'
+}
+
+`$dPrivInh = [System.IO.Directory]::GetAccessControl(`$testsDir)
+`$dPrivInh.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$authSid, ([System.Security.AccessControl.FileSystemRights]::CreateDirectories -bor [System.Security.AccessControl.FileSystemRights]::ReadPermissions), [System.Security.AccessControl.InheritanceFlags]::ContainerInherit, `$propNone, `$allowType)))
+[System.IO.Directory]::SetAccessControl(`$testsDir, `$dPrivInh)
+`$rPrivInh = @(Test-CrbSingleSteadyStateAclTarget -TargetPath `$testsDir -DirectoryRole 'PrivateUserParent' -SkipOwnerCheck)
+if (`$rPrivInh.Count -eq 0 -or (`$rPrivInh -join ';') -notmatch 'non-inheritable') {
+    throw "Expected inheritable ACE rejection on PrivateUserParent (got: `$(`$rPrivInh -join '; '))"
+}
+
+Set-CrbDirectorySteadyStateAcl -Path `$testsDir -DirectoryRole 'PrivateUserParent'
+`$dNoReadPerms = [System.IO.Directory]::GetAccessControl(`$testsDir)
+foreach (`$ar in @(`$dNoReadPerms.GetAccessRules(`$true, `$false, [System.Security.Principal.SecurityIdentifier]) | Where-Object { `$_.IdentityReference.Value -eq 'S-1-5-11' })) {
+    [void]`$dNoReadPerms.RemoveAccessRule(`$ar)
+}
+`$noRpRights = ([System.Security.AccessControl.FileSystemRights]::CreateDirectories -bor [System.Security.AccessControl.FileSystemRights]::Traverse -bor [System.Security.AccessControl.FileSystemRights]::ReadAttributes)
+`$dNoReadPerms.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$authSid, `$noRpRights, `$inhNone, `$propNone, `$allowType)))
+[System.IO.Directory]::SetAccessControl(`$testsDir, `$dNoReadPerms)
+`$rNoRp = @(Test-CrbSingleSteadyStateAclTarget -TargetPath `$testsDir -DirectoryRole 'PrivateUserParent' -SkipOwnerCheck)
+if (`$rNoRp.Count -eq 0 -or (`$rNoRp -join ';') -notmatch 'ReadPermissions') {
+    throw "Expected missing ReadPermissions rejection on PrivateUserParent (got: `$(`$rNoRp -join '; '))"
+}
+Set-CrbDirectorySteadyStateAcl -Path `$testsDir -DirectoryRole 'PrivateUserParent'
+
+# Verify SharedLocksDir (tests\.locks): (OI)(CI)(RX) + non-inheritable CreateFiles (0x2), reject inheritable 0x2 & CreateDirectories, cross-user overwrite safety
+`$locksAcl = [System.IO.Directory]::GetAccessControl(`$testsLocksDir, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
+`$locksAuthRules = @(`$locksAcl.GetAccessRules(`$true, `$false, [System.Security.Principal.SecurityIdentifier]) | Where-Object { `$_.IdentityReference.Value -eq 'S-1-5-11' })
+`$foundOiCiRx = `$false
+`$foundNonInhCreateFiles = `$false
+foreach (`$lr in `$locksAuthRules) {
+    `$lrBits = ([int64][int]`$lr.FileSystemRights) -band 0xFFFFFFFFL
+    if ((`$lrBits -band [int64]0x4L) -ne 0) {
+        throw 'SharedLocksDir S-1-5-11 must never grant CreateDirectories (0x4)'
+    }
+    if ((`$lr.InheritanceFlags -eq `$inhOiCi) -and ((`$lrBits -band [int64]0x200A9L) -eq [int64]0x200A9L) -and ((`$lrBits -band [int64]0x2L) -eq 0)) {
+        `$foundOiCiRx = `$true
+    }
+    if ((`$lr.InheritanceFlags -eq `$inhNone) -and ((`$lrBits -band [int64]0x2L) -eq [int64]0x2L)) {
+        `$foundNonInhCreateFiles = `$true
+    }
+}
+if (-not `$foundOiCiRx) { throw 'SharedLocksDir missing Authenticated Users (OI)(CI)(RX) ACE' }
+if (-not `$foundNonInhCreateFiles) { throw 'SharedLocksDir missing non-inheritable Authenticated Users CreateFiles (0x2) ACE' }
+
+# SharedLocksDir drift: inheritable 0x2 rejected, CreateDirectories rejected
+`$dLocksInh2 = [System.IO.Directory]::GetAccessControl(`$testsLocksDir)
+`$dLocksInh2.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$authSid, [System.Security.AccessControl.FileSystemRights]::CreateFiles, [System.Security.AccessControl.InheritanceFlags]::ObjectInherit, `$propNone, `$allowType)))
+[System.IO.Directory]::SetAccessControl(`$testsLocksDir, `$dLocksInh2)
+`$rLocksInh2 = @(Test-CrbSingleSteadyStateAclTarget -TargetPath `$testsLocksDir -DirectoryRole 'SharedLocksDir' -SkipOwnerCheck)
+if (`$rLocksInh2.Count -eq 0 -or (`$rLocksInh2 -join ';') -notmatch 'must not inherit') {
+    throw "Expected inheritable CreateFiles (0x2) rejection on SharedLocksDir (got: `$(`$rLocksInh2 -join '; '))"
+}
+Set-CrbDirectorySteadyStateAcl -Path `$testsLocksDir -DirectoryRole 'SharedLocksDir'
+
+`$dLocksCd = [System.IO.Directory]::GetAccessControl(`$testsLocksDir)
+`$dLocksCd.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$authSid, [System.Security.AccessControl.FileSystemRights]::CreateDirectories, `$inhNone, `$propNone, `$allowType)))
+[System.IO.Directory]::SetAccessControl(`$testsLocksDir, `$dLocksCd)
+`$rLocksCd = @(Test-CrbSingleSteadyStateAclTarget -TargetPath `$testsLocksDir -DirectoryRole 'SharedLocksDir' -SkipOwnerCheck)
+if (`$rLocksCd.Count -eq 0 -or (`$rLocksCd -join ';') -notmatch 'CreateDirectories') {
+    throw "Expected CreateDirectories rejection on SharedLocksDir (got: `$(`$rLocksCd -join '; '))"
+}
+Set-CrbDirectorySteadyStateAcl -Path `$testsLocksDir -DirectoryRole 'SharedLocksDir'
+
+# 0x2 (CreateFiles) must remain forbidden on Standard (builds)
+`$buildsPath = Join-Path `$aclRoot 'builds'
+`$dBuildsCf = [System.IO.Directory]::GetAccessControl(`$buildsPath)
+`$dBuildsCf.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$authSid, [System.Security.AccessControl.FileSystemRights]::CreateFiles, `$inhNone, `$propNone, `$allowType)))
+[System.IO.Directory]::SetAccessControl(`$buildsPath, `$dBuildsCf)
+`$rBuildsCf = @(Test-CrbSingleSteadyStateAclTarget -TargetPath `$buildsPath -DirectoryRole 'Standard' -SkipOwnerCheck)
+if (`$rBuildsCf.Count -eq 0) { throw 'Standard role must still reject CreateFiles (0x2)' }
+Set-CrbDirectorySteadyStateAcl -Path `$buildsPath
+
+# Cross-user overwrite/delete safety on child lock file inside tests\.locks:
+# CREATOR OWNER grants creator FullControl, while Authenticated Users (another user) inherits ReadAndExecute ONLY (zero write/append/delete bits)
+`$sampleLockFile = Join-Path `$testsLocksDir '1234-133800000000000000-test-deadbeef.json'
+[System.IO.File]::WriteAllText(`$sampleLockFile, '{"kind":"test"}', `$utf8)
+try {
+    `$lockFileAcl = [System.IO.File]::GetAccessControl(`$sampleLockFile)
+    `$curUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    `$lockRules = @(`$lockFileAcl.GetAccessRules(`$true, `$true, [System.Security.Principal.SecurityIdentifier]))
+    `$lockAuthRules = @(`$lockRules | Where-Object { `$_.IdentityReference.Value -eq 'S-1-5-11' })
+    if (`$lockAuthRules.Count -eq 0) { throw 'Child lock file must inherit Authenticated Users RX for cross-user lock visibility' }
+    foreach (`$la in `$lockAuthRules) {
+        `$laBits = ([int64][int]`$la.FileSystemRights) -band 0xFFFFFFFFL
+        if ((`$laBits -band [int64]0xD0156L) -ne 0) {
+            throw ("Cross-user lock file must NOT grant Authenticated Users write/append/delete rights (bits=0x" + `$laBits.ToString('X') + ')')
+        }
+        if ((`$laBits -band [int64]0x200A9L) -ne [int64]0x200A9L) {
+            throw ("Cross-user lock file must grant Authenticated Users ReadAndExecute (bits=0x" + `$laBits.ToString('X') + ')')
+        }
+    }
+    `$ownerFull = @(`$lockRules | Where-Object { `$_.IdentityReference.Value -eq `$curUserSid -and ((([int64][int]`$_.FileSystemRights) -band [int64]0x1F01FFL) -eq [int64]0x1F01FFL) })
+    if (`$ownerFull.Count -eq 0) {
+        throw 'Creator user must receive FullControl on own lock file via CREATOR OWNER:(OI)(CI)(IO)F'
+    }
+}
+finally {
+    if ([System.IO.File]::Exists(`$sampleLockFile)) { [System.IO.File]::Delete(`$sampleLockFile) }
+}
 
 # Drift check 1: extra user ACE on root must fail compliance and emit matching reasons & issues
 `$driftedSec = [System.IO.Directory]::GetAccessControl(`$aclRoot)
-`$inh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
-`$driftedSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]`$testSid), 'FullControl', `$inh, 'None', 'Allow')))
+`$driftedSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]`$testSid), 'FullControl', `$inhOiCi, 'None', 'Allow')))
 [System.IO.Directory]::SetAccessControl(`$aclRoot, `$driftedSec)
 `$chkDrift1 = Test-RamDiskSteadyStateAcl -RootPath `$aclRoot -RequireLayoutDirs -SkipOwnerCheck
 if (`$chkDrift1.compliant) { throw 'Expected drift when non-admin SID granted FullControl on root' }
@@ -3288,24 +3669,166 @@ if (`$relInfo.DriveLetter -ne 'R' -or `$relInfo.TempRelPath -ne 'crb\sub\temp') 
 # Restore root & drift temp with RX -> must fail compliance
 Set-CrbDirectorySteadyStateAcl -Path `$aclRoot
 `$tempDrift = [System.IO.Directory]::GetAccessControl(`$tp)
-`$tempDrift.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]'S-1-5-11'), 'ReadAndExecute', `$inh, 'None', 'Allow')))
+`$tempDrift.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(([System.Security.Principal.SecurityIdentifier]'S-1-5-11'), 'ReadAndExecute', `$inhOiCi, 'None', 'Allow')))
 [System.IO.Directory]::SetAccessControl(`$tp, `$tempDrift)
 `$chkDrift2 = Test-RamDiskSteadyStateAcl -RootPath `$aclRoot -RequireLayoutDirs -SkipOwnerCheck
 if (`$chkDrift2.compliant) { throw 'Expected drift when Authenticated Users granted ReadAndExecute on temp/' }
 
 Write-Output 'AMENDMENTS_ABC_OK'
 "@
-        Assert-Equal $amChild.ExitCode 0 "Amendments A/B/C test failed: $($amChild.Output)"
-        Assert-True ($amChild.Output -match 'AMENDMENTS_ABC_OK') "Expected AMENDMENTS_ABC_OK"
+            Assert-Equal $amChild.ExitCode 0 "Amendments A/B/C test failed: $($amChild.Output)"
+            Assert-True ($amChild.Output -match 'AMENDMENTS_ABC_OK') "Expected AMENDMENTS_ABC_OK"
+
+            # Get-CrbAimDiskInventory: -RequireLayoutDirs on active drive flags pre-upgrade missing tests/tests\.locks as aclDrift, while foreign AIM disks remain existence-only
+            $actDrive = $script:substDrive
+            [System.IO.Directory]::CreateDirectory($invForeignBacking) | Out-Null
+            $invForeignDrive = New-TestSubstDrive -BackingPath $invForeignBacking -ExcludeLetters @($actDrive)
+            $invForeignMapped = $true
+
+            # Pre-upgrade active drive layout: root + builds/cache/plugins/temp (NO tests or tests\.locks)
+            Set-CrbDirectorySteadyStateAcl -Path "${actDrive}:\"
+            foreach ($sub in @('builds', 'cache', 'plugins')) {
+                $sp = "${actDrive}:\${sub}"
+                [System.IO.Directory]::CreateDirectory($sp) | Out-Null
+                Set-CrbDirectorySteadyStateAcl -Path $sp
+            }
+            $actTemp = "${actDrive}:\temp"
+            [System.IO.Directory]::CreateDirectory($actTemp) | Out-Null
+            Set-CrbDirectorySteadyStateAcl -Path $actTemp -DirectoryRole 'PrivateUserParent'
+
+            # Foreign AIM disk: root hardened only (no CRB layout subdirs)
+            Set-CrbDirectorySteadyStateAcl -Path "${invForeignDrive}:\"
+
+            $invCfgPath = Join-Path $amTestDir "inv_active_cfg.json"
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($invCfgPath, "{`"schemaVersion`":1,`"volume`":{`"driveLetter`":`"$actDrive`"},`"build`":{`"rootSubfolder`":`"`"}}", $utf8NoBom)
+
+            $invChild = Invoke-InRunspaceSession -Session $t22Sess -CaptureConsoleStreams -ScriptText @"
+`$actDrv = '$actDrive'
+`$forDrv = '$invForeignDrive'
+`$cfgPath = '$($invCfgPath.Replace("'", "''"))'
+`$isAdmin = `$(if ('$($script:IsCurrentAdmin)' -eq 'True') { `$true } else { `$false })
+
+function Get-CrbAimRegistryDiskMap {
+    param(`$RegistryHive, [string]`$RegistrySubKey='')
+    `$used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    [void]`$used.Add(`$actDrv)
+    [void]`$used.Add(`$forDrv)
+    return [pscustomobject]@{ RegDisks = @{}; UsedLetters = `$used }
+}
+function Get-CimMountedAimDiskMap {
+    `$used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    [void]`$used.Add(`$actDrv)
+    [void]`$used.Add(`$forDrv)
+    `$mounted = @{
+        `$actDrv = @{ driveLetter = `$actDrv; volumeName = 'RAMBUILD'; totalBytes = 4GB; freeBytes = 3GB; fileSystem = 'NTFS'; diskSizeBytes = 4GB; model = 'Arsenal Virtual' }
+        `$forDrv = @{ driveLetter = `$forDrv; volumeName = 'FOREIGN';  totalBytes = 2GB; freeBytes = 2GB; fileSystem = 'NTFS'; diskSizeBytes = 2GB; model = 'Arsenal Virtual' }
     }
+    return [pscustomobject]@{ MountedByLetter = `$mounted; UsedLetters = `$used }
+}
+
+`$inv1 = Get-CrbAimDiskInventory -ConfigPath `$cfgPath
+`$actDisk1 = @(`$inv1.Disks | Where-Object { `$_.driveLetter -eq `$actDrv })[0]
+`$forDisk1 = @(`$inv1.Disks | Where-Object { `$_.driveLetter -eq `$forDrv })[0]
+
+if (`$actDisk1.steadyStateAcl.compliant) { throw 'Pre-upgrade active drive missing tests/ must report compliant=false' }
+if (`$actDisk1.steadyStateAcl.checkedPaths -notcontains "`${actDrv}:\tests" -or `$actDisk1.steadyStateAcl.checkedPaths -notcontains "`${actDrv}:\tests\.locks") {
+    throw 'Active drive inventory must audit tests and tests\.locks via -RequireLayoutDirs'
+}
+`$actReasonsStr1 = (`$actDisk1.steadyStateAcl.reasons -join '; ')
+if (`$actReasonsStr1 -notmatch "Directory missing: '`${actDrv}:\\tests'\." -or `$actReasonsStr1 -notmatch "Directory missing: '`${actDrv}:\\tests\\\.locks'\.") {
+    throw "Expected missing tests/ and tests\.locks reasons on active drive, got: `$actReasonsStr1"
+}
+
+if (`$forDisk1.steadyStateAcl.checkedPaths.Count -ne 1 -or `$forDisk1.steadyStateAcl.checkedPaths[0] -ne "`${forDrv}:\") {
+    throw ("Foreign AIM disk must remain in existence-only mode, checkedPaths=" + (`$forDisk1.steadyStateAcl.checkedPaths -join ','))
+}
+if ((`$forDisk1.steadyStateAcl.reasons -join '; ') -match 'Directory missing') {
+    throw "Foreign AIM disk must not flag missing CRB layout dirs: `$(`$forDisk1.steadyStateAcl.reasons -join '; ')"
+}
+
+# Upgrade active drive via Set-RamDiskSteadyStateAcl -> tests and tests\.locks created & compliant (modulo Non-admin owner when non-elevated)
+Set-RamDiskSteadyStateAcl -DriveLetter `$actDrv
+`$inv2 = Get-CrbAimDiskInventory -ConfigPath `$cfgPath
+`$actDisk2 = @(`$inv2.Disks | Where-Object { `$_.driveLetter -eq `$actDrv })[0]
+`$nonOwnerIssues = @(`$actDisk2.steadyStateAcl.reasons | Where-Object { `$_ -notmatch '^Non-admin owner' })
+if (`$nonOwnerIssues.Count -ne 0) {
+    throw ("Upgraded active drive should have zero non-owner ACL issues, got: " + (`$nonOwnerIssues -join '; '))
+}
+if (`$isAdmin -and (-not `$actDisk2.steadyStateAcl.compliant)) {
+    throw ("Elevated upgraded active drive must be compliant=true, got: " + (`$actDisk2.steadyStateAcl.reasons -join '; '))
+}
+
+Write-Output 'INVENTORY_REQUIRE_LAYOUT_OK'
+"@
+            Assert-Equal $invChild.ExitCode 0 "Get-CrbAimDiskInventory -RequireLayoutDirs child failed: $($invChild.Output)"
+            Assert-True ($invChild.Output -match 'INVENTORY_REQUIRE_LAYOUT_OK') "Expected INVENTORY_REQUIRE_LAYOUT_OK"
+
+            # Test-VolumeHasUserData & Get-VolumeMigrationExcludeDirs excluding <RamRoot>\tests in both subfoldered and root layouts
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+            $xdSub = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $actDrive -TempRelPath 'rambuild\temp')
+            Assert-True ($xdSub -contains "${actDrive}:\rambuild\temp") "Subfoldered exclude must include rambuild\temp"
+            Assert-True ($xdSub -contains "${actDrive}:\rambuild\tests") "Subfoldered exclude must include rambuild\tests"
+
+            $subLocks = "${actDrive}:\rambuild\tests\.locks"
+            $subRun = "${actDrive}:\rambuild\tests\adam_1001\proj-20261227-abc123"
+            $subTempDir = "${actDrive}:\rambuild\temp"
+            $subBuildsDir = "${actDrive}:\rambuild\builds"
+            [System.IO.Directory]::CreateDirectory($subLocks) | Out-Null
+            [System.IO.Directory]::CreateDirectory($subRun) | Out-Null
+            [System.IO.Directory]::CreateDirectory($subTempDir) | Out-Null
+            [System.IO.Directory]::CreateDirectory($subBuildsDir) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $subTempDir "junk.tmp"), "ignored-temp")
+            [System.IO.File]::WriteAllText((Join-Path $subLocks "123-456-test-deadbeef.json"), "{}")
+            [System.IO.File]::WriteAllText((Join-Path $subRun "scratch.tmp"), "ignored-tests")
+            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath 'rambuild\temp') $false "Subfoldered files strictly in temp and tests must yield false"
+            [System.IO.File]::WriteAllText((Join-Path $subBuildsDir "real.txt"), "user-data")
+            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath 'rambuild\temp') $true "Subfoldered file in builds must yield true"
+
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+            $xdRootTemp = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $actDrive -TempRelPath 'temp')
+            Assert-True ($xdRootTemp -contains "${actDrive}:\temp") "Root-temp exclude must include temp"
+            Assert-True ($xdRootTemp -contains "${actDrive}:\tests") "Root-temp exclude must include tests"
+            $xdRootEmpty = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $actDrive -TempRelPath '')
+            Assert-True ($xdRootEmpty -contains "${actDrive}:\tests") "Empty TempRelPath exclude must include tests"
+
+            $rootLocks = "${actDrive}:\tests\.locks"
+            $rootRun = "${actDrive}:\tests\adam_1001\proj-20261227-def456"
+            $rootTempDir = "${actDrive}:\temp"
+            $rootBuildsDir = "${actDrive}:\builds"
+            [System.IO.Directory]::CreateDirectory($rootLocks) | Out-Null
+            [System.IO.Directory]::CreateDirectory($rootRun) | Out-Null
+            [System.IO.Directory]::CreateDirectory($rootTempDir) | Out-Null
+            [System.IO.Directory]::CreateDirectory($rootBuildsDir) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $rootTempDir "junk.tmp"), "ignored-temp")
+            [System.IO.File]::WriteAllText((Join-Path $rootLocks "789-012-test-cafebabe.json"), "{}")
+            [System.IO.File]::WriteAllText((Join-Path $rootRun "scratch.tmp"), "ignored-tests")
+            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath 'temp') $false "Root layout files strictly in temp and tests must yield false"
+            Remove-Item -LiteralPath $rootTempDir -Recurse -Force
+            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath '') $false "Empty TempRelPath with files strictly in tests must yield false"
+            [System.IO.File]::WriteAllText((Join-Path $rootBuildsDir "real.txt"), "user-data")
+            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath 'temp') $true "Root layout file in builds with TempRelPath='temp' must yield true"
+            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath '') $true "Root layout file in builds with empty TempRelPath must yield true"
+        }
+        finally {
+            Close-TestRunspaceSession -Session $t22Sess
+            if ($invForeignMapped) { Remove-TestSubstDrive -DriveLetter $invForeignDrive }
+            Reset-TestDirectoryAclTree -RootPath $amTestDir
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        }
+    }
+
+    Invoke-RegisteredCrbTests -Salt 'ProvisionerContract'
 }
 finally {
+    Close-TestRunspaceSession -Session $script:cliRunspaceSess
     try { Set-Location -LiteralPath $origPsLoc } catch {}
     try { [System.Environment]::CurrentDirectory = $origEnvCwd } catch {}
     if ($script:substMapped) {
         Remove-TestSubstDrive -DriveLetter $script:substDrive
     }
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $fixedTestRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Complete-CrbTestSuite -SuiteName "Provisioner Contract"

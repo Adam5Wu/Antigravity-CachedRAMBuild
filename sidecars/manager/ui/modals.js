@@ -302,7 +302,8 @@
   function hasActiveVolumeLock(scan) {
     return Boolean(
       (scan?.builds || []).some((b) => b.locked) ||
-      (scan?.plugins || []).some((p) => p.locked)
+      (scan?.plugins || []).some((p) => p.locked) ||
+      (scan?.testLocks?.length > 0)
     );
   }
 
@@ -312,10 +313,13 @@
     const scan = snap?.scan || {};
     const lockedBuild = (scan.builds || []).find((b) => b.locked);
     const lockedPlugin = (scan.plugins || []).find((p) => p.locked);
-    if (lockedBuild || lockedPlugin) {
+    const lockedTest = (scan.testLocks || [])[0] || null;
+    if (lockedBuild || lockedPlugin || lockedTest) {
       const msg = lockedPlugin
         ? `Blocked: plugin '${lockedPlugin.pluginName}' holds an active lock (PID ${lockedPlugin.locks?.[0]?.pid || ''}).`
-        : `Blocked: build '${lockedBuild.projectKey}' holds an active lock (PID ${lockedBuild.locks?.[0]?.pid || ''}).`;
+        : lockedBuild
+          ? `Blocked: build '${lockedBuild.projectKey}' holds an active lock (PID ${lockedBuild.locks?.[0]?.pid || ''}).`
+          : `Blocked: test run '${lockedTest.project || 'test'}' holds an active lock (PID ${lockedTest.pid || ''}).`;
       blockerEl.textContent = msg;
       blockerEl.classList.remove('hidden');
     } else {

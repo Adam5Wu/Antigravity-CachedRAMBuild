@@ -21,6 +21,7 @@ import {
 } from './helpers.mjs';
 import { preflightInstalledAimTrust } from './trustPreflight.mjs';
 
+const OVERLAP_SUBDIRS = ['builds', 'cache', 'temp', 'plugins', 'tests'];
 const MANAGED_SUBDIRS = ['builds', 'cache', 'temp', 'plugins'];
 const RESTORE_SUBDIRS = ['builds', 'cache', 'plugins'];
 
@@ -70,7 +71,7 @@ export function createSettingsActions({
   function validateSubfolderNoOverlap(driveLetter, oldSubfolder, newSubfolder) {
     const oldRamRoot = computeRamRoot(driveLetter, oldSubfolder);
     const newRamRoot = computeRamRoot(driveLetter, newSubfolder);
-    for (const sub of MANAGED_SUBDIRS) {
+    for (const sub of OVERLAP_SUBDIRS) {
       const oldSubDir = path.join(oldRamRoot, sub);
       const newSubDir = path.join(newRamRoot, sub);
       if (isSubPath(oldSubDir, newSubDir) || isSubPath(newSubDir, oldSubDir)) {

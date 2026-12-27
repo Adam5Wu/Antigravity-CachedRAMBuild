@@ -697,11 +697,23 @@ function Test-CrbSingleSteadyStateAclTarget {
         [string]$TargetPath,
 
         [Parameter(Mandatory = $false)]
+        [ValidateSet('Standard', 'PrivateUserParent', 'SharedLocksDir')]
+        [string]$DirectoryRole = 'Standard',
+
+        [Parameter(Mandatory = $false)]
         [switch]$IsTempDir,
 
         [Parameter(Mandatory = $false)]
         [switch]$SkipOwnerCheck
     )
+
+    $effectiveRole = $DirectoryRole
+    if ($IsTempDir) {
+        if ($PSBoundParameters.ContainsKey('DirectoryRole') -and $DirectoryRole -ne 'PrivateUserParent') {
+            throw "Conflicting parameters: -IsTempDir cannot be combined with -DirectoryRole '${DirectoryRole}'."
+        }
+        $effectiveRole = 'PrivateUserParent'
+    }
 
     $reasons = New-Object System.Collections.Generic.List[string]
     if (-not [System.IO.Directory]::Exists($TargetPath)) {
@@ -740,11 +752,15 @@ function Test-CrbSingleSteadyStateAclTarget {
 
     $allowedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-5-11')
     $inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $inhNone = [System.Security.AccessControl.InheritanceFlags]::None
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
     $propIo = [System.Security.AccessControl.PropagationFlags]::InheritOnly
     $fullMask = [int64]0x1F01FFL
     $rxMask = [int64]0x200A9L
+    $createFilesBit = [int64]0x2L
     $createDirsBit = [int64]0x4L
-    $readBits = [int64]0x20089L
+    $readPermsBit = [int64]0x20000L
+    $privateUserForbiddenReadBits = [int64]0x9L
     $forbiddenUserWriteBits = [int64]0xD0152L
 
     $hasSystem = $false
@@ -752,6 +768,8 @@ function Test-CrbSingleSteadyStateAclTarget {
     $hasCreatorOwner = $false
     $hasAuthRx = $false
     $hasAuthAd = $false
+    $hasAuthReadPerms = $false
+    $hasAuthCreateFiles = $false
 
     foreach ($rule in $sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
         if ($null -eq $rule) { continue }
@@ -769,12 +787,12 @@ function Test-CrbSingleSteadyStateAclTarget {
         $prop = $rule.PropagationFlags
 
         if ($sid -eq 'S-1-5-18') {
-            if ((($rights -band $fullMask) -eq $fullMask) -and ($inh -eq $inhOiCi) -and ($prop -eq [System.Security.AccessControl.PropagationFlags]::None)) {
+            if ((($rights -band $fullMask) -eq $fullMask) -and ($inh -eq $inhOiCi) -and ($prop -eq $propNone)) {
                 $hasSystem = $true
             }
         }
         elseif ($sid -eq 'S-1-5-32-544') {
-            if ((($rights -band $fullMask) -eq $fullMask) -and ($inh -eq $inhOiCi) -and ($prop -eq [System.Security.AccessControl.PropagationFlags]::None)) {
+            if ((($rights -band $fullMask) -eq $fullMask) -and ($inh -eq $inhOiCi) -and ($prop -eq $propNone)) {
                 $hasAdmins = $true
             }
         }
@@ -784,30 +802,60 @@ function Test-CrbSingleSteadyStateAclTarget {
             }
         }
         elseif ($sid -eq 'S-1-5-11') {
-            if (($rights -band $forbiddenUserWriteBits) -ne 0) {
-                $reasons.Add("Authenticated Users grants disallowed write/delete rights on '${TargetPath}'.")
-            }
-            if ($IsTempDir) {
-                if (($rights -band $readBits) -ne 0) {
-                    $reasons.Add("Authenticated Users must not have read/execute rights on '${TargetPath}'.")
+            if ($effectiveRole -eq 'PrivateUserParent') {
+                if (($rights -band $forbiddenUserWriteBits) -ne 0) {
+                    $reasons.Add("Authenticated Users grants disallowed write/delete rights on '${TargetPath}'.")
                 }
-                if ($inh -ne [System.Security.AccessControl.InheritanceFlags]::None) {
+                if (($rights -band $privateUserForbiddenReadBits) -ne 0) {
+                    $reasons.Add("Authenticated Users must not have list/read-extended-attributes rights on '${TargetPath}'.")
+                }
+                if ($inh -ne $inhNone) {
                     $reasons.Add("Authenticated Users ACE must be non-inheritable (this folder only) on '${TargetPath}'.")
                 }
-                if (($rights -band $createDirsBit) -eq $createDirsBit) {
-                    $hasAuthAd = $true
+                else {
+                    if (($rights -band $createDirsBit) -eq $createDirsBit) {
+                        $hasAuthAd = $true
+                    }
+                    if (($rights -band $readPermsBit) -eq $readPermsBit) {
+                        $hasAuthReadPerms = $true
+                    }
+                }
+            }
+            elseif ($effectiveRole -eq 'SharedLocksDir') {
+                if (($inh -ne $inhNone) -and (($rights -band $createFilesBit) -ne 0)) {
+                    $reasons.Add("Authenticated Users CreateFiles (0x2) right must not inherit on '${TargetPath}'.")
+                }
+                if (($rights -band ($forbiddenUserWriteBits -band (-bnot $createFilesBit))) -ne 0) {
+                    $reasons.Add("Authenticated Users grants disallowed write/delete rights on '${TargetPath}'.")
+                }
+                if (($rights -band $createDirsBit) -ne 0) {
+                    $reasons.Add("Authenticated Users must not have CreateDirectories on '${TargetPath}'.")
+                }
+                if ((($rights -band $createFilesBit) -eq $createFilesBit) -and ($inh -eq $inhNone) -and ($prop -eq $propNone)) {
+                    $hasAuthCreateFiles = $true
+                }
+                if ((($rights -band $rxMask) -eq $rxMask) -and ($inh -eq $inhOiCi) -and ($prop -eq $propNone)) {
+                    if (($rights -band $createFilesBit) -ne 0) {
+                        $reasons.Add("Authenticated Users inheritable RX ACE must not include CreateFiles on '${TargetPath}'.")
+                    }
+                    elseif (($rights -band $createDirsBit) -eq 0) {
+                        $hasAuthRx = $true
+                    }
                 }
             }
             else {
-                if ((($rights -band $createDirsBit) -eq $createDirsBit)) {
-                    if ($inh -ne [System.Security.AccessControl.InheritanceFlags]::None) {
+                if (($rights -band $forbiddenUserWriteBits) -ne 0) {
+                    $reasons.Add("Authenticated Users grants disallowed write/delete rights on '${TargetPath}'.")
+                }
+                if (($rights -band $createDirsBit) -eq $createDirsBit) {
+                    if ($inh -ne $inhNone) {
                         $reasons.Add("Authenticated Users (AD) right must not inherit on '${TargetPath}'.")
                     }
                     else {
                         $hasAuthAd = $true
                     }
                 }
-                if ((($rights -band $rxMask) -eq $rxMask) -and ($inh -eq $inhOiCi) -and ($prop -eq [System.Security.AccessControl.PropagationFlags]::None)) {
+                if ((($rights -band $rxMask) -eq $rxMask) -and ($inh -eq $inhOiCi) -and ($prop -eq $propNone)) {
                     if (($rights -band $createDirsBit) -ne 0) {
                         $reasons.Add("Authenticated Users inheritable RX ACE must not include CreateDirectories on '${TargetPath}'.")
                     }
@@ -822,8 +870,13 @@ function Test-CrbSingleSteadyStateAclTarget {
     if (-not $hasSystem) { $reasons.Add("Missing SYSTEM:(OI)(CI)F on '${TargetPath}'.") }
     if (-not $hasAdmins) { $reasons.Add("Missing Administrators:(OI)(CI)F on '${TargetPath}'.") }
     if (-not $hasCreatorOwner) { $reasons.Add("Missing CREATOR OWNER:(OI)(CI)(IO)F on '${TargetPath}'.") }
-    if ($IsTempDir) {
+    if ($effectiveRole -eq 'PrivateUserParent') {
         if (-not $hasAuthAd) { $reasons.Add("Missing Authenticated Users:(AD) on '${TargetPath}'.") }
+        if (-not $hasAuthReadPerms) { $reasons.Add("Missing Authenticated Users:(ReadPermissions) on '${TargetPath}'.") }
+    }
+    elseif ($effectiveRole -eq 'SharedLocksDir') {
+        if (-not $hasAuthRx) { $reasons.Add("Missing Authenticated Users:(OI)(CI)RX on '${TargetPath}'.") }
+        if (-not $hasAuthCreateFiles) { $reasons.Add("Missing Authenticated Users:(CreateFiles) on '${TargetPath}'.") }
     }
     else {
         if (-not $hasAuthRx) { $reasons.Add("Missing Authenticated Users:(OI)(CI)RX on '${TargetPath}'.") }
@@ -898,7 +951,23 @@ function Test-RamDiskSteadyStateAcl {
 
     if ($RequireLayoutDirs -or [System.IO.Directory]::Exists($tempTarget)) {
         $checked.Add($tempTarget)
-        foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $tempTarget -IsTempDir -SkipOwnerCheck:$SkipOwnerCheck)) {
+        foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $tempTarget -DirectoryRole 'PrivateUserParent' -SkipOwnerCheck:$SkipOwnerCheck)) {
+            $reasons.Add($r)
+        }
+    }
+
+    $testsTarget = [System.IO.Path]::Combine($baseLayoutRoot, 'tests')
+    if ($RequireLayoutDirs -or [System.IO.Directory]::Exists($testsTarget)) {
+        $checked.Add($testsTarget)
+        foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $testsTarget -DirectoryRole 'PrivateUserParent' -SkipOwnerCheck:$SkipOwnerCheck)) {
+            $reasons.Add($r)
+        }
+    }
+
+    $testsLocksTarget = [System.IO.Path]::Combine($testsTarget, '.locks')
+    if ($RequireLayoutDirs -or [System.IO.Directory]::Exists($testsLocksTarget)) {
+        $checked.Add($testsLocksTarget)
+        foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $testsLocksTarget -DirectoryRole 'SharedLocksDir' -SkipOwnerCheck:$SkipOwnerCheck)) {
             $reasons.Add($r)
         }
     }
@@ -1009,14 +1078,15 @@ function Get-CrbAimDiskInventory {
         $totalBytes = if ($mntInfo) { [int64]$mntInfo.totalBytes } elseif ($regInfo) { [int64]$regInfo.sizeGB * 1GB } else { 0 }
         $freeBytes = if ($mntInfo) { [int64]$mntInfo.freeBytes } else { 0 }
         $label = if ($mntInfo -and $mntInfo.volumeName) { $mntInfo.volumeName } elseif ($regInfo) { $regInfo.label } else { 'RAMBUILD' }
-        $diskTempRel = if (-not [string]::IsNullOrWhiteSpace($effectiveTempRel) -and ([string]::IsNullOrWhiteSpace($effectiveActiveDrive) -or $effectiveActiveDrive.Equals($ltr, [System.StringComparison]::OrdinalIgnoreCase))) {
+        $isActiveConfiguredDrive = (-not [string]::IsNullOrWhiteSpace($effectiveActiveDrive)) -and $effectiveActiveDrive.Equals($ltr, [System.StringComparison]::OrdinalIgnoreCase)
+        $diskTempRel = if (-not [string]::IsNullOrWhiteSpace($effectiveTempRel) -and ([string]::IsNullOrWhiteSpace($effectiveActiveDrive) -or $isActiveConfiguredDrive)) {
             $effectiveTempRel
         }
         else {
             ''
         }
         $aclCheck = if ($null -ne $mntInfo) {
-            Test-RamDiskSteadyStateAcl -RootPath "${ltr}:\" -TempRelPath $diskTempRel
+            Test-RamDiskSteadyStateAcl -RootPath "${ltr}:\" -TempRelPath $diskTempRel -RequireLayoutDirs:$isActiveConfiguredDrive
         }
         else {
             $null

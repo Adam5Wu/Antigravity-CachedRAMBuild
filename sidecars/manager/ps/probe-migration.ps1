@@ -124,6 +124,14 @@ $tempRelNorm = if (-not [string]::IsNullOrWhiteSpace($tempRelArg)) {
 } else {
     'temp'
 }
+$tempParent = if (-not [string]::IsNullOrWhiteSpace($tempRelNorm)) { [System.IO.Path]::GetDirectoryName($tempRelNorm) } else { '' }
+$testsRelNorm = if (-not [string]::IsNullOrWhiteSpace($tempParent)) {
+    "$tempParent\tests"
+} elseif (-not [string]::IsNullOrWhiteSpace($rootSubfolder)) {
+    "$rootSubfolder\tests"
+} else {
+    'tests'
+}
 
 # 1. Unified hasUserData & userDataBytes measurement
 [int64]$userDataBytes = 0
@@ -151,7 +159,8 @@ if (-not [string]::IsNullOrWhiteSpace($currentDriveUpper)) {
                     $relPath = $ent.FullName.Substring($curRoot.Length).TrimStart('\')
                     if ($relPath.Equals('System Volume Information', [System.StringComparison]::OrdinalIgnoreCase) -or
                         $relPath.Equals('$RECYCLE.BIN', [System.StringComparison]::OrdinalIgnoreCase) -or
-                        (-not [string]::IsNullOrEmpty($tempRelNorm) -and $relPath.Equals($tempRelNorm, [System.StringComparison]::OrdinalIgnoreCase))) {
+                        (-not [string]::IsNullOrEmpty($tempRelNorm) -and $relPath.Equals($tempRelNorm, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                        (-not [string]::IsNullOrEmpty($testsRelNorm) -and $relPath.Equals($testsRelNorm, [System.StringComparison]::OrdinalIgnoreCase))) {
                         continue
                     }
                     if ($ent -is [System.IO.DirectoryInfo]) {

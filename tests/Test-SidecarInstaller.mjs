@@ -32,6 +32,7 @@ import {
   CLEAN_UNINSTALL_WARNING_BANNER,
   buildElevatedReason,
 } from '../sidecars/manager/elevatedClient.mjs';
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 const CANONICAL_CATALOG = normalizeCatalog(
   JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'provisioner', 'trusted-aim-releases.json'), 'utf8'))
@@ -39,7 +40,10 @@ const CANONICAL_CATALOG = normalizeCatalog(
 const PINNED_AIM_RELEASE = getDefaultTrustedRelease(CANONICAL_CATALOG);
 const PINNED_AIM_INSTALLED_FILES = PINNED_AIM_RELEASE.installedFiles;
 
-test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256/pinned) & update-aim -UpdateOnly without driveLetter', async () => {
+registerOrderedTests(test, [
+  {
+    name: '1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256/pinned) & update-aim -UpdateOnly without driveLetter',
+    fn: async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
   const savedUserProfile = process.env.USERPROFILE;
   const savedPath = process.env.PATH;
@@ -228,9 +232,12 @@ test('1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256
     else process.env.PATH = savedPath;
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTargetVersion/Pinned & finish-post-reboot-mount', async () => {
+  {
+    name: '2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTargetVersion/Pinned & finish-post-reboot-mount',
+    fn: async () => {
   assert.equal(PINNED_AIM_RELEASE.version, '20260420');
   assert.equal(PINNED_AIM_RELEASE.bytes, 2115314);
   assert.equal(PINNED_AIM_RELEASE.archiveSha256, '83b88e533dd10917ee38e6b2de3181c7dabb830c9afc76cea366ddc662bbc400');
@@ -276,80 +283,83 @@ test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTar
   let spotCalls = 0;
   let spotMode = 'pinned404';
   const spotDummyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-spot-dummy-'));
-  const spotCatalog = createProvisionerCatalog({
-    dataDir: spotDummyDir,
-    installDir: path.join(spotDummyDir, 'missing-install'),
-    toolsDir: path.join(spotDummyDir, 'missing-tools'),
-    provisionerDir: path.join(REPO_ROOT, 'provisioner'),
-    disableAdvisoryFetch: true,
-  });
-  const spotInstaller = createInstaller({
-    dataDir: spotDummyDir,
-    downloadsDir: spotDummyDir,
-    binDir: spotDummyDir,
-    psDir: spotDummyDir,
-    provisionerCatalog: spotCatalog,
-    fetchFn: async (url) => {
-      spotCalls++;
-      if (spotMode === 'pinned404') return { ok: false, status: 404 };
-      if (spotMode === 'reupload') return { ok: true, status: 200, arrayBuffer: async () => fakeCabZip };
-      if (url.includes('/20251022/AIMtk.zip')) return { ok: true, status: 200, arrayBuffer: async () => fakeCabZip };
-      return { ok: false, status: 404 };
-    },
-    inspectCab: async () => ({
-      ok: true,
-      signatureValid: true,
-      signatureErrors: [],
-      manifestSha256: computeManifestSha256(expectedPinnedMap),
-      files: expectedPinnedMap,
-    }),
-    setJobProgress: () => {},
-    bumpSeq: () => {},
-    isClosed: () => false,
-  });
+  try {
+    const spotCatalog = createProvisionerCatalog({
+      dataDir: spotDummyDir,
+      installDir: path.join(spotDummyDir, 'missing-install'),
+      toolsDir: path.join(spotDummyDir, 'missing-tools'),
+      provisionerDir: path.join(REPO_ROOT, 'provisioner'),
+      disableAdvisoryFetch: true,
+    });
+    const spotInstaller = createInstaller({
+      dataDir: spotDummyDir,
+      downloadsDir: spotDummyDir,
+      binDir: spotDummyDir,
+      psDir: spotDummyDir,
+      provisionerCatalog: spotCatalog,
+      fetchFn: async (url) => {
+        spotCalls++;
+        if (spotMode === 'pinned404') return { ok: false, status: 404 };
+        if (spotMode === 'reupload') return { ok: true, status: 200, arrayBuffer: async () => fakeCabZip };
+        if (url.includes('/20251022/AIMtk.zip')) return { ok: true, status: 200, arrayBuffer: async () => fakeCabZip };
+        return { ok: false, status: 404 };
+      },
+      inspectCab: async () => ({
+        ok: true,
+        signatureValid: true,
+        signatureErrors: [],
+        manifestSha256: computeManifestSha256(expectedPinnedMap),
+        files: expectedPinnedMap,
+      }),
+      setJobProgress: () => {},
+      bumpSeq: () => {},
+      isClosed: () => false,
+    });
 
-  const vPin404 = await spotInstaller.verifyInstalledAgainstUpstream({
-    version: '20260420',
-    installedFiles: modifiedPinnedMap,
-    manifestSha256: '1'.repeat(64),
-  });
-  assert.equal(vPin404.status, 'pinned_unavailable');
-  assert.equal(vPin404.pinnedUpstreamChanged, true);
-  assert.equal(spotCalls, 1);
+    const vPin404 = await spotInstaller.verifyInstalledAgainstUpstream({
+      version: '20260420',
+      installedFiles: modifiedPinnedMap,
+      manifestSha256: '1'.repeat(64),
+    });
+    assert.equal(vPin404.status, 'pinned_unavailable');
+    assert.equal(vPin404.pinnedUpstreamChanged, true);
+    assert.equal(spotCalls, 1);
 
-  // Cache hit avoids second network fetch
-  const vPin404Cached = await spotInstaller.verifyInstalledAgainstUpstream({
-    version: '20260420',
-    installedFiles: modifiedPinnedMap,
-    manifestSha256: '1'.repeat(64),
-  });
-  assert.equal(vPin404Cached.status, 'pinned_unavailable');
-  assert.equal(spotCalls, 1, 'verifyInstalledAgainstUpstream must cache results by version+manifestSha256');
+    // Cache hit avoids second network fetch
+    const vPin404Cached = await spotInstaller.verifyInstalledAgainstUpstream({
+      version: '20260420',
+      installedFiles: modifiedPinnedMap,
+      manifestSha256: '1'.repeat(64),
+    });
+    assert.equal(vPin404Cached.status, 'pinned_unavailable');
+    assert.equal(spotCalls, 1, 'verifyInstalledAgainstUpstream must cache results by version+manifestSha256');
 
-  spotMode = 'reupload';
-  const vPinChanged = await spotInstaller.verifyInstalledAgainstUpstream({
-    version: '20260420',
-    installedFiles: modifiedPinnedMap,
-    manifestSha256: '2'.repeat(64),
-  });
-  assert.equal(vPinChanged.status, 'pinned_upstream_changed');
-  assert.equal(vPinChanged.pinnedUpstreamChanged, true);
+    spotMode = 'reupload';
+    const vPinChanged = await spotInstaller.verifyInstalledAgainstUpstream({
+      version: '20260420',
+      installedFiles: modifiedPinnedMap,
+      manifestSha256: '2'.repeat(64),
+    });
+    assert.equal(vPinChanged.status, 'pinned_upstream_changed');
+    assert.equal(vPinChanged.pinnedUpstreamChanged, true);
 
-  const vOtherMatch = await spotInstaller.verifyInstalledAgainstUpstream({
-    version: '20251022',
-    installedFiles: expectedPinnedMap,
-    manifestSha256: '3'.repeat(64),
-  });
-  assert.equal(vOtherMatch.status, 'matched');
+    const vOtherMatch = await spotInstaller.verifyInstalledAgainstUpstream({
+      version: '20251022',
+      installedFiles: expectedPinnedMap,
+      manifestSha256: '3'.repeat(64),
+    });
+    assert.equal(vOtherMatch.status, 'matched');
 
-  const vOtherMismatch = await spotInstaller.verifyInstalledAgainstUpstream({
-    version: '20251022',
-    installedFiles: modifiedPinnedMap,
-    manifestSha256: '4'.repeat(64),
-  });
-  assert.equal(vOtherMismatch.status, 'mismatched');
-  assert.equal(vOtherMismatch.changedFiles[0].name, 'ramdyn.exe');
-  fs.rmSync(spotDummyDir, { recursive: true, force: true });
+    const vOtherMismatch = await spotInstaller.verifyInstalledAgainstUpstream({
+      version: '20251022',
+      installedFiles: modifiedPinnedMap,
+      manifestSha256: '4'.repeat(64),
+    });
+    assert.equal(vOtherMismatch.status, 'mismatched');
+    assert.equal(vOtherMismatch.changedFiles[0].name, 'ramdyn.exe');
+  } finally {
+    fs.rmSync(spotDummyDir, { recursive: true, force: true });
+  }
 
   const fx = await createIsolatedFixture({ mountSubst: true });
   try {
@@ -624,9 +634,12 @@ test('2. aimSource (pinned/latest/local), PINNED_AIM_RELEASE, banners, updateTar
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('3. inspect-aim-cab.ps1 extracts real makecab.exe CAB cleanly under StrictMode Latest', async () => {
+  {
+    name: '3. inspect-aim-cab.ps1 extracts real makecab.exe CAB cleanly under StrictMode Latest',
+    fn: async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-cab-e2e-'));
   try {
     const srcDir = path.join(tmpDir, 'src');
@@ -673,9 +686,12 @@ test('3. inspect-aim-cab.ps1 extracts real makecab.exe CAB cleanly under StrictM
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-});
+    },
+  },
 
-test('4. Single-SoT trusted-aim-releases.json parity, zero hardcoded 20260420/hashes in sidecars/manager/ & removed legacy exports', () => {
+  {
+    name: '4. Single-SoT trusted-aim-releases.json parity, zero hardcoded 20260420/hashes in sidecars/manager/ & removed legacy exports',
+    fn: () => {
   assert.equal('PINNED_AIM_RELEASE' in installerMod, false, 'installer.mjs must not export removed PINNED_AIM_RELEASE');
   assert.equal('PINNED_AIM_INSTALLED_FILES' in installerMod, false, 'installer.mjs must not export removed PINNED_AIM_INSTALLED_FILES');
   assert.equal(fs.existsSync(path.join(REPO_ROOT, 'tools', 'Elevated-AimProvisioner.ps1')), false, 'Removed monolith tools/Elevated-AimProvisioner.ps1 must not exist');
@@ -708,9 +724,12 @@ test('4. Single-SoT trusted-aim-releases.json parity, zero hardcoded 20260420/ha
 
   const detectText = fs.readFileSync(path.join(sidecarDir, 'ps', 'detect-env.ps1'), 'utf8').replace(/^\uFEFF/, '');
   assert.equal(/[0-9A-Fa-f]{64}/.test(detectText), false, 'detect-env.ps1 must not hardcode 64-char SHA-256 hex literals');
-});
+    },
+  },
 
-test('5. Multi-version catalog normalization, monotonic mergeEffectiveCatalog, requiresCatalogSync & offline local policy', async () => {
+  {
+    name: '5. Multi-version catalog normalization, monotonic mergeEffectiveCatalog, requiresCatalogSync & offline local policy',
+    fn: async () => {
   const mkFiles = (fillChar) => ({
     'Aim_LL.exe': fillChar.repeat(64),
     'AIM_CLI.exe': fillChar.repeat(64),
@@ -908,4 +927,6 @@ test('5. Multi-version catalog normalization, monotonic mergeEffectiveCatalog, r
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-});
+    },
+  },
+], { salt: 'crb-sidecar-installer' });

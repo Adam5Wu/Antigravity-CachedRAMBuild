@@ -10,7 +10,7 @@ import {
   runPowerShellJson,
   stripBom,
 } from './fsSafe.mjs';
-import { computeRamRoot, getCrbUserTempDir, PLUGIN_NAME_RE } from './config.mjs';
+import { computeRamRoot, getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey, PLUGIN_NAME_RE } from './config.mjs';
 import { scanLocks } from './locks.mjs';
 
 function createEmptyScan() {
@@ -27,10 +27,14 @@ function createEmptyScan() {
     compilerCacheBytes: 0,
     pioLibdepsBytes: 0,
     tempBytes: 0,
+    testsBytes: 0,
+    unlockedTestsBytes: 0,
     pluginsBytes: 0,
     otherBytes: 0,
     builds: [],
     plugins: [],
+    testLocks: [],
+    hasUnresolvedTestLocks: false,
     orphanCount: 0,
     ccacheStats: null,
     scannedAt: null,
@@ -301,7 +305,7 @@ export function createScanner({
     }
 
     const volSpace = getVolumeSpaceStats(driveRoot);
-    const { buildLocksByKey, pluginLocksByName } = await scanLocks(ramRoot, {
+    const { buildLocksByKey, pluginLocksByName, testLocks, hasUnresolvedTestLocks } = await scanLocks(ramRoot, {
       psDir,
       dataDir,
       resolveProcessStartTimes,
@@ -380,6 +384,42 @@ export function createScanner({
     const compilerCacheBytes = ccacheBytes + sccacheBytes + goBuildBytes;
     const cachesBytes = compilerCacheBytes + pioLibdepsBytes + tempBytes;
 
+    const userTestsDir = getCrbUserTestsDir(ramRoot);
+    const testsBytes = getDirBytesNoFollow(userTestsDir);
+    const currentUserKey = getCurrentCrbUserKey().toLowerCase();
+    const lockedTestRunDirs = new Set();
+    for (const tl of testLocks) {
+      if (tl.runDir && (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)) {
+        lockedTestRunDirs.add(String(tl.runDir).toLowerCase());
+      }
+    }
+    let unlockedTestsBytes = 0;
+    if (!hasUnresolvedTestLocks && fs.existsSync(userTestsDir)) {
+      try {
+        const userTestsStat = fs.lstatSync(userTestsDir);
+        if (!userTestsStat.isSymbolicLink() && userTestsStat.isDirectory()) {
+          const entries = fs.readdirSync(userTestsDir, { withFileTypes: true });
+          for (const ent of entries) {
+            if (ent.isSymbolicLink() || !ent.isDirectory()) continue;
+            if (!lockedTestRunDirs.has(ent.name.toLowerCase())) {
+              unlockedTestsBytes += getDirBytesNoFollow(path.join(userTestsDir, ent.name));
+            }
+          }
+        }
+      } catch {}
+    }
+    const formattedTestLocks = testLocks.map((l) => ({
+      pid: l.pid,
+      startFileTimeUtc: l.startFileTimeUtc,
+      kind: l.kind,
+      nonce: l.nonce,
+      project: l.project,
+      userKey: l.userKey,
+      runDir: l.runDir,
+      startedAt: l.startedAt,
+      unverified: Boolean(l.unverified),
+    }));
+
     const pluginsDir = path.join(ramRoot, 'plugins');
     const plugins = [];
     let pluginsBytes = 0;
@@ -412,7 +452,7 @@ export function createScanner({
       plugins.sort((a, b) => b.bytes - a.bytes || a.pluginName.localeCompare(b.pluginName));
     }
 
-    const otherBytes = Math.max(0, volSpace.usedBytes - buildsBytes - cachesBytes - pluginsBytes);
+    const otherBytes = Math.max(0, volSpace.usedBytes - buildsBytes - cachesBytes - pluginsBytes - testsBytes);
     const ccacheStats = config.build.ccacheEnabled
       ? await getCcacheStats(ccacheInfo?.path, ramRoot)
       : { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
@@ -430,10 +470,14 @@ export function createScanner({
       compilerCacheBytes,
       pioLibdepsBytes,
       tempBytes,
+      testsBytes,
+      unlockedTestsBytes,
       pluginsBytes,
       otherBytes,
       builds,
       plugins,
+      testLocks: formattedTestLocks,
+      hasUnresolvedTestLocks,
       orphanCount,
       ccacheStats,
       scannedAt: new Date().toISOString(),

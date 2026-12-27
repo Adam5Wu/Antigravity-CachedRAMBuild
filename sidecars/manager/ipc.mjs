@@ -9,6 +9,7 @@ export const VALID_IPC_EVENTS = new Set([
   'shell-start',
   'shell-end',
   'plugin-lock-change',
+  'test-lock-change',
   'projects-change',
 ]);
 

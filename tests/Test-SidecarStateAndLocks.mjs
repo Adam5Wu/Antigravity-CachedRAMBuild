@@ -21,8 +21,12 @@ import {
   pruneDeadLocks,
   formatLockConflict,
 } from '../sidecars/manager/locks.mjs';
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
-test('1. locks.mjs pure read-only scanLocks, pruneDeadLocks, new/legacy lock names & fail-closed AccessDenied', async () => {
+registerOrderedTests(test, [
+  {
+    name: '1. locks.mjs pure read-only scanLocks, pruneDeadLocks, new/legacy lock names & fail-closed AccessDenied',
+    fn: async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-locks-unit-'));
   let sleeper = null;
   try {
@@ -84,9 +88,12 @@ test('1. locks.mjs pure read-only scanLocks, pruneDeadLocks, new/legacy lock nam
     sleeper?.kill();
     deleteDirectorySafe(tmpRoot);
   }
-});
+    },
+  },
 
-test('2. Active dashboard usage bar, pure scanLocks on /api/state, prune on mutating action & AccessDenied 409', async () => {
+  {
+    name: '2. Active dashboard usage bar, pure scanLocks on /api/state, prune on mutating action & AccessDenied 409',
+    fn: async () => {
   let injectAccessDenied = false;
   let sleeper = null;
   let fx = null;
@@ -199,9 +206,12 @@ test('2. Active dashboard usage bar, pure scanLocks on /api/state, prune on muta
     sleeper?.kill();
     if (fx) await fx.cleanup();
   }
-});
+    },
+  },
 
-test('3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/notify 401/413 & /api/stream waitMs:0', async () => {
+  {
+    name: '3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/notify 401/413 & /api/stream waitMs:0',
+    fn: async () => {
   let injectRaceOnScan = false;
   let observedPendingDuringScan = false;
   let racePluginLocksDir = null;
@@ -350,9 +360,12 @@ test('3. plugins/ scanning, TOCTOU race, clear-caches/clear-pooled-deps, /ipc/no
     sleeper?.kill();
     if (fx) await fx.cleanup();
   }
-});
+    },
+  },
 
-test('4. Startup reconcilePendingJobOnStartup & live provisioner mutex resumption', async () => {
+  {
+    name: '4. Startup reconcilePendingJobOnStartup & live provisioner mutex resumption',
+    fn: async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
   try {
     // 4a. Stale pendingJob (mutex NOT held) reconciles to active
@@ -458,9 +471,12 @@ test('4. Startup reconcilePendingJobOnStartup & live provisioner mutex resumptio
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('6. /ipc/notify 150ms burst coalescing, concurrent refresh/settings & real probe-provisioner-mutex startup', async () => {
+  {
+    name: '6. /ipc/notify 150ms burst coalescing, concurrent refresh/settings & real probe-provisioner-mutex startup',
+    fn: async () => {
   let probeCount = 0;
   const fx = await createIsolatedFixture({
     probeState: () => {
@@ -625,9 +641,12 @@ test('6. /ipc/notify 150ms burst coalescing, concurrent refresh/settings & real 
     for (const p of childProcs) { try { p.kill(); } catch {} }
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('5. Steady-state (RX+AD) isVolumeWritable probe & Test-RamDiskSteadyStateAcl aclDrift wiring', async () => {
+  {
+    name: '5. Steady-state (RX+AD) isVolumeWritable probe & Test-RamDiskSteadyStateAcl aclDrift wiring',
+    fn: async () => {
   const probeTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-adrx-probe-'));
   const adRxDir = path.join(probeTmpRoot, 'steady_ad_rx');
   fs.mkdirSync(adRxDir, { recursive: true });
@@ -679,12 +698,15 @@ test('5. Steady-state (RX+AD) isVolumeWritable probe & Test-RamDiskSteadyStateAc
       assert.equal(stateRes.json.state.aclDrift.driveLetter, fxDrift.ramDrive);
       assert.deepEqual(stateRes.json.state.aclDrift.issues, aclShape.reasons);
     } finally {
-      await fxDrift.cleanup();
+      if (fxDrift) await fxDrift.cleanup();
     }
   }
-});
+    },
+  },
 
-test('7. createScanner forwards real configStore rootSubfolder tempRelPath & activeDriveLetter via CRB_PS_ARGS_B64', async () => {
+  {
+    name: '7. createScanner forwards real configStore rootSubfolder tempRelPath & activeDriveLetter via CRB_PS_ARGS_B64',
+    fn: async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-scanner-cfg-'));
   try {
     const dataDir = path.join(tmpRoot, 'data');
@@ -725,4 +747,181 @@ test('7. createScanner forwards real configStore rootSubfolder tempRelPath & act
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
-});
+    },
+  },
+
+  {
+    name: '8. locks.mjs tests/.locks scanning, NEW_LOCK_NAME_RE test kind, hasUnresolvedTestLocks fail-closed & Unmount 409 semantics',
+    fn: async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-test-locks-unit-'));
+      let sleeper = null;
+      let fx = null;
+      try {
+        sleeper = await spawnTestSleeper(60);
+        const liveFt = sleeper.startFileTimeUtc;
+        const testLocksDir = path.join(tmpRoot, 'tests', '.locks');
+        fs.mkdirSync(testLocksDir, { recursive: true });
+
+        const validLockPath = path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-a1b2c3d4.json`);
+        fs.writeFileSync(
+          validLockPath,
+          JSON.stringify({
+            pid: sleeper.pid,
+            startFileTimeUtc: liveFt,
+            kind: 'test',
+            nonce: 'a1b2c3d4',
+            project: 'Antigravity-ZWAppsScanner',
+            userKey: 'adam_1001',
+            runDir: 'Antigravity-ZWAppsScanner-20261227-114000-f9e8d7',
+            startedAt: '2026-12-27T03:40:00.000Z',
+          }),
+          'utf8'
+        );
+
+        const metaValid = extractLockMetadataFromFile(validLockPath, path.basename(validLockPath));
+        assert.equal(metaValid.parseable, true);
+        assert.equal(metaValid.kind, 'test');
+        assert.equal(metaValid.nonce, 'a1b2c3d4');
+        assert.equal(metaValid.project, 'Antigravity-ZWAppsScanner');
+        assert.equal(metaValid.userKey, 'adam_1001');
+        assert.equal(metaValid.runDir, 'Antigravity-ZWAppsScanner-20261227-114000-f9e8d7');
+
+        const fallbackName = `${sleeper.pid}-${liveFt}-test-cafebabe.json`;
+        const fallbackPath = path.join(tmpRoot, fallbackName);
+        fs.writeFileSync(fallbackPath, '{corrupt', 'utf8');
+        const metaFallback = extractLockMetadataFromFile(fallbackPath, fallbackName);
+        assert.equal(metaFallback.parseable, true);
+        assert.equal(metaFallback.pid, sleeper.pid);
+        assert.equal(metaFallback.startFileTimeUtc, liveFt);
+        assert.equal(metaFallback.kind, 'test');
+        assert.equal(metaFallback.nonce, 'cafebabe');
+        assert.equal(metaFallback.project, null);
+        assert.equal(metaFallback.userKey, null);
+        assert.equal(metaFallback.runDir, null);
+
+        // Scope filtering: builds / plugin scopes do NOT scan tests/.locks
+        const buildsOnly = await scanLocks(tmpRoot, {
+          scope: 'builds',
+          resolveProcessStartTimes: async () => new Map([[sleeper.pid, liveFt]]),
+        });
+        assert.equal(buildsOnly.testLocks.length, 0);
+        assert.equal(buildsOnly.hasUnresolvedTestLocks, false);
+
+        // Valid live test lock -> testLocks + allLiveLocks, hasUnresolvedTestLocks === false
+        const scanValid = await scanLocks(tmpRoot, {
+          scope: 'tests',
+          resolveProcessStartTimes: async () => new Map([[sleeper.pid, liveFt]]),
+        });
+        assert.equal(scanValid.testLocks.length, 1);
+        assert.equal(scanValid.allLiveLocks.length, 1);
+        assert.equal(scanValid.hasUnresolvedTestLocks, false);
+        assert.equal(scanValid.testLocks[0].project, 'Antigravity-ZWAppsScanner');
+        assert.match(formatLockConflict(scanValid.testLocks[0], 'Unmount'), /test run 'Antigravity-ZWAppsScanner'.*\(test\)/);
+
+        // Dead filename-fallback test lock -> hasUnresolvedTestLocks === false, and pruneDeadLocks prunes it
+        const deadTestLock = path.join(testLocksDir, '999999-111111111111111111-test-dead0001.json');
+        fs.writeFileSync(deadTestLock, '{corrupt', 'utf8');
+        const scanWithDead = await scanLocks(tmpRoot, {
+          scope: 'volume',
+          resolveProcessStartTimes: async () => new Map([[sleeper.pid, liveFt]]),
+        });
+        assert.equal(scanWithDead.hasUnresolvedTestLocks, false);
+        const pruneDeadRes = await pruneDeadLocks(tmpRoot, {
+          scope: 'tests',
+          resolveProcessStartTimes: async () => new Map([[sleeper.pid, liveFt]]),
+        });
+        assert.equal(pruneDeadRes.pruned, 1);
+        assert.equal(fs.existsSync(deadTestLock), false);
+
+        // Live filename-fallback test lock (runDir === null) -> hasUnresolvedTestLocks === true AND enters allLiveLocks
+        fs.rmSync(validLockPath, { force: true });
+        const fallbackInLocks = path.join(testLocksDir, fallbackName);
+        fs.writeFileSync(fallbackInLocks, '{corrupt', 'utf8');
+        const scanFallbackLive = await scanLocks(tmpRoot, {
+          scope: 'tests',
+          resolveProcessStartTimes: async () => new Map([[sleeper.pid, liveFt]]),
+        });
+        assert.equal(scanFallbackLive.hasUnresolvedTestLocks, true);
+        assert.equal(scanFallbackLive.testLocks.length, 1);
+        assert.equal(scanFallbackLive.allLiveLocks.length, 1);
+        assert.equal(scanFallbackLive.testLocks[0].runDir, null);
+        assert.match(formatLockConflict(scanFallbackLive.allLiveLocks[0], 'Unmount'), /test run 'test'/);
+
+        // AccessDenied (unverified) on fallback test lock -> preserves lock, hasUnresolvedTestLocks === true, enters allLiveLocks
+        const scanAdFallback = await scanLocks(tmpRoot, {
+          scope: 'volume',
+          resolveProcessStartTimes: async () => new Map([[sleeper.pid, { alive: true, unverified: true, startFileTimeUtc: null }]]),
+        });
+        assert.equal(scanAdFallback.hasUnresolvedTestLocks, true);
+        assert.equal(scanAdFallback.testLocks.length, 1);
+        assert.equal(scanAdFallback.testLocks[0].unverified, true);
+        assert.match(formatLockConflict(scanAdFallback.allLiveLocks[0], 'Unmount'), /\[unverified: access denied\]/);
+
+        // Unparseable junk .json alone -> hasUnresolvedTestLocks === true, never pruned, allLiveLocks empty (does NOT brick Unmount)
+        fs.rmSync(fallbackInLocks, { force: true });
+        const junkLock = path.join(testLocksDir, 'junk-not-a-lock.json');
+        fs.writeFileSync(junkLock, '{not valid json', 'utf8');
+        const pruneJunkRes = await pruneDeadLocks(tmpRoot, {
+          scope: 'volume',
+          resolveProcessStartTimes: async () => new Map(),
+        });
+        assert.equal(pruneJunkRes.hasUnresolvedTestLocks, true);
+        assert.equal(pruneJunkRes.testLocks.length, 0);
+        assert.equal(pruneJunkRes.allLiveLocks.length, 0);
+        assert.equal(pruneJunkRes.pruned, 0);
+        assert.equal(fs.existsSync(junkLock), true, 'Unparseable junk .json in tests/.locks must never be auto-pruned');
+
+        // Junction guard on tests/.locks
+        const juncRoot = path.join(tmpRoot, 'juncRoot');
+        fs.mkdirSync(path.join(juncRoot, 'tests'), { recursive: true });
+        execFileSync('cmd', ['/c', 'mklink', '/J', path.join(juncRoot, 'tests', '.locks'), testLocksDir], { windowsHide: true });
+        const scanJunc = await scanLocks(juncRoot, { scope: 'volume', resolveProcessStartTimes: async () => new Map() });
+        assert.equal(scanJunc.testLocks.length, 0);
+        assert.equal(scanJunc.hasUnresolvedTestLocks, false);
+
+        // End-to-end Unmount: unparseable junk .json in tests/.locks must NOT brick Unmount (200), while AccessDenied test lock blocks Unmount (409)
+        fx = await createIsolatedFixture({
+          mountSubst: true,
+          resolveProcessStartTimes: async (pids) => {
+            const m = new Map();
+            for (const p of pids) {
+              if (p === sleeper.pid) m.set(p, { alive: true, unverified: true, startFileTimeUtc: null });
+            }
+            return m;
+          },
+        });
+        const cfgPath = path.join(fx.handle.dataDir, 'config.json');
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const fxTestLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(fxTestLocksDir, { recursive: true });
+        fs.writeFileSync(path.join(fxTestLocksDir, 'junk.json'), '{corrupt', 'utf8');
+        const activeCfgObj = {
+          schemaVersion: 1,
+          state: 'active',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+        };
+        fs.writeFileSync(cfgPath, JSON.stringify(activeCfgObj));
+
+        const rJunkState = await fx.apiPost('/api/state');
+        assert.equal(rJunkState.json.state.scan.hasUnresolvedTestLocks, true);
+
+        const rUnmountWithJunk = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
+        assert.equal(rUnmountWithJunk.status, 200, 'Unparseable junk .json in tests/.locks must not brick Unmount');
+
+        // Restore active state and place unverified fallback test lock -> Unmount blocked with 409
+        fs.writeFileSync(cfgPath, JSON.stringify(activeCfgObj));
+        fs.writeFileSync(path.join(fxTestLocksDir, `${sleeper.pid}-${liveFt}-test-11223344.json`), '{corrupt', 'utf8');
+        const rUnmountLocked = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
+        assert.equal(rUnmountLocked.status, 409);
+        assert.match(rUnmountLocked.json.error, /\[unverified: access denied\]/);
+      } finally {
+        sleeper?.kill();
+        if (fx) await fx.cleanup();
+        deleteDirectorySafe(tmpRoot);
+      }
+    },
+  },
+], { salt: 'crb-sidecar-state-locks' });

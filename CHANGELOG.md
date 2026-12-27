@@ -4,6 +4,18 @@ All notable changes to Antigravity Cached RAM Build are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Added
+- **First-class `<RamRoot>\tests\` scratch facility:** Added `tools/Invoke-CachedTest.ps1` and `tools/lib/CrbTestEnv.ps1` (wired into `_RamBuildCommon.ps1`) so any project or test runner can acquire isolated per-run scratch under `<RamRoot>\tests\<userKey>\<project>-<timestamp>-<nonce>\` with publish-then-check locks under `tests\.locks\`, fixed-disk temp preservation, and TOCTOU-safe lazy orphan cleanup.
+- **Test lock sidecar & dashboard integration:** Added `test` lock parsing, `hasUnresolvedTestLocks` fail-closed cleanup protection, `test-lock-change` IPC notifications, `TestsMB` and active test lock reporting in `Manage-BuildRamDisk.ps1 -Status`, and the Test Runs usage segment and active test lock badge in the dashboard UI.
+
+### Security & Multi-User Hardening
+- **PrivateUserParent & SharedLocksDir ACLs:** Refactored steady-state volume ACLs to apply `PrivateUserParent` on `temp` and `tests` (allowing non-elevated ACL auditing while keeping per-user subdirectories private) and `SharedLocksDir` on `tests\.locks` (allowing cross-user lock reads and own-lock creation while blocking cross-user overwrites), with pre-upgrade missing-layout drift detection (`-RequireLayoutDirs`).
+- **Reserved subfolder & bundle hygiene:** Reserved `tests` in `rootSubfolder` validation across PowerShell and JavaScript, excluded `tests` from migration user-data walks and subfolder renames, and enforced exclusion of `shared\test` in `Register-Plugin.ps1`.
+
+---
+
 ## [3.0.0] - 2026-12-26
 
 ### Breaking Changes

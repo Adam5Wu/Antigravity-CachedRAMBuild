@@ -142,8 +142,9 @@
     const builds = scan.builds || [];
     const anyBuildLocked = builds.some((b) => b.locked);
     const compilerTempBytes = Number(scan.compilerCacheBytes || 0) + Number(scan.tempBytes || 0);
+    const unlockedTestsB = Number(scan.unlockedTestsBytes || 0);
     if ($('btn-clear-caches')) {
-      $('btn-clear-caches').disabled = viewLocked || compilerTempBytes === 0 || anyBuildLocked;
+      $('btn-clear-caches').disabled = viewLocked || (compilerTempBytes === 0 && unlockedTestsB === 0) || anyBuildLocked;
     }
     if ($('btn-prune-orphans')) {
       $('btn-prune-orphans').disabled = viewLocked || builds.some((b) => b.isOrphan && b.locked);

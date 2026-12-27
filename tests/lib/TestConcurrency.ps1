@@ -29,7 +29,19 @@ function Invoke-WithTestFileLock {
         [int]$StaleMs = 60000
     )
 
-    $lockPath = Join-Path ([System.IO.Path]::GetTempPath()) "$Name.lock"
+    $lockDir = if (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) {
+        $env:AGY_TEST_FIXED_TEMP_DIR.Trim()
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:CRB_TEST_FIXED_TEMP_DIR)) {
+        $env:CRB_TEST_FIXED_TEMP_DIR.Trim()
+    }
+    else {
+        [System.IO.Path]::GetTempPath()
+    }
+    if (-not [System.IO.Directory]::Exists($lockDir)) {
+        [void][System.IO.Directory]::CreateDirectory($lockDir)
+    }
+    $lockPath = Join-Path $lockDir "$Name.lock"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $acquired = $false
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

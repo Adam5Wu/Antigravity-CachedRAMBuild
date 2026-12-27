@@ -188,7 +188,7 @@ export function createActionDispatcher(deps) {
                 setJobProgress({
                   action,
                   phase: 'checking-locks',
-                  message: 'Verifying active build & plugin locks…',
+                  message: 'Verifying active build, plugin & test locks…',
                 }),
             }
           : {}),

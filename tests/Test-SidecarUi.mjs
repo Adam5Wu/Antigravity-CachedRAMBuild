@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   REPO_ROOT,
@@ -9,8 +10,14 @@ import {
   parseHtmlDom,
 } from './lib/sidecarFixture.mjs';
 import { UI_SCRIPTS } from '../sidecars/manager/uiApi.mjs';
+import { createConfigStore, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
+import { createScanner } from '../sidecars/manager/scanner.mjs';
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
-test('5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fast cached /api/state', async () => {
+registerOrderedTests(test, [
+  {
+    name: '5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fast cached /api/state',
+    fn: async () => {
   // 5a. HTML structural DOM checks (no brittle attribute-order regexes)
   const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
   const dom = parseHtmlDom(indexHtml);
@@ -249,9 +256,12 @@ test('5. Web UI DOM, unpinned controls, stale snap.seq drop, SSR hydration & fas
   } finally {
     await fxFast.cleanup();
   }
-});
+    },
+  },
 
-test('7. UI harness: #inst-aim-source, conditional Update AIM & unified #aim-trust-modal (radio options, disks warning, force dismount, reactive 409)', async () => {
+  {
+    name: '7. UI harness: #inst-aim-source, conditional Update AIM & unified #aim-trust-modal (radio options, disks warning, force dismount, reactive 409)',
+    fn: async () => {
   const digestA = 'A'.repeat(64);
   const digestB = 'B'.repeat(64);
   const verifiedTrust = {
@@ -643,9 +653,12 @@ test('7. UI harness: #inst-aim-source, conditional Update AIM & unified #aim-tru
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(hSet.postedActions.at(-1).aimSource, 'latest');
   assert.equal(hSet.postedActions.at(-1).allowUnpinnedInstaller, true);
-});
+    },
+  },
 
-test('8. Progress log UX: unnumbered messages, append-only auto-scroll log, no snap-back & hover-reset auto-close bar', async () => {
+  {
+    name: '8. Progress log UX: unnumbered messages, append-only auto-scroll log, no snap-back & hover-reset auto-close bar',
+    fn: async () => {
   // 8a. Zero numeric index prefixes in progress messages across backend & frontend
   const progressSources = [
     ...UI_SCRIPTS.map((rel) => `sidecars/manager/${rel}`),
@@ -837,9 +850,12 @@ test('8. Progress log UX: unnumbered messages, append-only auto-scroll log, no s
   assert.equal(h2.getEl('dock-job-popover').classList.contains('hidden'), false);
   await h2.getEl('btn-dismiss-dock-job').dispatch('click');
   assert.equal(h2.getEl('dock-job-popover').classList.contains('hidden'), true);
-});
+    },
+  },
 
-test('9. Item 1 & Item 4 UI harness: 409 awaiting/cancel/retry continuity, failJobProgress, compact notices, Escape precedence & cleanup delayed progress', async () => {
+  {
+    name: '9. Item 1 & Item 4 UI harness: 409 awaiting/cancel/retry continuity, failJobProgress, compact notices, Escape precedence & cleanup delayed progress',
+    fn: async () => {
   const digestA = 'A'.repeat(64);
   const digestB = 'B'.repeat(64);
   const driftedTrust = {
@@ -1293,9 +1309,12 @@ test('9. Item 1 & Item 4 UI harness: 409 awaiting/cancel/retry continuity, failJ
     await hAct.advanceTimers(5000);
     assert.equal(actCard.classList.contains('hidden'), true);
   }
-});
+    },
+  },
 
-test('10. R1 UI harness: single-click delete for orphaned builds vs two-click confirmation for non-orphan builds', async () => {
+  {
+    name: '10. R1 UI harness: single-click delete for orphaned builds vs two-click confirmation for non-orphan builds',
+    fn: async () => {
   const h = await createAppJsHarness({
     initialSnap: {
       seq: 1,
@@ -1351,9 +1370,12 @@ test('10. R1 UI harness: single-click delete for orphaned builds vs two-click co
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(h.postedActions.length, 2);
   assert.deepEqual(h.postedActions[1], { action: 'delete-build', projectKey: 'LiveRepo/wt-live' });
-});
+    },
+  },
 
-test('11. R3 & R4 UI harness: Tier 2 label/drive apply, 409 fallback & #rebuild-modal in-ram/on-disk/none modes', async () => {
+  {
+    name: '11. R3 & R4 UI harness: Tier 2 label/drive apply, 409 fallback & #rebuild-modal in-ram/on-disk/none modes',
+    fn: async () => {
   let currentPlan = {
     userDataBytes: 2048,
     hasUserData: true,
@@ -1515,9 +1537,12 @@ test('11. R3 & R4 UI harness: Tier 2 label/drive apply, 409 fallback & #rebuild-
   assert.equal(h.postedActions.at(-1).preserveData, true);
   assert.equal(h.postedActions.at(-1).forceDismount, true);
   assert.equal(h.postedActions.at(-1).confirmRebuild, true);
-});
+    },
+  },
 
-test('12. R5 UI harness: Update AIM modal for 0 vs >0 other AIM disks & adopted direct submit', async () => {
+  {
+    name: '12. R5 UI harness: Update AIM modal for 0 vs >0 other AIM disks & adopted direct submit',
+    fn: async () => {
   const planOnDisk = {
     userDataBytes: 4096,
     hasUserData: true,
@@ -1623,9 +1648,12 @@ test('12. R5 UI harness: Update AIM modal for 0 vs >0 other AIM disks & adopted 
   await h.getEl('btn-settings-update-aim').dispatch('click');
   assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), true);
   assert.equal(h.postedActions.at(-1).action, 'update-aim');
-});
+    },
+  },
 
-test('13. R6 DOM & UI harness: #btn-browse-local-aim scoped to #inst-local-aim, browseOpen/viewLocked disable, cancel & select', async () => {
+  {
+    name: '13. R6 DOM & UI harness: #btn-browse-local-aim scoped to #inst-local-aim, browseOpen/viewLocked disable, cancel & select',
+    fn: async () => {
   // 13a. HTML structural check
   const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
   const dom = parseHtmlDom(indexHtml);
@@ -1694,9 +1722,12 @@ test('13. R6 DOM & UI harness: #btn-browse-local-aim scoped to #inst-local-aim, 
     activeJob: { action: 'Install', phase: 'installing', message: 'Installing…', logs: ['Installing…'] },
   });
   assert.equal(h.getEl('btn-browse-local-aim').disabled, true, '#btn-browse-local-aim must be disabled when viewLocked');
-});
+    },
+  },
 
-test('14. v3.0.0 UI contract: zero hardcoded 20260420, empty pinnedVer guard, advisory AIM row, zero extra Settings buttons & #plugin-update-banner', async () => {
+  {
+    name: '14. v3.0.0 UI contract: zero hardcoded 20260420, empty pinnedVer guard, advisory AIM row, zero extra Settings buttons & #plugin-update-banner',
+    fn: async () => {
   // 14a. Static HTML & UI script source checks (index.html, ui/render.js, ui/settings.js)
   const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
   const renderJs = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'ui', 'render.js'), 'utf8');
@@ -1912,4 +1943,270 @@ test('14. v3.0.0 UI contract: zero hardcoded 20260420, empty pinnedVer guard, ad
     aclDrift: { drifted: false, driveLetter: 'R', issues: [] },
   });
   assert.equal(aclEl.classList.contains('hidden'), true, '#acl-drift-warn must hide once ACL drift clears');
-});
+    },
+  },
+
+  {
+    name: '15. tests/ facility UI & scanner: scanner.mjs testsBytes/unlockedTestsBytes/otherBytes, modals.js hasActiveVolumeLock & render.js #seg-tests/badge',
+    fn: async (t) => {
+      // 15a. HTML DOM checks for #seg-tests and #test-locks-badge
+      const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
+      const dom = parseHtmlDom(indexHtml);
+      const segTestsDom = dom.getById('seg-tests');
+      const badgeDom = dom.getById('test-locks-badge');
+      assert.ok(segTestsDom && segTestsDom.classes.has('usage-seg') && segTestsDom.classes.has('tests') && segTestsDom.classes.has('hidden'));
+      assert.ok(badgeDom && badgeDom.classes.has('summary-badge') && badgeDom.classes.has('hidden'));
+
+      // 15b. scanner.mjs unit check for testsBytes, unlockedTestsBytes, testLocks, hasUnresolvedTestLocks & otherBytes deduction
+      const scanRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-scan-tests-'));
+      try {
+        const fakeDrive = 'Q';
+        const ramBacking = path.join(scanRoot, 'ram');
+        const dataDir = path.join(scanRoot, 'data');
+        const psDir = path.join(scanRoot, 'ps');
+        fs.mkdirSync(ramBacking, { recursive: true });
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.mkdirSync(psDir, { recursive: true });
+
+        const userKey = getCurrentCrbUserKey();
+        const userTestsDir = path.join(ramBacking, 'tests', userKey);
+        const testLocksDir = path.join(ramBacking, 'tests', '.locks');
+        fs.mkdirSync(path.join(userTestsDir, 'live-run'), { recursive: true });
+        fs.mkdirSync(path.join(userTestsDir, 'dead-run'), { recursive: true });
+        fs.mkdirSync(testLocksDir, { recursive: true });
+        fs.writeFileSync(path.join(userTestsDir, 'live-run', 'a.bin'), Buffer.alloc(1024));
+        fs.writeFileSync(path.join(userTestsDir, 'dead-run', 'b.bin'), Buffer.alloc(2048));
+        fs.writeFileSync(path.join(ramBacking, 'external.bin'), Buffer.alloc(4096));
+
+        const syntheticFt = '133500000000000000';
+        const liveLockFile = path.join(testLocksDir, `${process.pid}-${syntheticFt}-test-1234abcd.json`);
+        fs.writeFileSync(
+          liveLockFile,
+          JSON.stringify({
+            pid: process.pid,
+            startFileTimeUtc: syntheticFt,
+            kind: 'test',
+            nonce: '1234abcd',
+            project: 'ScanProj',
+            userKey,
+            runDir: 'live-run',
+            startedAt: '2026-12-27T00:00:00.000Z',
+          })
+        );
+
+        const cfgObj = {
+          schemaVersion: 1,
+          state: 'active',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: fakeDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+        };
+        fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify(cfgObj));
+
+        const mapFakeDrive = (p) => {
+          const s = String(p ?? '');
+          if (/^q:[\\/]?$/i.test(s)) return ramBacking;
+          if (/^q:[\\/]/i.test(s)) return path.join(ramBacking, s.slice(3));
+          return null;
+        };
+        const origExists = fs.existsSync.bind(fs);
+        const origLstat = fs.lstatSync.bind(fs);
+        const origReaddir = fs.readdirSync.bind(fs);
+        const origReadFile = fs.readFileSync.bind(fs);
+        const origMkdir = fs.mkdirSync.bind(fs);
+        const origRmdir = fs.rmdirSync.bind(fs);
+        const origStatfs = fs.statfsSync.bind(fs);
+
+        const mExists = t.mock.method(fs, 'existsSync', (p) => origExists(mapFakeDrive(p) ?? p));
+        const mLstat = t.mock.method(fs, 'lstatSync', (p, opts) => origLstat(mapFakeDrive(p) ?? p, opts));
+        const mReaddir = t.mock.method(fs, 'readdirSync', (p, opts) => origReaddir(mapFakeDrive(p) ?? p, opts));
+        const mReadFile = t.mock.method(fs, 'readFileSync', (p, opts) => origReadFile(mapFakeDrive(p) ?? p, opts));
+        const mMkdir = t.mock.method(fs, 'mkdirSync', (p, opts) => origMkdir(mapFakeDrive(p) ?? p, opts));
+        const mRmdir = t.mock.method(fs, 'rmdirSync', (p, opts) => origRmdir(mapFakeDrive(p) ?? p, opts));
+        const mStatfs = t.mock.method(fs, 'statfsSync', (p, opts) => {
+          if (mapFakeDrive(p)) {
+            return { bsize: 4096, blocks: 1000000, bavail: 500000, bfree: 500000 };
+          }
+          return origStatfs(p, opts);
+        });
+
+        try {
+          assert.equal(getCrbUserTestsDir(`${fakeDrive}:\\`), `${fakeDrive}:\\tests\\${userKey}`);
+          const configStore = createConfigStore({ dataDir, psDir, useInProcessMutexOnly: true });
+          const scanner = createScanner({
+            dataDir,
+            psDir,
+            binDir: path.join(scanRoot, 'bin'),
+            configStore,
+            probeSystem: async () => ({
+              aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+              aimDisks: [{ driveLetter: fakeDrive, mounted: true }],
+              defenderAvailable: false,
+              freeDriveLetters: [],
+            }),
+            detectCcacheInfo: async () => ({ installed: false, path: null }),
+            resolveProcessStartTimes: async (pids) => new Map(pids.map((p) => [p, p === process.pid ? syntheticFt : null])),
+          });
+
+          const { scan: scanClean } = await scanner.discoverAndScanRamDisk(configStore.readConfigSync(), { installed: false });
+          assert.equal(scanClean.testsBytes, 3072);
+          assert.equal(scanClean.unlockedTestsBytes, 2048);
+          assert.equal(scanClean.hasUnresolvedTestLocks, false);
+          assert.equal(scanClean.testLocks.length, 1);
+          assert.equal(scanClean.testLocks[0].project, 'ScanProj');
+          assert.equal(
+            scanClean.otherBytes,
+            Math.max(0, scanClean.usedBytes - scanClean.buildsBytes - scanClean.cachesBytes - scanClean.pluginsBytes - 3072),
+            'otherBytes must deduct testsBytes'
+          );
+
+          // Adding unparseable junk .json sets hasUnresolvedTestLocks = true and unlockedTestsBytes = 0
+          fs.writeFileSync(path.join(testLocksDir, 'bad-junk.json'), '{bad', 'utf8');
+          const { scan: scanUnres } = await scanner.discoverAndScanRamDisk(configStore.readConfigSync(), { installed: false }, { skipProbe: true });
+          assert.equal(scanUnres.hasUnresolvedTestLocks, true);
+          assert.equal(scanUnres.testsBytes, 3072);
+          assert.equal(scanUnres.unlockedTestsBytes, 0);
+        } finally {
+          mExists.mock.restore();
+          mLstat.mock.restore();
+          mReaddir.mock.restore();
+          mReadFile.mock.restore();
+          mMkdir.mock.restore();
+          mRmdir.mock.restore();
+          mStatfs.mock.restore();
+        }
+      } finally {
+        fs.rmSync(scanRoot, { recursive: true, force: true });
+      }
+
+      // 15c. modals.js (hasActiveVolumeLock, refreshRebuildModalLocks) & ui/render.js (#seg-tests, Test Runs legend, #test-locks-badge, #btn-clear-caches)
+      const h = await createAppJsHarness({
+        initialSnap: {
+          seq: 1,
+          config: {
+            state: 'active',
+            ownershipMode: 'managed',
+            volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+          },
+          prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
+          freeDriveLetters: ['R', 'S'],
+          scan: {
+            mounted: true,
+            totalBytes: 4e9,
+            usedBytes: 2e6,
+            freeBytes: 3.998e9,
+            buildsBytes: 0,
+            cachesBytes: 0,
+            compilerCacheBytes: 0,
+            pioLibdepsBytes: 0,
+            tempBytes: 0,
+            testsBytes: 1048576,
+            unlockedTestsBytes: 1048576,
+            hasUnresolvedTestLocks: false,
+            testLocks: [],
+            pluginsBytes: 0,
+            otherBytes: 0,
+            orphanCount: 0,
+            builds: [],
+            plugins: [],
+          },
+        },
+        migrationPlanHandler: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            plan: {
+              userDataBytes: 0,
+              hasUserData: false,
+              neededMB: 0,
+              directMoveNeededMB: 0,
+              estimatedWriteMB: 0,
+              freeCommitMB: 8192,
+              totalPhysMB: 8192,
+              vmDynamicMemoryEnabled: false,
+              maxMemoryMB: 0,
+              potentialHeadroomMB: 8192,
+              tempRamDriveLetter: 'Z',
+              fitsInNewSize: true,
+              inRamEligible: true,
+              inRamReason: '',
+              needsVmWarmup: false,
+              directMoveEligible: true,
+              onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 0, reason: '' },
+            },
+          }),
+        }),
+      });
+
+      const G = h.ctx.__crbUi;
+      assert.equal(G.hasActiveVolumeLock({ builds: [], plugins: [], testLocks: [] }), false);
+      assert.equal(G.hasActiveVolumeLock({ builds: [], plugins: [], testLocks: [{ pid: 4242, project: 'esp' }] }), true);
+
+      // Unlocked testsBytes > 0 -> #seg-tests visible, Test Runs legend rendered, badge hidden, #btn-clear-caches enabled
+      assert.equal(h.getEl('seg-tests').classList.contains('hidden'), false);
+      assert.equal(h.getEl('test-locks-badge').classList.contains('hidden'), true);
+      assert.equal(h.getEl('usage-legend').children.some((item) => item.children?.[1]?.textContent?.startsWith('Test Runs: ')), true);
+      assert.equal(h.getEl('btn-clear-caches').disabled, false);
+
+      // Active test lock + 0 testsBytes -> #seg-tests hidden, Test Runs legend still shown, badge & tooltip shown
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 2,
+        scan: {
+          ...h.getSnap().scan,
+          testsBytes: 0,
+          unlockedTestsBytes: 0,
+          hasUnresolvedTestLocks: false,
+          testLocks: [{ pid: 4242, project: 'esp-remote-serial', unverified: false }],
+        },
+      });
+      assert.equal(h.getEl('seg-tests').classList.contains('hidden'), true);
+      assert.equal(h.getEl('test-locks-badge').classList.contains('hidden'), false);
+      assert.equal(h.getEl('test-locks-badge').textContent, '1 test run active');
+      assert.equal(h.getEl('test-locks-badge').title, 'esp-remote-serial (PID 4242)');
+      assert.equal(h.getEl('usage-legend').children.some((item) => item.children?.[1]?.textContent === 'Test Runs: 0.0 MB'), true);
+      assert.equal(h.getEl('btn-clear-caches').disabled, true);
+
+      // Multiple test locks + unverified tooltip
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 3,
+        scan: {
+          ...h.getSnap().scan,
+          testsBytes: 2048,
+          unlockedTestsBytes: 0,
+          hasUnresolvedTestLocks: true,
+          testLocks: [
+            { pid: 4242, project: 'esp-remote-serial', unverified: false },
+            { pid: 5353, project: 'zw-scanner', unverified: true },
+          ],
+        },
+      });
+      assert.equal(h.getEl('test-locks-badge').textContent, '2 test runs active');
+      assert.equal(h.getEl('test-locks-badge').title, 'esp-remote-serial (PID 4242)\nzw-scanner (PID 5353) [unverified]');
+      assert.equal(h.getEl('btn-clear-caches').disabled, true, 'hasUnresolvedTestLocks must keep #btn-clear-caches disabled when compiler/temp bytes are 0');
+
+      // Drive-letter change blocked by testLocks via hasActiveVolumeLock -> #rebuild-lock-blocker & #btn-confirm-rebuild disabled
+      await h.getEl('btn-settings').dispatch('click');
+      h.getEl('set-drive').value = 'S';
+      await h.getEl('set-drive').dispatch('change');
+      await h.getEl('btn-settings-apply').dispatch('click');
+      assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
+      assert.equal(h.getEl('rebuild-lock-blocker').classList.contains('hidden'), false);
+      assert.match(h.getEl('rebuild-lock-blocker').textContent, /Blocked:\s*test run 'esp-remote-serial' holds an active lock \(PID 4242\)/);
+      assert.equal(h.getEl('btn-confirm-rebuild').disabled, true);
+
+      // Clearing testLocks while rebuild modal is open clears blocker and re-enables #btn-confirm-rebuild
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 4,
+        scan: { ...h.getSnap().scan, testLocks: [], hasUnresolvedTestLocks: false },
+      });
+      assert.equal(h.getEl('rebuild-lock-blocker').classList.contains('hidden'), true);
+      assert.equal(h.getEl('btn-confirm-rebuild').disabled, false);
+    },
+  },
+], { salt: 'crb-sidecar-ui' });

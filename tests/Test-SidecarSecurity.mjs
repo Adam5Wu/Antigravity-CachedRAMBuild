@@ -48,8 +48,19 @@ import {
   normalizeCatalog,
 } from '../sidecars/manager/provisionerCatalog.mjs';
 import { isSubPath, moveDirSameVolume, readJsonSafe, writeAtomicUtf8, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
-test('1. ensureDirSync Windows drive-root & junction guards', async () => {
+function getFixedTempRoot() {
+  const fixed = (process.env.CRB_TEST_FIXED_TEMP_DIR || process.env.AGY_TEST_FIXED_TEMP_DIR || '').trim();
+  const base = fixed || os.tmpdir();
+  fs.mkdirSync(base, { recursive: true });
+  return base;
+}
+
+registerOrderedTests(test, [
+  {
+    name: '1. ensureDirSync Windows drive-root & junction guards',
+    fn: async () => {
   ensureDirSync('C:\\');
   ensureDirSync('C:/');
 
@@ -86,9 +97,12 @@ test('1. ensureDirSync Windows drive-root & junction guards', async () => {
   } finally {
     deleteDirectorySafe(tmpRoot);
   }
-});
+    },
+  },
 
-test('2. deleteDirectorySafe unit tests: Windows NTFS junctions, dangling junctions, read-only files & root guards', () => {
+  {
+    name: '2. deleteDirectorySafe unit tests: Windows NTFS junctions, dangling junctions, read-only files & root guards',
+    fn: () => {
   assert.equal(deleteDirectorySafe(null), false);
   assert.equal(deleteDirectorySafe(undefined), false);
   assert.throws(() => deleteDirectorySafe(''), /Refusing to delete/);
@@ -165,9 +179,12 @@ test('2. deleteDirectorySafe unit tests: Windows NTFS junctions, dangling juncti
   } finally {
     deleteDirectorySafe(tmpRoot);
   }
-});
+    },
+  },
 
-test('3. Config validation: ccacheMaxSizeMB, strict booleans, ccachePath, extraDefaultBuildDirs, pluginName & projectKey', async () => {
+  {
+    name: '3. Config validation: ccacheMaxSizeMB, strict booleans, ccachePath, extraDefaultBuildDirs, pluginName & projectKey',
+    fn: async () => {
   const fx = await createIsolatedFixture();
   try {
     fx.setProbeState({
@@ -279,9 +296,12 @@ test('3. Config validation: ccacheMaxSizeMB, strict booleans, ccachePath, extraD
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('4. Elevated token stripping, Entra/empty SID & fsSafe helpers', async () => {
+  {
+    name: '4. Elevated token stripping, Entra/empty SID & fsSafe helpers',
+    fn: async () => {
   // Token/port stripping in public elevatedExec prerequisite
   const stripped = toPublicElevatedExecPrereq({
     ready: true,
@@ -428,9 +448,12 @@ test('4. Elevated token stripping, Entra/empty SID & fsSafe helpers', async () =
   } finally {
     await fxEntra.cleanup();
   }
-});
+    },
+  },
 
-test('5. Live HTTP secret isolation, UNC/relative path 400 guards & CRB_PS_ARGS_B64 Unicode round-trip', async () => {
+  {
+    name: '5. Live HTTP secret isolation, UNC/relative path 400 guards & CRB_PS_ARGS_B64 Unicode round-trip',
+    fn: async () => {
   const secretToken = 'SUP3R-S3CR3T-BR0K3R-T0K3N-998877';
   const fx = await createIsolatedFixture({ elevToken: secretToken, mountSubst: false });
   try {
@@ -501,9 +524,12 @@ test('5. Live HTTP secret isolation, UNC/relative path 400 guards & CRB_PS_ARGS_
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('6. config/security validators: validateAimSource, validateTrustRefreshParams, allowUnpinnedInstaller & UNC ordering', async () => {
+  {
+    name: '6. config/security validators: validateAimSource, validateTrustRefreshParams, allowUnpinnedInstaller & UNC ordering',
+    fn: async () => {
   // 6a. validateAimSource
   assert.equal(validateAimSource(undefined), 'pinned');
   assert.equal(validateAimSource(undefined, 'local'), 'local');
@@ -653,9 +679,12 @@ test('6. config/security validators: validateAimSource, validateTrustRefreshPara
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('7. R4 & R6 security guards: server-side stagingDir authority, migrationMode validation, browse-aim-installer 400/UNC & Unicode CRB_PS_ARGS_B64', async () => {
+  {
+    name: '7. R4 & R6 security guards: server-side stagingDir authority, migrationMode validation, browse-aim-installer 400/UNC & Unicode CRB_PS_ARGS_B64',
+    fn: async () => {
   const verifiedTrust = {
     status: 'verified',
     installedVersion: '20260420',
@@ -849,9 +878,12 @@ test('7. R4 & R6 security guards: server-side stagingDir authority, migrationMod
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
 
-test('8. v3.0.0 Trust Model: ScriptText/targetMeta null, Click-1 banners, parseCliArgs/test-trust-source.json, URL/tag rejection & readInstalledProvisionerMeta integrity', async () => {
+  {
+    name: '8. v3.0.0 Trust Model: ScriptText/targetMeta null, Click-1 banners, parseCliArgs/test-trust-source.json, URL/tag rejection & readInstalledProvisionerMeta integrity',
+    fn: async () => {
   // 8a. Broker wire contract (mode: ScriptText, targetMeta: null), Click-1 banners & -TestOnlyTrustSource isolation
   const fx = await createIsolatedFixture({
     mountSubst: false,
@@ -915,7 +947,7 @@ test('8. v3.0.0 Trust Model: ScriptText/targetMeta null, Click-1 banners, parseC
   // 8b. parseCliArgs(argv) & test-trust-source.json fallback (never process.env)
   const savedEnvTrust = process.env.CRB_TEST_TRUST_SOURCE_DIR;
   const savedEnvInst = process.env.CRB_TEST_PROVISIONER_INSTALL_DIR;
-  const tmpSec = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-sec-v3-'));
+  const tmpSec = fs.mkdtempSync(path.join(getFixedTempRoot(), 'crb-sec-v3-'));
   try {
     process.env.CRB_TEST_TRUST_SOURCE_DIR = 'C:\\Evil\\EnvTrust';
     process.env.CRB_TEST_PROVISIONER_INSTALL_DIR = 'C:\\Evil\\EnvInst';
@@ -1110,9 +1142,12 @@ test('8. v3.0.0 Trust Model: ScriptText/targetMeta null, Click-1 banners, parseC
     else process.env.CRB_TEST_PROVISIONER_INSTALL_DIR = savedEnvInst;
     deleteDirectorySafe(tmpSec);
   }
-});
+    },
+  },
 
-test('10. POST-only JSON API (zero JSON GET routes, 401/405 guards), CRB dataDir isolation, sanitizeCrbUserKey parity & provider contract schemas', async () => {
+  {
+    name: '10. POST-only JSON API (zero JSON GET routes, 401/405 guards), CRB dataDir isolation, sanitizeCrbUserKey parity & provider contract schemas',
+    fn: async () => {
   const uiApiSrc = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'uiApi.mjs'), 'utf8');
   const getApiMatches = [...uiApiSrc.matchAll(/app\.api\(\s*['"]([^'"]+)['"][\s\S]*?['"]GET['"]\s*\)/g)].map((m) => m[1]);
   assert.deepEqual(
@@ -1145,7 +1180,7 @@ test('10. POST-only JSON API (zero JSON GET routes, 401/405 guards), CRB dataDir
   assert.equal(validateRootSubfolder(''), '');
   assert.equal(validateRootSubfolder('my/sub_dir'), 'my\\sub_dir');
   for (const badSub of [
-    'builds', 'CACHE', 'Temp', 'plugins', 'builds\\sub',
+    'builds', 'CACHE', 'Temp', 'plugins', 'tests', 'TESTS', 'Tests\\sub', 'builds\\sub',
     '\\leading', '/leading', 'trailing\\', 'trailing/', '\\\\unc\\share',
     'a\\\\b', 'C:\\sub', 'with space', '.', '..', 'sub\\..\\x', 'a.', 'con', 'nul.txt', 'sub\\LPT1',
   ]) {
@@ -1186,7 +1221,13 @@ test('10. POST-only JSON API (zero JSON GET routes, 401/405 guards), CRB dataDir
     assert.equal(typeof cfg.build, 'object');
     assert.equal(cfg.build.lowSpaceWarnMB, 512);
     assert.equal(Array.isArray(cfg.build.extraDefaultBuildDirs), true);
+    for (const reservedSub of ['tests', 'TESTS', 'Tests\\nested']) {
+      const rSub = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: reservedSub } });
+      assert.equal(rSub.status, 400, `apply-settings must reject reserved rootSubfolder '${reservedSub}'`);
+    }
   } finally {
     await fx.cleanup();
   }
-});
+    },
+  },
+], { salt: 'crb-sidecar-security' });

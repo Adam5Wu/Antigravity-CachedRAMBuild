@@ -623,8 +623,17 @@ export function getCrbUserTempDir(ramRoot) {
   return path.join(ramRoot, 'temp', getCurrentCrbUserKey());
 }
 
+export function getCrbUserTestsDir(ramRoot) {
+  return path.join(ramRoot, 'tests', getCurrentCrbUserKey());
+}
+
 export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
   const userTempDir = getCrbUserTempDir(ramRoot);
+  const userTestsDir = getCrbUserTestsDir(ramRoot);
+  const sharedTempDir = path.join(ramRoot, 'temp');
+  const sharedTestsDir = path.join(ramRoot, 'tests');
+  const sharedTestLocksDir = path.join(sharedTestsDir, '.locks');
+  const hardenedParentDirs = new Set([sharedTempDir, sharedTestsDir, sharedTestLocksDir]);
   const dirs = [
     ramRoot,
     path.join(ramRoot, 'builds'),
@@ -635,11 +644,13 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
     path.join(ramRoot, 'cache', 'deps'),
     path.join(ramRoot, 'cache', 'deps', 'pio-libdeps'),
     path.join(ramRoot, 'plugins'),
-    path.join(ramRoot, 'temp'),
+    sharedTempDir,
     userTempDir,
     path.join(userTempDir, 'ccache'),
+    sharedTestsDir,
+    sharedTestLocksDir,
+    userTestsDir,
   ];
-  const sharedTempDir = path.join(ramRoot, 'temp');
   for (const d of dirs) {
     try {
       const st = fs.lstatSync(d);
@@ -655,7 +666,7 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
         }
       }
     } catch (lstatErr) {
-      if (d === sharedTempDir && (lstatErr?.code === 'EACCES' || lstatErr?.code === 'EPERM')) {
+      if (hardenedParentDirs.has(d) && (lstatErr?.code === 'EACCES' || lstatErr?.code === 'EPERM')) {
         continue;
       }
       if (lstatErr?.code !== 'ENOENT') throw lstatErr;
@@ -663,7 +674,7 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
     try {
       ensureDirSync(d);
     } catch (mkdirErr) {
-      if (d === sharedTempDir && (mkdirErr?.code === 'EACCES' || mkdirErr?.code === 'EPERM')) {
+      if (hardenedParentDirs.has(d) && (mkdirErr?.code === 'EACCES' || mkdirErr?.code === 'EPERM')) {
         continue;
       }
       throw mkdirErr;
