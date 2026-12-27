@@ -978,6 +978,8 @@ Write-Output 'CRB_TEST_ENV_HAPPY_OK'
             $happyRes = Invoke-InProcessPowerShell -ScriptText $happyScript -EnvOverrides @{
                 TEMP                        = $fakeOrigTemp
                 TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
                 AGY_TEST_FIXED_TEMP_DIR     = $null
                 CRB_TEST_FIXED_TEMP_DIR     = $null
@@ -1006,6 +1008,8 @@ Write-Output 'PRESERVE_FIXED_OK'
             $presRes = Invoke-InProcessPowerShell -ScriptText $preserveScript -EnvOverrides @{
                 TEMP                        = $fakeOrigTemp
                 TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
                 AGY_TEST_FIXED_TEMP_DIR     = $preAgyFixed
                 CRB_TEST_FIXED_TEMP_DIR     = $preCrbFixed
@@ -1020,6 +1024,8 @@ Write-Output 'PRESERVE_FIXED_OK'
                 $lowRes = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'LowSpace' -MinFreeMB $lowSpaceReq -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{
                     TEMP                        = $fakeOrigTemp
                     TMP                         = $fakeOrigTemp
+                    CI                          = $null
+                    GITHUB_ACTIONS              = $null
                     AGY_TEST_RAM_SCRATCH_ACTIVE = $null
                 }
                 Assert-Equal $lowRes.ExitCode 0 "MinFreeMB check failed: $($lowRes.Output)"
@@ -1042,6 +1048,8 @@ Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
             $raceRes = Invoke-InProcessPowerShell -ScriptText $raceScript -EnvOverrides @{
                 TEMP                        = $fakeOrigTemp
                 TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
             }
             Assert-Equal $raceRes.ExitCode 0 "Publish-then-check race test failed: $($raceRes.Output)"
@@ -1056,21 +1064,30 @@ Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
             [System.IO.Directory]::CreateDirectory($userTestsDir) | Out-Null
             Remove-DirectoryTreeSafe -Path $userTestsDir
             New-DirectoryJunction -Path $userTestsDir -Target $reparseTarget
-            $repUser = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepUser' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
+            $repUser = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepUser' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
             Assert-True ($repUser.Output -match 'ACTIVE=False\|REASON=user-tests-dir-reparse') "Expected user-tests-dir-reparse fallback: $($repUser.Output)"
             Remove-DirectoryJunction -Path $userTestsDir | Out-Null
 
             Remove-DirectoryTreeSafe -Path $locksDir
             New-DirectoryJunction -Path $locksDir -Target $reparseTarget
-            $repLocks = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepLocks' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
+            $repLocks = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepLocks' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
             Assert-True ($repLocks.Output -match 'ACTIVE=False\|REASON=locks-dir-missing-or-reparse') "Expected locks-dir-missing-or-reparse fallback: $($repLocks.Output)"
             Remove-DirectoryJunction -Path $locksDir | Out-Null
 
             Remove-DirectoryTreeSafe -Path $testsDir
             New-DirectoryJunction -Path $testsDir -Target $reparseTarget
-            $repTests = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepTests' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
+            $repTests = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepTests' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
             Assert-True ($repTests.Output -match 'ACTIVE=False\|REASON=tests-dir-missing-or-reparse') "Expected tests-dir-missing-or-reparse fallback: $($repTests.Output)"
             Remove-DirectoryJunction -Path $testsDir | Out-Null
+
+            # 12g. CI=true skips RAMDisk scratch cleanly with opted-out-or-ci
+            $ciSkipRes = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'CiSkip' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{
+                CI                          = 'true'
+                GITHUB_ACTIONS              = $null
+                AGY_TEST_RAM_SCRATCH_ACTIVE = $null
+            }
+            Assert-Equal $ciSkipRes.ExitCode 0 "CI=true Enter-CrbTestRamScratch probe failed: $($ciSkipRes.Output)"
+            Assert-True ($ciSkipRes.Output -match 'ACTIVE=False\|REASON=opted-out-or-ci') "Expected opted-out-or-ci when CI=true: $($ciSkipRes.Output)"
         }
         finally {
             Remove-DirectoryTreeSafe -Path $case12Root
@@ -1243,6 +1260,8 @@ public static class CrbCtArgProbe14 {
             $runRes = & $runChildCt "& '$invokeTestScript' -ProjectName 'CtDemo' -MinFreeMB 1 -- '$pyExe' '$probePy' '' 'a`"b' 'space val'; exit `$LASTEXITCODE" @{
                 TEMP                        = $fakeOrigTemp
                 TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
                 AGY_TEST_FIXED_TEMP_DIR     = $null
                 CRB_TEST_FIXED_TEMP_DIR     = $null
@@ -1267,6 +1286,8 @@ public static class CrbCtArgProbe14 {
             $csRes = & $runChildCt "& '$invokeTestScript' -ProjectName 'CtCs' -MinFreeMB 1 -- '$csProbeExe' 'C:\a b\' '' 'x`"y'; exit `$LASTEXITCODE" @{
                 TEMP                        = $fakeOrigTemp
                 TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
             }
             Assert-Equal $csRes.ExitCode 0 "Invoke-CachedTest C# probe failed: $($csRes.Output)"
@@ -1280,6 +1301,8 @@ public static class CrbCtArgProbe14 {
             $exit42 = & $runChildCt "& '$invokeTestScript' -ProjectName 'CtExit42' -MinFreeMB 1 -- cmd /c 'exit 42'; exit `$LASTEXITCODE" @{
                 TEMP                        = $fakeOrigTemp
                 TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
             }
             Assert-Equal $exit42.ExitCode 42 "Invoke-CachedTest must propagate exit code 42"
@@ -1290,6 +1313,8 @@ public static class CrbCtArgProbe14 {
             $noRamRes = & $runChildCt "& '$invokeTestScript' -ProjectName 'CtNoRam' -NoRamTemp -- '$pyExe' '$probePy' 'ok'; exit `$LASTEXITCODE" @{
                 TEMP                        = $fakeOrigTemp
                 TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
                 AGY_TEST_FIXED_TEMP_DIR     = $null
                 CRB_TEST_FIXED_TEMP_DIR     = $null
@@ -1303,6 +1328,8 @@ public static class CrbCtArgProbe14 {
             $reRes = & $runChildCt "& '$invokeTestScript' -ProjectName 'CtReentrant' -MinFreeMB 1 -- '$pyExe' '$probePy'; exit `$LASTEXITCODE" @{
                 TEMP                        = $fakeOrigTemp
                 TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = "1"
                 AGY_TEST_FIXED_TEMP_DIR     = "C:\pre_fixed"
                 CRB_TEST_FIXED_TEMP_DIR     = "C:\pre_fixed"

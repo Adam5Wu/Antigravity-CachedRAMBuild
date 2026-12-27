@@ -3630,7 +3630,13 @@ Set-CrbDirectorySteadyStateAcl -Path `$buildsPath
 [System.IO.File]::WriteAllText(`$sampleLockFile, '{"kind":"test"}', `$utf8)
 try {
     `$lockFileAcl = [System.IO.File]::GetAccessControl(`$sampleLockFile)
-    `$curUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    `$curIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    `$curUserSid = `$curIdentity.User.Value
+    `$isAdmin = ([System.Security.Principal.WindowsPrincipal]::new(`$curIdentity)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    `$fileOwnerSid = `$lockFileAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if (-not (`$fileOwnerSid -eq `$curUserSid -or (`$isAdmin -and `$fileOwnerSid -eq 'S-1-5-32-544'))) {
+        throw "Unexpected lock file owner '`$fileOwnerSid' (expected '`$curUserSid' or 'S-1-5-32-544' when elevated)"
+    }
     `$lockRules = @(`$lockFileAcl.GetAccessRules(`$true, `$true, [System.Security.Principal.SecurityIdentifier]))
     `$lockAuthRules = @(`$lockRules | Where-Object { `$_.IdentityReference.Value -eq 'S-1-5-11' })
     if (`$lockAuthRules.Count -eq 0) { throw 'Child lock file must inherit Authenticated Users RX for cross-user lock visibility' }
@@ -3643,9 +3649,9 @@ try {
             throw ("Cross-user lock file must grant Authenticated Users ReadAndExecute (bits=0x" + `$laBits.ToString('X') + ')')
         }
     }
-    `$ownerFull = @(`$lockRules | Where-Object { `$_.IdentityReference.Value -eq `$curUserSid -and ((([int64][int]`$_.FileSystemRights) -band [int64]0x1F01FFL) -eq [int64]0x1F01FFL) })
+    `$ownerFull = @(`$lockRules | Where-Object { `$_.IdentityReference.Value -eq `$fileOwnerSid -and ((([int64][int]`$_.FileSystemRights) -band [int64]0x1F01FFL) -eq [int64]0x1F01FFL) })
     if (`$ownerFull.Count -eq 0) {
-        throw 'Creator user must receive FullControl on own lock file via CREATOR OWNER:(OI)(CI)(IO)F'
+        throw "Creator/owner '`$fileOwnerSid' must receive FullControl on own lock file via CREATOR OWNER:(OI)(CI)(IO)F"
     }
 }
 finally {
