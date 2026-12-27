@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,21 @@ import {
   shouldFailOnMissingBrowser,
 } from '../shared/test/headlessBrowser.mjs';
 import { startManager } from '../sidecars/manager/main.mjs';
+import {
+  buildPinnedUnavailablePlan,
+  buildTrustResolutionPlan,
+} from '../sidecars/manager/actions/trustPreflight.mjs';
+import {
+  getDefaultTrustedRelease,
+  normalizeCatalog,
+} from '../sidecars/manager/provisionerCatalog.mjs';
+import { buildStoredZip, createIsolatedFixture } from './lib/sidecarFixture.mjs';
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
+const CANONICAL_CATALOG = normalizeCatalog(
+  JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'provisioner', 'trusted-aim-releases.json'), 'utf8')),
+);
+const PINNED_AIM_RELEASE = getDefaultTrustedRelease(CANONICAL_CATALOG);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -497,6 +513,596 @@ test('BrowserUi: full Cached RAM Build side-pane workflows in Headless Chromium'
 
       await page.assertClean();
     });
+
+    // --- Phase E: AIM Trust 409 Round-Trip, Scenarios, Upstream Mismatch, Update Gates, Banners & Locks ---
+    await page.goto('about:blank');
+    page.resetDiagnostics();
+    await activeMgr.close();
+    activeMgr = null;
+    delete process.env.CACHED_RAM_BUILD_DATA_DIR;
+
+    const digestA = 'A'.repeat(64);
+    const digestB = 'B'.repeat(64);
+    const sfBestUrl = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
+    const latestZipUrl = 'https://downloads.sourceforge.net/project/aim-toolkit/20260501/AIMtk.zip';
+    const latestZipBuf = buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-latest') }]);
+    const latestZipSha = crypto.createHash('sha256').update(latestZipBuf).digest('hex');
+
+    const driftedTrust = {
+      status: 'drifted',
+      installedVersion: PINNED_AIM_RELEASE.version,
+      recordedVersion: PINNED_AIM_RELEASE.version,
+      recordedAtUtc: '2026-12-16T00:00:00Z',
+      trustSource: 'pinned-install',
+      manifestSha256: digestA,
+      recordedManifestSha256: digestB,
+      signatureErrors: [],
+      changedFiles: [{ name: 'ramdyn.exe', kind: 'modified', recordedSha256: digestB, actualSha256: digestA }],
+    };
+    const unrecordedTrust = {
+      status: 'unrecorded',
+      installedVersion: PINNED_AIM_RELEASE.version,
+      recordedVersion: null,
+      recordedAtUtc: null,
+      trustSource: null,
+      manifestSha256: digestA,
+      recordedManifestSha256: null,
+      signatureErrors: [],
+      changedFiles: [],
+    };
+    const mountedOtherDisk = {
+      driveLetter: 'Q',
+      mounted: true,
+      label: 'OTHER',
+      sizeGB: 2,
+      dynamic: true,
+      blockSizeExp: 17,
+      fileSystem: 'NTFS',
+      registrySource: 'prefixed',
+      totalBytes: 2 * 1024 * 1024 * 1024,
+      freeBytes: 1024 * 1024 * 1024,
+    };
+
+    const fx = await createIsolatedFixture({
+      mountSubst: false,
+      driveLetter: 'Z',
+      browseAimInstaller: async () => ({ cancelled: false, path: 'C:\\Temp\\AIM-local.zip' }),
+    });
+    try {
+      fx.setFetchImpl(async (url) => {
+        if (url === sfBestUrl) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              release: {
+                filename: '/20260501/AIMtk.zip',
+                sha256sum: latestZipSha,
+                bytes: latestZipBuf.length,
+                url: latestZipUrl,
+              },
+            }),
+          };
+        }
+        if (url === latestZipUrl) {
+          return { ok: true, status: 200, arrayBuffer: async () => latestZipBuf };
+        }
+        return { ok: false, status: 404 };
+      });
+      fx.setProbeState({
+        aimToolkit: {
+          installed: true,
+          version: PINNED_AIM_RELEASE.version,
+          rebootPending: false,
+          trust: driftedTrust,
+        },
+        aimDisks: [mountedOtherDisk],
+        defenderAvailable: true,
+        freeDriveLetters: ['Z', 'S'],
+        recommendedDriveLetter: 'Z',
+        recommendedSizeGB: 4,
+        maxStaticSizeGB: 8,
+        totalVisibleMemoryGB: 16,
+      });
+
+      const fxBaseUrl = `http://127.0.0.1:${fx.handle.webPort}/?token=${encodeURIComponent(fx.uiToken)}`;
+      await runWithFailureArtifacts(page, 'crb-browser-ui-aim-cases', async () => {
+        await page.goto(fxBaseUrl);
+        await page.waitForSelector('#view-dormant', { visible: true });
+
+        // High 3: Dormant upstream-replaced (pinnedUpstreamMismatch), unverified latest, update row & local browse
+        await page.click('#btn-toggle-create-new');
+        await page.waitForSelector('#install-form-card', { visible: true });
+        await page.click('.advanced-details summary');
+        await page.evaluate((pinnedVer) => {
+          const G = globalThis.__crbUi;
+          G.applySnapshot({
+            ...G.ui.snapshot,
+            seq: (G.ui.seq || 0) + 10,
+            prerequisites: {
+              ...G.ui.snapshot.prerequisites,
+              aimToolkit: {
+                ...G.ui.snapshot.prerequisites.aimToolkit,
+                installed: true,
+                installedVersion: '20260101',
+                pinnedVersion: pinnedVer,
+                latestVersion: pinnedVer,
+                pinnedUpstreamMismatch: true,
+                updateAvailable: true,
+                updateTargetVersion: pinnedVer,
+                updateTargetPinned: false,
+              },
+            },
+          });
+        }, PINNED_AIM_RELEASE.version);
+        await page.waitForSelector('#dormant-update-aim-row', { visible: true });
+        assert.match(
+          await page.getText('#inst-aim-source-warning'),
+          new RegExp(`SourceForge changed the file for v${PINNED_AIM_RELEASE.version}`),
+        );
+        await page.selectOption('#inst-aim-source', 'latest');
+        assert.match(
+          await page.getText('#inst-aim-source-warning'),
+          new RegExp(`SourceForge replaced v${PINNED_AIM_RELEASE.version} with a different file`),
+        );
+        await page.selectOption('#inst-aim-source', 'local');
+        await page.waitForSelector('#inst-local-aim-wrap', { visible: true });
+        await page.click('#btn-browse-local-aim');
+        await page.waitFor(
+          () => document.getElementById('inst-local-aim')?.value === 'C:\\Temp\\AIM-local.zip',
+          { message: 'local AIM browse populated path' },
+        );
+        await page.selectOption('#inst-aim-source', 'pinned');
+        await page.assertClean();
+
+        // High 1a: Live HTTP 409 (drifted trust) -> awaiting popover -> Cancel path
+        await page.click('#btn-install');
+        await page.waitForSelector('#aim-trust-modal', { visible: true });
+        assert.ok(
+          page.networkRequests.some((r) => new URL(r.url).pathname === '/api/action' && r.status === 409),
+          'Expected HTTP 409 AIM_TRUST_CONFIRM_REQUIRED',
+        );
+        page.resetDiagnostics();
+        assert.equal(await page.hasClass('#dock-job-popover', 'is-awaiting'), true);
+        assert.equal(await page.hasClass('#aim-trust-summary', 'error'), true);
+        assert.match(await page.getText('#aim-trust-diff-list'), /ramdyn\.exe/);
+        assert.match(await page.getText('#aim-trust-diff-list'), /modified/);
+        assert.equal(
+          await page.evaluate(() => {
+            const r = document.querySelector('input[name="aim-trust-option"][value="trust_current"]');
+            return Boolean(r?.closest('.trust-option-card')?.classList.contains('is-discouraged'));
+          }),
+          true,
+          'trust_current option should be discouraged on drifted pinned mismatch',
+        );
+        assert.equal(
+          await page.evaluate(
+            () => document.querySelector('input[name="aim-trust-option"]:checked')?.value,
+          ),
+          'clean_reinstall_latest',
+        );
+        assert.match(await page.getText('#aim-trust-summary'), /also changed on SourceForge/);
+        assert.equal(await page.isVisible('#aim-trust-disks-warning'), true);
+        assert.match(await page.getText('#aim-trust-disks-warning'), /Q:\\/);
+        assert.equal(await page.isVisible('#aim-trust-force-dismount-wrap'), true);
+
+        await page.click('#btn-cancel-aim-trust');
+        await page.waitFor(
+          () => document.getElementById('aim-trust-modal')?.classList.contains('hidden'),
+          { message: 'AIM trust modal closed on Cancel' },
+        );
+        await page.waitFor(
+          () => document.getElementById('dock-job-popover')?.classList.contains('is-cancelled'),
+          { message: 'dock job popover shows cancelled after AIM trust cancel' },
+        );
+        assert.equal(fx.elevRequests.length, 0);
+
+        // Dismiss the "Operation cancelled." dock popover so #btn-install is unobstructed
+        await page.click('#btn-dismiss-dock-job');
+        await page.waitFor(
+          () => document.getElementById('dock-job-popover')?.classList.contains('hidden'),
+          { message: 'cancelled dock popover dismissed' },
+        );
+
+        // High 1b: Re-trigger 409 -> arm confirm -> switch radio disarms & hides warnings -> clean_reinstall_latest + force dismount -> retry
+        await page.click('#btn-install');
+        await page.waitForSelector('#aim-trust-modal', { visible: true });
+        page.resetDiagnostics();
+
+        await page.click('#btn-confirm-aim-trust');
+        await page.waitFor(
+          () => document.getElementById('btn-confirm-aim-trust')?.classList.contains('armed'),
+          { message: 'confirm armed before radio switch' },
+        );
+        await page.click('input[name="aim-trust-option"][value="trust_current"]');
+        await page.waitFor(
+          () => !document.getElementById('btn-confirm-aim-trust')?.classList.contains('armed'),
+          { message: 'switching radio disarms confirm button' },
+        );
+        assert.equal(await page.getText('#btn-confirm-aim-trust-label'), 'Trust Anyway');
+        assert.equal(await page.isVisible('#aim-trust-disks-warning'), false);
+        assert.equal(await page.isVisible('#aim-trust-force-dismount-wrap'), false);
+
+        await page.click('input[name="aim-trust-option"][value="clean_reinstall_latest"]');
+        assert.equal(await page.isVisible('#aim-trust-disks-warning'), true);
+        assert.equal(await page.isVisible('#aim-trust-force-dismount-wrap'), true);
+        await page.setChecked('#aim-trust-force-dismount', true);
+
+        await page.click('#btn-confirm-aim-trust');
+        await page.waitFor(
+          () => document.getElementById('btn-confirm-aim-trust')?.classList.contains('armed'),
+          { message: 'clean_reinstall_latest confirm armed' },
+        );
+        await sleep(300); // pass 250ms TwoClickArmController guard
+        await page.click('#btn-confirm-aim-trust');
+        await page.waitFor(
+          () => document.getElementById('aim-trust-modal')?.classList.contains('hidden'),
+          { message: 'modal closed on clean_reinstall_latest confirm' },
+        );
+        for (let i = 0; i < 160 && fx.elevRequests.length < 1; i += 1) {
+          await sleep(50);
+        }
+        assert.ok(fx.elevRequests.length >= 1, 'elevated request dispatched after clean_reinstall_latest confirm');
+        const cleanArgs = fx.elevRequests[0].args || [];
+        assert.ok(cleanArgs.some((a) => /^-CleanReinstall(?:=true)?$/i.test(a)), `Expected -CleanReinstall in ${cleanArgs.join(' ')}`);
+        assert.ok(cleanArgs.some((a) => /^-ForceDismount(?:=true)?$/i.test(a)), `Expected -ForceDismount in ${cleanArgs.join(' ')}`);
+        assert.ok(cleanArgs.some((a) => /^-AllowUnpinnedInstaller(?:=true)?$/i.test(a)), `Expected -AllowUnpinnedInstaller in ${cleanArgs.join(' ')}`);
+        await page.assertClean();
+
+        // High 2: Remaining trustPreflight.mjs scenarios using real plan builders
+        const affected = [{ driveLetter: 'Q', label: 'OTHER', sizeGB: 2, mounted: true, impactSummary: 'Q:\\ (2 GB): wiped.' }];
+        const scenarioPlans = [
+          {
+            name: 'pinned_mismatch_upstream_unchanged',
+            code: 'AIM_TRUST_CONFIRM_REQUIRED',
+            trust: driftedTrust,
+            plan: buildTrustResolutionPlan({
+              trust: driftedTrust,
+              upstreamCheck: { status: 'pinned_unchanged', pinnedUpstreamChanged: false },
+              aimLatest: { version: '20260501' },
+              affectedDisks: affected,
+              catalog: CANONICAL_CATALOG,
+            }),
+            assertFn: async () => {
+              assert.equal(await page.hasClass('#aim-trust-summary', 'error'), true);
+              assert.equal(
+                await page.evaluate(() => document.querySelector('input[name="aim-trust-option"]:checked')?.value),
+                'clean_reinstall_pinned',
+              );
+              assert.equal(
+                await page.evaluate(() => Boolean(document.querySelector('input[name="aim-trust-option"][value="trust_current"]')?.closest('.trust-option-card')?.classList.contains('is-discouraged'))),
+                true,
+              );
+            },
+          },
+          {
+            name: 'pinned_upstream_changed (unrecorded)',
+            code: 'AIM_TRUST_CONFIRM_REQUIRED',
+            trust: unrecordedTrust,
+            plan: buildTrustResolutionPlan({
+              trust: unrecordedTrust,
+              upstreamCheck: { status: 'pinned_upstream_changed', pinnedUpstreamChanged: true },
+              aimLatest: { version: '20260501' },
+              affectedDisks: affected,
+              catalog: CANONICAL_CATALOG,
+            }),
+            assertFn: async () => {
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('input[name="aim-trust-option"][value="clean_reinstall_pinned"]'))), false);
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('input[name="aim-trust-option"][value="clean_reinstall_latest"]'))), true);
+            },
+          },
+          {
+            name: 'pinned_upstream_changed (drifted)',
+            code: 'AIM_TRUST_CONFIRM_REQUIRED',
+            trust: driftedTrust,
+            plan: buildTrustResolutionPlan({
+              trust: driftedTrust,
+              upstreamCheck: { status: 'pinned_upstream_changed', pinnedUpstreamChanged: true },
+              aimLatest: { version: '20260501' },
+              affectedDisks: affected,
+              catalog: CANONICAL_CATALOG,
+            }),
+            assertFn: async () => {
+              assert.equal(await page.hasClass('#aim-trust-summary', 'error'), true);
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('input[name="aim-trust-option"][value="clean_reinstall_pinned"]'))), false);
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('input[name="aim-trust-option"][value="clean_reinstall_latest"]'))), true);
+            },
+          },
+          {
+            name: 'signature_invalid',
+            code: 'AIM_TRUST_CONFIRM_REQUIRED',
+            trust: { status: 'signature_invalid', installedVersion: PINNED_AIM_RELEASE.version, signatureErrors: ['bad aim_ll.exe'], changedFiles: [] },
+            plan: buildTrustResolutionPlan({
+              trust: { status: 'signature_invalid', installedVersion: PINNED_AIM_RELEASE.version, signatureErrors: ['bad aim_ll.exe'], changedFiles: [] },
+              aimLatest: { version: '20260501' },
+              affectedDisks: affected,
+              catalog: CANONICAL_CATALOG,
+            }),
+            assertFn: async () => {
+              assert.equal(await page.hasClass('#aim-trust-summary', 'error'), true);
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('input[name="aim-trust-option"][value="trust_current"]'))), false);
+            },
+          },
+          {
+            name: 'pinned_unavailable (fresh install)',
+            code: 'AIM_PINNED_UNAVAILABLE',
+            trust: null,
+            plan: buildPinnedUnavailablePlan({
+              aimLatest: { version: '20260501' },
+              affectedDisks: [],
+              alreadyInstalled: false,
+              actionName: 'install',
+              pinnedVer: PINNED_AIM_RELEASE.version,
+              catalog: CANONICAL_CATALOG,
+            }),
+            assertFn: async () => {
+              assert.match(await page.getText('#aim-trust-modal-title'), /Verified AIM Toolkit Unavailable/);
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('input[name="aim-trust-option"][value="install_latest"]'))), true);
+            },
+          },
+          {
+            name: 'pinned_unavailable (uninstall)',
+            code: 'AIM_PINNED_UNAVAILABLE',
+            trust: null,
+            plan: buildPinnedUnavailablePlan({
+              aimLatest: { version: '20260501' },
+              affectedDisks: affected,
+              alreadyInstalled: true,
+              actionName: 'uninstall',
+              pinnedVer: PINNED_AIM_RELEASE.version,
+              catalog: CANONICAL_CATALOG,
+            }),
+            assertFn: async () => {
+              assert.match(await page.getText('#aim-trust-modal-title'), /Verified AIM Toolkit Unavailable/);
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('input[name="aim-trust-option"][value="clean_uninstall"]'))), true);
+            },
+          },
+        ];
+        for (const sc of scenarioPlans) {
+          await page.evaluate((payload) => {
+            globalThis.__crbUi.openAimTrustModal(payload);
+          }, { action: 'install', trust: sc.trust, resolutionPlan: sc.plan, code: sc.code });
+          await page.waitForSelector('#aim-trust-modal', { visible: true });
+          await sc.assertFn();
+          await page.click('#btn-cancel-aim-trust');
+          await page.waitFor(
+            () => document.getElementById('aim-trust-modal')?.classList.contains('hidden'),
+            { message: `closed modal for ${sc.name}` },
+          );
+        }
+
+        // High 4 & Medium 1 & Medium 2: Active Managed banners, unpinned update gate, uninstall guard, locks & delete semantics
+        await page.evaluate((pinnedVer) => {
+          const G = globalThis.__crbUi;
+          G.applySnapshot({
+            ...G.ui.snapshot,
+            seq: (G.ui.seq || 0) + 100,
+            config: {
+              ...G.ui.snapshot.config,
+              state: 'active',
+              ownershipMode: 'managed',
+              volume: { ...G.ui.snapshot.config.volume, driveLetter: 'Z', sizeGB: 4 },
+              build: { ...G.ui.snapshot.config.build, lowSpaceWarnMB: 1024 },
+            },
+            activeJob: null,
+            otherAimDisksCount: 1,
+            pluginUpdateAdvisory: {
+              available: true,
+              latestTag: 'v3.1.0',
+              currentVersion: '3.0.0',
+              schemaCompatible: true,
+            },
+            aclDrift: {
+              drifted: true,
+              driveLetter: 'Z',
+              issues: ['Users have read access'],
+            },
+            prerequisites: {
+              ...G.ui.snapshot.prerequisites,
+              aimToolkit: {
+                ...G.ui.snapshot.prerequisites.aimToolkit,
+                installed: true,
+                installedVersion: '20260101',
+                pinnedVersion: pinnedVer,
+                updateAvailable: true,
+                updateTargetVersion: '20260501',
+                updateTargetPinned: false,
+              },
+            },
+            scan: {
+              ramRoot: 'Z:\\',
+              driveRoot: 'Z:\\',
+              mounted: true,
+              writable: true,
+              totalBytes: 4 * 1024 * 1024 * 1024,
+              freeBytes: 256 * 1024 * 1024,
+              usedBytes: 3840 * 1024 * 1024,
+              buildsBytes: 512 * 1024 * 1024,
+              cachesBytes: 256 * 1024 * 1024,
+              pluginsBytes: 0,
+              pioLibdepsBytes: 64 * 1024 * 1024,
+              compilerCacheBytes: 32 * 1024 * 1024,
+              tempBytes: 16 * 1024 * 1024,
+              otherBytes: 0,
+              orphanCount: 1,
+              builds: [
+                {
+                  projectKey: 'locked-repo/wt1',
+                  name: 'locked-repo',
+                  worktreeId: 'wt1',
+                  bytes: 256 * 1024 * 1024,
+                  locked: true,
+                  hasBuildLock: true,
+                  isOrphan: false,
+                  locks: [{ kind: 'build', pid: 4321 }],
+                },
+                {
+                  projectKey: 'orphan-repo/wt2',
+                  name: 'orphan-repo',
+                  worktreeId: 'wt2',
+                  bytes: 128 * 1024 * 1024,
+                  locked: false,
+                  hasBuildLock: false,
+                  isOrphan: true,
+                  locks: [],
+                },
+              ],
+              plugins: [],
+              ccacheStats: { hitRate: 80, cacheSizeMB: 64 },
+            },
+          });
+        }, PINNED_AIM_RELEASE.version);
+
+        await page.waitForSelector('#view-active', { visible: true });
+        await page.waitForSelector('#plugin-update-banner', { visible: true });
+        assert.equal(await page.hasClass('#plugin-update-banner', 'is-compatible'), true);
+        assert.equal(await page.isVisible('#low-space-warn'), true);
+        assert.equal(await page.isVisible('#acl-drift-warn'), true);
+        assert.equal(await page.evaluate(() => document.getElementById('btn-clear-caches')?.disabled), true);
+        assert.equal(
+          await page.evaluate(() => document.querySelectorAll('#builds-list .item-row button')[0]?.disabled),
+          true,
+        );
+
+        // Incompatible catalog schema banner
+        await page.evaluate(() => {
+          const G = globalThis.__crbUi;
+          G.applySnapshot({
+            ...G.ui.snapshot,
+            seq: (G.ui.seq || 0) + 1,
+            pluginUpdateAdvisory: {
+              available: true,
+              latestTag: 'v4.0.0',
+              currentVersion: '3.0.0',
+              schemaCompatible: false,
+            },
+          });
+        });
+        assert.equal(await page.hasClass('#plugin-update-banner', 'is-incompatible-schema'), true);
+        assert.equal(
+          await page.evaluate(() => document.getElementById('plugin-update-banner')?.getAttribute('role')),
+          'alert',
+        );
+
+        // Settings: unpinned update checkbox gate + driver uninstall guard + rebuild lock blocker
+        await page.click('#btn-settings');
+        await page.waitForSelector('#view-settings', { visible: true });
+        await page.waitForSelector('#settings-aim-update-row', { visible: true });
+        await page.waitForSelector('#set-update-unpinned-wrap', { visible: true });
+        assert.equal(await page.evaluate(() => document.getElementById('btn-settings-update-aim')?.disabled), true);
+        await page.setChecked('#set-update-confirm-unpinned', true);
+        assert.equal(await page.evaluate(() => document.getElementById('btn-settings-update-aim')?.disabled), false);
+        assert.equal(await page.evaluate(() => document.getElementById('chk-uninstall-driver')?.disabled), true);
+        await page.waitForSelector('#uninstall-driver-guard-note', { visible: true });
+        assert.match(await page.getText('#uninstall-driver-guard-note'), /1 other AIM virtual disk/);
+
+        await page.click('#btn-settings-update-aim');
+        await page.waitForSelector('#rebuild-modal', { visible: true });
+        assert.equal(await page.isVisible('#rebuild-lock-blocker'), true);
+        assert.equal(await page.evaluate(() => document.getElementById('btn-confirm-rebuild')?.disabled), true);
+        await page.click('#btn-cancel-rebuild');
+        await page.waitFor(
+          () => document.getElementById('rebuild-modal')?.classList.contains('hidden'),
+          { message: 'rebuild modal closed on Cancel' },
+        );
+        await page.click('#btn-settings-back');
+        await page.waitForSelector('#view-active', { visible: true });
+
+        // Unlocked active builds: non-orphan two-click arm vs orphan single-click delete
+        await page.evaluate(() => {
+          const G = globalThis.__crbUi;
+          G.applySnapshot({
+            ...G.ui.snapshot,
+            seq: (G.ui.seq || 0) + 1,
+            scan: {
+              ...G.ui.snapshot.scan,
+              builds: G.ui.snapshot.scan.builds.map((b) => ({
+                ...b,
+                locked: false,
+                hasBuildLock: false,
+                locks: [],
+              })),
+            },
+          });
+        });
+        await page.click('#builds-list .item-row:nth-child(1) button');
+        await page.waitFor(
+          () => document.querySelector('#builds-list .item-row:nth-child(1) button')?.classList.contains('armed'),
+          { message: 'non-orphan build Delete arms on first click' },
+        );
+        await page.press('Escape');
+        await page.waitFor(
+          () => !document.querySelector('#builds-list .item-row:nth-child(1) button')?.classList.contains('armed'),
+          { message: 'non-orphan build Delete disarms on Escape' },
+        );
+        const beforeDeleteActions = page.networkRequests.filter((r) => new URL(r.url).pathname === '/api/action').length;
+        await page.click('#builds-list .item-row:nth-child(2) button');
+        let firedDelete = false;
+        for (let i = 0; i < 40; i += 1) {
+          const afterCount = page.networkRequests.filter((r) => new URL(r.url).pathname === '/api/action').length;
+          if (afterCount > beforeDeleteActions) {
+            firedDelete = true;
+            break;
+          }
+          await sleep(50);
+        }
+        assert.equal(firedDelete, true, 'orphan build Delete must fire /api/action immediately without arming');
+        page.resetDiagnostics();
+        await page.assertNoHorizontalOverflow();
+      });
+    } finally {
+      await page.goto('about:blank');
+      page.resetDiagnostics();
+      await fx.cleanup();
+    }
+
+    // High 1c: Separate fresh fixture for unrecorded trust -> trust_current -> -RefreshTrustedAimHashes + -ExpectedInstalledDigest
+    const fx2 = await createIsolatedFixture({ mountSubst: false, driveLetter: 'Z' });
+    try {
+      fx2.setProbeState({
+        aimToolkit: {
+          installed: true,
+          version: PINNED_AIM_RELEASE.version,
+          rebootPending: false,
+          trust: unrecordedTrust,
+        },
+        aimDisks: [],
+        defenderAvailable: true,
+        freeDriveLetters: ['Z'],
+        recommendedDriveLetter: 'Z',
+        recommendedSizeGB: 4,
+        maxStaticSizeGB: 8,
+        totalVisibleMemoryGB: 16,
+      });
+      await runWithFailureArtifacts(page, 'crb-browser-ui-trust-current', async () => {
+        await page.goto(`http://127.0.0.1:${fx2.handle.webPort}/?token=${encodeURIComponent(fx2.uiToken)}`);
+        await page.waitForSelector('#view-dormant', { visible: true });
+        await page.click('#btn-install');
+        await page.waitForSelector('#aim-trust-modal', { visible: true });
+        page.resetDiagnostics();
+        await page.click('input[name="aim-trust-option"][value="trust_current"]');
+        await page.click('#btn-confirm-aim-trust');
+        await page.waitFor(
+          () => document.getElementById('btn-confirm-aim-trust')?.classList.contains('armed'),
+          { message: 'trust_current confirm armed' },
+        );
+        await sleep(300);
+        await page.click('#btn-confirm-aim-trust');
+        for (let i = 0; i < 160 && fx2.elevRequests.length < 1; i += 1) {
+          await sleep(50);
+        }
+        assert.ok(fx2.elevRequests.length >= 1, 'elevated request dispatched after trust_current confirm');
+        const refreshArgs = fx2.elevRequests[0].args || [];
+        assert.ok(refreshArgs.some((a) => /^-RefreshTrustedAimHashes(?:=true)?$/i.test(a)), `Expected -RefreshTrustedAimHashes in ${refreshArgs.join(' ')}`);
+        const digIdx = refreshArgs.indexOf('-ExpectedInstalledDigest');
+        assert.ok(digIdx >= 0 && refreshArgs[digIdx + 1] === digestA, `Expected -ExpectedInstalledDigest ${digestA}`);
+        await page.assertClean();
+      });
+    } finally {
+      await page.goto('about:blank');
+      page.resetDiagnostics();
+      await fx2.cleanup();
+    }
   } finally {
     if (activeMgr) await activeMgr.close();
     if (page) await page.close();
