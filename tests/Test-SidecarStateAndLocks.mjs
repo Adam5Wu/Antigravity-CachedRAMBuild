@@ -486,17 +486,22 @@ registerOrderedTests(test, [
   {
     name: '5. Steady-state (RX+AD) isVolumeWritable probe & Test-RamDiskSteadyStateAcl aclDrift wiring',
     fn: async () => {
-      const probeTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-adrx-probe-'));
+      const probeTmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crb-adrx-probe-')));
       const adRxDir = path.join(probeTmpRoot, 'steady_ad_rx');
       fs.mkdirSync(adRxDir, { recursive: true });
       const icaclsExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe');
       const curUser = `${os.userInfo().username}`;
       try {
-        execFileSync(icaclsExe, [adRxDir, '/inheritance:r', '/grant', `${curUser}:(RX,AD)`, '/grant', '*S-1-3-0:(OI)(CI)(IO)F'], { windowsHide: true });
+        execFileSync(
+          icaclsExe,
+          [adRxDir, '/inheritance:r', '/grant', `${curUser}:(RX,AD)`, '/deny', `${curUser}:(WD)`, '/grant', '*S-1-3-0:(OI)(CI)(IO)F'],
+          { windowsHide: true }
+        );
         assert.throws(() => fs.writeFileSync(path.join(adRxDir, 'file_must_fail.tmp'), ''), 'File creation must be denied under (RX,AD)');
         assert.equal(isVolumeWritable(adRxDir), true, 'isVolumeWritable must succeed via directory probe under (RX,AD)');
         assert.equal(isVolumeWritable(path.join(probeTmpRoot, 'missing_dir')), false);
       } finally {
+        try { execFileSync(icaclsExe, [adRxDir, '/remove:d', curUser], { windowsHide: true }); } catch {}
         try { execFileSync(icaclsExe, [adRxDir, '/grant', `${curUser}:(OI)(CI)F`], { windowsHide: true }); } catch {}
         fs.rmSync(probeTmpRoot, { recursive: true, force: true });
       }

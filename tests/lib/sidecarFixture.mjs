@@ -724,7 +724,7 @@ export function seedSyntheticProvisionerInstall(
 }
 
 export async function createIsolatedFixture(opts = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-sidecar-test-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crb-sidecar-test-')));
   const appDataDir = path.join(root, 'appData');
   const elevatedDataDir = path.join(root, 'elevData');
   const workRoot = path.join(root, 'work');
