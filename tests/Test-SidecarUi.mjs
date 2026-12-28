@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import {
   REPO_ROOT,
   createIsolatedFixture,
@@ -202,7 +203,7 @@ registerOrderedTests(test, [
   await hDorm.getEl('btn-settings-apply').dispatch('click');
   assert.equal(hDorm.postedActions.at(-1).build.ccacheMaxSizeMB, '', 'Blank numeric field must send empty string, not 0');
 
-  // 5c. Live sidecar SSR #crb-initial-state, /app.js?v= cache-busted entry, /ui/*.js & /shared/ui/*.js ESM routes, & fast /api/state { cached: true }
+  // 5c. Live sidecar SSR #crb-initial-state, classic /app.js?v= bundle, 404 on raw /ui/*.js & /shared/ui/*.js routes, & fast /api/state { cached: true }
   const fxFast = await createIsolatedFixture({ mountSubst: false, driveLetter: 'Q' });
   try {
     const sWarm = await fxFast.apiPost('/api/state');
@@ -215,23 +216,26 @@ registerOrderedTests(test, [
     assert.ok(ssrNode, 'GET / must inject #crb-initial-state');
     assert.equal(JSON.parse(ssrNode.innerHtml()).config.state, 'dormant');
 
-    assert.match(pageHtml, /<script\b[^>]*\btype="module"[^>]*\bsrc="\/app\.js\?v=[^"'>\s]+"/i, 'GET / must stamp ?v= cache-buster on /app.js');
+    assert.match(pageHtml, /<script\b[^>]*\bsrc="\/app\.js\?v=[^"'>\s]+"/i, 'GET / must stamp ?v= cache-buster on /app.js');
+    assert.equal(/\btype=["']?module\b/i.test(pageHtml), false, 'GET / must not emit type="module"');
     const appResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/app.js`, {
       headers: { 'x-sidecar-token': fxFast.uiToken },
     });
     assert.equal(appResp.status, 200, 'GET /app.js must return HTTP 200');
+    const appBody = await appResp.text();
+    assert.doesNotThrow(() => new vm.Script(appBody), 'GET /app.js must compile as classic JS via vm.Script');
 
     for (const scriptRel of UI_SCRIPTS) {
       const scriptResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/${scriptRel}`, {
         headers: { 'x-sidecar-token': fxFast.uiToken },
       });
-      assert.equal(scriptResp.status, 200, `GET /${scriptRel} must return HTTP 200`);
+      assert.equal(scriptResp.status, 404, `GET /${scriptRel} must return HTTP 404`);
     }
     for (const sharedFile of ['twoClickArm.js', 'sidecarClient.js', 'themeSync.js']) {
       const sharedResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/shared/ui/${sharedFile}`, {
         headers: { 'x-sidecar-token': fxFast.uiToken },
       });
-      assert.equal(sharedResp.status, 200, `GET /shared/ui/${sharedFile} must return HTTP 200`);
+      assert.equal(sharedResp.status, 404, `GET /shared/ui/${sharedFile} must return HTTP 404`);
     }
 
     let probeCalls = 0;

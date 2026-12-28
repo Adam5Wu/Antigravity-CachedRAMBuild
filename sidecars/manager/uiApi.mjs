@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
 import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
 import { runPowerShellJson } from './fsSafe.mjs';
 
@@ -53,6 +54,12 @@ export function registerUiApi(
 ) {
   let browseInFlight = false;
   const sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui');
+  const bundleServer = createClassicUiBundleServer({
+    entryPath: path.join(webRoot, 'app.js'),
+    allowedRoots: [webRoot, sharedUiDir],
+    exposeGlobal: '__CRB_UI__',
+    watchMtimes: true,
+  });
 
   function getAssetVersion(filename) {
     try {
@@ -77,35 +84,15 @@ export function registerUiApi(
     );
     rendered = rendered.replace(
       'src="/app.js"',
-      () => `src="/app.js?v=${getAssetVersion('app.js')}"`
+      () => `src="/app.js?v=${bundleServer.getVersion()}"`
     );
-    for (const scriptRel of UI_SCRIPTS) {
-      rendered = rendered.replace(
-        `src="/${scriptRel}"`,
-        () => `src="/${scriptRel}?v=${getAssetVersion(scriptRel)}"`
-      );
-    }
-    const appTag = '<script type="module" src="/app.js';
-    const legacyFirstTag = `<script type="module" src="/${UI_SCRIPTS[0]}`;
-    const anchorTag = rendered.includes(appTag) ? appTag : legacyFirstTag;
-    rendered = rendered.replace(anchorTag, () => `${initialStateTag}${anchorTag}`);
+    const appTag = '<script src="/app.js';
+    rendered = rendered.replace(appTag, () => `${initialStateTag}${appTag}`);
     return new Response(rendered, {
       contentType: 'text/html; charset=utf-8',
       headers: { 'Cache-Control': 'no-store' },
     });
   });
-
-  for (const sharedFile of ['twoClickArm.js', 'sidecarClient.js', 'themeSync.js']) {
-    app.api(
-      `/shared/ui/${sharedFile}`,
-      () =>
-        new Response(fs.readFileSync(path.join(sharedUiDir, sharedFile), 'utf8'), {
-          contentType: 'application/javascript; charset=utf-8',
-          headers: { 'Cache-Control': 'no-store' },
-        }),
-      'GET'
-    );
-  }
 
   app.api(
     '/styles.css',
@@ -120,24 +107,12 @@ export function registerUiApi(
   app.api(
     '/app.js',
     () =>
-      new Response(fs.readFileSync(path.join(webRoot, 'app.js'), 'utf8'), {
+      new Response(bundleServer.getBundle().code, {
         contentType: 'application/javascript; charset=utf-8',
         headers: { 'Cache-Control': 'no-store' },
       }),
     'GET'
   );
-
-  for (const scriptRel of UI_SCRIPTS) {
-    app.api(
-      `/${scriptRel}`,
-      () =>
-        new Response(fs.readFileSync(path.join(webRoot, scriptRel), 'utf8'), {
-          contentType: 'application/javascript; charset=utf-8',
-          headers: { 'Cache-Control': 'no-store' },
-        }),
-      'GET'
-    );
-  }
 
   app.api(
     '/assets/logo.svg',

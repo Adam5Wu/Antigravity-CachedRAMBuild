@@ -75,6 +75,7 @@ if (-not $sameLocation) {
     $requiredSourceRelPaths.Add('shared\js\dataDir.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\elevatedClient.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\fsSafeDelete.mjs') | Out-Null
+    $requiredSourceRelPaths.Add('shared\js\classicUiBundle.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\ui\sidecarClient.js') | Out-Null
     $requiredSourceRelPaths.Add('shared\ui\themeSync.js') | Out-Null
     $requiredSourceRelPaths.Add('shared\ui\twoClickArm.js') | Out-Null
@@ -308,6 +309,7 @@ if (-not $sameLocation) {
         'shared\js\dataDir.mjs',
         'shared\js\elevatedClient.mjs',
         'shared\js\fsSafeDelete.mjs',
+        'shared\js\classicUiBundle.mjs',
         'shared\ui\sidecarClient.js',
         'shared\ui\themeSync.js',
         'shared\ui\twoClickArm.js',

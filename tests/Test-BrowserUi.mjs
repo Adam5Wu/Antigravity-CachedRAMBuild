@@ -436,8 +436,8 @@ registerOrderedTests(test, [
               await page.waitForSelector('#unmounted-adopted-actions', { visible: true });
 
               await page.evaluate(async () => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.applySnapshot({
                   seq: (G.ui.seq || 0) + 10,
                   config: { ...G.ui.snapshot.config, state: 'active', ownershipMode: 'adopted' },
@@ -521,8 +521,8 @@ registerOrderedTests(test, [
 
               // #btn-clear-caches enablement respects unlockedTestsBytes and hasUnresolvedTestLocks
               await page.evaluate(async () => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -540,8 +540,8 @@ registerOrderedTests(test, [
               assert.equal(await page.isDisabled('#btn-clear-caches'), false);
 
               await page.evaluate(async () => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -564,8 +564,8 @@ registerOrderedTests(test, [
               assert.match(await page.getAttr('#test-locks-badge', 'title'), /zw-scanner \(PID 4455\) \[unverified\]/);
 
               await page.evaluate(async () => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -608,8 +608,8 @@ registerOrderedTests(test, [
               });
 
               await page.evaluate(async () => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.openAimTrustModal({
                   action: 'mount',
                   payload: {},
@@ -631,8 +631,8 @@ registerOrderedTests(test, [
               await page.waitForHidden('#aim-trust-modal');
 
               await page.evaluate(async () => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.showCompactSuccessNotice({
                   title: 'Settings Applied',
                   message: 'Saved low-space threshold.',
@@ -666,8 +666,8 @@ registerOrderedTests(test, [
               await page.click('.advanced-details summary');
 
               await page.evaluate(async (pinnedVer) => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 10,
@@ -881,8 +881,8 @@ registerOrderedTests(test, [
 
               for (const sc of scenarioPlans) {
                 await page.evaluate(async (payload) => {
-                  const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                  const { crbUi: G } = await import(appSrc);
+                  const G = window.__CRB_UI__?.crbUi;
+                  if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                   G.openAimTrustModal(payload);
                 }, { action: 'install', trust: sc.trust, resolutionPlan: sc.plan, code: sc.code });
                 await page.waitForSelector('#aim-trust-modal', { visible: true });
@@ -904,8 +904,8 @@ registerOrderedTests(test, [
               await page.waitForSelector('#view-dormant', { visible: true });
 
               await page.evaluate(async ({ pinnedVer, driveLetter }) => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 100,
@@ -967,8 +967,8 @@ registerOrderedTests(test, [
               assert.equal(await page.isDisabled('#builds-list .item-row[data-project-key="locked-repo/wt1"] button'), true);
 
               await page.evaluate(async () => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -1000,8 +1000,8 @@ registerOrderedTests(test, [
 
               // Unlock builds, verify active test lock blocks drive-letter move via hasActiveVolumeLock & #rebuild-lock-blocker
               await page.evaluate(async () => {
-                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
-                const { crbUi: G } = await import(appSrc);
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,

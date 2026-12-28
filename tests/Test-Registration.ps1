@@ -106,6 +106,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\TestRamScratch.ps1"))) "Copy mode must mirror shared/ps/TestRamScratch.ps1"
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "shared\ps\Mirror-PluginFiles.ps1"))) "Copy mode must omit unused shared/ps/Mirror-PluginFiles.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\sidecarBootstrap.mjs"))) "Copy mode must mirror shared/js runtime"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\classicUiBundle.mjs"))) "Copy mode must mirror shared/js/classicUiBundle.mjs"
         foreach ($sharedUiRel in @("shared\ui\sidecarClient.js", "shared\ui\themeSync.js", "shared\ui\twoClickArm.js")) {
             Assert-True ([System.IO.File]::Exists((Join-Path $copyDir $sharedUiRel))) "Copy mode must mirror $sharedUiRel"
         }
@@ -254,6 +255,7 @@ try {
                 "shared\ps\SafeDelete.ps1",
                 "shared\ps\TestRamScratch.ps1",
                 "shared\js\sidecarBootstrap.mjs",
+                "shared\js\classicUiBundle.mjs",
                 "shared\ui\sidecarClient.js",
                 "shared\ui\themeSync.js",
                 "shared\ui\twoClickArm.js"
