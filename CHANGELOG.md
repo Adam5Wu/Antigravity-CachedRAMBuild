@@ -6,35 +6,27 @@ All notable changes to Antigravity Cached RAM Build are documented in this file.
 
 ## [Unreleased]
 
+### Breaking Changes
+- **Admin-protected High-IL provisioner split:** Replaced the monolithic tools provisioner script with modular Elevated-AimProvisioner.ps1, focused dual-mode and High-IL library modules, manifest-meta.json, and trusted-aim-releases.json. High-IL scripts are excluded from user plugin bundles; Register-Plugin.ps1 mirrors only the 4 read-only fallback files into `tools/lib-readonly/`.
+- **ScriptText + `-Switch=true` `@p` wire format:** Switched elevatedClient.mjs from whole-script uploads to ScriptText trampolines over Elevated Execution IPC protocol version 2 with strict switch allowlists, value-pair encoding rejecting leading-colon injection, and `@p` splatting.
+- **Single-SoT multi-version catalog:** Removed duplicated hardcoded AIM release constants across sidecar, UI, discovery scripts, and provisioner in favor of trusted-aim-releases.json.
+- **Complete uninstall teardown:** Uninstalling the AIM driver cleanly purges Program Files, ProgramData staging, and the HKLM trust store after staging cleanup completes.
+
 ### Added
-- **First-class `<RamRoot>\tests\` scratch facility:** Added `tools/Invoke-CachedTest.ps1` and `tools/lib/CrbTestEnv.ps1` (wired into `_RamBuildCommon.ps1`) so any project or test runner can acquire isolated per-run scratch under `<RamRoot>\tests\<userKey>\<project>-<timestamp>-<nonce>\` with publish-then-check locks under `tests\.locks\`, fixed-disk temp preservation, and TOCTOU-safe lazy orphan cleanup.
-- **Test lock sidecar & dashboard integration:** Added `test` lock parsing, `hasUnresolvedTestLocks` fail-closed cleanup protection, `test-lock-change` IPC notifications, `TestsMB` and active test lock reporting in `Manage-BuildRamDisk.ps1 -Status`, and the Test Runs usage segment and active test lock badge in the dashboard UI.
+- **First-class RAMDisk tests scratch facility:** Added Invoke-CachedTest.ps1 and CrbTestEnv.ps1 (delegating to `shared/ps/TestRamScratch.ps1`) so any project or test runner can acquire isolated per-run scratch under `<RamRoot>\tests\<userKey>\` with publish-then-check locks, fixed-disk temp preservation, and TOCTOU-safe lazy orphan cleanup.
+- **Test lock sidecar and dashboard integration:** Added test lock parsing, fail-closed `hasUnresolvedTestLocks` cleanup protection, test-lock-change IPC notifications, TestsMB and active test lock reporting in Manage-BuildRamDisk.ps1, and the Test Runs usage segment and active test lock badge in the UI.
+- **High-IL `ApplyInPlaceSettings` and subfolder relocation:** Added `ApplyInPlaceSettings` and shared `Invoke-CrbRelocateSubfolder` inside the High-IL provisioner so volume label, 5-directory root subfolder moves, steady-state ACL hardening, and Defender exclusion toggles execute in one UAC prompt, and forwarded `-TempRelPath` and `-NewTempRelPath` across Install, Mount, Rebuild, and MoveDriveLetter with preserved `previousRootSubfolder` across post-reboot relinks.
+
+### Changed
+- **Shared `Antigravity-PluginCommon` consolidation & release packaging:** Integrated the `shared` submodule for safe deletion, plugin mirroring, sidecar bootstrap, shared dataDir and subfolder validators, IPC v2 elevated client (`1223` `UAC_CANCELLED` alignment), two-click arm controller, shared browser UI helpers (`sidecarClient.js` and `themeSync.js`), `Invoke-RepoEncodingAndDocsCheck.ps1`, and shared `TestRunnerCore.ps1` orchestration with under-30-second split test suites and `shared_include` release bundling of `ps/TestRamScratch.ps1`.
+- **Native ESM UI & deduplication:** Migrated the sidecar frontend to native ES modules (`sidecars/manager/app.js` and six `ui/*.js` modules with zero global namespace shims), renamed confirmation classes from clear-audit to crb-confirm, moved `Invoke-CrbTargetCommand` into CrbCore.ps1, deduplicated AimDiscovery.ps1 probes, adopted shared jsonError responses in uiApi.mjs, marked manager package.json private, and decomposed oversized provisioner and test functions.
+- **Driver-upgrade `OnDisk` staging skip:** Skipped OnDisk staging during driver-binary upgrades where `REBOOT_REQUIRED` is expected (with upfront confirmation modal warnings) while preserving TempRamDisk and OnDisk migration for non-driver rebuilds.
+- **Registration & documentation harmonization:** Updated Register-Plugin.ps1 (`PositionalBinding = $false`, Write-RegisteredSidecarManifest, required LICENSE, `shared/ps/TestRamScratch.ps1`, shared UI modules, and `-LinkSource` layout validation), aligned README.md to the 8 unnumbered section headings, and synced SKILL.md and architecture docs.
 
 ### Security & Multi-User Hardening
-- **PrivateUserParent & SharedLocksDir ACLs:** Refactored steady-state volume ACLs to apply `PrivateUserParent` on `temp` and `tests` (allowing non-elevated ACL auditing while keeping per-user subdirectories private) and `SharedLocksDir` on `tests\.locks` (allowing cross-user lock reads and own-lock creation while blocking cross-user overwrites), with pre-upgrade missing-layout drift detection (`-RequireLayoutDirs`).
-- **Reserved subfolder & bundle hygiene:** Reserved `tests` in `rootSubfolder` validation across PowerShell and JavaScript, excluded `tests` from migration user-data walks and subfolder renames, and enforced exclusion of `shared\test` in `Register-Plugin.ps1`.
-
----
-
-## [3.0.0] - 2026-12-26
-
-### Breaking Changes
-- **Admin-protected High-IL provisioner split:** Replaced the monolithic tools provisioner script with modular `provisioner/Elevated-AimProvisioner.ps1`, focused library modules (dual-mode vs High-IL), `manifest-meta.json`, and `trusted-aim-releases.json`. High-IL scripts are excluded from user plugin bundles; `Register-Plugin.ps1` mirrors only the 4 read-only fallback files into `tools/lib-readonly/`.
-- **ScriptText + `-Switch=true` `@p` wire format:** Switched `elevatedClient.mjs` from whole-script uploads to `ScriptText` trampolines with strict switch allowlists, value-pair encoding rejecting leading-colon injection, and `@p` splatting.
-- **Single-SoT multi-version catalog:** Removed duplicated hardcoded AIM release constants across sidecar, UI, discovery scripts, and provisioner in favor of `trusted-aim-releases.json`.
-- **Complete uninstall teardown:** Uninstalling the AIM driver cleanly purges `C:\Program Files\CachedRamBuild\`, `C:\ProgramData\CachedRamBuild\`, and the HKLM trust store after staging cleanup completes.
-
-### Security & Self-Update Hardening
-- **High-IL self-check prelude & air-gapped `InstallSelf`:** Enforces protected directory ACLs, Administrators or SYSTEM ownership, zero non-admin write ACEs, zero ancestry reparse points, strict Alternate Data Stream inspection via PowerShell `-Stream *`, exact 11-file + `provisioner.json` inventory (including `lib/SafeDelete.ps1` flattened from the shared module), and SHA-256 verification before loading libraries. Air-gapped installs safely strip `:Zone.Identifier` and copy raw data bytes only.
-- **Exclusive ProgramData OnDisk staging:** Restricted OnDisk migration staging solely to `C:\ProgramData\CachedRamBuild\staging`, keeping run directories admin-only during active migration and granting invoking user access only during recovery exits.
-- **Multi-user `R:\` ACL hardening & per-user temp directories:** Newly mounted volumes stay admin-only through restore, then enforce steady-state multi-user ACLs (`R:\temp` allows directory creation without listing; user temp and ccache temp directories isolate under `temp\<userKey>`). Discovery surfaces ACL drift in the UI, and writability probes use directory creation to stay compatible with steady-state permissions.
-- **Unified autonomous `SelfUpdate` & protocol alignment:** Downloads exclusively over locked-down GitHub HTTPS with TLS 1.2+ guards, bounded redirect allowlists, multi-entry `SHA256SUMS.txt` verification, zero runtime type compilation, and dual mutex handoff. Refuses same-protocol downgrades while supporting transparent protocol alignment on sidecar rollback and atomic in-dir catalog updates.
-
-### Shared Submodule, Consolidation & Distribution
-- **3-tier read-only resolution & Base64 arg forwarding:** Sidecar discovery and CAB inspection resolve read-only modules across installed, plugin-bundled, and source tiers, forwarding paths and `rootSubfolder` settings via `CRB_PS_ARGS_B64`.
-- **Untrusted `advisory-catalog.json` UI cache & local policy:** Separates background UI update discovery (`#plugin-update-banner`) from authoritative High-IL catalog checks (`requiresCatalogSync`).
-- **Shared `Antigravity-PluginCommon` integration & strict `POST`-only API:** Mounted the `shared` submodule for safe deletion, plugin mirroring, sidecar bootstrap, shared dataDir/subfolder validators, elevated IPC client, two-click arm controller, reusable CI/release workflows, and 3-asset release composition. Consolidated PowerShell core libraries, standardized approved verbs with global backward-compatible aliases, removed `Register-Plugin.ps1` shim generation, added `docs/CONSUMER_CONTRACT.md`, and enforced zero JSON data GET routes.
-- **Isolated dev mode:** Added `-TestOnlyTrustSource` registration installing into user-local test storage while refusing `%ProgramFiles%` at High IL.
+- **Fail-closed provisioner & data-dir ACLs:** Removed all `Remove-Item -Recurse -Force` calls from runtime provisioner scripts in favor of fail-loud reparse-safe removal, routed `%TEMP%` self-update probes under admin-only staging, replaced `SearchOption.AllDirectories` in staging recovery with non-reparse stack walks, and hardened `hardenDataDirAcls()` in fsSafe.mjs to fail closed before IPC binds in main.mjs.
+- **PrivateUserParent, SharedLocksDir & multi-segment ACLs:** Refactored steady-state volume ACLs to apply PrivateUserParent on temp and tests and SharedLocksDir on `tests\.locks`, walked all intermediate ancestor segments for multi-segment `rootSubfolder` hardening and drift checks, and added parent-junction lstat guards plus snapshot-first `clearCaches()` ordering in cleanup.mjs and scanner.mjs.
+- **Reserved subfolder, staging & bundle hygiene:** Reserved `tests` in rootSubfolder validation, restricted OnDisk migration staging solely to ProgramData, enforced strict POST-only JSON routes, required unconditional Authenticode and SHA-256 verification, and excluded PNG screenshots, High-IL scripts, and `shared/test` from installed plugin bundles.
 
 ---
 
@@ -46,7 +38,7 @@ All notable changes to Antigravity Cached RAM Build are documented in this file.
 
 ### Security & AIM Trust Model
 - Added multi-layer trust verification combining pinned upstream SHA-256 digests, Arsenal and WHQL Authenticode signature checks, and the 64-bit HKLM canonical manifest trust store (`TrustedAimDigests`).
-- Added HTTP 409 trust resolution preflight flows, on-demand CAB inspection, and staged clean teardown using staged `aim_ll.exe` and `pnputil.exe` OEM INF removal.
+- Added HTTP 409 trust resolution preflight flows, on-demand CAB inspection, and staged clean teardown using staged aim_ll.exe and pnputil.exe OEM INF removal.
 - Closed copy-to-hash TOCTOU races, stripped broker secrets before UI serialization, enforced reparse-safe staging/tree checks, and moved sidecar helper calls onto Base64 `CRB_PS_ARGS_B64`.
 
 ### Volume Management, Migration & Build Tooling
@@ -55,14 +47,14 @@ All notable changes to Antigravity Cached RAM Build are documented in this file.
 
 ---
 
-## [1.1.1] - 2026-12-13
+## [1.1.1] - 2026-12-14
 
 - Unified transient UI feedback into a zero-flow-height floating bottom dock with progress popovers, auto-closing error popovers, and a sticky settings footer.
 - Added view-level operation locking and backend active job tracking for unmount, uninstall, and Defender exclusion changes.
 
 ---
 
-## [1.1.0] - 2026-12-13
+## [1.1.0] - 2026-12-14
 
 - Redesigned Settings with paired volume inputs, Defender security toggle, ccache/warmup group boxes, diff-highlighted rebuild confirmation modals, and Dark/Light theme screenshots.
 - Eliminated startup status flicker via synchronous initial HTML state hydration and automatic Windows Explorer volume cache refresh.

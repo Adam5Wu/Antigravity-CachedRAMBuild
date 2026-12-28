@@ -1,28 +1,19 @@
+import {
+  getByPath,
+  parseOptionalIntInput,
+  readInputValue,
+  writeInputValue,
+  formatBlockSizeOptionLabel,
+} from './state.js';
+
 /*
  * Cached RAM Build Side Pane — Settings Dirty Tracking, 3-Tier Classification & Payload Collection.
- * Classic strict-mode IIFE; shares symbols on globalThis.__crbUi.
  */
-(() => {
-  'use strict';
 
-  const G = (globalThis.__crbUi = globalThis.__crbUi || {});
-  const {
-    $,
-    ui,
-    SETTINGS_FIELDS,
-    getByPath,
-    parseOptionalIntInput,
-    readInputValue,
-    writeInputValue,
-    formatBlockSizeOptionLabel,
-    disarmConfirm,
-    isViewLocked,
-    syncFloatingDock,
-    clearPersistentDockError,
-    setRebuildConfirmOpen,
-    refreshRebuildModalLocks,
-    syncRebuildConfirmButtonState,
-  } = G;
+export function createSettingsController(state, dock, modals) {
+  const { doc, $, ui, SETTINGS_FIELDS, disarmConfirm } = state;
+  const { isViewLocked, syncFloatingDock, clearPersistentDockError } = dock;
+  const { setRebuildConfirmOpen, refreshRebuildModalLocks, syncRebuildConfirmButtonState } = modals;
 
   function clearSettingsDirtyState() {
     ui.dirtyFields.clear();
@@ -63,7 +54,7 @@
       const curVal = readInputValue(spec);
       const savedVal = getByPath(cfg, spec.path);
       const changed = curVal !== savedVal;
-      const row = document.querySelector(`.field-row[data-field="${spec.path}"]`);
+      const row = doc?.querySelector(`.field-row[data-field="${spec.path}"]`);
       if (row) row.classList.toggle('is-dirty', changed);
       if (changed) {
         ui.dirtyFields.add(spec.path);
@@ -184,20 +175,18 @@
     const isAdopted = cfg.ownershipMode === 'adopted';
     const defenderAvail = Boolean(snap.prerequisites?.defenderAvailable);
 
-    // Populate drive letter dropdown with active + free letters
     const driveSelect = $('set-drive');
     const letters = new Set(snap.freeDriveLetters || []);
     if (cfg.volume.driveLetter) letters.add(cfg.volume.driveLetter);
     const sortedLetters = [...letters].sort();
     driveSelect.innerHTML = '';
     for (const ltr of sortedLetters) {
-      const opt = document.createElement('option');
+      const opt = doc.createElement('option');
       opt.value = ltr;
       opt.textContent = `${ltr}:\\`;
       driveSelect.appendChild(opt);
     }
 
-    // Ensure #set-block includes active blockSizeExp (12..30) so adopted disks don't trigger false dirty state
     const blockSelect = $('set-block');
     const blockExps = new Set([16, 17, 20]);
     const activeExp = Number(cfg.volume.blockSizeExp);
@@ -207,7 +196,7 @@
     const sortedExps = [...blockExps].sort((a, b) => a - b);
     blockSelect.innerHTML = '';
     for (const exp of sortedExps) {
-      const opt = document.createElement('option');
+      const opt = doc.createElement('option');
       opt.value = String(exp);
       opt.textContent = formatBlockSizeOptionLabel(exp);
       blockSelect.appendChild(opt);
@@ -232,12 +221,10 @@
       $('set-defender-absent').textContent = 'Windows Defender (WinDefend / Add-MpPreference) is not installed on this host.';
     }
 
-    // Pooled deps button
     const depsBtn = $('btn-clear-pooled-deps');
     const hasLocks = (snap.scan?.builds || []).some((b) => b.locked);
     depsBtn.disabled = (snap.scan?.pioLibdepsBytes || 0) === 0 || hasLocks;
 
-    // Optional AIM Update row
     const aimPrereq = snap.prerequisites?.aimToolkit || {};
     const updateRow = $('settings-aim-update-row');
     const updateUnpinnedWrap = $('set-update-unpinned-wrap');
@@ -277,7 +264,6 @@
       if (updateUnpinnedChk) updateUnpinnedChk.checked = false;
     }
 
-    // Uninstall / Disconnect section
     const otherDisks = Number(snap.otherAimDisksCount || 0);
     const uninstallLbl = $('btn-uninstall-label');
     const uninstallShield = $('btn-uninstall-shield');
@@ -340,11 +326,11 @@
     };
   }
 
-  Object.assign(G, {
+  return {
     clearSettingsDirtyState,
     syncSettingsGroupStates,
     recomputeSettingsDirtyUi,
     populateSettingsFromSnapshot,
     collectSettingsPayload,
-  });
-})();
+  };
+}

@@ -79,6 +79,114 @@ export function isSubPath(parentDir, childDir) {
   return c === p || c.startsWith(p + path.sep);
 }
 
+export function splitSubPathSegments(relPath) {
+  if (!relPath || typeof relPath !== 'string') return [];
+  return relPath.split(/[\\/]+/).filter(Boolean);
+}
+
+export function splitRamRootChain(ramRoot) {
+  const resolved = path.win32.resolve(String(ramRoot || ''));
+  const parsed = path.win32.parse(resolved);
+  const rootDriveMatch = parsed.root.match(/^([A-Za-z]):\\$/);
+  if (rootDriveMatch && rootDriveMatch[1].toUpperCase() !== 'C') {
+    return {
+      baseRoot: parsed.root,
+      baseSegments: splitSubPathSegments(resolved.slice(parsed.root.length)),
+    };
+  }
+  return { baseRoot: resolved, baseSegments: [] };
+}
+
+export function isSafeNonSymlinkDir(dirPath, { allowMissing = false } = {}) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch (err) {
+    if (allowMissing && err?.code === 'ENOENT') return true;
+    return false;
+  }
+}
+
+export function checkSafePathChain(baseRoot, relSegments = [], { allowMissing = false } = {}) {
+  if (!baseRoot || typeof baseRoot !== 'string') {
+    return { ok: false, reason: 'invalid-base', target: String(baseRoot || '') };
+  }
+  const segs = Array.isArray(relSegments) ? relSegments : splitSubPathSegments(relSegments);
+  let cur = path.win32.resolve(baseRoot);
+  const checkOne = (target) => {
+    let st;
+    try {
+      st = fs.lstatSync(target);
+    } catch (err) {
+      if (allowMissing && err?.code === 'ENOENT') {
+        return { ok: true, exists: false, target };
+      }
+      return {
+        ok: false,
+        reason: err?.code === 'ENOENT' ? 'missing' : 'stat-failed',
+        target,
+        error: err,
+      };
+    }
+    if (st.isSymbolicLink()) {
+      return { ok: false, reason: 'reparse-point', target };
+    }
+    if (!st.isDirectory()) {
+      return { ok: false, reason: 'not-directory', target };
+    }
+    return { ok: true, exists: true, target };
+  };
+
+  const baseCheck = checkOne(cur);
+  if (!baseCheck.ok) return baseCheck;
+  if (!baseCheck.exists && allowMissing) {
+    return { ok: true, exists: false, target: cur };
+  }
+
+  for (const rawSeg of segs) {
+    const seg = String(rawSeg || '').trim();
+    if (!seg || seg === '.' || seg === '..') {
+      return { ok: false, reason: 'invalid-segment', target: cur, segment: String(rawSeg || '') };
+    }
+    cur = path.win32.join(cur, seg);
+    const segCheck = checkOne(cur);
+    if (!segCheck.ok) return segCheck;
+    if (!segCheck.exists && allowMissing) {
+      return { ok: true, exists: false, target: cur };
+    }
+  }
+  return { ok: true, exists: true, target: cur };
+}
+
+export function isSafePathChain(baseRoot, relSegments = [], opts = {}) {
+  return checkSafePathChain(baseRoot, relSegments, opts).ok;
+}
+
+export function assertSafeAncestorChain(baseRoot, relSegments = [], opts = {}) {
+  const res = checkSafePathChain(baseRoot, relSegments, opts);
+  if (res.ok) return res;
+  let message;
+  let code = 'UNSAFE_ANCESTOR_PATH';
+  if (res.reason === 'reparse-point') {
+    code = 'UNSAFE_REPARSE_POINT';
+    message = `Refusing to traverse reparse point or symbolic link at '${res.target}'.`;
+  } else if (res.reason === 'not-directory') {
+    message = `Refusing to traverse non-directory ancestor at '${res.target}'.`;
+  } else if (res.reason === 'missing') {
+    code = 'ANCESTOR_NOT_FOUND';
+    message = `Required directory ancestor '${res.target}' does not exist.`;
+  } else if (res.reason === 'invalid-segment') {
+    code = 'INVALID_PATH_SEGMENT';
+    message = `Refusing to traverse invalid path segment '${res.segment}' under '${res.target}'.`;
+  } else {
+    message = `Unable to verify directory ancestor '${res.target}': ${res.error?.message || res.reason}.`;
+  }
+  const err = new Error(message);
+  err.httpStatus = 409;
+  err.code = code;
+  throw err;
+}
+
 export function moveDirSameVolume(srcDir, destDir) {
   if (isSubPath(srcDir, destDir) || isSubPath(destDir, srcDir)) {
     const err = new Error(`Cannot move overlapping paths: '${srcDir}' -> '${destDir}'.`);
@@ -259,11 +367,40 @@ export function queryCurrentUserSid({ timeoutMs = 10000, strict = false } = {}) 
   });
 }
 
-export async function hardenDataDirAcls(dataDir) {
-  const sid = await queryCurrentUserSid({ timeoutMs: 1500, strict: false });
-  if (!sid) return;
-  await new Promise((resolve) => {
-    execFile(
+function resolveUserSidStrict(execFileImpl = execFile, { timeoutMs = 2000 } = {}) {
+  return new Promise((resolve, reject) => {
+    execFileImpl(
+      'whoami.exe',
+      ['/user', '/fo', 'csv', '/nh'],
+      { timeout: timeoutMs, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(`whoami.exe failed: ${String(stderr || err.message || err).trim()}`));
+          return;
+        }
+        const match = String(stdout || '').match(/"(S-1-[0-9-]+)"/);
+        if (!match) {
+          reject(new Error('whoami.exe did not return a valid Windows user SID.'));
+          return;
+        }
+        resolve(match[1]);
+      }
+    );
+  });
+}
+
+// Fail-closed ACL hardening: throws if whoami.exe or icacls.exe fails or exits non-zero.
+// Must complete BEFORE binding the IPC server or writing runtime.json.
+export async function hardenDataDirAcls(dataDir, { execFileImpl = execFile } = {}) {
+  const sid =
+    execFileImpl === execFile && cachedUserSidSync
+      ? cachedUserSidSync
+      : await resolveUserSidStrict(execFileImpl, { timeoutMs: 2000 });
+  if (execFileImpl === execFile && sid) {
+    cachedUserSidSync = sid;
+  }
+  await new Promise((resolve, reject) => {
+    execFileImpl(
       'icacls.exe',
       [
         dataDir,
@@ -273,8 +410,18 @@ export async function hardenDataDirAcls(dataDir) {
         '*S-1-5-32-544:(OI)(CI)F',
         `*${sid}:(OI)(CI)F`,
       ],
-      { timeout: 2500, windowsHide: true },
-      () => resolve()
+      { timeout: 3000, windowsHide: true },
+      (err, _stdout, stderr) => {
+        if (err) {
+          reject(
+            new Error(
+              `icacls.exe ACL hardening failed for '${dataDir}': ${String(stderr || err.message || err).trim()}`
+            )
+          );
+          return;
+        }
+        resolve();
+      }
     );
   });
 }

@@ -1,30 +1,14 @@
+import { DELAYED_PROGRESS_MS, ELEV_INSTALL_URL, ELEV_RUNNER_URL, formatBytesMB } from './state.js';
+
 /*
  * Cached RAM Build Side Pane — View Rendering & Snapshot Application.
- * Classic strict-mode IIFE; shares symbols on globalThis.__crbUi.
  */
-(() => {
-  'use strict';
 
-  const G = (globalThis.__crbUi = globalThis.__crbUi || {});
-  const {
-    $,
-    ui,
-    DELAYED_PROGRESS_MS,
-    ELEV_INSTALL_URL,
-    ELEV_RUNNER_URL,
-    formatBytesMB,
-    handleTwoClickConfirm,
-    isViewLocked,
-    syncViewLockUi,
-    clearPersistentDockError,
-    failJobProgress,
-    syncJobProgressView,
-    runOperation,
-    setRebuildConfirmOpen,
-    refreshRebuildModalLocks,
-    syncRebuildConfirmButtonState,
-    populateSettingsFromSnapshot,
-  } = G;
+export function createRenderController(state, dock, modals, settings) {
+  const { doc, $, ui, handleTwoClickConfirm } = state;
+  const { isViewLocked, syncViewLockUi, clearPersistentDockError, failJobProgress, syncJobProgressView, runOperation } = dock;
+  const { setRebuildConfirmOpen, refreshRebuildModalLocks, syncRebuildConfirmButtonState } = modals;
+  const { populateSettingsFromSnapshot } = settings;
 
   function renderPrereqs(snap) {
     const elevRow = $('prereq-elev-row');
@@ -37,9 +21,9 @@
 
     if (elevRow) {
       elevRow.innerHTML = '';
-      const spanName = document.createElement('span');
+      const spanName = doc.createElement('span');
       spanName.textContent = 'Elevated Execution (elevated-exec)';
-      const badge = document.createElement('span');
+      const badge = doc.createElement('span');
       badge.className = `summary-badge ${elev.ready ? 'live' : 'warn'}`;
       badge.textContent =
         elev.status === 'ready'
@@ -54,12 +38,11 @@
 
     if (rem) {
       rem.innerHTML = '';
-      rem.textContent = '';
       if (elev.ready) {
         rem.classList.add('hidden');
       } else {
         const makeLink = (label, url) => {
-          const a = document.createElement('a');
+          const a = doc.createElement('a');
           a.className = 'inline-link';
           a.href = url;
           a.target = '_blank';
@@ -67,7 +50,7 @@
           a.textContent = label;
           return a;
         };
-        const line = document.createElement('div');
+        const line = doc.createElement('div');
         if (hasDetectedDisk && (elev.status === 'not_installed' || elev.status === 'runner_not_installed')) {
           rem.className = 'callout info';
           line.append(
@@ -122,11 +105,11 @@
         },
       ];
       for (const r of autoRows) {
-        const div = document.createElement('div');
+        const div = doc.createElement('div');
         div.className = 'prereq-row';
-        const spanName = document.createElement('span');
+        const spanName = doc.createElement('span');
         spanName.textContent = r.name;
-        const badge = document.createElement('span');
+        const badge = doc.createElement('span');
         badge.className = `summary-badge ${r.cls}`;
         badge.textContent = r.text;
         badge.title = r.title;
@@ -213,7 +196,7 @@
 
     sel.innerHTML = '';
     for (const optDef of options) {
-      const opt = document.createElement('option');
+      const opt = doc.createElement('option');
       opt.value = optDef.value;
       opt.textContent = optDef.label;
       sel.appendChild(opt);
@@ -270,7 +253,7 @@
       const prevVal = sel.value;
       sel.innerHTML = '';
       for (const d of disks) {
-        const opt = document.createElement('option');
+        const opt = doc.createElement('option');
         opt.value = d.driveLetter;
         opt.textContent = `${d.driveLetter}:\\ — ${d.sizeGB} GB ${d.dynamic ? 'Dynamic' : 'Static'} (${d.label})`;
         sel.appendChild(opt);
@@ -291,12 +274,11 @@
       installCard.classList.remove('hidden');
     }
 
-    // Install form reactive options
     const driveSel = $('inst-drive');
     const prevDrive = driveSel.value;
     driveSel.innerHTML = '';
     for (const ltr of snap.freeDriveLetters || ['R']) {
-      const opt = document.createElement('option');
+      const opt = doc.createElement('option');
       opt.value = ltr;
       opt.textContent = `${ltr}:\\`;
       driveSel.appendChild(opt);
@@ -404,11 +386,11 @@
     ];
     for (const item of legItems) {
       if (!item.show) continue;
-      const span = document.createElement('span');
+      const span = doc.createElement('span');
       span.className = 'legend-item';
-      const dot = document.createElement('span');
+      const dot = doc.createElement('span');
       dot.className = `legend-dot ${item.cls}`;
-      const txt = document.createElement('span');
+      const txt = doc.createElement('span');
       txt.textContent = item.label;
       span.append(dot, txt);
       legend.appendChild(span);
@@ -457,36 +439,35 @@
     pruneBtn.disabled = builds.some((b) => b.isOrphan && b.locked);
     pruneBtn.textContent = `Prune Orphans (${orphanCount})`;
 
-    // Active Builds list
     $('builds-count-badge').textContent = String(builds.length);
     const buildsList = $('builds-list');
     buildsList.innerHTML = '';
     $('builds-empty').classList.toggle('hidden', builds.length > 0);
 
     for (const b of builds) {
-      const row = document.createElement('div');
+      const row = doc.createElement('div');
       row.className = 'item-row';
       if (b.projectKey) row.setAttribute('data-project-key', String(b.projectKey));
       row.setAttribute('data-orphan', b.isOrphan ? 'true' : 'false');
 
-      const main = document.createElement('div');
+      const main = doc.createElement('div');
       main.className = 'item-main';
-      const titleLine = document.createElement('div');
+      const titleLine = doc.createElement('div');
       titleLine.className = 'item-title-line';
 
-      const nameEl = document.createElement('span');
+      const nameEl = doc.createElement('span');
       nameEl.className = 'item-name';
       nameEl.textContent = b.worktreeId ? `${b.name} / ${b.worktreeId}` : b.name;
       titleLine.appendChild(nameEl);
 
-      const chip = document.createElement('span');
+      const chip = doc.createElement('span');
       chip.className = 'stack-chip';
       chip.textContent = b.stack || 'Generic';
       titleLine.appendChild(chip);
 
       if (b.hasBuildLock) {
         const bLock = b.locks.find((l) => l.kind === 'build');
-        const badge = document.createElement('span');
+        const badge = doc.createElement('span');
         badge.className = 'summary-badge info';
         badge.textContent = 'Building…';
         badge.title = `PID ${bLock?.pid || ''}${bLock?.command ? ` · ${bLock.command}` : ''}`;
@@ -494,34 +475,34 @@
       }
       if (b.hasShellLock) {
         const sLock = b.locks.find((l) => l.kind === 'shell');
-        const badge = document.createElement('span');
+        const badge = doc.createElement('span');
         badge.className = 'summary-badge warn';
         badge.textContent = 'Shell Open';
         badge.title = `PID ${sLock?.pid || ''}`;
         titleLine.appendChild(badge);
       }
       if (b.isOrphan) {
-        const badge = document.createElement('span');
+        const badge = doc.createElement('span');
         badge.className = 'summary-badge error';
         badge.textContent = 'Orphan';
         titleLine.appendChild(badge);
       }
 
-      const sub = document.createElement('div');
+      const sub = doc.createElement('div');
       sub.className = 'item-sub mono';
       sub.textContent = `${formatBytesMB(b.bytes)}${b.sourcePath ? ` · ${b.sourcePath}` : ''}`;
       sub.title = b.sourcePath || b.ramBuildRoot;
 
       main.append(titleLine, sub);
 
-      const actions = document.createElement('div');
+      const actions = doc.createElement('div');
       actions.className = 'item-actions';
-      const delBtn = document.createElement('button');
+      const delBtn = doc.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn secondary compact-btn clear-audit-btn';
+      delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
       delBtn.dataset.baseDisabled = b.locked ? '1' : '0';
       delBtn.disabled = b.locked || isViewLocked();
-      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
+      delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         const execDelete = () => {
           const buildLabel = b.worktreeId ? `${b.name} / ${b.worktreeId}` : b.name;
@@ -552,7 +533,6 @@
       buildsList.appendChild(row);
     }
 
-    // Plugin Consumers (hidden when empty)
     const plugins = scan.plugins || [];
     const pluginsSection = $('plugins-section');
     pluginsSection.classList.toggle('hidden', plugins.length === 0);
@@ -561,41 +541,41 @@
     pluginsList.innerHTML = '';
 
     for (const p of plugins) {
-      const row = document.createElement('div');
+      const row = doc.createElement('div');
       row.className = 'item-row';
 
-      const main = document.createElement('div');
+      const main = doc.createElement('div');
       main.className = 'item-main';
-      const titleLine = document.createElement('div');
+      const titleLine = doc.createElement('div');
       titleLine.className = 'item-title-line';
 
-      const nameEl = document.createElement('span');
+      const nameEl = doc.createElement('span');
       nameEl.className = 'item-name';
       nameEl.textContent = p.pluginName;
       titleLine.appendChild(nameEl);
 
       if (p.locked) {
         const lk = p.locks[0];
-        const badge = document.createElement('span');
+        const badge = doc.createElement('span');
         badge.className = 'summary-badge info';
         badge.textContent = 'In Use';
         badge.title = `${p.pluginName}${lk?.reason ? ` · ${lk.reason}` : ''} (PID ${lk?.pid || ''})`;
         titleLine.appendChild(badge);
       }
 
-      const sub = document.createElement('div');
+      const sub = doc.createElement('div');
       sub.className = 'item-sub mono';
       sub.textContent = `${formatBytesMB(p.bytes)} · ${p.path}`;
       main.append(titleLine, sub);
 
-      const actions = document.createElement('div');
+      const actions = doc.createElement('div');
       actions.className = 'item-actions';
-      const delBtn = document.createElement('button');
+      const delBtn = doc.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn secondary compact-btn clear-audit-btn';
+      delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
       delBtn.dataset.baseDisabled = p.locked ? '1' : '0';
       delBtn.disabled = p.locked || isViewLocked();
-      delBtn.innerHTML = '<span class="clear-audit-progress"></span><span class="clear-audit-label" data-idle-label="Delete">Delete</span>';
+      delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-plugin', p.pluginName, () => {
           runOperation(
@@ -662,7 +642,6 @@
       statusBadge.textContent = 'Dormant';
     }
 
-    // Surface uninitiated/external server errors in the unified floating popover
     if (!ui.initialized) {
       ui.initialized = true;
       ui.lastSeenServerError = snap.lastError || null;
@@ -677,7 +656,6 @@
       });
     }
 
-    // Active job progress popover (unified in shared bottom floating dock)
     syncJobProgressView(snap);
 
     if (cfg.state === 'dormant') {
@@ -736,13 +714,9 @@
     syncViewLockUi();
   }
 
-  Object.assign(G, {
-    renderPrereqs,
-    renderPluginUpdateBanner,
-    populateDormantAimSourceOptions,
+  return {
     syncDormantAimSourceUi,
     renderDormant,
-    renderActiveDashboard,
     applySnapshot,
-  });
-})();
+  };
+}

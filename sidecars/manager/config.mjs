@@ -7,11 +7,13 @@ import {
   validateRootSubfolder as validateSharedRootSubfolder,
 } from '../../shared/js/dataDir.mjs';
 import {
+  assertSafeAncestorChain,
   deleteDirectorySafe,
   ensureDirSync,
   queryCurrentUserSidSync,
   readJsonSafe,
   runPowerShellJson,
+  splitRamRootChain,
   stripBom,
   writeAtomicUtf8,
   writeAtomicUtf8Async,
@@ -96,6 +98,15 @@ function sanitizeBoundedInt(val, min, max, fallback) {
   return n;
 }
 
+function sanitizeOptionalRootSubfolder(rawVal, fallback = '') {
+  if (typeof rawVal !== 'string') return fallback;
+  try {
+    return validateSharedRootSubfolder(rawVal);
+  } catch {
+    return fallback;
+  }
+}
+
 function normalizePendingPostRebootMount(raw, def) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const dl =
@@ -107,11 +118,17 @@ function normalizePendingPostRebootMount(raw, def) {
     typeof raw.previousDriveLetter === 'string' && DRIVE_LETTER_RE.test(raw.previousDriveLetter.trim())
       ? raw.previousDriveLetter.trim().toUpperCase()
       : null;
+  const previousRootSubfolder = sanitizeOptionalRootSubfolder(raw.previousRootSubfolder, '');
+  const hasStoredRootSubfolder = raw.rootSubfolder !== undefined && raw.rootSubfolder !== null;
   const sizeGB = Number.isInteger(Number(raw.sizeGB)) ? Number(raw.sizeGB) : def.volume.sizeGB;
   const blockSizeExp = Number.isInteger(Number(raw.blockSizeExp)) ? Number(raw.blockSizeExp) : def.volume.blockSizeExp;
   return {
     driveLetter: dl,
     previousDriveLetter: prevDl && prevDl !== 'C' ? prevDl : null,
+    previousRootSubfolder,
+    ...(hasStoredRootSubfolder
+      ? { rootSubfolder: sanitizeOptionalRootSubfolder(raw.rootSubfolder, '') }
+      : {}),
     sizeGB: Math.min(128, Math.max(1, sizeGB)),
     dynamic: raw.dynamic !== undefined ? Boolean(raw.dynamic) : def.volume.dynamic,
     blockSizeExp: Math.min(30, Math.max(12, blockSizeExp)),
@@ -583,6 +600,8 @@ export function computeRamRoot(driveLetter, rootSubfolder = '') {
 }
 
 export function syncCcacheConf(ramRoot, maxSizeMB) {
+  const { baseRoot, baseSegments } = splitRamRootChain(ramRoot);
+  assertSafeAncestorChain(baseRoot, [...baseSegments, 'cache', 'ccache'], { allowMissing: true });
   const mb = Number.isFinite(Number(maxSizeMB)) && Number(maxSizeMB) > 0 ? Math.trunc(Number(maxSizeMB)) : 2048;
   const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
   ensureDirSync(ccacheDir);
@@ -628,6 +647,8 @@ export function getCrbUserTestsDir(ramRoot) {
 }
 
 export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
+  const { baseRoot, baseSegments } = splitRamRootChain(ramRoot);
+  assertSafeAncestorChain(baseRoot, baseSegments, { allowMissing: true });
   const userTempDir = getCrbUserTempDir(ramRoot);
   const userTestsDir = getCrbUserTestsDir(ramRoot);
   const sharedTempDir = path.join(ramRoot, 'temp');
@@ -657,6 +678,10 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
       if (st.isSymbolicLink()) {
         try {
           fs.statSync(d);
+          const err = new Error(`Refusing to traverse reparse point or symbolic link at '${d}'.`);
+          err.httpStatus = 409;
+          err.code = 'UNSAFE_REPARSE_POINT';
+          throw err;
         } catch (statErr) {
           if (statErr?.code === 'ENOENT') {
             deleteDirectorySafe(d);

@@ -1,0 +1,138 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Shared Git, config.json, and workspace fixture helpers for CRB PowerShell test suites.
+#>
+
+Set-StrictMode -Version Latest
+
+function Write-TestConfig {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ConfigPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$State,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DriveLetter = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$RootSubfolder = '',
+
+        [Parameter(Mandatory = $false)]
+        [object]$PendingJob = $null,
+
+        [Parameter(Mandatory = $false)]
+        [object]$PendingPostRebootMount = $null,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$CcacheEnabled = $false,
+
+        [Parameter(Mandatory = $false)]
+        [int]$CcacheMaxSizeMB = 1024,
+
+        [Parameter(Mandatory = $false)]
+        [string]$CcachePath = '',
+
+        [Parameter(Mandatory = $false)]
+        [bool]$VmWarmupEnabled = $false,
+
+        [Parameter(Mandatory = $false)]
+        [int]$VmWarmupTriggerMB = 1024,
+
+        [Parameter(Mandatory = $false)]
+        [int]$VmWarmupTargetMB = 2048,
+
+        [Parameter(Mandatory = $false)]
+        [int]$LowSpaceWarnMB = 64,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$GenerateManualReadme = $false,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExtraDefaultBuildDirs = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string]$Label = 'TESTRAM',
+
+        [Parameter(Mandatory = $false)]
+        [string]$AimVersion = '1.0.0',
+
+        [Parameter(Mandatory = $false)]
+        [Nullable[bool]]$PioLibDepsPoolEnabled = $null
+    )
+
+    $buildObj = [ordered]@{
+        rootSubfolder         = $RootSubfolder
+        ccacheEnabled         = $CcacheEnabled
+        ccacheMaxSizeMB       = $CcacheMaxSizeMB
+        ccachePath            = $CcachePath
+        vmWarmupEnabled       = $VmWarmupEnabled
+        vmWarmupTriggerMB     = $VmWarmupTriggerMB
+        vmWarmupTargetMB      = $VmWarmupTargetMB
+        lowSpaceWarnMB        = $LowSpaceWarnMB
+        generateManualReadme  = $GenerateManualReadme
+        extraDefaultBuildDirs = @($ExtraDefaultBuildDirs)
+    }
+    if ($null -ne $PioLibDepsPoolEnabled) {
+        $buildObj['pioLibDepsPoolEnabled'] = [bool]$PioLibDepsPoolEnabled
+    }
+
+    $obj = [ordered]@{
+        schemaVersion = 1
+        state         = $State
+        ownershipMode = 'managed'
+        pendingJob    = $PendingJob
+        volume        = [ordered]@{
+            driveLetter       = $DriveLetter
+            sizeGB            = 4
+            dynamic           = $true
+            blockSizeExp      = 17
+            fileSystem        = 'NTFS'
+            label             = $Label
+            defenderExclusion = $false
+            aimVersion        = $AimVersion
+        }
+        build         = $buildObj
+    }
+    if ($null -ne $PendingPostRebootMount) {
+        $obj['pendingPostRebootMount'] = $PendingPostRebootMount
+    }
+
+    $dir = Split-Path -Parent $ConfigPath
+    if (-not [System.IO.Directory]::Exists($dir)) {
+        [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($ConfigPath, (($obj | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+}
+
+function Invoke-GitStrict {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$GitArgs,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$AllowFailure
+    )
+
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $out = (& git @GitArgs 2>&1 | Out-String)
+        $ec = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $global:LASTEXITCODE = $ec
+    if ((-not $AllowFailure) -and ($ec -ne 0)) {
+        throw "git $($GitArgs -join ' ') failed (exit $ec): $out"
+    }
+    return $out.Trim()
+}

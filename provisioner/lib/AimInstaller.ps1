@@ -190,6 +190,7 @@ function Remove-StagingDirsSafe {
         }
     }
 
+    $cleanupErrors = New-Object System.Collections.Generic.List[string]
     foreach ($dirToRemove in @($eDir, $sDir)) {
         if ([string]::IsNullOrWhiteSpace($dirToRemove)) { continue }
         if (-not [System.IO.Directory]::Exists($dirToRemove)) { continue }
@@ -197,8 +198,13 @@ function Remove-StagingDirsSafe {
             Remove-DirectoryReparseSafe -Path $dirToRemove
         }
         catch {
-            Remove-Item -LiteralPath $dirToRemove -Recurse -Force -ErrorAction SilentlyContinue
+            $errMsg = $_.Exception.Message
+            [Console]::Error.WriteLine("[cached-ram-build] ERROR: SAFE_DELETE_FAILED path='${dirToRemove}' message=${errMsg}")
+            $cleanupErrors.Add("Reparse-safe cleanup failed for '${dirToRemove}': ${errMsg}")
         }
+    }
+    if ($cleanupErrors.Count -gt 0) {
+        throw ($cleanupErrors -join '; ')
     }
 }
 
@@ -941,10 +947,12 @@ function Invoke-CleanReinstallAndMount {
         $driveUpper = ''
         $validLabel = ''
         $validSid = ''
+        $relTemp = ''
         if (-not $IsUpdateOnly) {
             $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
             $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
             $validSid = Assert-ValidUserSid -Sid $UserSid
+            $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
             Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
             if ($RequireDriveUnoccupiedBeforeTeardown) {
                 Assert-DriveUnoccupied -DriveLetter $driveUpper -MessagePrefix 'Target drive'
@@ -986,7 +994,8 @@ function Invoke-CleanReinstallAndMount {
             -Label $validLabel `
             -UserSid $validSid `
             -WaitTimeoutSec $WaitTimeoutSec `
-            -DefenderExclusionFlag $SetDefenderExclusion)
+            -DefenderExclusionFlag $SetDefenderExclusion `
+            -TempRelPath $relTemp)
     }
     finally {
         Remove-StagingDirsSafe -StagedPackage $stagedPkg

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -36,18 +37,29 @@ import {
   sanitizeCrbUserKey,
 } from '../shared/js/dataDir.mjs';
 import {
+  ELEVATED_EXIT_CODES,
   TEST_ONLY_TRUST_SOURCE_BANNER,
+  assertElevatedOk,
   toPublicElevatedExecPrereq,
   buildSyncBannerLines,
   buildRoutineTrampoline,
   buildBootstrapTrampoline,
+  formatElevatedFailure,
 } from '../sidecars/manager/elevatedClient.mjs';
+import { ELEVATED_EXIT_CODES as SHARED_ELEVATED_EXIT_CODES } from '../shared/js/elevatedClient.mjs';
 import {
   createProvisionerCatalog,
   isValidReleaseTag,
   normalizeCatalog,
 } from '../sidecars/manager/provisionerCatalog.mjs';
-import { isSubPath, moveDirSameVolume, readJsonSafe, writeAtomicUtf8, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
+import {
+  hardenDataDirAcls,
+  isSubPath,
+  moveDirSameVolume,
+  readJsonSafe,
+  writeAtomicUtf8,
+  runPowerShellJson,
+} from '../sidecars/manager/fsSafe.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 function getFixedTempRoot() {
@@ -185,7 +197,7 @@ registerOrderedTests(test, [
   {
     name: '3. Config validation: ccacheMaxSizeMB, strict booleans, ccachePath, extraDefaultBuildDirs, pluginName & projectKey',
     fn: async () => {
-  const fx = await createIsolatedFixture();
+  const fx = await createIsolatedFixture({ mountSubst: false });
   try {
     fx.setProbeState({
       aimToolkit: { installed: true, version: '20260420', rebootPending: false },
@@ -334,7 +346,7 @@ registerOrderedTests(test, [
   }
 
   // Entra ID S-1-12-1-... SID acceptance + fail-fast empty SID before UAC elevation
-  const fxEntra = await createIsolatedFixture();
+  const fxEntra = await createIsolatedFixture({ mountSubst: false });
   try {
     const entraSid = 'S-1-12-1-123456789-987654321-111111111-222222222';
     const mgrEntra = await startManager({
@@ -792,9 +804,10 @@ registerOrderedTests(test, [
     });
     assert.equal(rUpdOnDisk.status, 200);
     const updArgs = fx.elevRequests.at(-1).args;
-    const updStageIdx = updArgs.indexOf('-StagingDir');
-    assert.ok(updStageIdx >= 0);
-    assert.equal(updArgs[updStageIdx + 1], serverStagingDir);
+    const updModeIdx = updArgs.indexOf('-MigrationMode');
+    assert.ok(updModeIdx >= 0);
+    assert.equal(updArgs[updModeIdx + 1], 'None', 'Q4: driver upgrade must skip OnDisk staging (-MigrationMode None)');
+    assert.equal(updArgs.includes('-StagingDir'), false, 'Q4: driver upgrade must not pass -StagingDir');
     assert.equal(updArgs.includes(evilStagingDir), false);
 
     // Invalid migrationMode / boolean guards
@@ -1225,6 +1238,212 @@ registerOrderedTests(test, [
       const rSub = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: reservedSub } });
       assert.equal(rSub.status, 400, `apply-settings must reject reserved rootSubfolder '${reservedSub}'`);
     }
+  } finally {
+    await fx.cleanup();
+  }
+    },
+  },
+
+  {
+    name: '11. Wave 1/2 security: fail-closed hardenDataDirAcls pre-bind, ELEVATED_EXIT_CODES/v2 IPC & parent-junction/ccache guards',
+    fn: async (t) => {
+  // 11a. hardenDataDirAcls() fails closed via execFileImpl DI and rejects BEFORE ipc.listen() binds a TCP port
+  const tmpSec = fs.mkdtempSync(path.join(getFixedTempRoot(), 'crb-acl-prebind-'));
+  try {
+    const unitDataDir = path.join(tmpSec, 'unit-data');
+    fs.mkdirSync(unitDataDir, { recursive: true });
+
+    let icaclsInvoked = false;
+    await assert.rejects(
+      () =>
+        hardenDataDirAcls(unitDataDir, {
+          execFileImpl: (exe, _args, _opts, cb) => {
+            if (exe === 'icacls.exe') icaclsInvoked = true;
+            cb(new Error('whoami access denied'), '', 'Access is denied.');
+          },
+        }),
+      /whoami\.exe failed/
+    );
+    assert.equal(icaclsInvoked, false, 'icacls.exe must not run if whoami.exe fails');
+
+    await assert.rejects(
+      () =>
+        hardenDataDirAcls(unitDataDir, {
+          execFileImpl: (exe, _args, _opts, cb) => {
+            if (exe === 'icacls.exe') icaclsInvoked = true;
+            cb(null, '"USER","NOT-A-SID"\r\n', '');
+          },
+        }),
+      /valid Windows user SID/
+    );
+    assert.equal(icaclsInvoked, false);
+
+    await assert.rejects(
+      () =>
+        hardenDataDirAcls(unitDataDir, {
+          execFileImpl: (exe, _args, _opts, cb) => {
+            if (exe === 'whoami.exe') {
+              cb(null, '"CORP\\alice","S-1-5-21-1-2-3-1001"\r\n', '');
+              return;
+            }
+            cb(new Error('icacls exit 5'), '', 'Access denied');
+          },
+        }),
+      /icacls\.exe ACL hardening failed/
+    );
+
+    let capturedIcaclsArgs = null;
+    await hardenDataDirAcls(unitDataDir, {
+      execFileImpl: (exe, args, _opts, cb) => {
+        if (exe === 'whoami.exe') {
+          cb(null, '"CORP\\alice","S-1-5-21-1-2-3-1001"\r\n', '');
+          return;
+        }
+        capturedIcaclsArgs = args;
+        cb(null, 'processed 1 files', '');
+      },
+    });
+    assert.deepEqual(capturedIcaclsArgs, [
+      unitDataDir,
+      '/inheritance:r',
+      '/grant:r',
+      '*S-1-5-18:(OI)(CI)F',
+      '*S-1-5-32-544:(OI)(CI)F',
+      '*S-1-5-21-1-2-3-1001:(OI)(CI)F',
+    ]);
+
+    // Integration: startManager() with skipAclHardening: false rejects BEFORE net.Server.listen() or writing runtime.json
+    const origListen = net.Server.prototype.listen;
+    let listenCalls = 0;
+    const listenMock = t.mock.method(net.Server.prototype, 'listen', function (...args) {
+      listenCalls += 1;
+      return origListen.apply(this, args);
+    });
+    try {
+      for (const failMode of ['whoami', 'icacls']) {
+        const failAppData = path.join(tmpSec, `fail-${failMode}`);
+        const expectedDataDir = path.join(failAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+        await assert.rejects(
+          () =>
+            startManager({
+              appDataDir: failAppData,
+              elevatedDataDir: path.join(tmpSec, 'elev'),
+              skipAclHardening: false,
+              disableAdvisoryFetch: true,
+              disableAutoScan: true,
+              registerSignalHandlers: false,
+              useInProcessMutexOnly: true,
+              webPort: 0,
+              uiToken: 'acl-fail-tok',
+              execFileImpl: (exe, _args, _opts, cb) => {
+                if (failMode === 'whoami' && exe === 'whoami.exe') {
+                  cb(new Error('whoami failure'), '', 'whoami failed');
+                  return;
+                }
+                if (exe === 'whoami.exe') {
+                  cb(null, '"HOST\\user","S-1-5-21-10-20-30-1001"\r\n', '');
+                  return;
+                }
+                cb(new Error('icacls failure'), '', 'icacls failed');
+              },
+            }),
+          failMode === 'whoami' ? /whoami\.exe failed/ : /icacls\.exe ACL hardening failed/
+        );
+        assert.equal(listenCalls, 0, `${failMode} ACL failure must reject BEFORE any TCP server listen()`);
+        assert.equal(fs.existsSync(path.join(expectedDataDir, 'runtime.json')), false, 'runtime.json must not be written when ACL hardening fails');
+      }
+    } finally {
+      listenMock.mock.restore();
+    }
+  } finally {
+    deleteDirectorySafe(tmpSec);
+  }
+
+  // 11b. ELEVATED_EXIT_CODES & protocolVersion: 2 alignment
+  assert.deepEqual(ELEVATED_EXIT_CODES, SHARED_ELEVATED_EXIT_CODES);
+  assert.deepEqual(ELEVATED_EXIT_CODES, {
+    0: 'OK',
+    1201: 'CANCELLED',
+    1202: 'SESSION_NOT_INTERACTIVE',
+    1203: 'SIDECAR_UNAVAILABLE',
+    1204: 'RUNNER_UNAVAILABLE',
+    1205: 'SHA256_MISMATCH',
+    1206: 'INVALID_ARGS',
+    1207: 'KILLED',
+    1223: 'UAC_CANCELLED',
+    1460: 'TIMEOUT_CLICK1',
+  });
+  assert.match(formatElevatedFailure({ exitCode: 1202 }), /Interactive session unavailable \(1202\)/);
+  assert.match(formatElevatedFailure({ exitCode: 1204 }), /High-IL runner is not installed \(1204\)/);
+  assert.match(formatElevatedFailure({ exitCode: 1206, message: 'bad args' }), /Integrity or argument validation failed \(1206\): bad args/);
+  assert.match(formatElevatedFailure({ exitCode: 1223 }), /Elevation was denied by user \(1223\)/);
+  assert.throws(
+    () => assertElevatedOk({ ok: false, exitCode: 1223, outcome: 'DENIED_UAC' }),
+    (err) => err.httpStatus === 409 && err.exitCode === 1223
+  );
+
+  // 11c. protocolVersion: 2 wire check, scanner/cleanup parent-junction guards & ccache -C fallback
+  let fakeCcacheStubPath = '';
+  const fx = await createIsolatedFixture({
+    mountSubst: true,
+    detectCcacheInfo: async () => ({ installed: true, path: fakeCcacheStubPath, version: '4.10', source: 'config' }),
+  });
+  fakeCcacheStubPath = path.join(fx.root, 'fail-ccache.exe');
+  fs.writeFileSync(fakeCcacheStubPath, 'not-a-valid-pe');
+  try {
+    fx.setProbeState({
+      aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+      aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+      defenderAvailable: false,
+      freeDriveLetters: [fx.ramDrive],
+      recommendedDriveLetter: fx.ramDrive,
+    });
+    const rInst = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+    assert.equal(rInst.status, 200);
+    assert.equal(fx.elevRequests[0].protocolVersion, 2, 'elevatedClient must send IPC protocolVersion: 2');
+
+    const ramRoot = `${fx.ramDrive}:\\`;
+    const userKey = sanitizeCrbUserKey(os.userInfo().username, 'S-1-5-21-1000-2000-3000');
+    const victimTests = path.join(fx.workRoot, 'victimTests');
+    const victimTemp = path.join(fx.workRoot, 'victimTemp');
+    const extTarget = path.join(fx.workRoot, 'extCcacheTarget');
+    fs.mkdirSync(path.join(victimTests, userKey, 'old-run'), { recursive: true });
+    fs.mkdirSync(path.join(victimTemp, userKey), { recursive: true });
+    fs.mkdirSync(extTarget, { recursive: true });
+    const oldTestFile = path.join(victimTests, userKey, 'old-run', 'keep.txt');
+    const oldTempFile = path.join(victimTemp, userKey, 'keep-temp.txt');
+    const extCcacheFile = path.join(extTarget, 'keep-ext.txt');
+    fs.writeFileSync(oldTestFile, 'victim-test-data');
+    fs.writeFileSync(oldTempFile, 'victim-temp-data');
+    fs.writeFileSync(extCcacheFile, 'victim-ccache-ext');
+    const pastTime = new Date(Date.now() - 60000);
+    fs.utimesSync(oldTestFile, pastTime, pastTime);
+    fs.utimesSync(path.join(victimTests, userKey, 'old-run'), pastTime, pastTime);
+
+    deleteDirectorySafe(path.join(ramRoot, 'tests'));
+    deleteDirectorySafe(path.join(ramRoot, 'temp'));
+    fs.symlinkSync(path.resolve(victimTests), path.join(ramRoot, 'tests'), 'junction');
+    fs.symlinkSync(path.resolve(victimTemp), path.join(ramRoot, 'temp'), 'junction');
+
+    const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
+    fs.mkdirSync(path.join(ccacheDir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(ccacheDir, 'ccache.conf'), 'max_size = 2048Mi\n');
+    fs.writeFileSync(path.join(ccacheDir, 'sub', 'obj.o'), 'cached-obj');
+    fs.symlinkSync(path.resolve(extTarget), path.join(ccacheDir, 'extJ'), 'junction');
+
+    const stScan = await fx.apiPost('/api/state');
+    assert.equal(stScan.status, 200);
+    assert.equal(stScan.json.state.scan.testsBytes, 0, 'scanner must refuse junctioned <ramRoot>\\tests');
+    assert.equal(stScan.json.state.scan.unlockedTestsBytes, 0);
+    assert.equal(stScan.json.state.scan.tempBytes, 0, 'scanner must refuse junctioned <ramRoot>\\temp');
+
+    const rClear = await fx.apiPost('/api/action', { action: 'clear-caches' });
+    assert.equal(rClear.status, 200);
+    assert.equal(fs.readFileSync(oldTestFile, 'utf8'), 'victim-test-data', 'cleanup must never traverse junctioned <ramRoot>\\tests');
+    assert.equal(fs.readFileSync(oldTempFile, 'utf8'), 'victim-temp-data', 'cleanup must never traverse junctioned <ramRoot>\\temp');
+    assert.equal(fs.existsSync(path.join(ccacheDir, 'ccache.conf')), true, 'ccache -C fallback must preserve ccache.conf');
+    assert.equal(fs.existsSync(path.join(ccacheDir, 'sub', 'obj.o')), false, 'ccache -C fallback must clear cached objects');
+    assert.equal(fs.readFileSync(extCcacheFile, 'utf8'), 'victim-ccache-ext', 'ccache -C fallback must unlink junction without deleting target');
   } finally {
     await fx.cleanup();
   }

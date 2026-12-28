@@ -8,7 +8,7 @@ import {
   syncCcacheConf,
   validateApplySettings,
 } from '../config.mjs';
-import { ensureDirSync, isSubPath, isVolumeWritable, moveDirSameVolume } from '../fsSafe.mjs';
+import { isSubPath, isVolumeWritable } from '../fsSafe.mjs';
 import { assertElevatedOk, buildElevatedReason } from '../elevatedClient.mjs';
 import {
   createDefaultMigrationPlan,
@@ -22,8 +22,6 @@ import {
 import { preflightInstalledAimTrust } from './trustPreflight.mjs';
 
 const OVERLAP_SUBDIRS = ['builds', 'cache', 'temp', 'plugins', 'tests'];
-const MANAGED_SUBDIRS = ['builds', 'cache', 'temp', 'plugins'];
-const RESTORE_SUBDIRS = ['builds', 'cache', 'plugins'];
 
 export function createSettingsActions({
   downloadsDir,
@@ -83,158 +81,6 @@ export function createSettingsActions({
     return { oldRamRoot, newRamRoot };
   }
 
-  function moveSubfoldersOnVolume(driveLetter, oldSubfolder, newSubfolder, { skipTemp = false } = {}) {
-    const subdirs = skipTemp ? RESTORE_SUBDIRS : MANAGED_SUBDIRS;
-    const oldRamRoot = computeRamRoot(driveLetter, oldSubfolder);
-    const newRamRoot = computeRamRoot(driveLetter, newSubfolder);
-    const plannedMoves = [];
-    for (const sub of subdirs) {
-      const sPath = path.join(oldRamRoot, sub);
-      let sExists = true;
-      try {
-        fs.lstatSync(sPath);
-      } catch (err) {
-        if (err?.code === 'ENOENT') sExists = false;
-        else throw err;
-      }
-      if (!sExists) continue;
-
-      const dPath = path.join(newRamRoot, sub);
-      let dStat = null;
-      try {
-        dStat = fs.lstatSync(dPath);
-      } catch (err) {
-        if (err?.code !== 'ENOENT') throw err;
-      }
-      if (dStat) {
-        if (dStat.isSymbolicLink() || !dStat.isDirectory()) {
-          throw conflictError(`Cannot move rootSubfolder: destination '${dPath}' already exists.`);
-        }
-        const entries = fs.readdirSync(dPath);
-        if (entries.length > 0) {
-          throw conflictError(`Cannot move rootSubfolder: destination '${dPath}' already exists and is not empty.`);
-        }
-      }
-      plannedMoves.push({ sPath, dPath, destWasEmptyDir: Boolean(dStat) });
-    }
-
-    if (plannedMoves.length === 0) return;
-
-    ensureDirSync(newRamRoot);
-    const undoMoves = [];
-    try {
-      for (const { sPath, dPath, destWasEmptyDir } of plannedMoves) {
-        if (destWasEmptyDir) {
-          fs.rmdirSync(dPath);
-        }
-        if (moveDirSameVolume(sPath, dPath)) {
-          undoMoves.push({ from: sPath, to: dPath });
-        }
-      }
-    } catch (err) {
-      for (let i = undoMoves.length - 1; i >= 0; i--) {
-        try {
-          fs.renameSync(undoMoves[i].to, undoMoves[i].from);
-        } catch {}
-      }
-      throw err;
-    }
-  }
-
-  async function applyDefenderExclusion(driveLetter, enable) {
-    setJobProgress({
-      action: 'SetDefenderExclusion',
-      phase: 'defender',
-      message: 'Updating Windows Defender RAMDisk exclusion…',
-    });
-    const psArgs = [
-      '-Action',
-      'SetDefenderExclusion',
-      '-DriveLetter',
-      driveLetter,
-      '-SetDefenderExclusion',
-      enable ? '1' : '0',
-    ];
-    const elevRes = await elevatedClient.invokeElevatedProvisioner('Update Windows Defender RAMDisk Exclusion', psArgs, {
-      actionName: 'set-defender-exclusion',
-      uninstallDriver: false,
-      requiresCatalogSync: false,
-    });
-    assertElevatedOk(elevRes, { onError: setLastErrorBanner });
-  }
-
-  async function applyAndSaveDefenderExclusion(driveLetter, nextDefender) {
-    await applyDefenderExclusion(driveLetter, nextDefender);
-    setJobProgress({
-      action: 'SetDefenderExclusion',
-      phase: 'saving',
-      elevatedState: null,
-      message: 'Saving configuration…',
-    });
-    await configStore.updateConfigAtomic((fresh) => ({
-      ...fresh,
-      volume: { ...fresh.volume, defenderExclusion: nextDefender },
-    }));
-  }
-
-  async function runMoveRootSubfolder(
-    driveLetter,
-    oldSubfolder,
-    newBuild,
-    { volumePatch = null, checkBeforeJob = false } = {}
-  ) {
-    const driveRoot = `${driveLetter}:\\`;
-    if (checkBeforeJob && (!fs.existsSync(driveRoot) || !isVolumeWritable(driveRoot))) {
-      throw conflictError(`Cannot move rootSubfolder: RAMDisk '${driveRoot}' is not mounted or not writable.`);
-    }
-    const { oldRamRoot, newRamRoot } = validateSubfolderNoOverlap(driveLetter, oldSubfolder, newBuild.rootSubfolder);
-
-    await withPendingJob(
-      {
-        action: 'MoveRootSubfolder',
-        targetDriveLetter: driveLetter,
-        scope: 'volume',
-        ramRoot: oldRamRoot,
-        emitProgress: true,
-      },
-      async () => {
-        if (!fs.existsSync(driveRoot) || !isVolumeWritable(driveRoot)) {
-          throw conflictError(`Cannot move rootSubfolder: RAMDisk '${driveRoot}' is not mounted or not writable.`);
-        }
-        setJobProgress({
-          action: 'MoveRootSubfolder',
-          phase: 'moving',
-          message: 'Moving RAMDisk directories…',
-        });
-        moveSubfoldersOnVolume(driveLetter, oldSubfolder, newBuild.rootSubfolder);
-        ensureRamRootLayout(newRamRoot, newBuild.ccacheMaxSizeMB);
-        if (hasExistingTrackedProjects(configStore)) {
-          setJobProgress({
-            action: 'MoveRootSubfolder',
-            phase: 'relinking',
-            message: 'Relinking tracked project junctions…',
-          });
-        }
-        await runPsProjectJunctionHelper('relink-all', {
-          oldRamRoot,
-          newRamRoot,
-          generateManualReadme: newBuild.generateManualReadme,
-        });
-        setJobProgress({
-          action: 'MoveRootSubfolder',
-          phase: 'saving',
-          message: 'Saving configuration…',
-        });
-        await configStore.updateConfigAtomic((fresh) => ({
-          ...fresh,
-          pendingJob: null,
-          ...(volumePatch ? { volume: { ...fresh.volume, ...volumePatch } } : {}),
-          build: newBuild,
-        }));
-      }
-    );
-  }
-
   async function applyTier2InPlaceVolumeEdit({
     rawPayload,
     cfg,
@@ -257,78 +103,166 @@ export function createSettingsActions({
     subfolderChanged,
     buildChanged,
   }) {
-    // Tier 2a: In-place Volume Label Change (labelChanged && !driveChanged && !geometryChanged)
-    if (labelChanged && !driveChanged && !geometryChanged) {
-      if (!cfg.volume.driveLetter) {
-        throw conflictError('Cannot update volume label: no managed RAMDisk drive letter is configured.');
+    // Tier 1 / 2a: Combined in-place settings via single High-IL ApplyInPlaceSettings call
+    if (!driveChanged && !geometryChanged) {
+      const needsLabel = labelChanged;
+      const needsSubfolder = Boolean(subfolderChanged && cfg.volume.driveLetter);
+      const needsDefender = Boolean(defenderChanged && sys?.defenderAvailable && cfg.volume.driveLetter);
+      const needsElevation = needsLabel || needsSubfolder || needsDefender;
+
+      if (!needsElevation) {
+        return { handled: false, precomputedTrustPre: null };
       }
-      if (subfolderChanged) {
-        const driveRoot = `${cfg.volume.driveLetter}:\\`;
+
+      if (!cfg.volume.driveLetter) {
+        throw conflictError('Cannot apply volume settings: no managed RAMDisk drive letter is configured.');
+      }
+
+      const driveLetter = cfg.volume.driveLetter;
+      const driveRoot = `${driveLetter}:\\`;
+      if (needsSubfolder) {
         if (!fs.existsSync(driveRoot) || !isVolumeWritable(driveRoot)) {
           throw conflictError(
             `Cannot move rootSubfolder: RAMDisk '${driveRoot}' is not mounted or not writable.`
           );
         }
-        validateSubfolderNoOverlap(cfg.volume.driveLetter, cfg.build.rootSubfolder, nextBuild.rootSubfolder);
+        validateSubfolderNoOverlap(driveLetter, cfg.build.rootSubfolder, nextBuild.rootSubfolder);
       }
 
-      setJobProgress({
-        action: 'SetVolumeLabel',
-        phase: 'label',
-        message: 'Updating volume label…',
-      });
-      const psArgs = [
-        '-Action',
-        'SetVolumeLabel',
-        '-DriveLetter',
-        cfg.volume.driveLetter,
-        '-Label',
-        nextLabel,
-      ];
-      const elevRes = await elevatedClient.invokeElevatedProvisioner(
-        `Update RAMDisk ${cfg.volume.driveLetter}:\\ volume label`,
-        psArgs,
-        {
-          actionName: 'set-volume-label',
+      const userSid = await resolveCurrentUserSidOrThrow(elevatedClient);
+      const executeApplyInPlace = async (activeCfg) => {
+        const oldSub = activeCfg.build.rootSubfolder || '';
+        const newSub = nextBuild.rootSubfolder || '';
+        const oldRamRoot = computeRamRoot(driveLetter, oldSub);
+        const newRamRoot = computeRamRoot(driveLetter, newSub);
+        const psArgs = [
+          '-Action',
+          'ApplyInPlaceSettings',
+          '-DriveLetter',
+          driveLetter,
+          '-UserSid',
+          userSid,
+        ];
+        const reasonParts = [];
+        if (needsLabel) {
+          psArgs.push('-Label', nextLabel);
+          reasonParts.push(`label '${nextLabel}'`);
+        }
+        if (needsSubfolder) {
+          const oldTempRel = oldSub ? `${oldSub}\\temp` : 'temp';
+          const newTempRel = newSub ? `${newSub}\\temp` : 'temp';
+          psArgs.push('-TempRelPath', oldTempRel, '-NewTempRelPath', newTempRel);
+          reasonParts.push(`rootSubfolder '${oldSub || '\\'}' -> '${newSub || '\\'}'`);
+        }
+        if (needsDefender) {
+          psArgs.push('-SetDefenderExclusion', nextDefender ? '1' : '0');
+          reasonParts.push(`Defender exclusion ${nextDefender ? 'on' : 'off'}`);
+        }
+
+        setJobProgress({
+          action: 'ApplyInPlaceSettings',
+          phase: 'applying',
+          message: needsSubfolder
+            ? 'Relocating RAMDisk directories & applying settings (High IL)…'
+            : needsLabel
+              ? 'Updating volume label (High IL)…'
+              : 'Updating Windows Defender RAMDisk exclusion…',
+        });
+
+        const reason = buildElevatedReason(
+          `Apply in-place settings on ${driveLetter}:\\ (${reasonParts.join(', ')})`,
+          {}
+        );
+        const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs, {
+          actionName: 'apply-in-place-settings',
           uninstallDriver: false,
           requiresCatalogSync: false,
-        }
-      );
-      assertElevatedOk(elevRes, { onError: setLastErrorBanner });
-
-      if (fs.existsSync(`${cfg.volume.driveLetter}:\\`)) {
-        await elevatedClient.refreshWindowsExplorerVolumeCache(cfg.volume.driveLetter);
-      }
-
-      if (subfolderChanged) {
-        await runMoveRootSubfolder(cfg.volume.driveLetter, cfg.build.rootSubfolder, nextBuild, {
-          volumePatch: { label: nextLabel },
         });
-      } else {
-        if (buildChanged && fs.existsSync(`${cfg.volume.driveLetter}:\\`)) {
-          const ramRoot = computeRamRoot(cfg.volume.driveLetter, nextBuild.rootSubfolder);
-          syncCcacheConf(ramRoot, nextBuild.ccacheMaxSizeMB);
+        assertElevatedOk(elevRes, { onError: setLastErrorBanner });
+
+        if (needsLabel && fs.existsSync(driveRoot)) {
+          setJobProgress({
+            action: 'ApplyInPlaceSettings',
+            phase: 'refreshing-explorer',
+            elevatedState: null,
+            message: 'Refreshing Explorer drive cache…',
+          });
+          await elevatedClient.refreshWindowsExplorerVolumeCache(driveLetter);
         }
+
+        if (needsSubfolder) {
+          ensureRamRootLayout(newRamRoot, nextBuild.ccacheMaxSizeMB);
+          if (hasExistingTrackedProjects(configStore)) {
+            setJobProgress({
+              action: 'ApplyInPlaceSettings',
+              phase: 'relinking',
+              elevatedState: null,
+              message: 'Relinking tracked project junctions…',
+            });
+          }
+          await runPsProjectJunctionHelper('relink-all', {
+            oldRamRoot,
+            newRamRoot,
+            generateManualReadme: nextBuild.generateManualReadme,
+          });
+        } else if (buildChanged && fs.existsSync(driveRoot)) {
+          syncCcacheConf(computeRamRoot(driveLetter, nextBuild.rootSubfolder), nextBuild.ccacheMaxSizeMB);
+        }
+
+        setJobProgress({
+          action: 'ApplyInPlaceSettings',
+          phase: 'saving',
+          elevatedState: null,
+          message: 'Saving configuration…',
+        });
         await configStore.updateConfigAtomic((fresh) => ({
           ...fresh,
-          volume: { ...fresh.volume, label: nextLabel },
+          ...(needsSubfolder ? { pendingJob: null } : {}),
+          ...(needsLabel || needsDefender
+            ? {
+                volume: {
+                  ...fresh.volume,
+                  ...(needsLabel ? { label: nextLabel } : {}),
+                  ...(needsDefender ? { defenderExclusion: nextDefender } : {}),
+                },
+              }
+            : {}),
           ...(buildChanged ? { build: nextBuild } : {}),
         }));
-      }
+      };
 
-      if (defenderChanged && sys?.defenderAvailable) {
-        await applyAndSaveDefenderExclusion(cfg.volume.driveLetter, nextDefender);
+      if (needsSubfolder) {
+        const oldRamRoot = computeRamRoot(driveLetter, cfg.build.rootSubfolder);
+        await withPendingJob(
+          {
+            action: 'ApplyInPlaceSettings',
+            targetDriveLetter: driveLetter,
+            scope: 'volume',
+            ramRoot: oldRamRoot,
+            emitProgress: true,
+          },
+          async ({ prevCfg }) => executeApplyInPlace(prevCfg)
+        );
+      } else {
+        await executeApplyInPlace(cfg);
       }
 
       setJobProgress({
-        action: 'SetVolumeLabel',
+        action: 'ApplyInPlaceSettings',
         phase: 'finalizing',
         elevatedState: null,
         message: 'Refreshing environment state…',
       });
       const snap = await buildStateSnapshot({ refreshScan: true });
       finalizeUiJobSnapshot(snap);
-      return { handled: true, result: { ok: true, tier: 'in-place', state: snap } };
+      return {
+        handled: true,
+        result: {
+          ok: true,
+          tier: needsLabel || needsSubfolder ? 'in-place' : 'security',
+          state: snap,
+        },
+      };
     }
 
     // Tier 2b: Drive-letter-only move
@@ -372,6 +306,7 @@ export function createSettingsActions({
 
       const oldRamRoot = computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder);
       const tempRelPath = cfg.build.rootSubfolder ? `${cfg.build.rootSubfolder}\\temp` : 'temp';
+      const newTempRelPath = nextBuild.rootSubfolder ? `${nextBuild.rootSubfolder}\\temp` : 'temp';
       let elevMountedNewVolume = false;
 
       const volumePatch = {
@@ -454,6 +389,8 @@ export function createSettingsActions({
             sys?.defenderAvailable && nextDefender ? '1' : '0',
             '-TempRelPath',
             tempRelPath,
+            '-NewTempRelPath',
+            newTempRelPath,
           ];
           if (trustPre?.refreshTrustedAimHashes) {
             psArgs.push('-RefreshTrustedAimHashes', '-ExpectedInstalledDigest', trustPre.expectedInstalledDigest);
@@ -486,17 +423,13 @@ export function createSettingsActions({
             onMountedChange: (v) => {
               elevMountedNewVolume = v;
             },
-            onBeforeLayout: subfolderChanged
-              ? () =>
-                  moveSubfoldersOnVolume(nextDrive, prevCfg.build.rootSubfolder, nextBuild.rootSubfolder, {
-                    skipTemp: true,
-                  })
-              : null,
             oldDriveLetterForRefresh: prevCfg.volume.driveLetter,
             relink: oldRamRoot ? { oldRamRoot, newRamRoot } : null,
             buildPendingPostRebootMount: () => ({
               driveLetter: nextDrive,
               previousDriveLetter: prevCfg.volume.driveLetter.toUpperCase(),
+              previousRootSubfolder: prevCfg.build.rootSubfolder || '',
+              rootSubfolder: nextBuild.rootSubfolder || '',
               sizeGB: nextSizeGB,
               dynamic: nextDynamic,
               blockSizeExp: nextBlockExp,
@@ -588,66 +521,64 @@ export function createSettingsActions({
         const prevDrive = prevCfg.volume.driveLetter;
         const prevMounted = Boolean(prevDrive && fs.existsSync(`${prevDrive}:\\`));
         const tempRelPath = prevCfg.build.rootSubfolder ? `${prevCfg.build.rootSubfolder}\\temp` : 'temp';
+        const newTempRelPath = nextBuild.rootSubfolder ? `${nextBuild.rootSubfolder}\\temp` : 'temp';
 
         let psMigrationMode = 'None';
         let stagingDir = '';
 
         if (!wantsWipe && prevMounted) {
           const isDriverUpgrade = Boolean(trustPre?.cleanReinstall);
-          const plan = await doProbeMigration({
-            targetDriveLetter: nextDrive,
-            sizeGB: nextSizeGB,
-            dynamic: nextDynamic,
-            blockSizeExp: nextBlockExp,
-            isDriverUpgrade,
-          });
-          if (plan?.hasUserData) {
-            const requestedMode =
-              isDriverUpgrade && (migrationMode === '' || migrationMode === 'auto' || migrationMode === 'in-ram')
-                ? 'on-disk'
-                : migrationMode;
-
-            if (requestedMode === 'on-disk') {
-              if (!plan.onDisk?.eligible || !plan.onDisk?.stagingBase) {
-                const err = conflictError(
-                  plan.onDisk?.reason || 'No eligible persistent on-disk staging directory is available.'
-                );
-                err.code = 'MIGRATION_CONFIRM_REQUIRED';
-                err.migrationPlan = plan;
-                throw err;
-              }
-              psMigrationMode = 'OnDisk';
-              stagingDir = plan.onDisk.stagingBase;
-            } else if (requestedMode === 'in-ram') {
-              if (!plan.inRamEligible) {
-                const err = conflictError(plan.inRamReason || 'In-RAM migration is not eligible.');
-                err.code = 'MIGRATION_CONFIRM_REQUIRED';
-                err.migrationPlan = plan;
-                throw err;
-              }
-              await ensureVmCommitHeadroom(
-                { setJobProgress, doWarmupVmMemory },
-                { action: 'Rebuild', neededMB: plan.neededMB, plan }
-              );
-              psMigrationMode = 'TempRamDisk';
-            } else {
-              // 'auto' or omitted
-              if (plan.inRamEligible) {
+          if (!isDriverUpgrade) {
+            const plan = await doProbeMigration({
+              targetDriveLetter: nextDrive,
+              sizeGB: nextSizeGB,
+              dynamic: nextDynamic,
+              blockSizeExp: nextBlockExp,
+              isDriverUpgrade: false,
+            });
+            if (plan?.hasUserData) {
+              if (migrationMode === 'on-disk') {
+                if (!plan.onDisk?.eligible || !plan.onDisk?.stagingBase) {
+                  const err = conflictError(
+                    plan.onDisk?.reason || 'No eligible persistent on-disk staging directory is available.'
+                  );
+                  err.code = 'MIGRATION_CONFIRM_REQUIRED';
+                  err.migrationPlan = plan;
+                  throw err;
+                }
+                psMigrationMode = 'OnDisk';
+                stagingDir = plan.onDisk.stagingBase;
+              } else if (migrationMode === 'in-ram') {
+                if (!plan.inRamEligible) {
+                  const err = conflictError(plan.inRamReason || 'In-RAM migration is not eligible.');
+                  err.code = 'MIGRATION_CONFIRM_REQUIRED';
+                  err.migrationPlan = plan;
+                  throw err;
+                }
                 await ensureVmCommitHeadroom(
                   { setJobProgress, doWarmupVmMemory },
                   { action: 'Rebuild', neededMB: plan.neededMB, plan }
                 );
                 psMigrationMode = 'TempRamDisk';
-              } else if (plan.onDisk?.eligible && plan.onDisk?.stagingBase) {
-                psMigrationMode = 'OnDisk';
-                stagingDir = plan.onDisk.stagingBase;
               } else {
-                const err = conflictError(
-                  plan.inRamReason || plan.onDisk?.reason || 'Insufficient headroom for data migration.'
-                );
-                err.code = 'MIGRATION_CONFIRM_REQUIRED';
-                err.migrationPlan = plan;
-                throw err;
+                // 'auto' or omitted
+                if (plan.inRamEligible) {
+                  await ensureVmCommitHeadroom(
+                    { setJobProgress, doWarmupVmMemory },
+                    { action: 'Rebuild', neededMB: plan.neededMB, plan }
+                  );
+                  psMigrationMode = 'TempRamDisk';
+                } else if (plan.onDisk?.eligible && plan.onDisk?.stagingBase) {
+                  psMigrationMode = 'OnDisk';
+                  stagingDir = plan.onDisk.stagingBase;
+                } else {
+                  const err = conflictError(
+                    plan.inRamReason || plan.onDisk?.reason || 'Insufficient headroom for data migration.'
+                  );
+                  err.code = 'MIGRATION_CONFIRM_REQUIRED';
+                  err.migrationPlan = plan;
+                  throw err;
+                }
               }
             }
           }
@@ -682,15 +613,16 @@ export function createSettingsActions({
           sys?.defenderAvailable && nextDefender ? '1' : '0',
           '-MigrationMode',
           psMigrationMode,
+          '-TempRelPath',
+          tempRelPath,
+          '-NewTempRelPath',
+          newTempRelPath,
         ];
         if (psMigrationMode === 'OnDisk' && stagingDir) {
           psArgs.push('-StagingDir', stagingDir);
         }
-        if (prevDrive) {
-          psArgs.push('-TempRelPath', tempRelPath);
-          if (prevCfg.volume.sizeGB >= 1) {
-            psArgs.push('-OldSizeGB', String(prevCfg.volume.sizeGB));
-          }
+        if (prevDrive && prevCfg.volume.sizeGB >= 1) {
+          psArgs.push('-OldSizeGB', String(prevCfg.volume.sizeGB));
         }
         if (dismountOtherAimDisks) {
           psArgs.push('-DismountOtherAimDisks');
@@ -757,17 +689,13 @@ export function createSettingsActions({
               onMountedChange: (v) => {
                 elevMountedNewVolume = v;
               },
-              onBeforeLayout: subfolderChanged
-                ? () =>
-                    moveSubfoldersOnVolume(nextDrive, prevCfg.build.rootSubfolder, nextBuild.rootSubfolder, {
-                      skipTemp: true,
-                    })
-                : null,
               oldDriveLetterForRefresh: prevCfg.volume.driveLetter,
               relink: oldRamRoot ? { oldRamRoot, newRamRoot } : null,
               buildPendingPostRebootMount: () => ({
                 driveLetter: nextDrive,
                 previousDriveLetter,
+                previousRootSubfolder: prevCfg.build.rootSubfolder || '',
+                rootSubfolder: nextBuild.rootSubfolder || '',
                 sizeGB: nextSizeGB,
                 dynamic: nextDynamic,
                 blockSizeExp: nextBlockExp,
@@ -789,18 +717,10 @@ export function createSettingsActions({
 
   async function applyTier1InstantSettings({
     cfg,
-    sys,
-    nextDefender,
     nextBuild,
-    defenderChanged,
-    subfolderChanged,
     buildChanged,
   }) {
-    if (subfolderChanged && cfg.volume.driveLetter) {
-      await runMoveRootSubfolder(cfg.volume.driveLetter, cfg.build.rootSubfolder, nextBuild, {
-        checkBeforeJob: true,
-      });
-    } else if (buildChanged) {
+    if (buildChanged) {
       if (cfg.volume.driveLetter && fs.existsSync(`${cfg.volume.driveLetter}:\\`)) {
         const ramRoot = computeRamRoot(cfg.volume.driveLetter, nextBuild.rootSubfolder);
         syncCcacheConf(ramRoot, nextBuild.ccacheMaxSizeMB);
@@ -811,23 +731,9 @@ export function createSettingsActions({
       }));
     }
 
-    let appliedTier = 'instant';
-    if (defenderChanged && sys?.defenderAvailable) {
-      await applyAndSaveDefenderExclusion(cfg.volume.driveLetter, nextDefender);
-      appliedTier = 'security';
-    }
-
-    if ((subfolderChanged && cfg.volume.driveLetter) || (defenderChanged && sys?.defenderAvailable)) {
-      setJobProgress({
-        action: defenderChanged && sys?.defenderAvailable ? 'SetDefenderExclusion' : 'MoveRootSubfolder',
-        phase: 'finalizing',
-        elevatedState: null,
-        message: 'Refreshing environment state…',
-      });
-    }
     const snap = await buildStateSnapshot({ refreshScan: true });
     finalizeUiJobSnapshot(snap);
-    return { ok: true, tier: appliedTier, state: snap };
+    return { ok: true, tier: 'instant', state: snap };
   }
 
   async function applySettings(rawPayload = {}) {

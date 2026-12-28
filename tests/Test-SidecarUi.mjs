@@ -103,7 +103,7 @@ registerOrderedTests(test, [
   assert.equal(dom.getById('rebuild-trust-section'), null, 'Legacy inline #rebuild-trust-section must be unified into #aim-trust-modal');
   assert.equal(dom.getById('aim-trust-confirm-check'), null, '#aim-trust-confirm-check must be replaced by two-click proceed button');
   assert.equal(dom.getById('aim-trust-confirm-label'), null, '#aim-trust-confirm-label must be removed');
-  assert.equal(dom.getById('btn-confirm-aim-trust').classes.has('clear-audit-btn'), true, '#btn-confirm-aim-trust must use two-click .clear-audit-btn');
+  assert.equal(dom.getById('btn-confirm-aim-trust').classes.has('crb-confirm-btn'), true, '#btn-confirm-aim-trust must use two-click .crb-confirm-btn');
   assert.equal(indexHtml.includes('<summary>Advanced</summary>'), true, 'Advanced details summary must not repeat AIM Toolkit Source');
   assert.equal(indexHtml.includes('Advanced (AIM Toolkit Source)'), false, 'Legacy redundant Advanced summary must be removed');
   assert.equal(dom.getById('aim-trust-modal-title').innerHtml().trim(), 'Verify AIM Toolkit');
@@ -202,7 +202,7 @@ registerOrderedTests(test, [
   await hDorm.getEl('btn-settings-apply').dispatch('click');
   assert.equal(hDorm.postedActions.at(-1).build.ccacheMaxSizeMB, '', 'Blank numeric field must send empty string, not 0');
 
-  // 5c. Live sidecar SSR #crb-initial-state, /ui/*.js cache-busted routes, retired /app.js 404 & fast /api/state { cached: true }
+  // 5c. Live sidecar SSR #crb-initial-state, /app.js?v= cache-busted entry, /ui/*.js & /shared/ui/*.js ESM routes, & fast /api/state { cached: true }
   const fxFast = await createIsolatedFixture({ mountSubst: false, driveLetter: 'Q' });
   try {
     const sWarm = await fxFast.apiPost('/api/state');
@@ -215,18 +215,24 @@ registerOrderedTests(test, [
     assert.ok(ssrNode, 'GET / must inject #crb-initial-state');
     assert.equal(JSON.parse(ssrNode.innerHtml()).config.state, 'dormant');
 
+    assert.match(pageHtml, /<script\b[^>]*\btype="module"[^>]*\bsrc="\/app\.js\?v=[^"'>\s]+"/i, 'GET / must stamp ?v= cache-buster on /app.js');
+    const appResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/app.js`, {
+      headers: { 'x-sidecar-token': fxFast.uiToken },
+    });
+    assert.equal(appResp.status, 200, 'GET /app.js must return HTTP 200');
+
     for (const scriptRel of UI_SCRIPTS) {
-      const escapedRel = scriptRel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      assert.match(pageHtml, new RegExp(`<script\\b[^>]*\\bsrc="/${escapedRel}\\?v=[^"'>\\s]+"`, 'i'), `GET / must stamp ?v= cache-buster on /${scriptRel}`);
       const scriptResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/${scriptRel}`, {
         headers: { 'x-sidecar-token': fxFast.uiToken },
       });
       assert.equal(scriptResp.status, 200, `GET /${scriptRel} must return HTTP 200`);
     }
-    const legacyAppResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/app.js`, {
-      headers: { 'x-sidecar-token': fxFast.uiToken },
-    });
-    assert.equal(legacyAppResp.status, 404, 'Retired GET /app.js must return HTTP 404');
+    for (const sharedFile of ['twoClickArm.js', 'sidecarClient.js', 'themeSync.js']) {
+      const sharedResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/shared/ui/${sharedFile}`, {
+        headers: { 'x-sidecar-token': fxFast.uiToken },
+      });
+      assert.equal(sharedResp.status, 200, `GET /shared/ui/${sharedFile} must return HTTP 200`);
+    }
 
     let probeCalls = 0;
     fxFast.setProbeState(async () => {
@@ -448,6 +454,11 @@ registerOrderedTests(test, [
   assert.equal(hDorm.getEl('dock-job-popover').classList.contains('is-awaiting'), true);
   assert.equal(hDorm.getEl('dock-job-elev-badge').textContent, 'Action Required');
   assert.equal(hDorm.getEl('aim-trust-disks-warning').classList.contains('hidden'), false);
+  assert.equal(
+    hDorm.getEl('aim-trust-disks-warning').children.some((c) => /On-disk staging is skipped for driver clean re-installs/i.test(c.textContent)),
+    true,
+    'clean_reinstall option must warn that On-disk staging is skipped'
+  );
   assert.equal(hDorm.getEl('aim-trust-force-dismount-wrap').classList.contains('hidden'), false);
   assert.equal(hDorm.getEl('btn-confirm-aim-trust').disabled, false);
   assert.equal(hDorm.getEl('btn-confirm-aim-trust-label').textContent, 'Clean Re-install v20260420');
@@ -1264,7 +1275,7 @@ registerOrderedTests(test, [
   for (const opName of ['delete-build', 'delete-plugin-data', 'clear-caches', 'prune-orphans']) {
     let finishOp;
     releaseCleanup = () => {}; // truthy sentinel for actionHandler
-    hAct.ctx.window.sidecar.fetch = async (p, opts = {}) => {
+    hAct.env.window.sidecar.fetch = async (p, opts = {}) => {
       if (p === '/api/state') return { ok: true, status: 200, json: async () => ({ ok: true, state: hAct.getSnap() }) };
       if (p === '/api/action') {
         const payload = opts?.body ? JSON.parse(opts.body) : {};
@@ -1599,22 +1610,23 @@ registerOrderedTests(test, [
 
   await h.getEl('btn-settings').dispatch('click');
 
-  // 0 other AIM disks: #rebuild-other-disks-wrap hidden, #rebuild-preserve-data unchecked by default, confirm label 'Update AIM'
+  // 0 other AIM disks: #rebuild-other-disks-wrap hidden, Q4 skips OnDisk staging (#rebuild-preserve-data disabled + reboot warning), confirm label 'Update AIM'
   await h.getEl('btn-settings-update-aim').dispatch('click');
   assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
   assert.equal(h.getEl('rebuild-other-disks-wrap').classList.contains('hidden'), true);
   assert.equal(h.getEl('rebuild-preserve-data').checked, false);
-  assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, true, 'Q4 driver upgrade must skip OnDisk staging and keep preserve checkbox disabled');
+  assert.match(h.getEl('rebuild-preserve-data-label').textContent, /skipped for driver upgrade/i);
+  assert.match(h.getEl('rebuild-preserve-data-note').textContent, /will not survive a reboot-required upgrade/i);
+  assert.match(h.getEl('rebuild-impact-text').textContent, /On-disk staging is skipped for driver upgrades/i);
   assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update AIM');
-  h.getEl('rebuild-preserve-data').checked = true;
-  await h.getEl('rebuild-preserve-data').dispatch('change');
   await h.getEl('btn-confirm-rebuild').dispatch('click');
   assert.equal(h.postedActions.at(-1).action, 'update-aim');
-  assert.equal(h.postedActions.at(-1).migrationMode, 'on-disk');
-  assert.equal(h.postedActions.at(-1).preserveData, true);
+  assert.equal(h.postedActions.at(-1).migrationMode, 'none');
+  assert.equal(h.postedActions.at(-1).preserveData, false);
   assert.equal(h.postedActions.at(-1).dismountOtherAimDisks, false);
 
-  // >0 other AIM disks: lists T:\, unchecked -> 'Update In-Place (Reboot Required)', toggle dismount -> 'Update AIM' + enables staging
+  // >0 other AIM disks: lists T:\, unchecked -> 'Update In-Place (Reboot Required)' with reboot warning, toggle dismount -> 'Update AIM' (staging still skipped)
   await h.pushStream({
     ...h.getSnap(),
     seq: 2,
@@ -1626,18 +1638,18 @@ registerOrderedTests(test, [
   assert.match(h.getEl('rebuild-dismount-other-disks-label').textContent, /T:\\/);
   assert.equal(h.getEl('rebuild-dismount-other-disks').checked, false);
   assert.equal(h.getEl('rebuild-preserve-data').disabled, true);
+  assert.match(h.getEl('rebuild-impact-text').textContent, /will not survive the reboot/i);
   assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update In-Place (Reboot Required)');
 
   h.getEl('rebuild-dismount-other-disks').checked = true;
   await h.getEl('rebuild-dismount-other-disks').dispatch('change');
   assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update AIM');
-  assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, true, 'Q4 driver upgrade skips OnDisk staging even when dismounting other disks');
   assert.equal(h.getEl('rebuild-preserve-data').checked, false);
-  h.getEl('rebuild-preserve-data').checked = true;
-  await h.getEl('rebuild-preserve-data').dispatch('change');
   await h.getEl('btn-confirm-rebuild').dispatch('click');
   assert.equal(h.postedActions.at(-1).dismountOtherAimDisks, true);
-  assert.equal(h.postedActions.at(-1).migrationMode, 'on-disk');
+  assert.equal(h.postedActions.at(-1).migrationMode, 'none');
+  assert.equal(h.postedActions.at(-1).preserveData, false);
 
   // Adopted disk: submits update-aim directly without opening #rebuild-modal
   await h.pushStream({
@@ -2141,7 +2153,7 @@ registerOrderedTests(test, [
         }),
       });
 
-      const G = h.ctx.__crbUi;
+      const G = h.crb;
       assert.equal(G.hasActiveVolumeLock({ builds: [], plugins: [], testLocks: [] }), false);
       assert.equal(G.hasActiveVolumeLock({ builds: [], plugins: [], testLocks: [{ pid: 4242, project: 'esp' }] }), true);
 

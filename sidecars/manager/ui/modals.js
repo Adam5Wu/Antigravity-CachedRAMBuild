@@ -1,19 +1,33 @@
+import { DOCK_JOB_AUTOCLOSE_MS, formatBytesMB, formatBlockSizeShort } from './state.js';
+
 /*
  * Cached RAM Build Side Pane — Trust Resolution & Rebuild/Migration Modals.
- * Classic strict-mode IIFE; shares symbols on globalThis.__crbUi.
  */
-(() => {
-  'use strict';
 
-  const G = (globalThis.__crbUi = globalThis.__crbUi || {});
+export function formatTrustSummaryText(trust) {
+  if (trust?.status === 'unrecorded') {
+    return `AIM Toolkit v${trust.installedVersion || '?'} is not trusted yet. Confirming will save checksums for your installed files.`;
+  }
+  return `Installed AIM Toolkit files changed (${trust?.recordedVersion || '?'} \u2192 ${trust?.installedVersion || '?'}). Confirming will update the saved checksums.`;
+}
+
+export function hasActiveVolumeLock(scan) {
+  return Boolean(
+    (scan?.builds || []).some((b) => b.locked) ||
+    (scan?.plugins || []).some((p) => p.locked) ||
+    (scan?.testLocks?.length > 0)
+  );
+}
+
+export function formatStagingDriveLabel(onDisk, fallback = 'local disk') {
+  const raw = String(onDisk?.stagingDrive || onDisk?.stagingBase || fallback).trim();
+  if (!raw) return fallback;
+  return raw.replace(/^([A-Za-z]:)[\\/]+$/, '$1');
+}
+
+export function createModalsController(state, dock) {
+  const { doc, $, ui, apiPostJson, disarmConfirm } = state;
   const {
-    $,
-    ui,
-    DOCK_JOB_AUTOCLOSE_MS,
-    apiPostJson,
-    formatBytesMB,
-    formatBlockSizeShort,
-    disarmConfirm,
     isOperationLocked,
     syncViewLockUi,
     clearJobProgressTimer,
@@ -22,21 +36,28 @@
     resumeJobProgressFromConfirmation,
     completeJobProgress,
     failJobProgress,
-  } = G;
+  } = dock;
+
+  const callbacks = {
+    collectSettingsPayload: null,
+  };
+
+  function bindCallbacks(next = {}) {
+    Object.assign(callbacks, next);
+  }
 
   function renderTrustDiffList(containerEl, trust) {
     if (!containerEl) return;
     containerEl.innerHTML = '';
-    containerEl.textContent = '';
     const changes = Array.isArray(trust?.changedFiles) ? trust.changedFiles : [];
     if (changes.length === 0) {
-      const row = document.createElement('div');
+      const row = doc.createElement('div');
       row.className = 'trust-diff-row';
-      const nameEl = document.createElement('span');
+      const nameEl = doc.createElement('span');
       nameEl.className = 'trust-diff-name';
       const shortDigest = trust?.manifestSha256 ? String(trust.manifestSha256).slice(0, 12) : 'unknown';
       nameEl.textContent = `Checksum ${shortDigest}\u2026`;
-      const kindEl = document.createElement('span');
+      const kindEl = doc.createElement('span');
       kindEl.className = `trust-diff-kind ${trust?.status === 'drifted' ? 'modified' : 'added'}`;
       kindEl.textContent = trust?.status || 'unrecorded';
       row.append(nameEl, kindEl);
@@ -44,12 +65,12 @@
       return;
     }
     for (const ch of changes) {
-      const row = document.createElement('div');
+      const row = doc.createElement('div');
       row.className = 'trust-diff-row';
-      const nameEl = document.createElement('span');
+      const nameEl = doc.createElement('span');
       nameEl.className = 'trust-diff-name';
       nameEl.textContent = ch.name;
-      const kindEl = document.createElement('span');
+      const kindEl = doc.createElement('span');
       const kind = ch.kind || 'modified';
       kindEl.className = `trust-diff-kind ${kind}`;
       kindEl.textContent = kind;
@@ -59,13 +80,6 @@
       row.append(nameEl, kindEl);
       containerEl.appendChild(row);
     }
-  }
-
-  function formatTrustSummaryText(trust) {
-    if (trust?.status === 'unrecorded') {
-      return `AIM Toolkit v${trust.installedVersion || '?'} is not trusted yet. Confirming will save checksums for your installed files.`;
-    }
-    return `Installed AIM Toolkit files changed (${trust?.recordedVersion || '?'} \u2192 ${trust?.installedVersion || '?'}). Confirming will update the saved checksums.`;
   }
 
   function getSelectedTrustOption() {
@@ -87,24 +101,31 @@
 
     const plan = modal.resolutionPlan || {};
     const isDestructive = Boolean(selected?.destructive);
+    const isCleanReinstall = String(selected?.id || '').startsWith('clean_reinstall');
     const disksWrap = $('aim-trust-disks-warning');
     if (disksWrap) {
       if (isDestructive) {
         const disks = Array.isArray(plan.affectedDisks) ? plan.affectedDisks : [];
         disksWrap.innerHTML = '';
-        disksWrap.textContent = '';
         disksWrap.className = 'callout warn';
         if (disks.length === 0) {
           disksWrap.textContent = 'No active RAMDisks will be affected.';
         } else {
-          const titleLine = document.createElement('div');
+          const titleLine = doc.createElement('div');
           titleLine.textContent = `RAMDisks that will be wiped (${disks.length}):`;
           disksWrap.appendChild(titleLine);
           for (const d of disks) {
-            const line = document.createElement('div');
+            const line = doc.createElement('div');
             line.className = 'trust-disk-item';
             line.textContent = `\u2022 ${d.impactSummary || `${d.driveLetter}:\\ (${d.sizeGB} GB): all files will be lost.`}`;
             disksWrap.appendChild(line);
+          }
+          if (isCleanReinstall) {
+            const warnLine = doc.createElement('div');
+            warnLine.className = 'trust-disk-item';
+            warnLine.textContent =
+              'On-disk staging is skipped for driver clean re-installs \u2014 build and cache data will not survive a reboot-required upgrade.';
+            disksWrap.appendChild(warnLine);
           }
         }
         disksWrap.classList.remove('hidden');
@@ -132,7 +153,7 @@
     }
     if (btn) {
       const variant = selected?.buttonVariant || 'warn';
-      btn.className = `btn ${variant} clear-audit-btn`;
+      btn.className = `btn ${variant} crb-confirm-btn`;
       btn.disabled = isOperationLocked();
     }
   }
@@ -224,12 +245,11 @@
     const optionsEl = $('aim-trust-options');
     if (optionsEl) {
       optionsEl.innerHTML = '';
-      optionsEl.textContent = '';
       const opts = Array.isArray(plan.options) ? plan.options : [];
       for (const opt of opts) {
-        const card = document.createElement('label');
+        const card = doc.createElement('label');
         card.className = `trust-option-card${opt.discouraged ? ' is-discouraged' : ''}${opt.id === defaultOpt ? ' is-selected' : ''}`;
-        const radio = document.createElement('input');
+        const radio = doc.createElement('input');
         radio.type = 'radio';
         radio.name = 'aim-trust-option';
         radio.value = opt.id;
@@ -239,14 +259,14 @@
           ui.aimTrustModal.selectedOptionId = opt.id;
           syncAimTrustModalSelection();
         });
-        const body = document.createElement('div');
+        const body = doc.createElement('div');
         body.className = 'trust-option-body';
-        const header = document.createElement('div');
+        const header = doc.createElement('div');
         header.className = 'trust-option-header';
         header.textContent = opt.label || opt.id;
         body.appendChild(header);
         if (opt.description) {
-          const desc = document.createElement('div');
+          const desc = doc.createElement('div');
           desc.className = 'trust-option-desc';
           desc.textContent = opt.description;
           body.appendChild(desc);
@@ -297,14 +317,6 @@
     if (sync) {
       syncViewLockUi();
     }
-  }
-
-  function hasActiveVolumeLock(scan) {
-    return Boolean(
-      (scan?.builds || []).some((b) => b.locked) ||
-      (scan?.plugins || []).some((p) => p.locked) ||
-      (scan?.testLocks?.length > 0)
-    );
   }
 
   function refreshRebuildModalLocks(snap = ui.snapshot) {
@@ -372,15 +384,14 @@
     ];
 
     diffEl.innerHTML = '';
-    diffEl.textContent = '';
     parts.forEach((item, idx) => {
       if (idx > 0) {
-        const sep = document.createElement('span');
+        const sep = doc.createElement('span');
         sep.className = 'rebuild-diff-sep';
         sep.textContent = '\u00b7';
         diffEl.appendChild(sep);
       }
-      const span = document.createElement('span');
+      const span = doc.createElement('span');
       span.className = item.changed ? 'rebuild-diff-changed' : 'rebuild-diff-item';
       span.textContent = item.text;
       diffEl.appendChild(span);
@@ -391,8 +402,7 @@
     const diffEl = $('rebuild-diff-list');
     if (!diffEl) return;
     diffEl.innerHTML = '';
-    diffEl.textContent = '';
-    const span = document.createElement('span');
+    const span = doc.createElement('span');
     span.className = 'rebuild-diff-changed';
     span.textContent = `AIM Toolkit v${installedVersion || '?'} \u2192 v${targetVersion || '?'}${isPinnedTarget ? ' (verified)' : ' (unverified)'}`;
     diffEl.appendChild(span);
@@ -410,12 +420,6 @@
       const span = btn.querySelector?.('span');
       if (span) span.textContent = labelText;
     }
-  }
-
-  function formatStagingDriveLabel(onDisk, fallback = 'local disk') {
-    const raw = String(onDisk?.stagingDrive || onDisk?.stagingBase || fallback).trim();
-    if (!raw) return fallback;
-    return raw.replace(/^([A-Za-z]:)[\\/]+$/, '$1');
   }
 
   function configurePreserveCheckboxForPlan(plan, { allowInRam = false, defaultCheckedIfInRam = false, resetChecked = true } = {}) {
@@ -487,7 +491,7 @@
     }
   }
 
-  function syncRebuildModalUi({ initDefaults = false, resetPreserveForDismountToggle = false } = {}) {
+  function syncRebuildModalUi({ initDefaults = false } = {}) {
     const modal = ui.rebuildModal;
     const snap = ui.snapshot;
     if (!modal || !snap) return;
@@ -553,46 +557,58 @@
           preserveChk.checked = false;
           preserveChk.disabled = true;
         }
-        if (preserveLbl) preserveLbl.textContent = 'Preserve RAMDisk data via Smart On-Disk Staging';
+        if (preserveLbl) preserveLbl.textContent = 'Preserve RAMDisk data (skipped for driver upgrade)';
         if (preserveNote) {
-          preserveNote.textContent = `Skipped while other AIM virtual disks remain mounted (${driveLabel} stays live until reboot).`;
+          preserveNote.textContent = `On-disk staging is skipped while other AIM virtual disks remain mounted (${driveLabel} stays live until reboot, and build/cache data will not survive the reboot).`;
           preserveNote.classList.remove('hidden');
         }
         modalEl?.classList.remove('danger-card');
         modalEl?.classList.add('is-safe-migration');
         if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
         if (impactEl) {
-          impactEl.className = 'callout info';
-          impactEl.textContent = `Runs AIM Toolkit upgrade in-place while keeping ${driveLabel} and ${otherLetters} mounted. A Windows reboot will be required to activate the updated driver.`;
+          impactEl.className = 'callout warn';
+          impactEl.textContent = `Runs AIM Toolkit upgrade in-place while keeping ${driveLabel} and ${otherLetters} mounted. A Windows reboot will be required to activate the updated driver \u2014 build and cache data on ${driveLabel} will not survive the reboot.`;
         }
         setRebuildConfirmButtonAppearance('warn', 'Update In-Place (Reboot Required)');
       } else {
         if (forceWrap) forceWrap.classList.remove('hidden');
-        configurePreserveCheckboxForPlan(plan, {
-          allowInRam: false,
-          defaultCheckedIfInRam: false,
-          resetChecked: initDefaults || resetPreserveForDismountToggle,
-        });
-        const preserveChecked = Boolean(plan?.hasUserData && preserveChk && !preserveChk.disabled && preserveChk.checked);
-        const hasDataLoss = Boolean((plan ? plan.hasUserData : true) && !preserveChecked);
-        modalEl?.classList.toggle('danger-card', hasDataLoss);
-        modalEl?.classList.toggle('is-safe-migration', !hasDataLoss);
-        if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
-        if (impactEl) {
-          if (preserveChecked) {
-            const onDisk = plan?.onDisk || {};
-            const driveText = formatStagingDriveLabel(onDisk);
+        if (plan && !plan.hasUserData) {
+          configurePreserveCheckboxForPlan(plan, {
+            allowInRam: false,
+            defaultCheckedIfInRam: false,
+            resetChecked: true,
+          });
+          modalEl?.classList.remove('danger-card');
+          modalEl?.classList.add('is-safe-migration');
+          if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
+          if (impactEl) {
             impactEl.className = 'callout info';
-            impactEl.textContent = `Stages RAMDisk data to ${driveText}, dismounts ${driveLabel}, upgrades AIM Toolkit, remounts, restores data, and relinks tracked junctions (zero reboot).`;
-          } else if (plan && !plan.hasUserData) {
-            impactEl.className = 'callout info';
-            impactEl.textContent = `Dismounts ${driveLabel}, upgrades AIM Toolkit, and remounts cleanly with zero reboot.`;
-          } else {
-            impactEl.className = 'callout warn';
-            impactEl.textContent = `Dismounts ${driveLabel} (wiping ${buildCount} build(s) (${formatBytesMB(scan.buildsBytes)}), caches (${formatBytesMB(scan.cachesBytes)}), and plugin data (${formatBytesMB(scan.pluginsBytes)})), upgrades AIM Toolkit, remounts, and relinks tracked junctions (zero reboot).`;
+            impactEl.textContent = `Dismounts ${driveLabel}, upgrades AIM Toolkit, and remounts cleanly. Note: if a Windows reboot is required to complete the driver upgrade, RAMDisk contents will not survive the reboot.`;
           }
+          setRebuildConfirmButtonAppearance('primary', 'Update AIM');
+        } else {
+          if (preserveWrap) preserveWrap.classList.remove('hidden');
+          if (preserveChk) {
+            preserveChk.checked = false;
+            preserveChk.disabled = true;
+          }
+          if (preserveLbl) preserveLbl.textContent = 'Preserve RAMDisk data (skipped for driver upgrade)';
+          if (preserveNote) {
+            const skipReason = plan?.onDisk?.reason && !plan?.onDisk?.eligible ? plan.onDisk.reason : '';
+            preserveNote.textContent = skipReason
+              ? `${skipReason} Build and cache data will not survive a reboot-required upgrade.`
+              : 'On-disk staging is skipped for driver upgrades; build and cache data will not survive a reboot-required upgrade.';
+            preserveNote.classList.remove('hidden');
+          }
+          modalEl?.classList.add('danger-card');
+          modalEl?.classList.remove('is-safe-migration');
+          if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
+          if (impactEl) {
+            impactEl.className = 'callout warn';
+            impactEl.textContent = `Dismounts ${driveLabel} (wiping ${buildCount} build(s) (${formatBytesMB(scan.buildsBytes)}), caches (${formatBytesMB(scan.cachesBytes)}), and plugin data (${formatBytesMB(scan.pluginsBytes)})), upgrades AIM Toolkit, remounts, and relinks tracked junctions. On-disk staging is skipped for driver upgrades \u2014 build and cache data will not survive a reboot-required upgrade.`;
+          }
+          setRebuildConfirmButtonAppearance('danger', 'Update AIM');
         }
-        setRebuildConfirmButtonAppearance(hasDataLoss ? 'danger' : 'primary', 'Update AIM');
       }
 
       syncRebuildConfirmButtonState();
@@ -710,7 +726,7 @@
   function openRebuildModalForSettings({ migrationPlan = null, fallbackNotice = null } = {}) {
     if (!ui.snapshot) return;
     const cfg = ui.snapshot.config;
-    const nextSettings = G.collectSettingsPayload();
+    const nextSettings = callbacks.collectSettingsPayload();
     const driveChanged = nextSettings.volume.driveLetter !== cfg.volume.driveLetter;
     const geometryChanged =
       nextSettings.volume.sizeGB !== cfg.volume.sizeGB ||
@@ -755,26 +771,18 @@
     setRebuildConfirmOpen(true);
   }
 
-  Object.assign(G, {
-    renderTrustDiffList,
-    formatTrustSummaryText,
+  return {
+    bindCallbacks,
     getSelectedTrustOption,
-    syncAimTrustModalSelection,
-    syncRebuildConfirmButtonState,
     openAimTrustModal,
     closeAimTrustModal,
     setRebuildConfirmOpen,
     hasActiveVolumeLock,
     refreshRebuildModalLocks,
-    renderRebuildDiff,
-    renderUpdateAimDiff,
-    setRebuildConfirmButtonAppearance,
-    formatStagingDriveLabel,
-    configurePreserveCheckboxForPlan,
+    syncRebuildConfirmButtonState,
     syncRebuildModalUi,
-    fetchMigrationPlan,
     fetchMigrationPlanWithFallback,
     openRebuildModalForSettings,
     openRebuildModalForUpdateAim,
-  });
-})();
+  };
+}

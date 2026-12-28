@@ -13,7 +13,7 @@ param(
     [Parameter(Mandatory = $false)]
     [ValidateSet(
         'Install', 'Mount', 'Rebuild', 'SetDefenderExclusion', 'SetVolumeLabel',
-        'MoveDriveLetter', 'Unmount', 'UninstallAll',
+        'ApplyInPlaceSettings', 'MoveDriveLetter', 'Unmount', 'UninstallAll',
         'SelfUpdate', 'InstallSelf', 'InspectAimTrust', 'InspectAimCab'
     )]
     [string]$Action = '',
@@ -107,6 +107,11 @@ param(
     [string]$TempRelPath = '',
 
     [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
+    [AllowNull()]
+    [string]$NewTempRelPath = '',
+
+    [Parameter(Mandatory = $false)]
     [ValidateRange(0, 128)]
     [int]$OldSizeGB = 0,
 
@@ -196,6 +201,137 @@ function Test-PreludeProgramFilesPath {
     return $false
 }
 
+function Assert-PreludeAncestryAndLibSafe {
+    param([string]$RootFull)
+
+    $fsRoot = [System.IO.Path]::GetPathRoot($RootFull)
+    $cur = $RootFull
+    while (-not [string]::IsNullOrEmpty($cur)) {
+        if ([System.IO.Directory]::Exists($cur) -or [System.IO.File]::Exists($cur)) {
+            if (([System.IO.File]::GetAttributes($cur) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Unsafe provisioner path '${cur}': ReparsePoint detected in ancestry."
+            }
+        }
+        if ($cur.Equals($fsRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $cur.Equals($fsRoot.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $pObj = [System.IO.Directory]::GetParent($cur)
+        if ($null -eq $pObj) { break }
+        $cur = $pObj.FullName
+    }
+
+    $libDir = [System.IO.Path]::Combine($RootFull, 'lib')
+    if (-not [System.IO.Directory]::Exists($libDir)) {
+        throw "Provisioner lib directory missing: '${libDir}'."
+    }
+    if (([System.IO.File]::GetAttributes($libDir) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Unsafe provisioner lib directory '${libDir}': ReparsePoint detected."
+    }
+    return $libDir
+}
+
+function Assert-PreludePathStreams {
+    param([string]$TargetPath, [string]$Label, [bool]$AllowZoneId)
+
+    $streams = @(Get-Item -LiteralPath $TargetPath -Stream * -ErrorAction Stop)
+    foreach ($st in $streams) {
+        if ($st.Stream -eq ':$DATA') { continue }
+        if ($AllowZoneId -and ($st.Stream -eq 'Zone.Identifier')) { continue }
+        throw "Unexpected alternate data stream '$($st.Stream)' detected on '${Label}'."
+    }
+}
+
+function Assert-PreludeAdminAcl {
+    param([string]$TargetPath, [bool]$IsDir, [bool]$RequireProtected)
+
+    $allowedAdminSids = @('S-1-5-32-544', 'S-1-5-18')
+    $dangerousMask = [int64](0x2L -bor 0x4L -bor 0x10L -bor 0x40L -bor 0x100L -bor 0x10000L -bor 0x40000L -bor 0x80000L -bor 0x10000000L -bor 0x40000000L)
+    $sec = if ($IsDir) {
+        [System.IO.Directory]::GetAccessControl($TargetPath, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
+    }
+    else {
+        [System.IO.File]::GetAccessControl($TargetPath, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
+    }
+    if ($RequireProtected -and (-not $sec.AreAccessRulesProtected)) {
+        throw "Provisioner root '${TargetPath}' must have protected ACL (AreAccessRulesProtected=true)."
+    }
+    $owner = $sec.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($null -eq $owner -or ($allowedAdminSids -notcontains $owner.Value)) {
+        throw "Provisioner path '${TargetPath}' is not owned by Administrators or SYSTEM."
+    }
+    foreach ($rule in $sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($null -eq $rule -or $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        if ($allowedAdminSids -contains $rule.IdentityReference.Value) { continue }
+        if (((([int64][int]$rule.FileSystemRights) -band 0xFFFFFFFFL) -band $dangerousMask) -ne 0) {
+            throw "Provisioner path '${TargetPath}' grants disallowed write access to '$($rule.IdentityReference.Value)'."
+        }
+    }
+}
+
+function Assert-PreludeManifestIntegrity {
+    param(
+        [string]$RootFull,
+        [string[]]$ExpectedCoreFiles,
+        [bool]$IsInstallSelf,
+        [bool]$RequireProdAcl,
+        [bool]$ProvJsonExists,
+        [string]$ProvJsonPath
+    )
+
+    if ($IsInstallSelf) {
+        $metaObj = ([System.IO.File]::ReadAllText([System.IO.Path]::Combine($RootFull, 'manifest-meta.json'), [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+        if ($null -eq $metaObj -or [int]$metaObj.protocol -lt 1 -or [string]::IsNullOrWhiteSpace([string]$metaObj.version) -or [string]::IsNullOrWhiteSpace([string]$metaObj.releaseTag)) {
+            throw 'Invalid manifest-meta.json in InstallSelf staging source.'
+        }
+        $catObj = ([System.IO.File]::ReadAllText([System.IO.Path]::Combine($RootFull, 'trusted-aim-releases.json'), [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+        if ($null -eq $catObj -or [int]$catObj.schemaVersion -ne 1 -or $null -eq $catObj.releases) {
+            throw 'Invalid trusted-aim-releases.json in InstallSelf staging source.'
+        }
+        return
+    }
+
+    if ($RequireProdAcl -and (-not $ProvJsonExists)) {
+        throw "Missing integrity manifest 'provisioner.json' in '${RootFull}'."
+    }
+
+    if ($ProvJsonExists) {
+        $pj = ([System.IO.File]::ReadAllText($ProvJsonPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+        if ($null -eq $pj -or $null -eq $pj.files) {
+            throw "Invalid provisioner.json in '${RootFull}'."
+        }
+        $pjMap = @{}
+        foreach ($prop in $pj.files.PSObject.Properties) {
+            $pjMap[([string]$prop.Name).Replace('\', '/')] = ([string]$prop.Value).Trim().ToUpperInvariant()
+        }
+        if ($pjMap.Count -ne $ExpectedCoreFiles.Count) {
+            throw "provisioner.json files count mismatch (expected $($ExpectedCoreFiles.Count), got $($pjMap.Count))."
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            foreach ($ef in $ExpectedCoreFiles) {
+                if (-not $pjMap.ContainsKey($ef)) {
+                    throw "provisioner.json is missing entry for '${ef}'."
+                }
+                $diskP = [System.IO.Path]::Combine($RootFull, ($ef -replace '/', '\'))
+                $fs = [System.IO.File]::Open($diskP, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                try {
+                    $actualHex = ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToUpperInvariant()
+                }
+                finally {
+                    $fs.Dispose()
+                }
+                if ($actualHex -ne $pjMap[$ef]) {
+                    throw "Integrity check failed for '${ef}': provisioner.json SHA-256 mismatch."
+                }
+            }
+        }
+        finally {
+            $sha.Dispose()
+        }
+    }
+}
+
 function Invoke-ProvisionerSelfCheckPrelude {
     param(
         [string]$RootDir,
@@ -215,7 +351,6 @@ function Invoke-ProvisionerSelfCheckPrelude {
         }
     }
 
-    # Unit-test dot-source bypass requires -TestOnlyTrustSource
     if ($IsDotSourced -and $IsTestOnly) {
         return
     }
@@ -231,32 +366,8 @@ function Invoke-ProvisionerSelfCheckPrelude {
         }
     }
 
-    # Verify zero reparse points along $RootDir ancestry
     $rootFull = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
-    $fsRoot = [System.IO.Path]::GetPathRoot($rootFull)
-    $cur = $rootFull
-    while (-not [string]::IsNullOrEmpty($cur)) {
-        if ([System.IO.Directory]::Exists($cur) -or [System.IO.File]::Exists($cur)) {
-            if (([System.IO.File]::GetAttributes($cur) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Unsafe provisioner path '${cur}': ReparsePoint detected in ancestry."
-            }
-        }
-        if ($cur.Equals($fsRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
-            $cur.Equals($fsRoot.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
-            break
-        }
-        $pObj = [System.IO.Directory]::GetParent($cur)
-        if ($null -eq $pObj) { break }
-        $cur = $pObj.FullName
-    }
-
-    $libDir = [System.IO.Path]::Combine($rootFull, 'lib')
-    if (-not [System.IO.Directory]::Exists($libDir)) {
-        throw "Provisioner lib directory missing: '${libDir}'."
-    }
-    if (([System.IO.File]::GetAttributes($libDir) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Unsafe provisioner lib directory '${libDir}': ReparsePoint detected."
-    }
+    $libDir = Assert-PreludeAncestryAndLibSafe -RootFull $rootFull
 
     $expectedCoreFiles = @(
         'Elevated-AimProvisioner.ps1',
@@ -300,49 +411,13 @@ function Invoke-ProvisionerSelfCheckPrelude {
     }
 
     $allowZoneId = ($isInstallSelf -or $IsTestOnly)
-    $assertStreams = {
-        param([string]$TargetPath, [string]$Label)
-        $streams = @(Get-Item -LiteralPath $TargetPath -Stream * -ErrorAction Stop)
-        foreach ($st in $streams) {
-            if ($st.Stream -eq ':$DATA') { continue }
-            if ($allowZoneId -and ($st.Stream -eq 'Zone.Identifier')) { continue }
-            throw "Unexpected alternate data stream '$($st.Stream)' detected on '${Label}'."
-        }
-    }
-
-    $allowedAdminSids = @('S-1-5-32-544', 'S-1-5-18')
-    $dangerousMask = [int64](0x2L -bor 0x4L -bor 0x10L -bor 0x40L -bor 0x100L -bor 0x10000L -bor 0x40000L -bor 0x80000L -bor 0x10000000L -bor 0x40000000L)
-    $assertAdminAcl = {
-        param([string]$TargetPath, [bool]$IsDir, [bool]$RequireProtected)
-        $sec = if ($IsDir) {
-            [System.IO.Directory]::GetAccessControl($TargetPath, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
-        }
-        else {
-            [System.IO.File]::GetAccessControl($TargetPath, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
-        }
-        if ($RequireProtected -and (-not $sec.AreAccessRulesProtected)) {
-            throw "Provisioner root '${TargetPath}' must have protected ACL (AreAccessRulesProtected=true)."
-        }
-        $owner = $sec.GetOwner([System.Security.Principal.SecurityIdentifier])
-        if ($null -eq $owner -or ($allowedAdminSids -notcontains $owner.Value)) {
-            throw "Provisioner path '${TargetPath}' is not owned by Administrators or SYSTEM."
-        }
-        foreach ($rule in $sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-            if ($null -eq $rule -or $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
-            if ($allowedAdminSids -contains $rule.IdentityReference.Value) { continue }
-            if (((([int64][int]$rule.FileSystemRights) -band 0xFFFFFFFFL) -band $dangerousMask) -ne 0) {
-                throw "Provisioner path '${TargetPath}' grants disallowed write access to '$($rule.IdentityReference.Value)'."
-            }
-        }
-    }
-
     $requireProdAcl = (-not $isInstallSelf) -and (-not $IsTestOnly)
     if ($requireProdAcl) {
-        & $assertAdminAcl $rootFull $true $true
-        & $assertAdminAcl $libDir $true $false
+        Assert-PreludeAdminAcl -TargetPath $rootFull -IsDir $true -RequireProtected $true
+        Assert-PreludeAdminAcl -TargetPath $libDir -IsDir $true -RequireProtected $false
     }
-    & $assertStreams $rootFull '.'
-    & $assertStreams $libDir 'lib'
+    Assert-PreludePathStreams -TargetPath $rootFull -Label '.' -AllowZoneId $allowZoneId
+    Assert-PreludePathStreams -TargetPath $libDir -Label 'lib' -AllowZoneId $allowZoneId
 
     $dirInfo = New-Object System.IO.DirectoryInfo($rootFull)
     foreach ($sub in @($dirInfo.GetDirectories('*', [System.IO.SearchOption]::AllDirectories))) {
@@ -368,15 +443,15 @@ function Invoke-ProvisionerSelfCheckPrelude {
             }
         }
         [void]$seenRel.Add($rel)
-        & $assertStreams $fi.FullName $rel
+        Assert-PreludePathStreams -TargetPath $fi.FullName -Label $rel -AllowZoneId $allowZoneId
         if ($requireProdAcl) {
-            & $assertAdminAcl $fi.FullName $false $false
+            Assert-PreludeAdminAcl -TargetPath $fi.FullName -IsDir $false -RequireProtected $false
         }
     }
 
     if (-not [string]::IsNullOrEmpty($sharedSafeDeletePath)) {
         [void]$seenRel.Add('lib/SafeDelete.ps1')
-        & $assertStreams $sharedSafeDeletePath 'shared/ps/SafeDelete.ps1'
+        Assert-PreludePathStreams -TargetPath $sharedSafeDeletePath -Label 'shared/ps/SafeDelete.ps1' -AllowZoneId $allowZoneId
     }
 
     foreach ($ef in $expectedCoreFiles) {
@@ -385,57 +460,13 @@ function Invoke-ProvisionerSelfCheckPrelude {
         }
     }
 
-    if ($isInstallSelf) {
-        $metaObj = ([System.IO.File]::ReadAllText([System.IO.Path]::Combine($rootFull, 'manifest-meta.json'), [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
-        if ($null -eq $metaObj -or [int]$metaObj.protocol -lt 1 -or [string]::IsNullOrWhiteSpace([string]$metaObj.version) -or [string]::IsNullOrWhiteSpace([string]$metaObj.releaseTag)) {
-            throw 'Invalid manifest-meta.json in InstallSelf staging source.'
-        }
-        $catObj = ([System.IO.File]::ReadAllText([System.IO.Path]::Combine($rootFull, 'trusted-aim-releases.json'), [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
-        if ($null -eq $catObj -or [int]$catObj.schemaVersion -ne 1 -or $null -eq $catObj.releases) {
-            throw 'Invalid trusted-aim-releases.json in InstallSelf staging source.'
-        }
-        return
-    }
-
-    if ($requireProdAcl -and (-not $provJsonExists)) {
-        throw "Missing integrity manifest 'provisioner.json' in '${rootFull}'."
-    }
-
-    if ($provJsonExists) {
-        $pj = ([System.IO.File]::ReadAllText($provJsonPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
-        if ($null -eq $pj -or $null -eq $pj.files) {
-            throw "Invalid provisioner.json in '${rootFull}'."
-        }
-        $pjMap = @{}
-        foreach ($prop in $pj.files.PSObject.Properties) {
-            $pjMap[([string]$prop.Name).Replace('\', '/')] = ([string]$prop.Value).Trim().ToUpperInvariant()
-        }
-        if ($pjMap.Count -ne $expectedCoreFiles.Count) {
-            throw "provisioner.json files count mismatch (expected $($expectedCoreFiles.Count), got $($pjMap.Count))."
-        }
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            foreach ($ef in $expectedCoreFiles) {
-                if (-not $pjMap.ContainsKey($ef)) {
-                    throw "provisioner.json is missing entry for '${ef}'."
-                }
-                $diskP = [System.IO.Path]::Combine($rootFull, ($ef -replace '/', '\'))
-                $fs = [System.IO.File]::Open($diskP, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-                try {
-                    $actualHex = ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToUpperInvariant()
-                }
-                finally {
-                    $fs.Dispose()
-                }
-                if ($actualHex -ne $pjMap[$ef]) {
-                    throw "Integrity check failed for '${ef}': provisioner.json SHA-256 mismatch."
-                }
-            }
-        }
-        finally {
-            $sha.Dispose()
-        }
-    }
+    Assert-PreludeManifestIntegrity `
+        -RootFull $rootFull `
+        -ExpectedCoreFiles $expectedCoreFiles `
+        -IsInstallSelf $isInstallSelf `
+        -RequireProdAcl $requireProdAcl `
+        -ProvJsonExists $provJsonExists `
+        -ProvJsonPath $provJsonPath
 }
 
 $script:IsDotSourcedInvocation = ($MyInvocation.InvocationName -eq '.')
@@ -486,7 +517,7 @@ function Invoke-ProvisionerMain {
     )
 
     if ([string]::IsNullOrWhiteSpace($Action)) {
-        throw 'Missing required parameter -Action (expected: Install, Mount, Rebuild, SetDefenderExclusion, SetVolumeLabel, MoveDriveLetter, Unmount, UninstallAll, SelfUpdate, InstallSelf, InspectAimTrust, InspectAimCab).'
+        throw 'Missing required parameter -Action (expected: Install, Mount, Rebuild, SetDefenderExclusion, SetVolumeLabel, ApplyInPlaceSettings, MoveDriveLetter, Unmount, UninstallAll, SelfUpdate, InstallSelf, InspectAimTrust, InspectAimCab).'
     }
 
     if ($Action -eq 'InspectAimTrust') {
@@ -560,7 +591,7 @@ function Invoke-ProvisionerMain {
         throw '-RefreshTrustedAimHashes cannot be used together with -InstallerPath.'
     }
     if ($RefreshTrustedAimHashes) {
-        if (($Action -in @('Unmount', 'SetDefenderExclusion', 'SetVolumeLabel')) -or $isUninstallDriverFalse) {
+        if (($Action -in @('Unmount', 'SetDefenderExclusion', 'SetVolumeLabel', 'ApplyInPlaceSettings')) -or $isUninstallDriverFalse) {
             throw "-RefreshTrustedAimHashes cannot be used with action '${Action}' without driver uninstall."
         }
         if ([string]::IsNullOrWhiteSpace($ExpectedInstalledDigest) -or (-not [regex]::IsMatch($ExpectedInstalledDigest, '\A[0-9a-fA-F]{64}\z'))) {
@@ -579,8 +610,13 @@ function Invoke-ProvisionerMain {
     else {
         Assert-ValidRebuildTempRamDiskArgs -MigrationModeValue $MigrationMode -InstallerPathValue $InstallerPath -IsCleanReinstall:$CleanReinstall
     }
-    if ((-not [string]::IsNullOrWhiteSpace($TempRelPath)) -and ($Action -notin @('Rebuild', 'MoveDriveLetter'))) {
-        throw "-TempRelPath can only be used with -Action Rebuild or -Action MoveDriveLetter (got '${Action}')."
+    $tempRelActions = @('Install', 'Mount', 'Rebuild', 'MoveDriveLetter', 'ApplyInPlaceSettings')
+    if ((-not [string]::IsNullOrWhiteSpace($TempRelPath)) -and ($Action -notin $tempRelActions)) {
+        throw "-TempRelPath can only be used with -Action $($tempRelActions -join ', ') (got '${Action}')."
+    }
+    $newTempRelActions = @('Rebuild', 'MoveDriveLetter', 'ApplyInPlaceSettings')
+    if ($BoundParams.ContainsKey('NewTempRelPath') -and ($Action -notin $newTempRelActions)) {
+        throw "-NewTempRelPath can only be used with -Action $($newTempRelActions -join ', ') (got '${Action}')."
     }
 
     $provInstallDirForTeardown = if (-not $TestOnlyTrustSource) {
@@ -598,14 +634,31 @@ function Invoke-ProvisionerMain {
 
     $scExe = Get-System32ToolPath -ToolName 'sc.exe'
     $provMutex = Enter-ProvisionerActiveMutex -UserSid $UserSid -TestOnlyTrustSource:([bool]$TestOnlyTrustSource)
+    $hasExplicitNewTemp = $BoundParams.ContainsKey('NewTempRelPath')
     try {
         switch ($Action) {
             'Install'              { return (Invoke-AimActionInstall -ScExe $scExe) }
             'Mount'                { return (Invoke-AimActionMount -ScExe $scExe) }
-            'Rebuild'              { return (Invoke-AimActionRebuild -ScExe $scExe) }
+            'Rebuild'              {
+                if ($hasExplicitNewTemp) {
+                    return (Invoke-AimActionRebuild -ScExe $scExe -TargetNewTempRelPath $NewTempRelPath)
+                }
+                return (Invoke-AimActionRebuild -ScExe $scExe)
+            }
             'SetDefenderExclusion' { return (Invoke-AimActionSetDefenderExclusion) }
             'SetVolumeLabel'       { return (Invoke-AimActionSetVolumeLabel) }
-            'MoveDriveLetter'      { return (Invoke-AimActionMoveDriveLetter) }
+            'ApplyInPlaceSettings' {
+                if ($hasExplicitNewTemp) {
+                    return (Invoke-AimActionApplyInPlaceSettings -BoundParams $BoundParams -TargetNewTempRelPath $NewTempRelPath)
+                }
+                return (Invoke-AimActionApplyInPlaceSettings -BoundParams $BoundParams)
+            }
+            'MoveDriveLetter'      {
+                if ($hasExplicitNewTemp) {
+                    return (Invoke-AimActionMoveDriveLetter -TargetNewTempRelPath $NewTempRelPath)
+                }
+                return (Invoke-AimActionMoveDriveLetter)
+            }
             'Unmount'              { return (Invoke-AimActionUnmount -ScExe $scExe) }
             'UninstallAll'         {
                 return (Invoke-AimActionUninstallAll `

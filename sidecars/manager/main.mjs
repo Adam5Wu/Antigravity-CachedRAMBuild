@@ -8,12 +8,13 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { getAntigravityAppDataDir, resolveCrbDataDir } from '../../shared/js/dataDir.mjs';
 import {
+  constructSidecarApp,
+  createSidecarApp,
   isEntrypoint as isSharedEntrypoint,
-  registerShutdownHandlers,
+  loadSidecarSdk,
 } from '../../shared/js/sidecarBootstrap.mjs';
 import {
   deleteDirectorySafe,
@@ -98,26 +99,6 @@ export function resolveTestTrustSourceConfig(argv = [], { sidecarDir = __dirname
   return { testTrustSourceDir: null, testProvisionerInstallDir: null };
 }
 
-async function loadSidecarSdk() {
-  try {
-    return await import('sidecar_sdk');
-  } catch (err) {
-    if (err?.code !== 'ERR_MODULE_NOT_FOUND' && err?.code !== 'MODULE_NOT_FOUND') {
-      throw err;
-    }
-    const fallbackPath = path.join(
-      os.homedir(),
-      '.gemini',
-      'antigravity',
-      'lib',
-      'node_modules',
-      'sidecar_sdk',
-      'index.mjs'
-    );
-    return import(pathToFileURL(fallbackPath).href);
-  }
-}
-
 function compareVersionStrings(left, right) {
   const a = String(left ?? '').trim();
   const b = String(right ?? '').trim();
@@ -185,32 +166,6 @@ function resolveToolsDir(options = {}) {
   return path.resolve(__dirname, '..', '..', 'tools');
 }
 
-function createSidecarApp(SidecarApp, options) {
-  const hasWebPort = options.webPort !== undefined && options.webPort !== null;
-  const hasUiToken = options.uiToken !== undefined && options.uiToken !== null;
-  if (!hasWebPort && !hasUiToken) return new SidecarApp();
-
-  const keys = [
-    'ANTIGRAVITY_LS_ADDRESS',
-    'ANTIGRAVITY_CSRF_TOKEN',
-    'ANTIGRAVITY_SIDECAR_WEB_PORT',
-    'ANTIGRAVITY_SIDECAR_UI_TOKEN',
-  ];
-  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  try {
-    process.env.ANTIGRAVITY_LS_ADDRESS ||= '127.0.0.1:1';
-    process.env.ANTIGRAVITY_CSRF_TOKEN ||= 'sidecar-local';
-    if (hasWebPort) process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = String(options.webPort);
-    if (hasUiToken) process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = String(options.uiToken);
-    return new SidecarApp();
-  } finally {
-    for (const [k, v] of Object.entries(saved)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
-  }
-}
-
 export async function startManager(options = {}) {
   const { SidecarApp, Response } = await loadSidecarSdk();
 
@@ -225,7 +180,14 @@ export async function startManager(options = {}) {
   const fetchFn = options.fetchImpl || globalThis.fetch;
 
   ensureDirSync(DATA_DIR);
-  const aclPromise = options.skipAclHardening ? Promise.resolve() : hardenDataDirAcls(DATA_DIR);
+  if (!options.skipAclHardening) {
+    const aclOpts = options.execFileImpl ? { execFileImpl: options.execFileImpl } : undefined;
+    if (typeof options.hardenDataDirAcls === 'function') {
+      await options.hardenDataDirAcls(DATA_DIR, aclOpts);
+    } else {
+      await hardenDataDirAcls(DATA_DIR, aclOpts);
+    }
+  }
 
   let stateSeq = 1;
   const streamWaiters = new Set();
@@ -636,7 +598,6 @@ export async function startManager(options = {}) {
   });
 
   const ipcPort = await ipc.listen();
-  await aclPromise;
   writeAtomicUtf8(
     RUNTIME_PATH,
     JSON.stringify({
@@ -652,29 +613,10 @@ export async function startManager(options = {}) {
     await buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false }).catch(() => {});
   }
 
-  const app = createSidecarApp(SidecarApp, options);
-  registerUiApi(app, Response, {
-    webRoot: __dirname,
-    logoPath: LOGO_PATH,
-    bootAssetVersion: Date.now().toString(36),
-    psDir: PS_DIR,
-    dataDir: DATA_DIR,
-    getSeq: () => stateSeq,
-    streamWaiters,
-    getCachedSystemProbe: scanner.getCachedSystemProbe,
-    buildCachedStateSnapshotSync,
-    buildStateSnapshot,
-    scheduleBackgroundRefresh,
-    handleAction: actions.handleAction,
-    probeMigration,
-    browseAimInstaller: options.browseAimInstaller || null,
-  });
+  let webServer = null;
+  let webPort = 0;
 
-  const webServer = await app.run();
-  const webPort =
-    webServer?.address?.()?.port ?? Number(options.webPort || process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 0);
-
-  async function close() {
+  async function closeResources() {
     if (closed) return;
     closed = true;
     elevatedClient.stopReconcilePoll();
@@ -698,35 +640,63 @@ export async function startManager(options = {}) {
 
     await ipc.close();
     try { webServer?.closeIdleConnections?.(); } catch {}
-    try {
-      const p = app.close();
-      try { webServer?.closeAllConnections?.(); } catch {}
-      await p;
-    } catch {}
+    try { webServer?.closeAllConnections?.(); } catch {}
   }
 
-  const detachShutdown =
-    options.registerSignalHandlers !== false
-      ? registerShutdownHandlers(async () => {
-          await close();
-          process.exit(0);
-        }, { signals: ['SIGINT', 'SIGTERM'], includeBeforeExit: false })
-      : null;
+  const sidecarLifecycle = createSidecarApp({
+    createApp: (opts) =>
+      constructSidecarApp({
+        SidecarApp,
+        webPort: opts.webPort,
+        uiToken: opts.uiToken,
+      }),
+    registerRoutes: (app) => {
+      registerUiApi(app, Response, {
+        webRoot: __dirname,
+        logoPath: LOGO_PATH,
+        bootAssetVersion: Date.now().toString(36),
+        psDir: PS_DIR,
+        dataDir: DATA_DIR,
+        getSeq: () => stateSeq,
+        streamWaiters,
+        getCachedSystemProbe: scanner.getCachedSystemProbe,
+        buildCachedStateSnapshotSync,
+        buildStateSnapshot,
+        scheduleBackgroundRefresh,
+        handleAction: actions.handleAction,
+        probeMigration,
+        browseAimInstaller: options.browseAimInstaller || null,
+      });
+    },
+    onServer: (server) => {
+      webServer = server;
+      webPort =
+        server?.address?.()?.port ?? Number(options.webPort || process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 0);
+    },
+    onShutdown: async () => {
+      await closeResources();
+    },
+  });
 
-  const wrappedClose = async () => {
-    detachShutdown?.();
-    await close();
-  };
+  let started;
+  try {
+    started = await sidecarLifecycle.start(options);
+  } catch (err) {
+    await closeResources();
+    throw err;
+  }
 
   return {
-    app,
+    app: started.app,
     ipcServer: ipc.server,
     ipcPort,
     ipcBearerToken: ipc.ipcBearerToken,
     webServer,
     webPort,
     dataDir: DATA_DIR,
-    close: wrappedClose,
+    close: async () => {
+      await started.stop('close');
+    },
   };
 }
 

@@ -479,6 +479,139 @@ function Invoke-CrbExternalCommand {
     }
 }
 
+function Invoke-CrbTargetCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$WorkingDir = "",
+
+        [Parameter(Mandatory = $true)]
+        [string]$Executable,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string[]]$Arguments = @(),
+
+        [Parameter(Mandatory = $true)]
+        [ref]$ExitCodeRef,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$NoPushLocation
+    )
+
+    $safeArgs = @()
+    if ($null -ne $Arguments) {
+        $safeArgs = @($Arguments)
+    }
+    $pushedLocal = $false
+    $cmdExit = 0
+    $prevEap = $ErrorActionPreference
+    $effectiveWorkingDir = $WorkingDir
+    if ([string]::IsNullOrWhiteSpace($effectiveWorkingDir)) {
+        $loc = Get-Location
+        if (($null -ne $loc) -and ($null -ne $loc.Provider) -and ($loc.Provider.Name -eq "FileSystem")) {
+            $effectiveWorkingDir = if (-not [string]::IsNullOrWhiteSpace($loc.ProviderPath)) { $loc.ProviderPath } else { $loc.Path }
+        }
+    }
+
+    try {
+        if (-not $NoPushLocation) {
+            Push-Location -LiteralPath $effectiveWorkingDir
+            $pushedLocal = $true
+        }
+        $resolvedCmd = Get-Command -Name $Executable -ErrorAction SilentlyContinue | Select-Object -First 1
+        while ($null -ne $resolvedCmd -and $resolvedCmd.CommandType -eq [System.Management.Automation.CommandTypes]::Alias -and $null -ne $resolvedCmd.ResolvedCommand) {
+            $resolvedCmd = $resolvedCmd.ResolvedCommand
+        }
+        if ($null -eq $resolvedCmd) {
+            [Console]::Error.WriteLine("[cached-ram-build] Command not found: '$Executable'.")
+            $cmdExit = 1
+        }
+        else {
+            $ErrorActionPreference = "Continue"
+            $global:LASTEXITCODE = 0
+            $cmdOk = $true
+            $threwErr = $false
+            $isNativeApp = ($resolvedCmd.CommandType -eq [System.Management.Automation.CommandTypes]::Application)
+
+            $needsDirectNativeLaunch = $false
+            if ($isNativeApp) {
+                $ext = [System.IO.Path]::GetExtension($resolvedCmd.Source)
+                if ($ext -notin @(".cmd", ".bat")) {
+                    foreach ($argItem in $safeArgs) {
+                        if (($null -eq $argItem) -or
+                            ($argItem.Length -eq 0) -or
+                            ($argItem.IndexOf('"') -ge 0) -or
+                            (($argItem -match '\s') -and $argItem.EndsWith('\'))) {
+                            $needsDirectNativeLaunch = $true
+                            break
+                        }
+                    }
+                }
+            }
+
+            if ($needsDirectNativeLaunch) {
+                try {
+                    $psi = New-Object System.Diagnostics.ProcessStartInfo
+                    $psi.FileName = $resolvedCmd.Source
+                    $psi.Arguments = Format-CrbNativeArguments -Arguments $safeArgs
+                    $psi.UseShellExecute = $false
+                    if (-not [string]::IsNullOrWhiteSpace($effectiveWorkingDir)) {
+                        $psi.WorkingDirectory = $effectiveWorkingDir
+                    }
+
+                    $proc = [System.Diagnostics.Process]::Start($psi)
+                    if ($null -eq $proc) {
+                        throw "Failed to start '$($resolvedCmd.Source)'."
+                    }
+                    try {
+                        $proc.WaitForExit()
+                        $cmdExit = [int]$proc.ExitCode
+                        $global:LASTEXITCODE = $cmdExit
+                    }
+                    finally {
+                        $proc.Dispose()
+                    }
+                }
+                catch {
+                    [Console]::Error.WriteLine($_.Exception.Message)
+                    $cmdExit = 1
+                }
+            }
+            else {
+                try {
+                    & $Executable @safeArgs
+                    $cmdOk = $?
+                }
+                catch {
+                    [Console]::Error.WriteLine($_.Exception.Message)
+                    $cmdOk = $false
+                    $threwErr = $true
+                }
+                $cmdExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+                if ($threwErr -and ($cmdExit -eq 0)) {
+                    $cmdExit = 1
+                }
+                elseif ((-not $isNativeApp) -and ($cmdExit -eq 0) -and (-not $cmdOk)) {
+                    $cmdExit = 1
+                }
+            }
+        }
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+        if ($pushedLocal) {
+            Pop-Location
+        }
+    }
+
+    $ExitCodeRef.Value = $cmdExit
+}
+
 # ==============================================================================
 # Path Normalization & Independent DATA_DIR Isolation
 # ==============================================================================

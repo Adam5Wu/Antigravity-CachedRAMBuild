@@ -92,21 +92,6 @@ function makeBaseProbe(aimDisks = [], trust = { status: 'trusted', installedVers
   };
 }
 
-function makeFakeDriveFixture(tempRoot) {
-  const fakeDrive = path.join(tempRoot, 'ram');
-  const buildsDir = path.join(fakeDrive, 'builds', 'demo-repo', 'wt1');
-  const cacheDir = path.join(fakeDrive, 'cache');
-  const pluginsDir = path.join(fakeDrive, 'plugins', 'serial-monitor');
-  const tempDir = path.join(fakeDrive, 'temp');
-  for (const dir of [buildsDir, cacheDir, pluginsDir, tempDir]) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  fs.writeFileSync(path.join(buildsDir, 'artifact.bin'), 'x'.repeat(2048));
-  fs.writeFileSync(path.join(cacheDir, 'entry.o'), 'y'.repeat(1024));
-  fs.writeFileSync(path.join(pluginsDir, 'stream.log'), 'z'.repeat(512));
-  return fakeDrive;
-}
-
 function writeTestConfig(dataDir, overrides = {}, defaultDriveLetter = getFreeDriveLetter()) {
   const base = {
     schemaVersion: 1,
@@ -215,12 +200,10 @@ registerOrderedTests(test, [
     return { dataDir: subDataDir, elevDir: subElevDir };
   };
   const testDriveLetter = getFreeDriveLetter();
-  const altDriveLetter = testDriveLetter === 'S' ? 'T' : 'S';
-  const otherDiskLetter = testDriveLetter === 'Q' ? 'P' : 'Q';
+  const altDriveLetter = ['S', 'T', 'U', 'V', 'W', 'Y'].find((d) => d !== testDriveLetter);
+  const otherDiskLetter = ['Q', 'P', 'O', 'N', 'M'].find((d) => d !== testDriveLetter && d !== altDriveLetter);
   const otherMountedDisk = { ...MOUNTED_OTHER_DISK, driveLetter: otherDiskLetter };
-
-  const fakeDriveRoot = makeFakeDriveFixture(tempRoot);
-  assert.ok(fs.existsSync(fakeDriveRoot));
+  assert.equal(fs.existsSync(`${testDriveLetter}:\\`), false, `Leased testDriveLetter ${testDriveLetter}: must not be mounted`);
 
   const adoptProbe = {
     ...makeBaseProbe([{ ...otherMountedDisk, label: 'RAMBUILD', sizeGB: 4 }]),
@@ -326,10 +309,30 @@ registerOrderedTests(test, [
               }),
               detectCcacheInfo: async () => ({ installed: true, path: 'C:\\tools\\ccache.exe', version: '4.10', source: 'scoop' }),
               probeMigration: async () => ({
+                userDataBytes: 1024,
+                hasUserData: true,
+                neededMB: 513,
+                directMoveNeededMB: 513,
+                estimatedWriteMB: 1,
+                freeCommitMB: 8192,
+                totalPhysMB: 8192,
+                vmDynamicMemoryEnabled: false,
+                maxMemoryMB: 0,
+                potentialHeadroomMB: 8192,
+                tempRamDriveLetter: null,
+                fitsInNewSize: true,
                 inRamEligible: false,
-                onDiskAvailable: true,
-                recommendedMode: 'on-disk',
-                warnings: ['Requires migration'],
+                inRamReason: 'Requires migration',
+                needsVmWarmup: false,
+                directMoveEligible: true,
+                onDisk: {
+                  eligible: true,
+                  stagingBase: 'C:\\staging',
+                  stagingDrive: 'C:',
+                  freeBytes: 50 * 1024 * 1024 * 1024,
+                  estimatedWriteMB: 1,
+                  reason: '',
+                },
               }),
             },
             browser,
@@ -432,14 +435,20 @@ registerOrderedTests(test, [
               await page.waitForSelector('#view-unmounted', { visible: true });
               await page.waitForSelector('#unmounted-adopted-actions', { visible: true });
 
-              await page.evaluate(() => {
-                const G = globalThis.__crbUi;
+              await page.evaluate(async () => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
                 G.applySnapshot({
                   seq: (G.ui.seq || 0) + 10,
                   config: { ...G.ui.snapshot.config, state: 'active', ownershipMode: 'adopted' },
                   activeJob: null,
                   prerequisites: G.ui.snapshot.prerequisites,
                   detectedAimDisks: [],
+                  aclDrift: {
+                    drifted: true,
+                    driveLetter: 'R',
+                    issues: ['R:\\temp allows non-owner read'],
+                  },
                   scan: {
                     ramRoot: 'R:\\',
                     driveRoot: 'R:\\',
@@ -459,16 +468,41 @@ registerOrderedTests(test, [
                     compilerCacheBytes: 32 * 1024 * 1024,
                     tempBytes: 16 * 1024 * 1024,
                     otherBytes: 64 * 1024 * 1024,
-                    aclDrift: true,
-                    aclDriftDetail: 'R:\\temp allows non-owner read',
                     orphanCount: 1,
                     builds: [
-                      { projectKey: 'demo-repo/wt1', label: 'demo-repo/wt1', sizeBytes: 512 * 1024 * 1024, active: true, locked: false, liveWorktree: true },
+                      {
+                        projectKey: 'demo-repo/wt1',
+                        name: 'demo-repo',
+                        worktreeId: 'wt1',
+                        stack: 'PlatformIO',
+                        sourcePath: 'C:\\src\\demo-repo',
+                        ramBuildRoot: 'R:\\builds\\demo-repo\\wt1',
+                        bytes: 512 * 1024 * 1024,
+                        isOrphan: false,
+                        locked: false,
+                        hasBuildLock: false,
+                        hasShellLock: false,
+                        locks: [],
+                      },
                     ],
                     plugins: [
-                      { name: 'serial-monitor', sizeBytes: 128 * 1024 * 1024, locked: false },
+                      {
+                        pluginName: 'serial-monitor',
+                        path: 'R:\\plugins\\serial-monitor',
+                        bytes: 128 * 1024 * 1024,
+                        locked: false,
+                        locks: [],
+                      },
                     ],
-                    ccacheStats: { hits: 10, misses: 2, sizeBytes: 64 * 1024 * 1024, maxBytes: 2048 * 1024 * 1024 },
+                    ccacheStats: {
+                      available: true,
+                      cacheSizeMB: 64,
+                      maxSizeMB: 2048,
+                      hits: 10,
+                      misses: 2,
+                      totalLookups: 12,
+                      hitRate: 83.3,
+                    },
                   },
                 });
               });
@@ -486,8 +520,9 @@ registerOrderedTests(test, [
               await page.assertNoHorizontalOverflow();
 
               // #btn-clear-caches enablement respects unlockedTestsBytes and hasUnresolvedTestLocks
-              await page.evaluate(() => {
-                const G = globalThis.__crbUi;
+              await page.evaluate(async () => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -504,8 +539,9 @@ registerOrderedTests(test, [
               });
               assert.equal(await page.isDisabled('#btn-clear-caches'), false);
 
-              await page.evaluate(() => {
-                const G = globalThis.__crbUi;
+              await page.evaluate(async () => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -527,8 +563,9 @@ registerOrderedTests(test, [
               assert.equal(await page.getText('#test-locks-badge'), '2 test runs active');
               assert.match(await page.getAttr('#test-locks-badge', 'title'), /zw-scanner \(PID 4455\) \[unverified\]/);
 
-              await page.evaluate(() => {
-                const G = globalThis.__crbUi;
+              await page.evaluate(async () => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -570,8 +607,10 @@ registerOrderedTests(test, [
                 message: 'clear caches disarmed',
               });
 
-              await page.evaluate(() => {
-                globalThis.__crbUi.openAimTrustModal({
+              await page.evaluate(async () => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
+                G.openAimTrustModal({
                   action: 'mount',
                   payload: {},
                   trust: {
@@ -591,8 +630,10 @@ registerOrderedTests(test, [
               await page.click('#btn-cancel-aim-trust');
               await page.waitForHidden('#aim-trust-modal');
 
-              await page.evaluate(() => {
-                globalThis.__crbUi.showCompactSuccessNotice({
+              await page.evaluate(async () => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
+                G.showCompactSuccessNotice({
                   title: 'Settings Applied',
                   message: 'Saved low-space threshold.',
                   autoCloseMs: 6000,
@@ -624,8 +665,9 @@ registerOrderedTests(test, [
               await page.waitForSelector('#install-form-card', { visible: true });
               await page.click('.advanced-details summary');
 
-              await page.evaluate((pinnedVer) => {
-                const G = globalThis.__crbUi;
+              await page.evaluate(async (pinnedVer) => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 10,
@@ -838,8 +880,10 @@ registerOrderedTests(test, [
               ];
 
               for (const sc of scenarioPlans) {
-                await page.evaluate((payload) => {
-                  globalThis.__crbUi.openAimTrustModal(payload);
+                await page.evaluate(async (payload) => {
+                  const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                  const { crbUi: G } = await import(appSrc);
+                  G.openAimTrustModal(payload);
                 }, { action: 'install', trust: sc.trust, resolutionPlan: sc.plan, code: sc.code });
                 await page.waitForSelector('#aim-trust-modal', { visible: true });
                 await sc.assertFn();
@@ -859,8 +903,9 @@ registerOrderedTests(test, [
               await page.goto(fxBaseUrl);
               await page.waitForSelector('#view-dormant', { visible: true });
 
-              await page.evaluate(({ pinnedVer, driveLetter }) => {
-                const G = globalThis.__crbUi;
+              await page.evaluate(async ({ pinnedVer, driveLetter }) => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 100,
@@ -921,8 +966,9 @@ registerOrderedTests(test, [
               assert.equal(await page.isDisabled('#btn-clear-caches'), true);
               assert.equal(await page.isDisabled('#builds-list .item-row[data-project-key="locked-repo/wt1"] button'), true);
 
-              await page.evaluate(() => {
-                const G = globalThis.__crbUi;
+              await page.evaluate(async () => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -953,8 +999,9 @@ registerOrderedTests(test, [
               await page.waitForSelector('#view-active', { visible: true });
 
               // Unlock builds, verify active test lock blocks drive-letter move via hasActiveVolumeLock & #rebuild-lock-blocker
-              await page.evaluate(() => {
-                const G = globalThis.__crbUi;
+              await page.evaluate(async () => {
+                const appSrc = document.querySelector('script[type="module"][src*="/app.js"]')?.getAttribute('src') || '/app.js';
+                const { crbUi: G } = await import(appSrc);
                 G.applySnapshot({
                   ...G.ui.snapshot,
                   seq: (G.ui.seq || 0) + 1,
@@ -999,13 +1046,18 @@ registerOrderedTests(test, [
                 { args: [nonOrphanDel], message: 'non-orphan build Delete disarms on Escape' },
               );
 
+              page.allowHttpStatus('/api/action', 409);
               const beforeDeleteActions = page.networkRequests.filter((r) => new URL(r.url).pathname === '/api/action').length;
               await page.click(orphanDel);
               await waitUntil(
-                () => page.networkRequests.filter((r) => new URL(r.url).pathname === '/api/action').length > beforeDeleteActions,
+                () => {
+                  const actionReqs = page.networkRequests.filter((r) => new URL(r.url).pathname === '/api/action');
+                  return actionReqs.length > beforeDeleteActions && actionReqs.at(-1).status !== null;
+                },
                 { timeoutMs: 2000, pollMs: 50, message: 'orphan build Delete must fire /api/action immediately without arming' },
               );
               await page.assertNoHorizontalOverflow();
+              await page.assertClean();
             }),
           );
         },

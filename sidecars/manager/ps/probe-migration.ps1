@@ -291,7 +291,7 @@ $fitsInNewSize = ($dynamic -or ($newSizeGB -le $maxStaticSizeGB)) -and ((-not $h
 $inRamReason = ''
 if ($isDriverUpgrade) {
     $inRamEligible = $false
-    $inRamReason = 'Driver upgrades require on-disk staging (temporary RAMDisk cannot stay mounted while replacing the driver).'
+    $inRamReason = 'Temporary RAMDisk migration cannot stay mounted during AIM Toolkit driver upgrades.'
 }
 elseif (-not $hasUserData) {
     $inRamEligible = $true
@@ -394,6 +394,10 @@ $onDisk = [ordered]@{
 }
 $rejectReasons = New-Object 'System.Collections.Generic.List[string]'
 
+if ($isDriverUpgrade) {
+    $rejectReasons.Add('On-disk staging is skipped for AIM Toolkit driver upgrades because a reboot may be required.')
+}
+else {
 foreach ($cand in $candidates) {
     if ([string]::IsNullOrWhiteSpace($cand) -or ($cand -notmatch '^[A-Za-z]:\\')) {
         $rejectReasons.Add("Invalid candidate path '$cand'")
@@ -476,6 +480,7 @@ foreach ($cand in $candidates) {
     $onDisk.freeBytes = [int64]$freeAvail
     $onDisk.reason = ''
     break
+}
 }
 
 if (-not $onDisk.eligible) {

@@ -369,23 +369,31 @@ export function buildElevatedReason(baseReason, opts = {}) {
   return lines.join('\n');
 }
 
+const ELEVATED_FAILURE_MESSAGES = Object.freeze({
+  UAC_CANCELLED: (ec) => `Elevation was denied by user (${ec}).`,
+  CANCELLED: (ec) => `Elevation request was cancelled (${ec}).`,
+  KILLED: (ec) => `Elevated process was terminated (${ec}).`,
+  TIMEOUT_CLICK1: (ec) => `Click-1 approval timed out (${ec}).`,
+  SESSION_NOT_INTERACTIVE: (ec) => `Interactive session unavailable (${ec}). Unlock WinSta0\\Default and retry.`,
+  SIDECAR_UNAVAILABLE: (ec) => `Elevated Execution sidecar broker is unavailable (${ec}).`,
+  RUNNER_UNAVAILABLE: (ec) => `Elevated Execution High-IL runner is not installed (${ec}).`,
+  SHA256_MISMATCH: (ec, msg) => `Integrity or argument validation failed (${ec}): ${msg || ''}`.trim(),
+  INVALID_ARGS: (ec, msg) => `Integrity or argument validation failed (${ec}): ${msg || ''}`.trim(),
+});
+
 export function formatElevatedFailure(res) {
   const ec = Number(res?.exitCode);
-  if (ec === 1223) return 'Elevation was denied by user (1223).';
-  if (ec === 1201) return 'Elevation request was cancelled (1201).';
-  if (ec === 1207) return 'Elevated process was terminated (1207).';
-  if (ec === 1460) return 'Click-1 approval timed out (1460).';
-  if (ec === 1202) return 'Interactive session unavailable (1202). Unlock WinSta0\\Default and retry.';
-  if (ec === 1203) return 'Elevated Execution sidecar broker is unavailable (1203).';
-  if (ec === 1204) return 'Elevated Execution High-IL runner is not installed (1204).';
-  if (ec === 1205 || ec === 1206) return `Integrity or argument validation failed (${ec}): ${res?.message || ''}`.trim();
+  const codeName = Object.hasOwn(ELEVATED_EXIT_CODES, ec) ? ELEVATED_EXIT_CODES[ec] : null;
+  if (codeName && Object.hasOwn(ELEVATED_FAILURE_MESSAGES, codeName)) {
+    return ELEVATED_FAILURE_MESSAGES[codeName](ec, res?.message);
+  }
   return res?.message || `Provisioner failed with outcome '${res?.outcome || 'ERROR'}' (exit ${ec}).`;
 }
 
 export function assertElevatedOk(elevRes, { onError } = {}) {
   if (!elevRes?.ok) {
     const err = new Error(formatElevatedFailure(elevRes));
-    err.httpStatus = elevRes?.exitCode === 1223 ? 409 : 500;
+    err.httpStatus = ELEVATED_EXIT_CODES[elevRes?.exitCode] === 'UAC_CANCELLED' ? 409 : 500;
     err.exitCode = elevRes?.exitCode;
     err.outcome = elevRes?.outcome;
     if (typeof onError === 'function') {
@@ -577,6 +585,7 @@ export function createElevatedClient({
               Unmount: 'Removing RAMDisk (High IL)…',
               UninstallAll: 'Removing RAMDisk & AIM Toolkit driver (High IL)…',
               UpdateAim: 'Updating AIM Toolkit (High IL)…',
+              ApplyInPlaceSettings: 'Applying RAMDisk settings (High IL)…',
               SetDefenderExclusion: 'Updating Windows Defender exclusion (High IL)…',
               SetVolumeLabel: 'Updating volume label (High IL)…',
               MoveDriveLetter: 'Moving RAMDisk drive letter (High IL)…',

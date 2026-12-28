@@ -12,11 +12,15 @@ import {
   validateProjectKey,
 } from '../config.mjs';
 import {
+  assertSafeAncestorChain,
   deleteDirectorySafe,
   emptyDirectoryReparseSafe,
   ensureDirSync,
+  isSafeNonSymlinkDir,
+  isSafePathChain,
   readJsonSafe,
   runExe,
+  splitSubPathSegments,
 } from '../fsSafe.mjs';
 import { pruneDeadLocks } from '../locks.mjs';
 
@@ -45,13 +49,52 @@ export function createCleanupActions({
     } catch {}
   }
 
-  function clearUserTempSubtreeSafe(targetDir, { excludeNames = [], deleteFile = false } = {}) {
+  function getRamRootLocation(cfg) {
+    const drive = cfg?.volume?.driveLetter ? String(cfg.volume.driveLetter).trim().toUpperCase() : '';
+    if (!drive) return null;
+    const rootSubfolder = cfg?.build?.rootSubfolder || '';
+    return {
+      driveRoot: `${drive}:\\`,
+      subSegs: splitSubPathSegments(rootSubfolder),
+      ramRoot: computeRamRoot(drive, rootSubfolder),
+    };
+  }
+
+  function clearUserTempSubtreeSafe(
+    targetDir,
+    { excludeNames = [], deleteFile = false, ancestorBaseRoot = null, ancestorRelSegments = null } = {}
+  ) {
+    if (
+      ancestorBaseRoot &&
+      ancestorRelSegments &&
+      !isSafePathChain(ancestorBaseRoot, ancestorRelSegments, { allowMissing: true })
+    ) {
+      return;
+    }
+    if (!isSafeNonSymlinkDir(path.dirname(targetDir), { allowMissing: true })) {
+      return;
+    }
+    try {
+      const st = fs.lstatSync(targetDir);
+      if (st.isSymbolicLink()) return;
+      if (!st.isDirectory() && !deleteFile) return;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return;
+    }
     try {
       emptyDirectoryReparseSafe(targetDir, { excludeNames, ensureExists: true, deleteFile });
       return;
     } catch (err) {
       if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
     }
+    if (
+      ancestorBaseRoot &&
+      ancestorRelSegments &&
+      !isSafePathChain(ancestorBaseRoot, ancestorRelSegments, { allowMissing: false })
+    ) {
+      return;
+    }
+    if (!isSafeNonSymlinkDir(targetDir)) return;
     const excl = new Set(excludeNames.map((n) => n.toLowerCase()));
     let entries = [];
     try {
@@ -90,10 +133,11 @@ export function createCleanupActions({
   async function deleteBuild(rawPayload = {}) {
     const cfg = configStore.readConfigSync();
     const projectKey = validateProjectKey(rawPayload.projectKey);
-    const ramRoot = cfg.volume.driveLetter ? computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder) : null;
-    if (!ramRoot) {
+    const loc = getRamRootLocation(cfg);
+    if (!loc) {
       throw conflictError('No active RAMDisk configured.');
     }
+    const { ramRoot } = loc;
 
     const buildsRoot = path.resolve(path.join(ramRoot, 'builds'));
     const ramBuildRoot = path.resolve(path.join(buildsRoot, projectKey));
@@ -110,6 +154,9 @@ export function createCleanupActions({
       throw badRequest('Invalid projectKey path containment.');
     }
 
+    const ancestorSegs = [...loc.subSegs, 'builds', relSegs[0]];
+    assertSafeAncestorChain(loc.driveRoot, ancestorSegs, { allowMissing: true });
+
     return withPendingJob(
       {
         action: 'DeleteBuild',
@@ -120,7 +167,10 @@ export function createCleanupActions({
         emitProgress: true,
       },
       async () => {
-        const meta = readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null);
+        assertSafeAncestorChain(loc.driveRoot, ancestorSegs, { allowMissing: true });
+        const meta = isSafeNonSymlinkDir(ramBuildRoot)
+          ? readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null)
+          : null;
         const store = configStore.readProjectsSync();
         const stored = store.projects[projectKey] || null;
         const sourcePath = meta?.sourcePath || stored?.sourcePath || '';
@@ -161,10 +211,13 @@ export function createCleanupActions({
   async function deletePluginData(rawPayload = {}) {
     const cfg = configStore.readConfigSync();
     const pluginName = validatePluginName(rawPayload.pluginName);
-    const ramRoot = cfg.volume.driveLetter ? computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder) : null;
-    if (!ramRoot) {
+    const loc = getRamRootLocation(cfg);
+    if (!loc) {
       throw conflictError('No active RAMDisk configured.');
     }
+    const { ramRoot } = loc;
+    const ancestorSegs = [...loc.subSegs, 'plugins'];
+    assertSafeAncestorChain(loc.driveRoot, ancestorSegs, { allowMissing: true });
 
     return withPendingJob(
       {
@@ -176,6 +229,7 @@ export function createCleanupActions({
         emitProgress: true,
       },
       async () => {
+        assertSafeAncestorChain(loc.driveRoot, ancestorSegs, { allowMissing: true });
         setJobProgress({
           action: 'DeletePluginData',
           phase: 'deleting',
@@ -190,8 +244,13 @@ export function createCleanupActions({
 
   async function clearCaches() {
     const cfg = configStore.readConfigSync();
-    const ramRoot = cfg.volume.driveLetter ? computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder) : null;
-    if (!ramRoot || !fs.existsSync(ramRoot)) {
+    const loc = getRamRootLocation(cfg);
+    if (!loc) {
+      throw conflictError('RAMDisk is not mounted.');
+    }
+    assertSafeAncestorChain(loc.driveRoot, loc.subSegs, { allowMissing: true });
+    const { ramRoot } = loc;
+    if (!fs.existsSync(ramRoot)) {
       throw conflictError('RAMDisk is not mounted.');
     }
 
@@ -204,74 +263,111 @@ export function createCleanupActions({
         emitProgress: true,
       },
       async ({ prevCfg }) => {
+        assertSafeAncestorChain(loc.driveRoot, loc.subSegs, { allowMissing: false });
         setJobProgress({
           action: 'ClearCaches',
           phase: 'clearing',
           message: 'Clearing compiler & temp caches…',
         });
         const ccacheInfo = await scanner.detectCcacheInfo(prevCfg);
-        const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
-        let ccacheStat = null;
-        try {
-          ccacheStat = fs.lstatSync(ccacheDir);
-        } catch (err) {
-          if (err?.code !== 'ENOENT') throw err;
-        }
-        if (!ccacheStat?.isSymbolicLink() && ccacheInfo.installed && ccacheInfo.path) {
-          try {
-            await runExe(ccacheInfo.path, ['-C'], {
-              timeoutMs: 10000,
-              dataDir,
-              extraEnv: { CCACHE_DIR: ccacheDir },
-            });
-          } catch {}
-        } else {
-          emptyDirectoryReparseSafe(ccacheDir, { excludeNames: ['ccache.conf'] });
-        }
-        syncCcacheConf(ramRoot, prevCfg.build.ccacheMaxSizeMB);
+        const cacheParentDir = path.join(ramRoot, 'cache');
+        const cacheParentSafe = isSafePathChain(loc.driveRoot, [...loc.subSegs, 'cache'], { allowMissing: true });
+        if (cacheParentSafe) {
+          const ccacheDir = path.join(cacheParentDir, 'ccache');
+          if (isSafeNonSymlinkDir(ccacheDir, { allowMissing: true })) {
+            let ccacheCleared = false;
+            if (ccacheInfo.installed && ccacheInfo.path) {
+              try {
+                await runExe(ccacheInfo.path, ['-C'], {
+                  timeoutMs: 10000,
+                  dataDir,
+                  extraEnv: { CCACHE_DIR: ccacheDir },
+                });
+                ccacheCleared = true;
+              } catch {}
+            }
+            if (!ccacheCleared) {
+              emptyDirectoryReparseSafe(ccacheDir, { excludeNames: ['ccache.conf'] });
+            }
+            syncCcacheConf(ramRoot, prevCfg.build.ccacheMaxSizeMB);
+          }
 
-        for (const sub of ['cache\\sccache', 'cache\\go-build']) {
-          emptyDirectoryReparseSafe(path.join(ramRoot, sub));
+          for (const sub of ['sccache', 'go-build']) {
+            const subDir = path.join(cacheParentDir, sub);
+            if (isSafeNonSymlinkDir(subDir, { allowMissing: true })) {
+              emptyDirectoryReparseSafe(subDir);
+            }
+          }
         }
 
         // Empty current user's temp\<userKey>\* children while preserving temp\<userKey>\ and ccache\
+        const userKey = getCurrentCrbUserKey();
         const userTempDir = getCrbUserTempDir(ramRoot);
-        clearUserTempSubtreeSafe(userTempDir, { excludeNames: ['ccache'] });
-        clearUserTempSubtreeSafe(path.join(userTempDir, 'ccache'), { deleteFile: true });
+        const tempAncestorSegs = [...loc.subSegs, 'temp', userKey];
+        if (isSafePathChain(loc.driveRoot, tempAncestorSegs, { allowMissing: true })) {
+          clearUserTempSubtreeSafe(userTempDir, {
+            excludeNames: ['ccache'],
+            ancestorBaseRoot: loc.driveRoot,
+            ancestorRelSegments: tempAncestorSegs,
+          });
+          clearUserTempSubtreeSafe(path.join(userTempDir, 'ccache'), {
+            deleteFile: true,
+            ancestorBaseRoot: loc.driveRoot,
+            ancestorRelSegments: tempAncestorSegs,
+          });
+        }
 
-        // Prune dead test locks and unlocked test run directories under tests\<userKey>\ (never creating missing tests\<userKey>)
+        // Snapshot tests\<userKey>\ BEFORE pruning locks, then prune dead locks, then delete unlocked entries older than 10 s
         const userTestsDir = getCrbUserTestsDir(ramRoot);
-        if (fs.existsSync(userTestsDir)) {
+        const testsAncestorSegs = [...loc.subSegs, 'tests', userKey];
+        if (isSafePathChain(loc.driveRoot, testsAncestorSegs, { allowMissing: false })) {
+          const candidates = [];
+          try {
+            const entries = fs.readdirSync(userTestsDir, { withFileTypes: true });
+            for (const ent of entries) {
+              if (ent.isSymbolicLink()) continue;
+              const full = path.join(userTestsDir, ent.name);
+              try {
+                const st = fs.lstatSync(full);
+                if (st.isSymbolicLink()) continue;
+                if (st.isDirectory() || st.isFile()) {
+                  candidates.push({
+                    name: ent.name,
+                    fullPath: full,
+                    isDirectory: st.isDirectory(),
+                    isFile: st.isFile(),
+                    mtimeMs: st.mtimeMs,
+                  });
+                }
+              } catch {}
+            }
+          } catch (err) {
+            if (err?.code !== 'ENOENT' && err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
+          }
+
           const { testLocks, hasUnresolvedTestLocks } = await pruneDeadLocks(ramRoot, {
             scope: 'tests',
             psDir,
             dataDir,
             resolveProcessStartTimes,
           });
-          if (!hasUnresolvedTestLocks) {
-            const currentUserKey = getCurrentCrbUserKey().toLowerCase();
+          if (!hasUnresolvedTestLocks && isSafePathChain(loc.driveRoot, testsAncestorSegs, { allowMissing: false })) {
+            const currentUserKey = userKey.toLowerCase();
             const lockedRunDirs = new Set();
             for (const tl of testLocks) {
               if (tl.runDir && (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)) {
                 lockedRunDirs.add(String(tl.runDir).toLowerCase());
               }
             }
-            try {
-              const stTests = fs.lstatSync(userTestsDir);
-              if (!stTests.isSymbolicLink() && stTests.isDirectory()) {
-                const entries = fs.readdirSync(userTestsDir, { withFileTypes: true });
-                for (const ent of entries) {
-                  if (ent.isSymbolicLink() || !ent.isDirectory()) continue;
-                  if (lockedRunDirs.has(ent.name.toLowerCase())) continue;
-                  try {
-                    deleteDirectorySafe(path.join(userTestsDir, ent.name));
-                  } catch (err) {
-                    if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
-                  }
-                }
+            const cutoffMs = Date.now() - 10000;
+            for (const cand of candidates) {
+              if (cand.isDirectory && lockedRunDirs.has(cand.name.toLowerCase())) continue;
+              if (cand.mtimeMs >= cutoffMs) continue;
+              try {
+                deleteDirectorySafe(cand.fullPath);
+              } catch (err) {
+                if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
               }
-            } catch (err) {
-              if (err?.code !== 'ENOENT' && err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
             }
           }
         }
@@ -283,10 +379,18 @@ export function createCleanupActions({
 
   async function clearPooledDeps() {
     const cfg = configStore.readConfigSync();
-    const ramRoot = cfg.volume.driveLetter ? computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder) : null;
-    if (!ramRoot || !fs.existsSync(ramRoot)) {
+    const loc = getRamRootLocation(cfg);
+    if (!loc) {
       throw conflictError('RAMDisk is not mounted.');
     }
+    assertSafeAncestorChain(loc.driveRoot, loc.subSegs, { allowMissing: true });
+    const { ramRoot } = loc;
+    if (!fs.existsSync(ramRoot)) {
+      throw conflictError('RAMDisk is not mounted.');
+    }
+    const poolAncestorSegs = [...loc.subSegs, 'cache', 'deps', 'pio-libdeps'];
+    const buildsAncestorSegs = [...loc.subSegs, 'builds'];
+    assertSafeAncestorChain(loc.driveRoot, poolAncestorSegs, { allowMissing: true });
 
     return withPendingJob(
       {
@@ -297,6 +401,7 @@ export function createCleanupActions({
         emitProgress: true,
       },
       async () => {
+        assertSafeAncestorChain(loc.driveRoot, poolAncestorSegs, { allowMissing: true });
         setJobProgress({
           action: 'ClearPooledDeps',
           phase: 'clearing',
@@ -304,6 +409,7 @@ export function createCleanupActions({
         });
         const poolDir = path.join(ramRoot, 'cache', 'deps', 'pio-libdeps');
         emptyDirectoryReparseSafe(poolDir);
+        assertSafeAncestorChain(loc.driveRoot, buildsAncestorSegs, { allowMissing: true });
         if (fs.existsSync(path.join(ramRoot, 'builds'))) {
           setJobProgress({
             action: 'ClearPooledDeps',
@@ -319,10 +425,17 @@ export function createCleanupActions({
 
   async function pruneOrphans() {
     const cfg = configStore.readConfigSync();
-    const ramRoot = cfg.volume.driveLetter ? computeRamRoot(cfg.volume.driveLetter, cfg.build.rootSubfolder) : null;
-    if (!ramRoot || !fs.existsSync(ramRoot)) {
+    const loc = getRamRootLocation(cfg);
+    if (!loc) {
       throw conflictError('RAMDisk is not mounted.');
     }
+    assertSafeAncestorChain(loc.driveRoot, loc.subSegs, { allowMissing: true });
+    const { ramRoot } = loc;
+    if (!fs.existsSync(ramRoot)) {
+      throw conflictError('RAMDisk is not mounted.');
+    }
+    const buildsAncestorSegs = [...loc.subSegs, 'builds'];
+    assertSafeAncestorChain(loc.driveRoot, buildsAncestorSegs, { allowMissing: true });
 
     return withPendingJob(
       {
@@ -333,6 +446,7 @@ export function createCleanupActions({
         emitProgress: true,
       },
       async ({ prevCfg }) => {
+        assertSafeAncestorChain(loc.driveRoot, buildsAncestorSegs, { allowMissing: true });
         setJobProgress({
           action: 'PruneOrphans',
           phase: 'scanning',
@@ -359,6 +473,14 @@ export function createCleanupActions({
         let pruned = 0;
         const orphanKeys = [];
         for (const b of orphans) {
+          const relFromRam = path.win32.relative(path.win32.resolve(ramRoot), path.win32.resolve(b.ramBuildRoot));
+          if (!relFromRam || path.win32.isAbsolute(relFromRam) || relFromRam.startsWith('..')) {
+            throw conflictError(`Refusing to delete orphan outside RAMDisk root: '${b.ramBuildRoot}'.`);
+          }
+          const relSegs = splitSubPathSegments(relFromRam);
+          if (relSegs.length > 1) {
+            assertSafeAncestorChain(loc.driveRoot, [...loc.subSegs, ...relSegs.slice(0, -1)], { allowMissing: true });
+          }
           if (deleteDirectorySafe(b.ramBuildRoot)) {
             pruned++;
           }

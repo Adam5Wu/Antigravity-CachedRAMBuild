@@ -6,8 +6,7 @@
 
 Set-StrictMode -Version Latest
 
-if (-not ('CrbTestRunspaceHost' -as [type])) {
-    Add-Type -TypeDefinition @'
+$script:CrbTestRunspaceHostSource = @'
 using System;
 using System.Globalization;
 using System.Management.Automation.Host;
@@ -81,6 +80,40 @@ public sealed class CrbTestRunspaceHost : PSHost
     }
 }
 '@
+
+if (-not ('CrbTestRunspaceHost' -as [type])) {
+    $precompiledDll = $env:CRB_TEST_RUNSPACE_DLL
+    if (-not [string]::IsNullOrWhiteSpace($precompiledDll) -and [System.IO.File]::Exists($precompiledDll)) {
+        try {
+            Add-Type -Path $precompiledDll -ErrorAction Stop
+        }
+        catch {
+            Add-Type -TypeDefinition $script:CrbTestRunspaceHostSource
+        }
+    }
+    else {
+        Add-Type -TypeDefinition $script:CrbTestRunspaceHostSource
+    }
+}
+
+$script:CrbDefaultInProcessSession = $null
+$script:CrbDefaultCliRunspaceSession = $null
+
+function Export-CrbTestRunspaceDll {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+
+    $dir = Split-Path -Parent $OutputPath
+    if (-not [string]::IsNullOrWhiteSpace($dir) -and (-not [System.IO.Directory]::Exists($dir))) {
+        [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+    }
+    if (-not [System.IO.File]::Exists($OutputPath)) {
+        Add-Type -TypeDefinition $script:CrbTestRunspaceHostSource -OutputAssembly $OutputPath
+    }
+    return $OutputPath
 }
 
 function New-TestRunspaceSession {
@@ -356,8 +389,28 @@ function Invoke-InProcessPowerShell {
         [hashtable]$Variables = @{},
 
         [Parameter(Mandatory = $false)]
-        [switch]$CaptureConsoleStreams
+        [switch]$CaptureConsoleStreams,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$ReuseSession
     )
+
+    $requiresFreshHome = $false
+    if ($null -ne $EnvOverrides) {
+        foreach ($hk in @('USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH')) {
+            if ($EnvOverrides.ContainsKey($hk)) {
+                $requiresFreshHome = $true
+                break
+            }
+        }
+    }
+
+    if ($ReuseSession -and (-not $requiresFreshHome)) {
+        if ($null -eq $script:CrbDefaultInProcessSession) {
+            $script:CrbDefaultInProcessSession = New-TestRunspaceSession
+        }
+        return Invoke-InRunspaceSession -Session $script:CrbDefaultInProcessSession -ScriptText $ScriptText -EnvOverrides $EnvOverrides -WorkingDirectory $WorkingDirectory -Variables $Variables -CaptureConsoleStreams:$CaptureConsoleStreams
+    }
 
     $origEnv = @{}
     $procVars = [Environment]::GetEnvironmentVariables('Process')
@@ -453,7 +506,10 @@ function Invoke-ProvisionerCliInProcess {
         }
     }
 
+    if ($null -eq $script:CrbDefaultCliRunspaceSession) {
+        $script:CrbDefaultCliRunspaceSession = New-TestRunspaceSession
+    }
     $escapedPath = $ProvisionerPath.Replace("'", "''")
     $cliScript = "& '$escapedPath' @CRB_CliParams`nif (-not `$?) { if (`$null -ne `$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; exit 1 }"
-    return Invoke-InProcessPowerShell -CaptureConsoleStreams -Variables @{ CRB_CliParams = $paramMap } -ScriptText $cliScript
+    return Invoke-InRunspaceSession -Session $script:CrbDefaultCliRunspaceSession -CaptureConsoleStreams -Variables @{ CRB_CliParams = $paramMap } -ScriptText $cliScript
 }

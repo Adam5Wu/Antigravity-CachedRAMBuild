@@ -587,7 +587,7 @@ code, pre, .mono {
 }
 
 /* ---------- 2-Click 1.5s Receding Bar ---------- */
-.clear-audit-btn {
+.crb-confirm-btn {
   position: relative;
   isolation: isolate;
   overflow: hidden;
@@ -598,12 +598,12 @@ code, pre, .mono {
   min-width: 64px;
 }
 
-.clear-audit-btn .uac-shield {
+.crb-confirm-btn .uac-shield {
   position: relative;
   z-index: 1;
 }
 
-.clear-audit-label {
+.crb-confirm-label {
   position: relative;
   z-index: 1;
   display: inline-flex;
@@ -611,7 +611,7 @@ code, pre, .mono {
   align-items: center;
 }
 
-.clear-audit-label::before {
+.crb-confirm-label::before {
   content: attr(data-idle-label);
   font-weight: 500;
   height: 0;
@@ -621,7 +621,7 @@ code, pre, .mono {
   user-select: none;
 }
 
-.clear-audit-label::after {
+.crb-confirm-label::after {
   content: "Confirm";
   font-weight: 600;
   height: 0;
@@ -631,7 +631,7 @@ code, pre, .mono {
   user-select: none;
 }
 
-.clear-audit-progress {
+.crb-confirm-progress {
   position: absolute;
   inset: 0;
   background: color-mix(in srgb, var(--crb-error) 28%, transparent);
@@ -642,18 +642,18 @@ code, pre, .mono {
   z-index: 0;
 }
 
-.clear-audit-btn.armed {
+.crb-confirm-btn.armed {
   border-color: color-mix(in srgb, var(--crb-error) 75%, transparent);
   background: color-mix(in srgb, var(--crb-error) 12%, var(--crb-field));
   color: var(--crb-error);
   font-weight: 600;
 }
 
-.btn.clear-audit-btn.armed:hover:not(:disabled) {
+.btn.crb-confirm-btn.armed:hover:not(:disabled) {
   background: color-mix(in srgb, var(--crb-error) 18%, var(--crb-field));
 }
 
-.clear-audit-btn.armed .clear-audit-progress {
+.crb-confirm-btn.armed .crb-confirm-progress {
   opacity: 1;
   animation: crb-recede 1500ms linear forwards;
 }

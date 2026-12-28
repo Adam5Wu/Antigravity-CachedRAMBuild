@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
 import { runPowerShellJson } from './fsSafe.mjs';
 
 export const MAX_STREAM_WAIT_MS = 15000;
@@ -51,13 +52,7 @@ export function registerUiApi(
   }
 ) {
   let browseInFlight = false;
-  const sharedTwoClickPath = path.resolve(webRoot, '..', '..', 'shared', 'ui', 'twoClickArm.js');
-  function jsonResponse(body, status = 200) {
-    return new Response(JSON.stringify(body), {
-      status,
-      contentType: 'application/json; charset=utf-8',
-    });
-  }
+  const sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui');
 
   function getAssetVersion(filename) {
     try {
@@ -80,35 +75,53 @@ export function registerUiApi(
       'href="/styles.css"',
       () => `href="/styles.css?v=${getAssetVersion('styles.css')}"`
     );
+    rendered = rendered.replace(
+      'src="/app.js"',
+      () => `src="/app.js?v=${getAssetVersion('app.js')}"`
+    );
     for (const scriptRel of UI_SCRIPTS) {
       rendered = rendered.replace(
         `src="/${scriptRel}"`,
         () => `src="/${scriptRel}?v=${getAssetVersion(scriptRel)}"`
       );
     }
-    const firstTag = `<script type="module" src="/${UI_SCRIPTS[0]}`;
-    rendered = rendered.replace(firstTag, () => `${initialStateTag}${firstTag}`);
+    const appTag = '<script type="module" src="/app.js';
+    const legacyFirstTag = `<script type="module" src="/${UI_SCRIPTS[0]}`;
+    const anchorTag = rendered.includes(appTag) ? appTag : legacyFirstTag;
+    rendered = rendered.replace(anchorTag, () => `${initialStateTag}${anchorTag}`);
     return new Response(rendered, {
       contentType: 'text/html; charset=utf-8',
       headers: { 'Cache-Control': 'no-store' },
     });
   });
 
-  app.api(
-    '/shared/ui/twoClickArm.js',
-    () =>
-      new Response(fs.readFileSync(sharedTwoClickPath, 'utf8'), {
-        contentType: 'application/javascript; charset=utf-8',
-        headers: { 'Cache-Control': 'no-store' },
-      }),
-    'GET'
-  );
+  for (const sharedFile of ['twoClickArm.js', 'sidecarClient.js', 'themeSync.js']) {
+    app.api(
+      `/shared/ui/${sharedFile}`,
+      () =>
+        new Response(fs.readFileSync(path.join(sharedUiDir, sharedFile), 'utf8'), {
+          contentType: 'application/javascript; charset=utf-8',
+          headers: { 'Cache-Control': 'no-store' },
+        }),
+      'GET'
+    );
+  }
 
   app.api(
     '/styles.css',
     () =>
       new Response(fs.readFileSync(path.join(webRoot, 'styles.css'), 'utf8'), {
         contentType: 'text/css; charset=utf-8',
+        headers: { 'Cache-Control': 'no-store' },
+      }),
+    'GET'
+  );
+
+  app.api(
+    '/app.js',
+    () =>
+      new Response(fs.readFileSync(path.join(webRoot, 'app.js'), 'utf8'), {
+        contentType: 'application/javascript; charset=utf-8',
         headers: { 'Cache-Control': 'no-store' },
       }),
     'GET'
@@ -190,20 +203,15 @@ export function registerUiApi(
     async (data) => {
       try {
         if (data !== undefined && data !== null && (typeof data !== 'object' || Array.isArray(data))) {
-          return jsonResponse({ ok: false, error: 'Invalid migration-plan payload.' }, 400);
+          return jsonError(Response, 'Invalid migration-plan payload.', 400);
         }
         const plan = await probeMigration(data || {});
         return { ok: true, plan };
       } catch (err) {
         const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
-        return jsonResponse(
-          {
-            ok: false,
-            error: err?.message || 'Failed to compute migration plan.',
-            code: err?.code ?? null,
-          },
-          status
-        );
+        return jsonError(Response, err?.message || 'Failed to compute migration plan.', status, {
+          code: err?.code ?? null,
+        });
       }
     },
     'POST'
@@ -213,10 +221,10 @@ export function registerUiApi(
     '/api/browse-aim-installer',
     async (data) => {
       if (browseInFlight) {
-        return jsonResponse({ ok: false, error: 'A file picker dialog is already open.' }, 409);
+        return jsonError(Response, 'A file picker dialog is already open.', 409);
       }
       if (data !== undefined && data !== null && (typeof data !== 'object' || Array.isArray(data))) {
-        return jsonResponse({ ok: false, error: 'Invalid browse payload.' }, 400);
+        return jsonError(Response, 'Invalid browse payload.', 400);
       }
       const rawCurrent = data?.currentPath;
       if (
@@ -224,10 +232,7 @@ export function registerUiApi(
         rawCurrent !== null &&
         (typeof rawCurrent !== 'string' || /[\x00-\x1F]/.test(rawCurrent))
       ) {
-        return jsonResponse(
-          { ok: false, error: 'currentPath must be a valid string without control characters.' },
-          400
-        );
+        return jsonError(Response, 'currentPath must be a valid string without control characters.', 400);
       }
 
       const initialDir = computeSafeInitialDir(rawCurrent);
@@ -256,13 +261,9 @@ export function registerUiApi(
         };
       } catch (err) {
         const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
-        return jsonResponse(
-          {
-            ok: false,
-            error: err?.message || 'File picker failed.',
-          },
-          status
-        );
+        return jsonError(Response, err?.message || 'File picker failed.', status, {
+          code: err?.code ?? null,
+        });
       } finally {
         browseInFlight = false;
       }
@@ -278,11 +279,9 @@ export function registerUiApi(
       } catch (err) {
         const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
         const state = buildCachedStateSnapshotSync();
-        return jsonResponse(
-          {
-            ok: false,
-            error: err?.message || 'Action failed',
-            code: err?.code ?? null,
+        return jsonError(Response, err?.message || 'Action failed', status, {
+          code: err?.code ?? null,
+          extra: {
             trust: err?.trust ?? null,
             resolutionPlan: err?.resolutionPlan ?? null,
             migrationPlan: err?.migrationPlan ?? null,
@@ -290,8 +289,7 @@ export function registerUiApi(
             outcome: err?.outcome ?? null,
             ...(state ? { state } : {}),
           },
-          status
-        );
+        });
       }
     },
     'POST'

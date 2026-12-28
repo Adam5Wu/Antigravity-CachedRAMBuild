@@ -184,7 +184,6 @@ export async function finalizeVolumeOperation(
     generateManualReadme = true,
     tier = null,
     onMountedChange = null,
-    onBeforeLayout = null,
     ensureLayout = true,
     refreshExplorer = true,
     oldDriveLetterForRefresh = null,
@@ -204,23 +203,30 @@ export async function finalizeVolumeOperation(
       elevatedState: null,
       message: 'Saving configuration…',
     });
-    await configStore.updateConfigAtomic((fresh) => ({
-      ...fresh,
-      state: 'reboot_required',
-      ...(ownershipMode !== undefined ? { ownershipMode } : {}),
-      pendingJob: null,
-      pendingPostRebootMount:
-        typeof buildPendingPostRebootMount === 'function' ? buildPendingPostRebootMount(fresh) : null,
-      volume: {
-        ...fresh.volume,
-        ...(typeof buildVolumePatch === 'function'
-          ? buildVolumePatch(fresh, { rebootRequired: true, mountedWritable: false })
+    await configStore.updateConfigAtomic((fresh) => {
+      const pendingMount =
+        typeof buildPendingPostRebootMount === 'function' ? buildPendingPostRebootMount(fresh) : null;
+      const normalizedPendingMount =
+        pendingMount && pendingMount.previousRootSubfolder === undefined
+          ? { ...pendingMount, previousRootSubfolder: fresh.build?.rootSubfolder || '' }
+          : pendingMount;
+      return {
+        ...fresh,
+        state: 'reboot_required',
+        ...(ownershipMode !== undefined ? { ownershipMode } : {}),
+        pendingJob: null,
+        pendingPostRebootMount: normalizedPendingMount,
+        volume: {
+          ...fresh.volume,
+          ...(typeof buildVolumePatch === 'function'
+            ? buildVolumePatch(fresh, { rebootRequired: true, mountedWritable: false })
+            : {}),
+        },
+        ...(typeof buildBuildPatch === 'function'
+          ? { build: buildBuildPatch(fresh, { rebootRequired: true }) }
           : {}),
-      },
-      ...(typeof buildBuildPatch === 'function'
-        ? { build: buildBuildPatch(fresh, { rebootRequired: true }) }
-        : {}),
-    }));
+      };
+    });
   } else {
     scanner.setRebootRequiredWhileMounted(false);
     let mountedWritable = false;
@@ -228,9 +234,6 @@ export async function finalizeVolumeOperation(
       mountedWritable = isVolumeWritable(`${driveLetter}:\\`);
       if (typeof onMountedChange === 'function') {
         onMountedChange(mountedWritable);
-      }
-      if (typeof onBeforeLayout === 'function') {
-        onBeforeLayout();
       }
       if (ensureLayout) {
         const newRamRoot = computeRamRoot(driveLetter, rootSubfolder);

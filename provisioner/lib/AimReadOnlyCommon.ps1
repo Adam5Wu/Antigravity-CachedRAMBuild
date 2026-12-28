@@ -395,6 +395,61 @@ function Assert-PathNotReparsePoint {
     }
 }
 
+function Get-CrbRamLayoutDescriptor {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootPath,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = ''
+    )
+
+    $rootFull = [System.IO.Path]::GetFullPath($RootPath)
+    if ($rootFull.Length -gt 3) {
+        $rootFull = $rootFull.TrimEnd('\')
+    }
+    if (-not $rootFull.EndsWith('\')) {
+        $rootFull = $rootFull + '\'
+    }
+
+    $cleanRel = if ([string]::IsNullOrWhiteSpace($TempRelPath)) {
+        ''
+    }
+    else {
+        $TempRelPath.Trim().Replace('/', '\').Trim('\')
+    }
+
+    $baseLayoutRoot = $rootFull
+    $tempTarget = [System.IO.Path]::Combine($rootFull, 'temp')
+    $parentSeg = ''
+    $ancestorDirs = New-Object System.Collections.Generic.List[string]
+
+    if (-not [string]::IsNullOrEmpty($cleanRel)) {
+        $tempTarget = [System.IO.Path]::Combine($rootFull, $cleanRel)
+        $parentSeg = [System.IO.Path]::GetDirectoryName($cleanRel)
+        if (-not [string]::IsNullOrWhiteSpace($parentSeg)) {
+            $acc = $rootFull.TrimEnd('\')
+            foreach ($seg in @($parentSeg.Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))) {
+                $acc = "$acc\$seg"
+                $ancestorDirs.Add($acc)
+            }
+            $baseLayoutRoot = $acc
+        }
+    }
+
+    return [pscustomobject]@{
+        RootPath        = $rootFull
+        CleanTempRel    = $cleanRel
+        ParentSubfolder = if ($null -eq $parentSeg) { '' } else { $parentSeg }
+        RamRoot         = $baseLayoutRoot
+        TempDir         = $tempTarget
+        AncestorDirs    = @($ancestorDirs.ToArray())
+    }
+}
+
 function Resolve-AimDriverPath {
     [CmdletBinding()]
     param(

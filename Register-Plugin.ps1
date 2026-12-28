@@ -15,7 +15,7 @@
     files, and create NTFS directory junctions for `tools/` and `shared/` so edits
     take effect immediately.
 #>
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $false)]
     [Alias('PluginDir')]
@@ -38,8 +38,6 @@ $srcRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyComman
 $regDir = [System.IO.Path]::GetFullPath($PSCmdlet.GetUnresolvedProviderPathFromPSPath($PluginRoot))
 $sameLocation = $srcRoot.TrimEnd('\', '/').Equals($regDir.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)
 
-$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
-
 if ($TestOnlyTrustSource) {
     if (-not $LinkSource) {
         throw '-TestOnlyTrustSource requires -LinkSource.'
@@ -58,6 +56,7 @@ if (-not [System.IO.File]::Exists($mirrorHelperPath)) {
 if (-not $sameLocation) {
     $requiredSourceRelPaths = New-Object 'System.Collections.Generic.List[string]'
     $requiredSourceRelPaths.Add('plugin.json') | Out-Null
+    $requiredSourceRelPaths.Add('LICENSE') | Out-Null
     $requiredSourceRelPaths.Add('assets\logo.svg') | Out-Null
     $requiredSourceRelPaths.Add('skills\cached-ram-build\SKILL.md') | Out-Null
     $requiredSourceRelPaths.Add('tools\_RamBuildCommon.ps1') | Out-Null
@@ -71,12 +70,15 @@ if (-not $sameLocation) {
     $requiredSourceRelPaths.Add('tools\lib\CrbPioDeps.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\lib\CrbTestEnv.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\ps\SafeDelete.ps1') | Out-Null
-    $requiredSourceRelPaths.Add('shared\ps\Mirror-PluginFiles.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('shared\ps\TestRamScratch.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\sidecarBootstrap.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\dataDir.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\elevatedClient.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\fsSafeDelete.mjs') | Out-Null
+    $requiredSourceRelPaths.Add('shared\ui\sidecarClient.js') | Out-Null
+    $requiredSourceRelPaths.Add('shared\ui\themeSync.js') | Out-Null
     $requiredSourceRelPaths.Add('shared\ui\twoClickArm.js') | Out-Null
+    $requiredSourceRelPaths.Add('sidecars\manager\sidecar.json') | Out-Null
     $requiredSourceRelPaths.Add('provisioner\trusted-aim-releases.json') | Out-Null
     foreach ($provRoLib in @(
         'AimReadOnlyCommon.ps1',
@@ -100,7 +102,7 @@ if (-not $sameLocation) {
         foreach ($f in @(
             'package.json', 'main.mjs', 'provisionerCatalog.mjs',
             'config.mjs', 'elevatedClient.mjs', 'fsSafe.mjs', 'installer.mjs', 'ipc.mjs', 'locks.mjs', 'scanner.mjs', 'uiApi.mjs',
-            'index.html', 'styles.css',
+            'index.html', 'styles.css', 'app.js',
             'ui\state.js', 'ui\dock.js', 'ui\modals.js', 'ui\settings.js', 'ui\render.js', 'ui\events.js'
         )) {
             $requiredSourceRelPaths.Add("sidecars\manager\$f") | Out-Null
@@ -123,7 +125,8 @@ if (-not $sameLocation) {
     }
 
     Copy-Item -LiteralPath (Join-Path $srcRoot 'plugin.json') -Destination (Join-Path $regDir 'plugin.json') -Force
-    foreach ($optTop in @('README.md', 'LICENSE', 'CHANGELOG.md')) {
+    Copy-Item -LiteralPath (Join-Path $srcRoot 'LICENSE') -Destination (Join-Path $regDir 'LICENSE') -Force
+    foreach ($optTop in @('README.md', 'CHANGELOG.md')) {
         $srcTop = Join-Path $srcRoot $optTop
         $dstTop = Join-Path $regDir $optTop
         if (Test-Path -LiteralPath $srcTop -PathType Leaf) {
@@ -185,6 +188,10 @@ if (-not $sameLocation) {
 
         $normSrcRoot = $srcRoot -replace '\\', '/'
         $sidecarArgs = @("$normSrcRoot/sidecars/manager/main.mjs")
+        $sidecarSetEnv = @{
+            CACHED_RAM_BUILD_TOOLS_DIR = "$normSrcRoot/tools"
+        }
+        $sidecarRemoveEnvKeys = @()
         if ($TestOnlyTrustSource) {
             $localAppData = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
                 $env:LOCALAPPDATA
@@ -217,7 +224,7 @@ if (-not $sameLocation) {
             -DestRoot $regDir `
             -BundleFiles @(
                 'shared\ps\SafeDelete.ps1',
-                'shared\ps\Mirror-PluginFiles.ps1'
+                'shared\ps\TestRamScratch.ps1'
             ) `
             -OptionalFiles @('shared\LICENSE') `
             -MirrorDirs @('shared\js', 'shared\ui') `
@@ -263,42 +270,9 @@ if (-not $sameLocation) {
             -PreserveDestRelPaths @('sidecar.json') `
             -Prune
 
-        $null = Test-PluginRegisteredLayout `
-            -PluginRoot $regDir `
-            -RequiredRelPaths @(
-                'plugin.json',
-                'assets\logo.svg',
-                'tools\Invoke-CachedBuild.ps1',
-                'tools\Invoke-CachedTest.ps1',
-                'tools\lib\CrbCore.ps1',
-                'tools\lib\CrbTestEnv.ps1',
-                'tools\lib-readonly\AimReadOnlyCommon.ps1',
-                'tools\lib-readonly\AimDiscovery.ps1',
-                'tools\lib-readonly\AimTrust.ps1',
-                'tools\lib-readonly\trusted-aim-releases.json',
-                'shared\ps\SafeDelete.ps1',
-                'shared\ps\Mirror-PluginFiles.ps1',
-                'shared\js\sidecarBootstrap.mjs',
-                'shared\js\dataDir.mjs',
-                'shared\js\elevatedClient.mjs',
-                'shared\js\fsSafeDelete.mjs',
-                'shared\ui\twoClickArm.js',
-                'sidecars\manager\main.mjs'
-            ) `
-            -ForbiddenRelPaths @(
-                'provisioner',
-                'shared\test',
-                'tools\Elevated-AimProvisioner.ps1',
-                'tools\lib-readonly\Elevated-AimProvisioner.ps1',
-                'tools\lib-readonly\AimCommon.ps1',
-                'tools\lib-readonly\AimInstaller.ps1',
-                'tools\lib-readonly\AimVolume.ps1',
-                'tools\lib-readonly\AimSelfUpdate.ps1',
-                'tools\lib-readonly\manifest-meta.json'
-            ) `
-            -ThrowOnFailure
-
         $sidecarArgs = @('main.mjs')
+        $sidecarSetEnv = @{}
+        $sidecarRemoveEnvKeys = @('CACHED_RAM_BUILD_TOOLS_DIR')
         $targetDesc = (Join-Path $regDir 'sidecars\manager\main.mjs') + ' (self-contained)'
     }
 
@@ -308,76 +282,81 @@ if (-not $sameLocation) {
     }
 
     $srcSidecarPath = Join-Path $srcRoot 'sidecars\manager\sidecar.json'
-    $sidecarEnv = [ordered]@{}
-    $displayName = 'Cached RAM Build'
-    $description = 'Manage dynamic AIM NTFS RAMDisk, pooled ccache/libdeps caches, project build junctions, and external plugin RAMDisk consumers.'
-    $viewTitle = 'Cached RAM Build'
-    $viewPath = '/'
-    $viewEntrypoint = 'SIDECAR_UI_ENTRYPOINT_AUX_PANE'
-
-    if (Test-Path -LiteralPath $srcSidecarPath -PathType Leaf) {
-        $srcSidecarJson = [System.IO.File]::ReadAllText($srcSidecarPath, $utf8Strict)
-        $parsedSidecar = $srcSidecarJson | ConvertFrom-Json
-        if ($parsedSidecar) {
-            if ($parsedSidecar.PSObject.Properties['display_name'] -and $parsedSidecar.display_name) {
-                $displayName = [string]$parsedSidecar.display_name
-            }
-            if ($parsedSidecar.PSObject.Properties['description'] -and $parsedSidecar.description) {
-                $description = [string]$parsedSidecar.description
-            }
-            if ($parsedSidecar.PSObject.Properties['env'] -and $parsedSidecar.env) {
-                foreach ($prop in $parsedSidecar.env.PSObject.Properties) {
-                    $sidecarEnv[$prop.Name] = [string]$prop.Value
-                }
-            }
-            if ($parsedSidecar.PSObject.Properties['ui_config'] -and $parsedSidecar.ui_config -and $parsedSidecar.ui_config.PSObject.Properties['views'] -and $null -ne $parsedSidecar.ui_config.views) {
-                $viewsArr = @($parsedSidecar.ui_config.views)
-                if ($viewsArr.Count -gt 0) {
-                    $firstView = $viewsArr[0]
-                    if ($firstView) {
-                        if ($firstView.PSObject.Properties['path'] -and $firstView.path) { $viewPath = [string]$firstView.path }
-                        if ($firstView.PSObject.Properties['entrypoint'] -and $firstView.entrypoint) { $viewEntrypoint = [string]$firstView.entrypoint }
-                        if ($firstView.PSObject.Properties['title'] -and $firstView.title) { $viewTitle = [string]$firstView.title }
-                    }
-                }
-            }
-        }
-    }
-
-    if ($LinkSource) {
-        $normSrcRoot = $srcRoot -replace '\\', '/'
-        $sidecarEnv['CACHED_RAM_BUILD_TOOLS_DIR'] = "$normSrcRoot/tools"
-    }
-    elseif ($sidecarEnv.Contains('CACHED_RAM_BUILD_TOOLS_DIR')) {
-        $sidecarEnv.Remove('CACHED_RAM_BUILD_TOOLS_DIR')
-    }
-    foreach ($staleTestKey in @($sidecarEnv.Keys | Where-Object { $_ -like 'CRB_TEST_*' })) {
-        $sidecarEnv.Remove($staleTestKey)
-    }
-    $sidecarEnv['CACHED_RAM_BUILD_SYNCED_AT'] = [DateTime]::UtcNow.ToString('o')
-
-    $sidecarObj = [ordered]@{
-        command        = 'node'
-        args           = @($sidecarArgs)
-        restart_policy = 'always'
-        env            = $sidecarEnv
-        display_name   = $displayName
-        description    = $description
-        has_web_ui     = $true
-        ui_config      = [ordered]@{
-            display_name = $displayName
-            views        = @(
-                [ordered]@{
-                    path       = $viewPath
-                    entrypoint = $viewEntrypoint
-                    title      = $viewTitle
-                }
-            )
-        }
-    }
-
     $regSidecarPath = Join-Path $regDir 'sidecars\manager\sidecar.json'
-    Write-TextAtomicUtf8NoBom -Path $regSidecarPath -Content (($sidecarObj | ConvertTo-Json -Depth 6) + "`n")
+    $null = Write-RegisteredSidecarManifest `
+        -SourcePath $srcSidecarPath `
+        -DestPath $regSidecarPath `
+        -CommandArgs $sidecarArgs `
+        -SetEnv $sidecarSetEnv `
+        -RemoveEnvKeys $sidecarRemoveEnvKeys `
+        -RemoveEnvPrefixes @('CRB_TEST_') `
+        -SyncTimestampEnvVar 'CACHED_RAM_BUILD_SYNCED_AT' `
+        -JsonDepth 6
+
+    $commonRequiredRelPaths = @(
+        'plugin.json',
+        'LICENSE',
+        'assets\logo.svg',
+        'skills\cached-ram-build\SKILL.md',
+        'tools\Invoke-CachedBuild.ps1',
+        'tools\Invoke-CachedTest.ps1',
+        'tools\lib\CrbCore.ps1',
+        'tools\lib\CrbTestEnv.ps1',
+        'shared\ps\SafeDelete.ps1',
+        'shared\ps\TestRamScratch.ps1',
+        'shared\js\sidecarBootstrap.mjs',
+        'shared\js\dataDir.mjs',
+        'shared\js\elevatedClient.mjs',
+        'shared\js\fsSafeDelete.mjs',
+        'shared\ui\sidecarClient.js',
+        'shared\ui\themeSync.js',
+        'shared\ui\twoClickArm.js',
+        'sidecars\manager\sidecar.json'
+    )
+    if ($LinkSource) {
+        # Note: -LinkSource junctions shared/ to $srcRoot\shared, so shared\test is intentionally present via the source tree.
+        $null = Test-PluginRegisteredLayout `
+            -PluginRoot $regDir `
+            -RequiredRelPaths $commonRequiredRelPaths `
+            -ForbiddenRelPaths @(
+                'provisioner',
+                'assets\panel-dark.png',
+                'assets\panel-light.png',
+                'sidecars\manager\main.mjs',
+                'sidecars\manager\app.js',
+                'tools\Elevated-AimProvisioner.ps1',
+                'tools\lib-readonly'
+            ) `
+            -ThrowOnFailure
+    }
+    else {
+        $null = Test-PluginRegisteredLayout `
+            -PluginRoot $regDir `
+            -RequiredRelPaths ($commonRequiredRelPaths + @(
+                'tools\lib-readonly\AimReadOnlyCommon.ps1',
+                'tools\lib-readonly\AimDiscovery.ps1',
+                'tools\lib-readonly\AimTrust.ps1',
+                'tools\lib-readonly\trusted-aim-releases.json',
+                'sidecars\manager\app.js',
+                'sidecars\manager\main.mjs'
+            )) `
+            -ForbiddenRelPaths @(
+                'provisioner',
+                'assets\panel-dark.png',
+                'assets\panel-light.png',
+                'shared\test',
+                'shared\ps\Mirror-PluginFiles.ps1',
+                'tools\Elevated-AimProvisioner.ps1',
+                'tools\lib-readonly\Elevated-AimProvisioner.ps1',
+                'tools\lib-readonly\AimCommon.ps1',
+                'tools\lib-readonly\AimInstaller.ps1',
+                'tools\lib-readonly\AimVolume.ps1',
+                'tools\lib-readonly\AimSelfUpdate.ps1',
+                'tools\lib-readonly\manifest-meta.json'
+            ) `
+            -ThrowOnFailure
+    }
+
     Write-Host "Registered plugin 'cached-ram-build' -> $targetDesc" -ForegroundColor Green
 }
 else {

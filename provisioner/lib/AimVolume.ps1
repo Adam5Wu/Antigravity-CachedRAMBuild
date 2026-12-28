@@ -387,22 +387,16 @@ function Set-RamDiskSteadyStateAcl {
     Assert-PathNotReparsePoint -Path $rootPath -ExpectDirectory -Context 'RAMDisk root'
     Set-CrbDirectorySteadyStateAcl -Path $rootPath
 
-    $baseLayoutRoot = $rootPath
-    $tempTarget = [System.IO.Path]::Combine($rootPath, 'temp')
-    if (-not [string]::IsNullOrWhiteSpace($TempRelPath)) {
-        $cleanRel = $TempRelPath.Trim().Replace('/', '\').Trim('\')
-        if (-not [string]::IsNullOrEmpty($cleanRel)) {
-            $tempTarget = [System.IO.Path]::Combine($rootPath, $cleanRel)
-            $parentSeg = [System.IO.Path]::GetDirectoryName($cleanRel)
-            if (-not [string]::IsNullOrWhiteSpace($parentSeg)) {
-                $baseLayoutRoot = [System.IO.Path]::Combine($rootPath, $parentSeg)
-                if (-not [System.IO.Directory]::Exists($baseLayoutRoot)) {
-                    [void][System.IO.Directory]::CreateDirectory($baseLayoutRoot)
-                }
-                Assert-PathNotReparsePoint -Path $baseLayoutRoot -ExpectDirectory -Context 'RAMDisk subfolder root'
-                Set-CrbDirectorySteadyStateAcl -Path $baseLayoutRoot
-            }
+    $layout = Get-CrbRamLayoutDescriptor -RootPath $rootPath -TempRelPath $TempRelPath
+    $baseLayoutRoot = $layout.RamRoot
+    $tempTarget = $layout.TempDir
+
+    foreach ($ancDir in $layout.AncestorDirs) {
+        if (-not [System.IO.Directory]::Exists($ancDir)) {
+            [void][System.IO.Directory]::CreateDirectory($ancDir)
         }
+        Assert-PathNotReparsePoint -Path $ancDir -ExpectDirectory -Context 'RAMDisk subfolder root'
+        Set-CrbDirectorySteadyStateAcl -Path $ancDir
     }
 
     foreach ($sub in @('builds', 'cache', 'plugins')) {
@@ -461,21 +455,39 @@ function Grant-OnDiskStagingRecoveryAccess {
         $rootSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
         [System.IO.Directory]::SetAccessControl($RunStagingDir, $rootSec)
 
-        $diRoot = New-Object System.IO.DirectoryInfo($RunStagingDir)
-        foreach ($sd in @($diRoot.GetDirectories('*', [System.IO.SearchOption]::AllDirectories))) {
-            if (($sd.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $sdSec = [System.IO.Directory]::GetAccessControl($sd.FullName)
-            if ($sdSec.AreAccessRulesProtected) {
-                $sdSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
-                [System.IO.Directory]::SetAccessControl($sd.FullName, $sdSec)
+        $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+        $stack.Push((New-Object System.IO.DirectoryInfo($RunStagingDir)))
+        $normRootDir = [System.IO.Path]::GetFullPath($RunStagingDir).TrimEnd('\')
+
+        while ($stack.Count -gt 0) {
+            $curDir = $stack.Pop()
+            if (($curDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                continue
             }
-        }
-        foreach ($fi in @($diRoot.GetFiles('*', [System.IO.SearchOption]::AllDirectories))) {
-            if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $fiSec = [System.IO.File]::GetAccessControl($fi.FullName)
-            if ($fiSec.AreAccessRulesProtected) {
-                $fiSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.InheritanceFlags]::None, $propNone, $allow)))
-                [System.IO.File]::SetAccessControl($fi.FullName, $fiSec)
+            $curFull = [System.IO.Path]::GetFullPath($curDir.FullName).TrimEnd('\')
+            if (-not $curFull.Equals($normRootDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $sdSec = [System.IO.Directory]::GetAccessControl($curDir.FullName)
+                if ($sdSec.AreAccessRulesProtected) {
+                    $sdSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+                    [System.IO.Directory]::SetAccessControl($curDir.FullName, $sdSec)
+                }
+            }
+
+            foreach ($sd in @($curDir.GetDirectories())) {
+                if (($sd.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    continue
+                }
+                $stack.Push($sd)
+            }
+            foreach ($fi in @($curDir.GetFiles())) {
+                if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    continue
+                }
+                $fiSec = [System.IO.File]::GetAccessControl($fi.FullName)
+                if ($fiSec.AreAccessRulesProtected) {
+                    $fiSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.InheritanceFlags]::None, $propNone, $allow)))
+                    [System.IO.File]::SetAccessControl($fi.FullName, $fiSec)
+                }
             }
         }
     }
@@ -1609,6 +1621,230 @@ function Assert-ValidRebuildTempRamDiskArgs {
     }
 }
 
+function Test-CrbSubPathOrEqual {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ParentPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ChildPath
+    )
+
+    $p = [System.IO.Path]::GetFullPath($ParentPath).TrimEnd('\')
+    $c = [System.IO.Path]::GetFullPath($ChildPath).TrimEnd('\')
+    if ($c.Equals($p, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    return $c.StartsWith($p + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-CrbRelocateSubfolderArgs {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$OldTempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$NewTempRelPath = ''
+    )
+
+    $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+    $oldRel = Assert-SafeOptionalTempRelPath -TempRelPath $OldTempRelPath
+    $newRel = Assert-SafeOptionalTempRelPath -TempRelPath $NewTempRelPath
+
+    $rootPath = "${upper}:\"
+    $oldLayout = Get-CrbRamLayoutDescriptor -RootPath $rootPath -TempRelPath $oldRel
+    $newLayout = Get-CrbRamLayoutDescriptor -RootPath $rootPath -TempRelPath $newRel
+
+    foreach ($subVal in @($oldLayout.ParentSubfolder, $newLayout.ParentSubfolder)) {
+        if ([string]::IsNullOrWhiteSpace($subVal)) { continue }
+        $segs = @($subVal.Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))
+        if ($segs.Count -gt 0 -and $segs[0] -imatch '^(?:builds|cache|temp|plugins|tests)$') {
+            throw "Invalid rootSubfolder '${subVal}': '$($segs[0])' is reserved."
+        }
+        foreach ($seg in $segs) {
+            $baseName = ($seg.Split('.', 2))[0]
+            if ($seg.EndsWith('.') -or ($baseName -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$')) {
+                throw "Invalid rootSubfolder '${subVal}': reserved or invalid segment '${seg}'."
+            }
+        }
+    }
+
+    $sameSubfolder = $oldLayout.ParentSubfolder.Equals($newLayout.ParentSubfolder, [System.StringComparison]::OrdinalIgnoreCase)
+    $sameTempDir = ([System.IO.Path]::GetFullPath($oldLayout.TempDir).TrimEnd('\')).Equals(([System.IO.Path]::GetFullPath($newLayout.TempDir).TrimEnd('\')), [System.StringComparison]::OrdinalIgnoreCase)
+
+    $getManagedMap = {
+        param([pscustomobject]$Lay)
+        [ordered]@{
+            builds  = [System.IO.Path]::Combine($Lay.RamRoot, 'builds')
+            cache   = [System.IO.Path]::Combine($Lay.RamRoot, 'cache')
+            temp    = $Lay.TempDir
+            plugins = [System.IO.Path]::Combine($Lay.RamRoot, 'plugins')
+            tests   = [System.IO.Path]::Combine($Lay.RamRoot, 'tests')
+        }
+    }
+
+    $oldDirs = & $getManagedMap $oldLayout
+    $newDirs = & $getManagedMap $newLayout
+
+    if (-not ($sameSubfolder -and $sameTempDir)) {
+        foreach ($ok in $oldDirs.Keys) {
+            $oPath = $oldDirs[$ok]
+            foreach ($nk in $newDirs.Keys) {
+                $nPath = $newDirs[$nk]
+                if ((Test-CrbSubPathOrEqual -ParentPath $oPath -ChildPath $nPath) -or
+                    (Test-CrbSubPathOrEqual -ParentPath $nPath -ChildPath $oPath)) {
+                    throw "Cannot relocate rootSubfolder from '$($oldLayout.ParentSubfolder)' to '$($newLayout.ParentSubfolder)': '${oPath}' and '${nPath}' overlap."
+                }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        DriveUpper      = $upper
+        RootPath        = $rootPath
+        OldTempRel      = $oldRel
+        NewTempRel      = $newRel
+        OldLayout       = $oldLayout
+        NewLayout       = $newLayout
+        OldManagedDirs  = $oldDirs
+        NewManagedDirs  = $newDirs
+        Changed         = (-not ($sameSubfolder -and $sameTempDir))
+    }
+}
+
+function Invoke-CrbRelocateSubfolder {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$OldTempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$NewTempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipTemp,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipSteadyStateAcl
+    )
+
+    $plan = Assert-CrbRelocateSubfolderArgs -DriveLetter $DriveLetter -OldTempRelPath $OldTempRelPath -NewTempRelPath $NewTempRelPath
+    if (-not $plan.Changed) {
+        if (-not $SkipSteadyStateAcl) {
+            Set-RamDiskSteadyStateAcl -DriveLetter $plan.DriveUpper -TempRelPath $plan.NewTempRel
+        }
+        return
+    }
+
+    Assert-PathNotReparsePoint -Path $plan.RootPath -ExpectDirectory -Context 'RAMDisk root'
+    foreach ($anc in @($plan.OldLayout.AncestorDirs + $plan.NewLayout.AncestorDirs)) {
+        if ([System.IO.File]::Exists($anc)) {
+            throw "Unsafe RAMDisk subfolder ancestor '${anc}': regular file exists at path."
+        }
+        if ([System.IO.Directory]::Exists($anc)) {
+            Assert-PathNotReparsePoint -Path $anc -ExpectDirectory -Context 'RAMDisk subfolder ancestor'
+        }
+    }
+
+    $dirsToCheck = if ($SkipTemp) { @('builds', 'cache', 'plugins', 'tests') } else { @('builds', 'cache', 'temp', 'plugins', 'tests') }
+    $plannedMoves = New-Object System.Collections.Generic.List[object]
+
+    foreach ($dirKey in $dirsToCheck) {
+        $sPath = $plan.OldManagedDirs[$dirKey]
+        $dPath = $plan.NewManagedDirs[$dirKey]
+
+        if ([System.IO.File]::Exists($dPath)) {
+            throw "Cannot relocate subfolder '${dirKey}': destination '${dPath}' is a regular file."
+        }
+        $destWasEmpty = $false
+        if ([System.IO.Directory]::Exists($dPath)) {
+            Assert-PathNotReparsePoint -Path $dPath -ExpectDirectory -Context "Destination '${dirKey}' directory"
+            if (([System.IO.Directory]::GetFileSystemEntries($dPath)).Count -gt 0) {
+                throw "Cannot relocate subfolder '${dirKey}': destination '${dPath}' already exists and is not empty."
+            }
+            $destWasEmpty = $true
+        }
+
+        if ([System.IO.File]::Exists($sPath)) {
+            throw "Cannot relocate subfolder '${dirKey}': source '${sPath}' is a regular file."
+        }
+        if ([System.IO.Directory]::Exists($sPath)) {
+            Assert-PathNotReparsePoint -Path $sPath -ExpectDirectory -Context "Source '${dirKey}' directory"
+            $plannedMoves.Add([pscustomobject]@{
+                Key          = $dirKey
+                Source       = $sPath
+                Dest         = $dPath
+                DestWasEmpty = $destWasEmpty
+            })
+        }
+    }
+
+    if ($plannedMoves.Count -gt 0) {
+        foreach ($anc in @($plan.NewLayout.AncestorDirs)) {
+            if (-not [System.IO.Directory]::Exists($anc)) {
+                [void][System.IO.Directory]::CreateDirectory($anc)
+            }
+            Assert-PathNotReparsePoint -Path $anc -ExpectDirectory -Context 'RAMDisk subfolder ancestor'
+        }
+
+        $undoMoves = New-Object System.Collections.Generic.List[object]
+        try {
+            foreach ($mv in $plannedMoves) {
+                if ($mv.DestWasEmpty -and [System.IO.Directory]::Exists($mv.Dest)) {
+                    Assert-PathNotReparsePoint -Path $mv.Dest -ExpectDirectory -Context "Destination '$($mv.Key)' directory"
+                    if (([System.IO.Directory]::GetFileSystemEntries($mv.Dest)).Count -gt 0) {
+                        throw "Cannot relocate subfolder '$($mv.Key)': destination '$($mv.Dest)' is no longer empty."
+                    }
+                    [System.IO.Directory]::Delete($mv.Dest, $false)
+                }
+                [System.IO.Directory]::Move($mv.Source, $mv.Dest)
+                $undoMoves.Add([pscustomobject]@{
+                    From             = $mv.Source
+                    To               = $mv.Dest
+                    RestoreEmptyDest = $mv.DestWasEmpty
+                })
+            }
+        }
+        catch {
+            for ($i = $undoMoves.Count - 1; $i -ge 0; $i--) {
+                $undo = $undoMoves[$i]
+                try {
+                    if ([System.IO.Directory]::Exists($undo.To) -and (-not [System.IO.Directory]::Exists($undo.From))) {
+                        [System.IO.Directory]::Move($undo.To, $undo.From)
+                    }
+                    if ($undo.RestoreEmptyDest -and (-not [System.IO.Directory]::Exists($undo.To))) {
+                        [void][System.IO.Directory]::CreateDirectory($undo.To)
+                    }
+                }
+                catch {
+                    Write-Warning "Failed rolling back relocated directory '$($undo.To)' -> '$($undo.From)': $($_.Exception.Message)"
+                }
+            }
+            throw
+        }
+    }
+
+    if (-not $SkipSteadyStateAcl) {
+        Set-RamDiskSteadyStateAcl -DriveLetter $plan.DriveUpper -TempRelPath $plan.NewTempRel
+    }
+}
+
 function Invoke-AimActionInstall {
     [CmdletBinding()]
     param(
@@ -1643,6 +1879,7 @@ function Invoke-AimActionInstall {
     $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
     $validSid = Assert-ValidUserSid -Sid $UserSid
+    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
     Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
     Assert-DriveUnoccupied -DriveLetter $driveUpper -MessagePrefix 'Target drive'
 
@@ -1667,7 +1904,8 @@ function Invoke-AimActionInstall {
         -WaitTimeoutSec $WaitTimeoutSec `
         -DefenderExclusionFlag $SetDefenderExclusion `
         -RefreshTrustedAimHashes:$RefreshTrustedAimHashes `
-        -ExpectedInstalledDigest $ExpectedInstalledDigest)
+        -ExpectedInstalledDigest $ExpectedInstalledDigest `
+        -TempRelPath $relTemp)
 }
 
 function Invoke-AimActionMount {
@@ -1684,6 +1922,7 @@ function Invoke-AimActionMount {
     $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
     $validSid = Assert-ValidUserSid -Sid $UserSid
+    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
     Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
 
     if ($CleanReinstall) {
@@ -1700,14 +1939,300 @@ function Invoke-AimActionMount {
         -WaitTimeoutSec $WaitTimeoutSec `
         -DefenderExclusionFlag $SetDefenderExclusion `
         -RefreshTrustedAimHashes:$RefreshTrustedAimHashes `
-        -ExpectedInstalledDigest $ExpectedInstalledDigest)
+        -ExpectedInstalledDigest $ExpectedInstalledDigest `
+        -TempRelPath $relTemp)
+}
+
+function Resolve-EffectiveNewTempRelPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$OldRelTemp,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TargetNewTempRelPath = $null,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$TargetBound = $false
+    )
+
+    if ($TargetBound) {
+        return (Assert-SafeOptionalTempRelPath -TempRelPath $TargetNewTempRelPath)
+    }
+    $scriptBoundVar = Get-Variable -Name 'NewTempRelPathExplicitlyBound' -Scope Script -ErrorAction SilentlyContinue
+    $isScriptBound = ($null -ne $scriptBoundVar) -and [bool]$scriptBoundVar.Value
+    $rawNew = if (Test-Path -LiteralPath 'Variable:\NewTempRelPath') { [string]$NewTempRelPath } else { '' }
+    if ($isScriptBound -or (-not [string]::IsNullOrWhiteSpace($rawNew))) {
+        return (Assert-SafeOptionalTempRelPath -TempRelPath $rawNew)
+    }
+    return $OldRelTemp
+}
+
+function Invoke-RebuildStageUserData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OldUpper,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DriveUpper,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ValidSid,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$OldRelTemp,
+
+        [Parameter(Mandatory = $true)]
+        [int]$ResolvedOldSizeGB,
+
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [pscustomobject]$StagingValidation = $null
+    )
+
+    $xdArray = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $OldUpper -TempRelPath $OldRelTemp)
+    if ($MigrationMode -eq 'TempRamDisk') {
+        $tempLetter = Get-SpareTempDriveLetter -ExcludeLetters @($OldUpper, $DriveUpper)
+        $tempSizeGB = [math]::Min(128, [math]::Max([math]::Max($ResolvedOldSizeGB, $SizeGB), 1))
+
+        try {
+            Invoke-MountAimVolume `
+                -DriveLetter $tempLetter `
+                -SizeGB $tempSizeGB `
+                -Dynamic 1 `
+                -BlockSizeExp 17 `
+                -Label 'CRB_STAGE' `
+                -UserSid $ValidSid `
+                -WaitTimeoutSec $WaitTimeoutSec `
+                -DefenderExclusionFlag 0 `
+                -SuppressStatusLine `
+                -AdminOnly | Out-Null
+        }
+        catch {
+            try { Remove-AimDriveRegistryKeys -DriveLetter $tempLetter | Out-Null } catch {}
+            throw
+        }
+
+        $tempMounted = [System.IO.Directory]::Exists("${tempLetter}:\")
+        if ((-not $tempMounted) -or (Test-AimRebootRequired -MountSucceeded:$tempMounted)) {
+            if ($tempMounted) {
+                try { Invoke-DismountAimVolume -DriveLetter $tempLetter -Force | Out-Null } catch {}
+            }
+            try { Remove-AimDriveRegistryKeys -DriveLetter $tempLetter | Out-Null } catch {}
+            return [pscustomobject]@{
+                RebootRequired = $true
+                TempLetter     = ''
+                RunStagingDir  = ''
+                DisplayPath    = ''
+            }
+        }
+
+        try {
+            Invoke-RobocopyMirror -SourceDir "${OldUpper}:\" -DestDir "${tempLetter}:\" -ExcludeDirs $xdArray -CopySecurity | Out-Null
+        }
+        catch {
+            try { Invoke-DismountAimVolume -DriveLetter $tempLetter -Force | Out-Null } catch {}
+            throw
+        }
+
+        return [pscustomobject]@{
+            RebootRequired = $false
+            TempLetter     = $tempLetter
+            RunStagingDir  = ''
+            DisplayPath    = "${tempLetter}:\"
+        }
+    }
+
+    $runStagingDir = New-OnDiskStagingRunDir -StagingBase $StagingValidation.StagingBase -UserSid $ValidSid
+    try {
+        Invoke-RobocopyMirror -SourceDir "${OldUpper}:\" -DestDir $runStagingDir -ExcludeDirs $xdArray -CopySecurity | Out-Null
+    }
+    catch {
+        Remove-OnDiskStagingRunDirSafe -RunStagingDir $runStagingDir -BaseStagingDir $StagingValidation.StagingBase
+        throw
+    }
+
+    return [pscustomobject]@{
+        RebootRequired = $false
+        TempLetter     = ''
+        RunStagingDir  = $runStagingDir
+        DisplayPath    = $runStagingDir
+    }
+}
+
+function Invoke-RebuildTeardownAndReinstall {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ScExe,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OldUpper,
+
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [pscustomobject]$StagedPkg,
+
+        [Parameter(Mandatory = $true)]
+        [ref]$OldDismountedRef
+    )
+
+    if ($null -eq $StagedPkg) {
+        Invoke-DismountAimVolume -DriveLetter $OldUpper -Force:$ForceDismount
+        $OldDismountedRef.Value = $true
+        return $false
+    }
+
+    $stagedAimLl = [System.IO.Path]::Combine([string]$StagedPkg.ExtractDir, 'aim_ll.exe')
+    if (-not [System.IO.File]::Exists($stagedAimLl)) {
+        throw "Verified staged aim_ll.exe missing at '${stagedAimLl}'."
+    }
+
+    if ($CleanReinstall) {
+        Invoke-DismountAllAimUnitsWithAimLl -AimLlPath $stagedAimLl -Force:$ForceDismount -PrimaryOldDriveLetter $OldUpper
+        $OldDismountedRef.Value = $true
+    }
+    else {
+        Invoke-DismountAimVolume -DriveLetter $OldUpper -Force:$ForceDismount
+        $OldDismountedRef.Value = $true
+
+        $installedAimLl = [System.IO.Path]::Combine($script:DefaultAimInstallDir, 'aim_ll.exe')
+        $checkAimLl = if ([System.IO.File]::Exists($installedAimLl)) {
+            Test-AimLlSigned
+            $installedAimLl
+        }
+        else {
+            $stagedAimLl
+        }
+
+        $listAfterOld = Get-AimLlFullListOutput -AimLlPath $checkAimLl
+        $otherMounted = @(Get-AimListDisks -ExcludeDriveUpper '' -AimListOutput $listAfterOld | Where-Object { $_.Source -eq 'AimLlMounted' })
+        $otherCim = @(Get-CimAimDisks -ExcludeDriveUpper '')
+        $otherRamDyn = @(Get-RamDynProcessDisks -ExcludeDriveUpper '')
+
+        if (-not $DismountOtherAimDisks) {
+            if ($otherMounted.Count -gt 0 -or $otherCim.Count -gt 0 -or $otherRamDyn.Count -gt 0) {
+                $remDesc = @($otherMounted + $otherCim + $otherRamDyn | ForEach-Object { "$($_.Source):$($_.DriveLetter) ($($_.Detail))" }) -join '; '
+                throw "Other AIM virtual disk(s) or RamDyn.exe processes remain active (${remDesc}). Aborting before AIM upgrade with -DismountOtherAimDisks:`$false."
+            }
+
+            foreach ($zu in @(Get-AimLlUnitIdList -AimLlPath $checkAimLl)) {
+                $zRes = Invoke-NativeProcess -FilePath $checkAimLl -Arguments @('-d', '-u', $zu) -TimeoutMs 30000
+                if ($zRes.ExitCode -ne 0 -and $ForceDismount) {
+                    $zRes = Invoke-NativeProcess -FilePath $checkAimLl -Arguments @('-D', '-u', $zu) -TimeoutMs 30000
+                }
+                if ($zRes.ExitCode -ne 0) {
+                    throw "Failed dismounting leftover AIM unit ${zu} before upgrade (exit $($zRes.ExitCode))."
+                }
+            }
+        }
+        else {
+            Invoke-DismountAllAimUnitsWithAimLl -AimLlPath $checkAimLl -Force:$ForceDismount -PrimaryOldDriveLetter $OldUpper
+        }
+
+        $finalUnits = @(Get-AimLlUnitIdList -AimLlPath $checkAimLl)
+        $finalRamDyn = @(Get-RamDynProcessDisks -ExcludeDriveUpper '')
+        if ($finalUnits.Count -gt 0 -or $finalRamDyn.Count -gt 0) {
+            throw "Cannot proceed with AIM upgrade: $($finalUnits.Count) AIM unit(s) ($($finalUnits -join ',')) and $($finalRamDyn.Count) RamDyn.exe process(es) remain."
+        }
+    }
+
+    $driverChanged = Test-AimDriverBinaryChanged -StagedPackage $StagedPkg
+    if ($driverChanged -or $CleanReinstall) {
+        Invoke-StagedCleanAimTeardown `
+            -StagedPackage $StagedPkg `
+            -ScExe $ScExe `
+            -Force:$ForceDismount `
+            -PreserveExternalAimConfig `
+            -CleanupDriveLetter $OldUpper `
+            -SkipDismount
+    }
+    else {
+        Stop-AimServicesAndProcesses
+    }
+
+    Invoke-VerifiedAimInstaller -StagedPackage $StagedPkg
+    return [bool](Test-AimRebootRequired -MountSucceeded:$true)
+}
+
+function Invoke-RebuildRestoreAndHarden {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveUpper,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$OldRelTemp,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$NewRelTemp,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$SubfolderChanged,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$StagedDataWritten,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$TempLetter = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$RunStagingDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [pscustomobject]$StagingValidation = $null
+    )
+
+    if ($StagedDataWritten) {
+        $restoreSrc = if ($MigrationMode -eq 'TempRamDisk') { "${TempLetter}:\" } else { $RunStagingDir }
+        Invoke-RobocopyMirror -SourceDir $restoreSrc -DestDir "${DriveUpper}:\" -ExcludeDirs @('System Volume Information', '$RECYCLE.BIN') -CopySecurity | Out-Null
+        if ($SubfolderChanged) {
+            Invoke-CrbRelocateSubfolder `
+                -DriveLetter $DriveUpper `
+                -OldTempRelPath $OldRelTemp `
+                -NewTempRelPath $NewRelTemp `
+                -SkipTemp `
+                -SkipSteadyStateAcl
+        }
+    }
+
+    $isCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    Set-RamDiskSteadyStateAcl -DriveLetter $DriveUpper -TempRelPath $NewRelTemp
+    $aclVerify = Test-RamDiskSteadyStateAcl -RootPath "${DriveUpper}:\" -TempRelPath $NewRelTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
+    if (-not $aclVerify.compliant) {
+        throw "Steady-state ACL verification failed after rebuilding '${DriveUpper}:\': $($aclVerify.reasons -join '; ')"
+    }
+
+    if ($StagedDataWritten) {
+        if ($MigrationMode -eq 'TempRamDisk' -and (-not [string]::IsNullOrWhiteSpace($TempLetter))) {
+            Invoke-DismountAimVolume -DriveLetter $TempLetter -Force
+        }
+        elseif ($MigrationMode -eq 'OnDisk' -and (-not [string]::IsNullOrWhiteSpace($RunStagingDir))) {
+            Remove-OnDiskStagingRunDirSafe -RunStagingDir $RunStagingDir -BaseStagingDir $StagingValidation.StagingBase
+        }
+    }
 }
 
 function Invoke-AimActionRebuild {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
-        [string]$ScExe = ''
+        [string]$ScExe = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TargetNewTempRelPath = $null
     )
 
     if ([string]::IsNullOrWhiteSpace($ScExe)) {
@@ -1715,15 +2240,12 @@ function Invoke-AimActionRebuild {
     }
 
     $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
-    $oldUpper = if ([string]::IsNullOrWhiteSpace($OldDriveLetter)) {
-        $driveUpper
-    }
-    else {
-        Assert-ValidDriveLetter -Letter $OldDriveLetter -ParameterName 'OldDriveLetter'
-    }
+    $oldUpper = if ([string]::IsNullOrWhiteSpace($OldDriveLetter)) { $driveUpper } else { Assert-ValidDriveLetter -Letter $OldDriveLetter -ParameterName 'OldDriveLetter' }
     $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
     $validSid = Assert-ValidUserSid -Sid $UserSid
-    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    $oldRelTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    $newRelTemp = Resolve-EffectiveNewTempRelPath -OldRelTemp $oldRelTemp -TargetNewTempRelPath $TargetNewTempRelPath -TargetBound:($PSBoundParameters.ContainsKey('TargetNewTempRelPath'))
+    $relocPlan = Assert-CrbRelocateSubfolderArgs -DriveLetter $driveUpper -OldTempRelPath $oldRelTemp -NewTempRelPath $newRelTemp
     Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
 
     if ($driveUpper -ne $oldUpper) {
@@ -1756,11 +2278,7 @@ function Invoke-AimActionRebuild {
     $preserveStagingOnExit = $false
 
     try {
-        $hasUserData = $false
-        if ($MigrationMode -ne 'None' -and [System.IO.Directory]::Exists("${oldUpper}:\")) {
-            $hasUserData = Test-VolumeHasUserData -DriveLetter $oldUpper -TempRelPath $relTemp
-        }
-
+        $hasUserData = ($MigrationMode -ne 'None') -and [System.IO.Directory]::Exists("${oldUpper}:\") -and (Test-VolumeHasUserData -DriveLetter $oldUpper -TempRelPath $oldRelTemp)
         if ($MigrationMode -eq 'OnDisk' -and $hasUserData -and [string]::IsNullOrWhiteSpace($StagingDir)) {
             throw "-StagingDir is required when -MigrationMode OnDisk is used and user data exists on ${oldUpper}:\."
         }
@@ -1771,161 +2289,43 @@ function Invoke-AimActionRebuild {
                 $oldDi = New-Object System.IO.DriveInfo("${oldUpper}:\")
                 if ($oldDi.IsReady -and $oldDi.TotalSize -gt 0) {
                     $queriedGB = [int][math]::Ceiling($oldDi.TotalSize / 1073741824.0)
-                    if ($queriedGB -gt 0) {
-                        $resolvedOldSizeGB = $queriedGB
-                    }
+                    if ($queriedGB -gt 0) { $resolvedOldSizeGB = $queriedGB }
                 }
             }
             catch {}
         }
-        if ($resolvedOldSizeGB -lt 1) {
-            $resolvedOldSizeGB = $SizeGB
-        }
+        if ($resolvedOldSizeGB -lt 1) { $resolvedOldSizeGB = $SizeGB }
 
         if ($hasUserData) {
-            $xdArray = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $oldUpper -TempRelPath $relTemp)
-
-            if ($MigrationMode -eq 'TempRamDisk') {
-                $tempLetter = Get-SpareTempDriveLetter -ExcludeLetters @($oldUpper, $driveUpper)
-                $tempSizeGB = [math]::Min(128, [math]::Max([math]::Max($resolvedOldSizeGB, $SizeGB), 1))
-                $stagedDisplayPath = "${tempLetter}:\"
-
-                try {
-                    Invoke-MountAimVolume `
-                        -DriveLetter $tempLetter `
-                        -SizeGB $tempSizeGB `
-                        -Dynamic 1 `
-                        -BlockSizeExp 17 `
-                        -Label 'CRB_STAGE' `
-                        -UserSid $validSid `
-                        -WaitTimeoutSec $WaitTimeoutSec `
-                        -DefenderExclusionFlag 0 `
-                        -SuppressStatusLine `
-                        -AdminOnly | Out-Null
-                }
-                catch {
-                    try { Remove-AimDriveRegistryKeys -DriveLetter $tempLetter | Out-Null } catch {}
-                    throw
-                }
-
-                $tempMounted = [System.IO.Directory]::Exists("${tempLetter}:\")
-                if ((-not $tempMounted) -or (Test-AimRebootRequired -MountSucceeded:$tempMounted)) {
-                    if ($tempMounted) {
-                        try { Invoke-DismountAimVolume -DriveLetter $tempLetter -Force | Out-Null } catch {}
-                    }
-                    try { Remove-AimDriveRegistryKeys -DriveLetter $tempLetter | Out-Null } catch {}
-                    return 0
-                }
-
-                try {
-                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${tempLetter}:\" -ExcludeDirs $xdArray -CopySecurity | Out-Null
-                    $stagedDataWritten = $true
-                }
-                catch {
-                    try { Invoke-DismountAimVolume -DriveLetter $tempLetter -Force | Out-Null } catch {}
-                    throw
-                }
+            $stageOut = Invoke-RebuildStageUserData `
+                -OldUpper $oldUpper `
+                -DriveUpper $driveUpper `
+                -ValidSid $validSid `
+                -OldRelTemp $oldRelTemp `
+                -ResolvedOldSizeGB $resolvedOldSizeGB `
+                -StagingValidation $stagingValidation
+            if ($stageOut.RebootRequired) {
+                return 0
             }
-            elseif ($MigrationMode -eq 'OnDisk') {
-                $runStagingDir = New-OnDiskStagingRunDir -StagingBase $stagingValidation.StagingBase -UserSid $validSid
-                $stagedDisplayPath = $runStagingDir
-                try {
-                    Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir $runStagingDir -ExcludeDirs $xdArray -CopySecurity | Out-Null
-                    $stagedDataWritten = $true
-                }
-                catch {
-                    Remove-OnDiskStagingRunDirSafe -RunStagingDir $runStagingDir -BaseStagingDir $stagingValidation.StagingBase
-                    $runStagingDir = ''
-                    throw
-                }
-            }
+            $tempLetter = $stageOut.TempLetter
+            $runStagingDir = $stageOut.RunStagingDir
+            $stagedDisplayPath = $stageOut.DisplayPath
+            $stagedDataWritten = $true
         }
 
         try {
-            if ($null -ne $stagedPkg) {
-                $stagedAimLl = [System.IO.Path]::Combine([string]$stagedPkg.ExtractDir, 'aim_ll.exe')
-                if (-not [System.IO.File]::Exists($stagedAimLl)) {
-                    throw "Verified staged aim_ll.exe missing at '${stagedAimLl}'."
+            $reinstallReboot = Invoke-RebuildTeardownAndReinstall `
+                -ScExe $ScExe `
+                -OldUpper $oldUpper `
+                -StagedPkg $stagedPkg `
+                -OldDismountedRef ([ref]$oldDismounted)
+            if ($reinstallReboot) {
+                if ($MigrationMode -eq 'OnDisk' -and (-not [string]::IsNullOrWhiteSpace($runStagingDir))) {
+                    Remove-OnDiskStagingRunDirSafe -RunStagingDir $runStagingDir -BaseStagingDir $stagingValidation.StagingBase
+                    $runStagingDir = ''
                 }
-
-                if ($CleanReinstall) {
-                    Invoke-DismountAllAimUnitsWithAimLl -AimLlPath $stagedAimLl -Force:$ForceDismount -PrimaryOldDriveLetter $oldUpper
-                    $oldDismounted = $true
-                }
-                else {
-                    Invoke-DismountAimVolume -DriveLetter $oldUpper -Force:$ForceDismount
-                    $oldDismounted = $true
-
-                    $installedAimLl = [System.IO.Path]::Combine($script:DefaultAimInstallDir, 'aim_ll.exe')
-                    $checkAimLl = if ([System.IO.File]::Exists($installedAimLl)) {
-                        Test-AimLlSigned
-                        $installedAimLl
-                    }
-                    else {
-                        $stagedAimLl
-                    }
-
-                    $listAfterOld = Get-AimLlFullListOutput -AimLlPath $checkAimLl
-                    $otherMounted = @(Get-AimListDisks -ExcludeDriveUpper '' -AimListOutput $listAfterOld | Where-Object { $_.Source -eq 'AimLlMounted' })
-                    $otherCim = @(Get-CimAimDisks -ExcludeDriveUpper '')
-                    $otherRamDyn = @(Get-RamDynProcessDisks -ExcludeDriveUpper '')
-
-                    if (-not $DismountOtherAimDisks) {
-                        if ($otherMounted.Count -gt 0 -or $otherCim.Count -gt 0 -or $otherRamDyn.Count -gt 0) {
-                            $remDesc = @($otherMounted + $otherCim + $otherRamDyn | ForEach-Object { "$($_.Source):$($_.DriveLetter) ($($_.Detail))" }) -join '; '
-                            throw "Other AIM virtual disk(s) or RamDyn.exe processes remain active (${remDesc}). Aborting before AIM upgrade with -DismountOtherAimDisks:`$false."
-                        }
-
-                        $zombieUnits = @(Get-AimLlUnitIdList -AimLlPath $checkAimLl)
-                        foreach ($zu in $zombieUnits) {
-                            $zRes = Invoke-NativeProcess -FilePath $checkAimLl -Arguments @('-d', '-u', $zu) -TimeoutMs 30000
-                            if ($zRes.ExitCode -ne 0 -and $ForceDismount) {
-                                $zRes = Invoke-NativeProcess -FilePath $checkAimLl -Arguments @('-D', '-u', $zu) -TimeoutMs 30000
-                            }
-                            if ($zRes.ExitCode -ne 0) {
-                                throw "Failed dismounting leftover AIM unit ${zu} before upgrade (exit $($zRes.ExitCode))."
-                            }
-                        }
-                    }
-                    else {
-                        Invoke-DismountAllAimUnitsWithAimLl -AimLlPath $checkAimLl -Force:$ForceDismount -PrimaryOldDriveLetter $oldUpper
-                    }
-
-                    $finalUnits = @(Get-AimLlUnitIdList -AimLlPath $checkAimLl)
-                    $finalRamDyn = @(Get-RamDynProcessDisks -ExcludeDriveUpper '')
-                    if ($finalUnits.Count -gt 0 -or $finalRamDyn.Count -gt 0) {
-                        throw "Cannot proceed with AIM upgrade: $($finalUnits.Count) AIM unit(s) ($($finalUnits -join ',')) and $($finalRamDyn.Count) RamDyn.exe process(es) remain."
-                    }
-                }
-
-                $driverChanged = Test-AimDriverBinaryChanged -StagedPackage $stagedPkg
-                if ($driverChanged -or $CleanReinstall) {
-                    Invoke-StagedCleanAimTeardown `
-                        -StagedPackage $stagedPkg `
-                        -ScExe $ScExe `
-                        -Force:$ForceDismount `
-                        -PreserveExternalAimConfig `
-                        -CleanupDriveLetter $oldUpper `
-                        -SkipDismount
-                }
-                else {
-                    Stop-AimServicesAndProcesses
-                }
-
-                Invoke-VerifiedAimInstaller -StagedPackage $stagedPkg
-
-                if (Test-AimRebootRequired -MountSucceeded:$true) {
-                    if ($MigrationMode -eq 'OnDisk' -and (-not [string]::IsNullOrWhiteSpace($runStagingDir))) {
-                        Remove-OnDiskStagingRunDirSafe -RunStagingDir $runStagingDir -BaseStagingDir $stagingValidation.StagingBase
-                        $runStagingDir = ''
-                    }
-                    [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
-                    return 0
-                }
-            }
-            else {
-                Invoke-DismountAimVolume -DriveLetter $oldUpper -Force:$ForceDismount
-                $oldDismounted = $true
+                [Console]::Out.WriteLine('[cached-ram-build] STATUS=REBOOT_REQUIRED')
+                return 0
             }
 
             Invoke-MountAimVolume `
@@ -1939,7 +2339,7 @@ function Invoke-AimActionRebuild {
                 -DefenderExclusionFlag $SetDefenderExclusion `
                 -SuppressStatusLine `
                 -AdminOnly `
-                -TempRelPath $relTemp | Out-Null
+                -TempRelPath $newRelTemp | Out-Null
 
             $targetMounted = [System.IO.Directory]::Exists("${driveUpper}:\")
             if ((-not $targetMounted) -or (Test-AimRebootRequired -MountSucceeded:$targetMounted)) {
@@ -1959,27 +2359,16 @@ function Invoke-AimActionRebuild {
                 return 0
             }
 
-            if ($stagedDataWritten) {
-                $restoreSrc = if ($MigrationMode -eq 'TempRamDisk') { "${tempLetter}:\" } else { $runStagingDir }
-                Invoke-RobocopyMirror -SourceDir $restoreSrc -DestDir "${driveUpper}:\" -ExcludeDirs @('System Volume Information', '$RECYCLE.BIN') -CopySecurity | Out-Null
-            }
-
-            $isCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-            Set-RamDiskSteadyStateAcl -DriveLetter $driveUpper -TempRelPath $relTemp
-            $aclVerify = Test-RamDiskSteadyStateAcl -RootPath "${driveUpper}:\" -TempRelPath $relTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
-            if (-not $aclVerify.compliant) {
-                throw "Steady-state ACL verification failed after rebuilding '${driveUpper}:\': $($aclVerify.reasons -join '; ')"
-            }
-
-            if ($stagedDataWritten) {
-                if ($MigrationMode -eq 'TempRamDisk' -and (-not [string]::IsNullOrWhiteSpace($tempLetter))) {
-                    Invoke-DismountAimVolume -DriveLetter $tempLetter -Force
-                }
-                elseif ($MigrationMode -eq 'OnDisk' -and (-not [string]::IsNullOrWhiteSpace($runStagingDir))) {
-                    Remove-OnDiskStagingRunDirSafe -RunStagingDir $runStagingDir -BaseStagingDir $stagingValidation.StagingBase
-                    $runStagingDir = ''
-                }
-            }
+            Invoke-RebuildRestoreAndHarden `
+                -DriveUpper $driveUpper `
+                -OldRelTemp $oldRelTemp `
+                -NewRelTemp $newRelTemp `
+                -SubfolderChanged $relocPlan.Changed `
+                -StagedDataWritten $stagedDataWritten `
+                -TempLetter $tempLetter `
+                -RunStagingDir $runStagingDir `
+                -StagingValidation $stagingValidation
+            if ($MigrationMode -eq 'OnDisk') { $runStagingDir = '' }
 
             [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${driveUpper}:")
             return 0
@@ -2036,9 +2425,96 @@ function Invoke-AimActionSetVolumeLabel {
     return 0
 }
 
+function Invoke-AimActionApplyInPlaceSettings {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [hashtable]$BoundParams = @{},
+
+        [Parameter(Mandatory = $false)]
+        [switch]$ApplyLabel,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$ApplyDefenderExclusion,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TargetNewTempRelPath = $null,
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey
+    )
+
+    $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+    $null = Assert-ValidUserSid -Sid $UserSid
+
+    $hasBound = ($null -ne $BoundParams -and $BoundParams.Count -gt 0)
+    $doLabel = [bool]$ApplyLabel -or ($hasBound -and $BoundParams.ContainsKey('Label'))
+    $doDefender = [bool]$ApplyDefenderExclusion -or ($hasBound -and $BoundParams.ContainsKey('SetDefenderExclusion'))
+    $oldRelTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    $hasNewTarget = $PSBoundParameters.ContainsKey('TargetNewTempRelPath') -or
+        ($hasBound -and $BoundParams.ContainsKey('NewTempRelPath')) -or
+        ((Test-Path -LiteralPath 'Variable:\NewTempRelPath') -and (-not [string]::IsNullOrWhiteSpace([string]$NewTempRelPath)))
+    $newRelTemp = Resolve-EffectiveNewTempRelPath -OldRelTemp $oldRelTemp -TargetNewTempRelPath $TargetNewTempRelPath -TargetBound:($PSBoundParameters.ContainsKey('TargetNewTempRelPath'))
+
+    $relocPlan = Assert-CrbRelocateSubfolderArgs -DriveLetter $driveUpper -OldTempRelPath $oldRelTemp -NewTempRelPath $newRelTemp
+    if ((-not $doLabel) -and (-not $doDefender) -and (-not $hasNewTarget)) {
+        throw 'ApplyInPlaceSettings requires at least one setting change (-Label, -SetDefenderExclusion, or -NewTempRelPath).'
+    }
+
+    $validLabel = ''
+    if ($doLabel) {
+        $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
+    }
+
+    Test-AimLlSigned
+    $isActive = Test-ActiveAimVolume -DriveLetter $driveUpper
+    $isManaged = Test-ManagedAimDriveRegistry -DriveLetter $driveUpper -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey
+    if ($relocPlan.Changed) {
+        if ((-not $isActive) -or (-not [System.IO.Directory]::Exists("${driveUpper}:\"))) {
+            throw "Refusing subfolder relocation for '${driveUpper}:\': drive is not an active mounted AIM virtual volume."
+        }
+    }
+    elseif ((-not $isActive) -and (-not $isManaged)) {
+        throw "Refusing ApplyInPlaceSettings for '${driveUpper}:\': drive is not an active or managed AIM virtual volume."
+    }
+
+    if ($relocPlan.Changed) {
+        Invoke-CrbRelocateSubfolder -DriveLetter $driveUpper -OldTempRelPath $oldRelTemp -NewTempRelPath $newRelTemp
+        $isCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $aclVerify = Test-RamDiskSteadyStateAcl -RootPath "${driveUpper}:\" -TempRelPath $newRelTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
+        if (-not $aclVerify.compliant) {
+            throw "Steady-state ACL verification failed after relocating '${driveUpper}:\': $($aclVerify.reasons -join '; ')"
+        }
+    }
+
+    if ($doLabel) {
+        if ([System.IO.Directory]::Exists("${driveUpper}:\")) {
+            Set-Volume -DriveLetter $driveUpper -NewFileSystemLabel $validLabel -ErrorAction Stop
+        }
+        Set-AimDriveLabelRegistry -DriveLetter $driveUpper -Label $validLabel -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey
+    }
+
+    if ($doDefender) {
+        Set-DefenderPathExclusion -DriveLetter $driveUpper -Enable:($SetDefenderExclusion -eq 1) | Out-Null
+    }
+
+    [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${driveUpper}:")
+    return 0
+}
+
 function Invoke-AimActionMoveDriveLetter {
     [CmdletBinding()]
-    param()
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TargetNewTempRelPath = $null
+    )
 
     $newUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $oldUpper = Assert-ValidDriveLetter -Letter $OldDriveLetter -ParameterName 'OldDriveLetter'
@@ -2048,7 +2524,10 @@ function Invoke-AimActionMoveDriveLetter {
 
     $validLabel = Assert-ValidVolumeLabel -VolumeLabel $Label
     $validSid = Assert-ValidUserSid -Sid $UserSid
-    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    $oldRelTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    $newRelTemp = Resolve-EffectiveNewTempRelPath -OldRelTemp $oldRelTemp -TargetNewTempRelPath $TargetNewTempRelPath -TargetBound:($PSBoundParameters.ContainsKey('TargetNewTempRelPath'))
+    $relocPlan = Assert-CrbRelocateSubfolderArgs -DriveLetter $newUpper -OldTempRelPath $oldRelTemp -NewTempRelPath $newRelTemp
+
     Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
     Assert-InstalledAimTrusted -RefreshTrustedAimHashes:$RefreshTrustedAimHashes -ExpectedInstalledDigest $ExpectedInstalledDigest
     Assert-DriveUnoccupied -DriveLetter $newUpper -MessagePrefix 'Target new drive'
@@ -2067,17 +2546,25 @@ function Invoke-AimActionMoveDriveLetter {
         -SkipPreMountChecks `
         -SuppressStatusLine `
         -AdminOnly `
-        -TempRelPath $relTemp | Out-Null
+        -TempRelPath $newRelTemp | Out-Null
 
     $newMounted = [System.IO.Directory]::Exists("${newUpper}:\")
     if ((-not $newMounted) -or (Test-AimRebootRequired -MountSucceeded:$newMounted)) {
         return 0
     }
 
-    if ([System.IO.Directory]::Exists("${oldUpper}:\") -and (Test-VolumeHasUserData -DriveLetter $oldUpper -TempRelPath $relTemp)) {
-        $xdArray = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $oldUpper -TempRelPath $relTemp)
+    if ([System.IO.Directory]::Exists("${oldUpper}:\") -and (Test-VolumeHasUserData -DriveLetter $oldUpper -TempRelPath $oldRelTemp)) {
+        $xdArray = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $oldUpper -TempRelPath $oldRelTemp)
         try {
             Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${newUpper}:\" -ExcludeDirs $xdArray -CopySecurity | Out-Null
+            if ($relocPlan.Changed) {
+                Invoke-CrbRelocateSubfolder `
+                    -DriveLetter $newUpper `
+                    -OldTempRelPath $oldRelTemp `
+                    -NewTempRelPath $newRelTemp `
+                    -SkipTemp `
+                    -SkipSteadyStateAcl
+            }
         }
         catch {
             try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force | Out-Null } catch {}
@@ -2086,8 +2573,8 @@ function Invoke-AimActionMoveDriveLetter {
     }
 
     $isCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    Set-RamDiskSteadyStateAcl -DriveLetter $newUpper -TempRelPath $relTemp
-    $aclVerify = Test-RamDiskSteadyStateAcl -RootPath "${newUpper}:\" -TempRelPath $relTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
+    Set-RamDiskSteadyStateAcl -DriveLetter $newUpper -TempRelPath $newRelTemp
+    $aclVerify = Test-RamDiskSteadyStateAcl -RootPath "${newUpper}:\" -TempRelPath $newRelTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
     if (-not $aclVerify.compliant) {
         try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force | Out-Null } catch {}
         throw "Steady-state ACL verification failed on new drive '${newUpper}:\': $($aclVerify.reasons -join '; ')"

@@ -14,7 +14,7 @@ To preserve backward compatibility for external callers while avoiding monolithi
 |---|---|
 | _RamBuildCommon.ps1 | Facade loading CrbCore, CrbConfig, CrbProjectKey, CrbJunctions, CrbLocks, CrbCcache, CrbBuildEnv, and CrbTestEnv. |
 | _BuildEnvCommon.ps1 | Facade ensuring _RamBuildCommon is loaded and adding CrbPioDeps and CrbVmWarmup for build entrypoints. |
-| lib/CrbCore.ps1 | Path helpers, atomic UTF-8 no-BOM writes, mutex helpers, native process quoting, sanitized user keys, and Git runners. |
+| lib/CrbCore.ps1 | Path helpers, atomic UTF-8 no-BOM writes, mutex helpers, native process runner (Invoke-CrbTargetCommand), sanitized user keys, and Git runners. |
 | lib/CrbConfig.ps1 | Config and project store normalization, mutex-serialized RMW, active RAM config resolution, writable probe, and subfolder validation. |
 | lib/CrbProjectKey.ps1 | Build stack detection, per-invocation Git config caching, depth-2 ProjectKey computation, and worktree collision disambiguation. |
 | lib/CrbJunctions.ps1 | Reparse-safe deletion via SafeDelete, NTFS junction management, dangling-junction healing, and volume relinking. |
@@ -22,13 +22,13 @@ To preserve backward compatibility for external callers while avoiding monolithi
 | lib/CrbCcache.ps1 | ccache executable lookup, non-fatal shared ccache config sync, and stats parsing. |
 | lib/CrbPioDeps.ps1 | PlatformIO dependency fingerprinting, atomic versioned libdeps generation pooling, and unreferenced pool GC. |
 | lib/CrbVmWarmup.ps1 | Hyper-V Dynamic Memory balloon warm-up and lightweight/upload command classification. |
-| lib/CrbBuildEnv.ps1 | Environment preparation (`Initialize-ProjectBuildEnv`), per-user temp overrides, git exclude updates, and manual build readme. |
-| lib/CrbTestEnv.ps1 | Ephemeral `<RamRoot>\tests\` scratch lifecycle, publish-then-check test locks, and TOCTOU-safe orphan cleanup. |
+| lib/CrbBuildEnv.ps1 | Environment preparation (Initialize-ProjectBuildEnv), per-user temp overrides, git exclude updates, and manual build readme. |
+| lib/CrbTestEnv.ps1 | Thin CRB wrapper over shared/ps/TestRamScratch.ps1 for ephemeral test scratch, publish-then-check test locks, and orphan cleanup. |
 | Invoke-CachedBuild.ps1 | Subprocess-scoped build runner enforcing project serialization, environment overrides, and MSVCRT quote forwarding. |
-| Invoke-CachedTest.ps1 | Generic test runner acquiring isolated `<RamRoot>\tests\` scratch, preserving fixed-disk temp vars, and forwarding native args. |
+| Invoke-CachedTest.ps1 | Generic test runner acquiring isolated RAMRoot tests scratch, preserving fixed-disk temp vars, and delegating to Invoke-CrbTargetCommand. |
 | Enter-BuildEnv.ps1 | Interactive dot-sourced shell wrapper using a module closure to avoid global StrictMode or helper leakage. |
 | Manage-BuildRamDisk.ps1 | Maintenance CLI supporting read-only status (including test usage and locks), attach, SSD-to-RAM migration, orphan pruning, and safe detach. |
-| lib-readonly/ | Installed-bundle-only folder holding strictly the 4 read-only fallback files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`). |
+| lib-readonly/ | Installed-bundle-only folder holding strictly the 4 read-only fallback files (AimReadOnlyCommon.ps1, AimDiscovery.ps1, AimTrust.ps1, trusted-aim-releases.json). |
 
 ### Modular High-IL & Dual-Mode Provisioner
 
@@ -44,7 +44,7 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 | lib/AimTrust.ps1 | Dual-Mode | Multi-version catalog normalization, Authenticode signature checks, HKLM digest store CRUD, auto-seeding, and CAB inspection. |
 | lib/AimCommon.ps1 | High-IL | HKLM trust path init, path chain and ZipSlip validators, TempRelPath guard, and active provisioner mutex handoff. |
 | lib/AimInstaller.ps1 | High-IL | Admin-only staging fallback, copy-to-hash package verification, CAB extraction, DriverStore OEM INF teardown, and driver-change checks. |
-| lib/AimVolume.ps1 | High-IL | TempRamDisk/OnDisk migration staging, admin-only mount and restore, steady-state multi-user ACL application, Defender exclusions, and dismount. |
+| lib/AimVolume.ps1 | High-IL | TempRamDisk/OnDisk migration staging, admin-only mount and restore, steady-state multi-user ACL application, subfolder relocation (Invoke-CrbRelocateSubfolder), ApplyInPlaceSettings, Defender exclusions, and dismount. |
 | lib/AimSelfUpdate.ps1 | High-IL | Locked GitHub HTTPS downloader, redirect allowlist, multi-entry checksum parser, self-update state machine, and atomic InstallSelf. |
 | lib/SafeDelete.ps1 | Dual-Mode | Flattened by release packaging from `shared/ps/SafeDelete.ps1` for reparse-safe tree removal. |
 
@@ -61,16 +61,16 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 | installer.mjs | Catalog-backed AIM installer download, CAB inspection bridge, ZipSlip-safe ZIP reader, and ccache installer. |
 | elevatedClient.mjs | Elevated Execution broker client stripping secrets for UI, `@p` trampoline builders, shared IPC streaming, Explorer refresh, and startup reconciliation. |
 | ipc.mjs | Authenticated loopback `/ipc/notify` HTTP server with bounded body parsing, timing-safe token validation, and coalesced state scans. |
-| uiApi.mjs | Serves initial HTML hydration state, ES module UI scripts, shared two-click arm script, and POST-only JSON and stream endpoints. |
+| uiApi.mjs | Serves initial HTML hydration state, app.js and ES module UI scripts, shared UI modules (twoClickArm.js, sidecarClient.js, themeSync.js), and POST-only JSON and stream endpoints. |
 | actions/*.mjs | Action router, lock-scoped job wrapper, trust preflight plans, adopt, install, 3-tier settings smart diff, EACCES-safe cleanup, and uninstall. |
-| ui/*.js | Six ES-module frontend scripts sharing global UI state, two-click arm controller, dock popovers, modals, and drift/update banners. |
+| app.js & ui/*.js | Native ESM frontend bootstrap and six ES-module UI scripts (state, dock, modals, settings, render, events) with zero global namespace shims. |
 | ps/*.ps1 | Thin PowerShell scripts sharing `_ps-common.ps1` over `CrbCore.ps1` for discovery, locks, migration probes, junction relinks, and RMW stores. |
 
 ### Release Packaging & Plugin Distribution
 
 - `scripts/Build-ProvisionerRelease.ps1`: Verifies version parity across plugin, sidecar, and provisioner manifests, validates the AIM catalog, flattens `shared/ps/SafeDelete.ps1` into `lib/SafeDelete.ps1`, and builds standalone or composed 3-asset releases with unified `SHA256SUMS.txt`.
-- Reusable GitHub Actions workflows in `.github/workflows/ci.yml` and `.github/workflows/release.yml` invoke `Antigravity-PluginCommon` for PSScriptAnalyzer, ESLint, Ruff, docs hygiene, `-CiOnly` tests, and release publishing.
-- `Register-Plugin.ps1`: Mirrors the self-contained plugin bundle (including license and runtime shared helpers while excluding screenshots and High-IL scripts, syncing the 4 read-only files into `tools/lib-readonly/`) or configures source-linked development mode.
+- Reusable GitHub Actions workflows in `.github/workflows/ci.yml` and `.github/workflows/release.yml` invoke `Antigravity-PluginCommon` for PSScriptAnalyzer, ESLint, Ruff, docs hygiene, `-CiOnly` CI checks (reserved for GitHub Actions; routine shuffle, reverse, and canonical runs execute in parallel via `Run-ProgrammaticChecks.ps1`, reserving `-Serial` / `-Sequential` strictly for failure triage or reproduction, with a 60 s parallel per-suite budget, 45 s solo target, and 180 s soft total budget exempted above 85% parallel utilization), and release publishing (opting `ps/TestRamScratch.ps1` into standalone plugin archives via `shared_include`).
+- `Register-Plugin.ps1`: Mirrors the self-contained plugin bundle (including `LICENSE`, `shared/ps/TestRamScratch.ps1`, and `shared/ui/` runtime helpers while excluding PNG screenshots, `shared/test`, and High-IL scripts, syncing the 4 read-only files into `tools/lib-readonly/`) or configures source-linked development mode.
 
 ---
 
@@ -209,9 +209,9 @@ stateDiagram-v2
     unmounted --> dormant : uninstall / disconnect / return-to-dormant
 ```
 
-- **Tier 1 MoveRootSubfolder**: Validates non-overlapping paths against reserved names (builds, cache, temp, plugins, tests), renames persistent managed directories (builds, cache, temp, plugins) on the same volume with reverse rollback on error, recreates the ephemeral tests layout under the new root, relinks junctions, and updates config cleanly without UAC.
-- **Tier 2 Label & Unlocked Drive Move**: Label edits update volume label and registry without dismount. Unlocked drive-letter changes mount the new drive, mirror non-temp/non-test user data while admin-only, apply steady-state multi-user ACLs, dismount the old drive, and preserve previousDriveLetter when reboot is required.
-- **Tier 3 Data-Preserving Rebuild & Active AIM Update**: Migration probes prefer zero-SSD-wear TempRamDisk staging when virtual memory headroom allows, falling back to admin-only ProgramData OnDisk staging. Active AIM Toolkit updates use OnDisk staging and require zero other AIM units or helper processes before driver swaps.
+- **Tier 1 & Tier 2a ApplyInPlaceSettings**: Combines optional volume label edits, atomic 5-directory root subfolder relocation (`Invoke-CrbRelocateSubfolder` after validating non-overlap against reserved names), steady-state multi-user ACL re-application across all ancestor segments, and optional Defender exclusion toggles into a single High-IL UAC prompt, relinking junctions cleanly after completion.
+- **Tier 2b Unlocked Drive Move**: Unlocked drive-letter changes mount the new drive, mirror non-temp/non-test user data while admin-only, relocate subfolders when requested (`-NewTempRelPath`), apply steady-state multi-user ACLs, dismount the old drive, and preserve `previousDriveLetter` and `previousRootSubfolder` when reboot is required.
+- **Tier 3 Data-Preserving Rebuild & Active AIM Update**: Migration probes prefer zero-SSD-wear TempRamDisk staging when virtual memory headroom allows, falling back to admin-only ProgramData OnDisk staging. Driver-binary upgrades skip OnDisk staging (with upfront modal warning) because `REBOOT_REQUIRED` is expected, and active AIM updates require zero other AIM units or helper processes before driver swaps.
 
 ---
 
@@ -220,4 +220,4 @@ stateDiagram-v2
 1. **Uniform Depth-2 Project Keys**: Linked Git worktrees map to `<safeRepo>\<safeWtId>` (`-hash8` on gitCommonDir/sourcePath collisions), while clones and plain folders map to `_projects\<name>-<hash8>`. Discovery caches Git config build directories per project context.
 2. **Win32 Process Locks & Mutexes**: Lock files record PID and 64-bit Win32 `GetProcessTimes` creation timestamps, failing closed on access denied and never mutating during read-only scans. Test locks under `tests\.locks` block volume-destructive actions when live or access-denied, while unparseable or `runDir`-less test locks set `hasUnresolvedTestLocks` to skip ephemeral run deletion. Centralized mutex names (defined in CrbCore, AimReadOnlyCommon, and config) serialize store RMW updates, per-project builds, dependency generation builds, VM memory warm-up, and active/install provisioner operations.
 3. **Versioned PlatformIO Libdeps Pool**: Generates immutable dependency trees marked `.ready` plus atomic `.active.json` generation pointers so `--RefreshDeps` never breaks concurrent sibling worktree builds; lazy GC prunes unreferenced generations safely.
-4. **Loopback IPC, Long-Polling & UI**: Authenticated `/ipc/notify` debounces filesystem rescans (including `test-lock-change`) and wakes long-polling `/api/stream` waiters. The UI renders six modular ES scripts using `TwoClickArmController`, floating dock popovers, a Tests usage bar segment and active test lock badge, ACL drift warnings (`#acl-drift-warn`), and plugin update advisories (`#plugin-update-banner`). Tunable debounce, stream timeout, and confirmation intervals are defined directly in `ipc.mjs`, `uiApi.mjs`, and `shared/ui/twoClickArm.js`.
+4. **Loopback IPC, Long-Polling & UI**: Authenticated `/ipc/notify` debounces filesystem rescans (including `test-lock-change`) and wakes long-polling `/api/stream` waiters. The UI loads `app.js` and six native ES UI modules using `TwoClickArmController`, shared `sidecarClient` and `themeSync` helpers, floating dock popovers, a Tests usage bar segment and active test lock badge, ACL drift warnings (`#acl-drift-warn`), and plugin update advisories (`#plugin-update-banner`). Tunable debounce, stream timeout, and confirmation intervals are defined directly in `ipc.mjs`, `uiApi.mjs`, and `shared/ui/twoClickArm.js`.

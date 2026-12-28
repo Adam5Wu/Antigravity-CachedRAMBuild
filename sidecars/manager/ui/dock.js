@@ -1,19 +1,77 @@
+import { DOCK_JOB_AUTOCLOSE_MS, COMPACT_SUCCESS_AUTOCLOSE_MS } from './state.js';
+
 /*
  * Cached RAM Build Side Pane — Floating Dock, View Locking, Job Popover & Operation Runner.
- * Classic strict-mode IIFE; shares symbols on globalThis.__crbUi.
  */
-(() => {
-  'use strict';
 
-  const G = (globalThis.__crbUi = globalThis.__crbUi || {});
-  const {
-    $,
-    ui,
-    DOCK_JOB_AUTOCLOSE_MS,
-    COMPACT_SUCCESS_AUTOCLOSE_MS,
-    apiPostJson,
-    disarmConfirm,
-  } = G;
+export function formatJobTitle(action, fallback = 'Running Operation') {
+  const raw = String(action || '').trim();
+  if (!raw || raw === 'job') return fallback;
+  const norm = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const map = {
+    rebuild: 'Rebuild',
+    unmount: 'Removing RAMDisk',
+    uninstall: 'Removing RAMDisk',
+    uninstallall: 'Removing RAMDisk & Driver',
+    disconnect: 'Disconnecting RAMDisk',
+    returntodormant: 'Returning to Dormant',
+    updateaim: 'Updating AIM Toolkit',
+    setdefenderexclusion: 'Updating Defender Exclusion',
+    install: 'Installing RAMDisk',
+    mount: 'Remounting RAMDisk',
+    finishpostrebootmount: 'Mounting RAMDisk',
+    applysettings: 'Applying Settings',
+    setvolumelabel: 'Updating Volume Label',
+    movedriveletter: 'Moving RAMDisk Drive Letter',
+    moverootsubfolder: 'Moving Root Subfolder',
+    deletebuild: 'Deleting Build',
+    deleteplugindata: 'Deleting Plugin Data',
+    clearcaches: 'Clearing Caches',
+    clearpooleddeps: 'Clearing Pooled Dependencies',
+    pruneorphans: 'Pruning Orphan Builds',
+  };
+  if (map[norm]) return map[norm];
+  return raw;
+}
+
+export function computeJobLogLines(jp) {
+  if (!jp) return [];
+  const lines = [];
+  const pushUnique = (raw) => {
+    const text = String(raw ?? '').trim();
+    if (!text) return;
+    if (lines.length === 0 || lines[lines.length - 1] !== text) {
+      lines.push(text);
+    }
+  };
+  for (const line of Array.isArray(jp.priorLines) ? jp.priorLines : []) pushUnique(line);
+  const serverLines = Array.isArray(jp.serverLines) ? jp.serverLines : [];
+  const firstServer = serverLines.length > 0 ? String(serverLines[0] ?? '').trim() : '';
+  if (jp.initialLine && (!firstServer || firstServer !== String(jp.initialLine).trim())) {
+    pushUnique(jp.initialLine);
+  }
+  for (const line of serverLines) pushUnique(line);
+  for (const line of Array.isArray(jp.extraLines) ? jp.extraLines : []) pushUnique(line);
+  return lines;
+}
+
+export function createDockController(state, env = globalThis) {
+  const { doc, $, ui, apiPostJson, disarmConfirm } = state;
+  const setTimer = env?.setTimeout || setTimeout;
+  const clearTimer = env?.clearTimeout || clearTimeout;
+  const raf = env?.requestAnimationFrame;
+
+  const callbacks = {
+    recomputeSettingsDirtyUi: null,
+    applySnapshot: null,
+    setRebuildConfirmOpen: null,
+    openAimTrustModal: null,
+    openRebuildModalForSettings: null,
+  };
+
+  function bindCallbacks(next = {}) {
+    Object.assign(callbacks, next);
+  }
 
   function isOperationLocked() {
     const snap = ui.snapshot;
@@ -28,36 +86,6 @@
 
   function isViewLocked() {
     return Boolean(ui.rebuildConfirmOpen || ui.aimTrustModal || ui.migrationProbeBusy || isOperationLocked());
-  }
-
-  function formatJobTitle(action, fallback = 'Running Operation') {
-    const raw = String(action || '').trim();
-    if (!raw || raw === 'job') return fallback;
-    const norm = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const map = {
-      rebuild: 'Rebuild',
-      unmount: 'Removing RAMDisk',
-      uninstall: 'Removing RAMDisk',
-      uninstallall: 'Removing RAMDisk & Driver',
-      disconnect: 'Disconnecting RAMDisk',
-      returntodormant: 'Returning to Dormant',
-      updateaim: 'Updating AIM Toolkit',
-      setdefenderexclusion: 'Updating Defender Exclusion',
-      install: 'Installing RAMDisk',
-      mount: 'Remounting RAMDisk',
-      finishpostrebootmount: 'Mounting RAMDisk',
-      applysettings: 'Applying Settings',
-      setvolumelabel: 'Updating Volume Label',
-      movedriveletter: 'Moving RAMDisk Drive Letter',
-      moverootsubfolder: 'Moving Root Subfolder',
-      deletebuild: 'Deleting Build',
-      deleteplugindata: 'Deleting Plugin Data',
-      clearcaches: 'Clearing Caches',
-      clearpooleddeps: 'Clearing Pooled Dependencies',
-      pruneorphans: 'Pruning Orphan Builds',
-    };
-    if (map[norm]) return map[norm];
-    return raw;
   }
 
   function syncFloatingDock() {
@@ -93,7 +121,6 @@
       $('btn-confirm-aim-trust').disabled = opLocked;
     }
 
-    // Dormant view controls
     const elevReady = Boolean(snap?.prerequisites?.elevatedExec?.ready);
     const ccInstalled = Boolean(snap?.prerequisites?.ccache?.installed);
     const dormantIds = [
@@ -121,7 +148,6 @@
     if ($('inst-ccache')) $('inst-ccache').disabled = viewLocked || ccInstalled;
     if ($('btn-install')) $('btn-install').disabled = viewLocked || !elevReady;
 
-    // Unmounted & Reboot view controls
     const simpleIds = [
       'btn-remount',
       'btn-unmounted-settings',
@@ -137,7 +163,6 @@
       if (el) el.disabled = viewLocked;
     }
 
-    // Active view controls
     const scan = snap?.scan || {};
     const builds = scan.builds || [];
     const anyBuildLocked = builds.some((b) => b.locked);
@@ -149,43 +174,22 @@
     if ($('btn-prune-orphans')) {
       $('btn-prune-orphans').disabled = viewLocked || builds.some((b) => b.isOrphan && b.locked);
     }
-    if (typeof document.querySelectorAll === 'function') {
-      for (const btn of document.querySelectorAll('#builds-list button, #plugins-list button')) {
+    if (typeof doc?.querySelectorAll === 'function') {
+      for (const btn of doc.querySelectorAll('#builds-list button, #plugins-list button')) {
         btn.disabled = viewLocked || btn.dataset.baseDisabled === '1';
       }
     }
 
     if (ui.settingsOpen) {
-      G.recomputeSettingsDirtyUi();
+      callbacks.recomputeSettingsDirtyUi?.();
     } else {
       syncFloatingDock();
     }
   }
 
-  function computeJobLogLines(jp) {
-    if (!jp) return [];
-    const lines = [];
-    const pushUnique = (raw) => {
-      const text = String(raw ?? '').trim();
-      if (!text) return;
-      if (lines.length === 0 || lines[lines.length - 1] !== text) {
-        lines.push(text);
-      }
-    };
-    for (const line of Array.isArray(jp.priorLines) ? jp.priorLines : []) pushUnique(line);
-    const serverLines = Array.isArray(jp.serverLines) ? jp.serverLines : [];
-    const firstServer = serverLines.length > 0 ? String(serverLines[0] ?? '').trim() : '';
-    if (jp.initialLine && (!firstServer || firstServer !== String(jp.initialLine).trim())) {
-      pushUnique(jp.initialLine);
-    }
-    for (const line of serverLines) pushUnique(line);
-    for (const line of Array.isArray(jp.extraLines) ? jp.extraLines : []) pushUnique(line);
-    return lines;
-  }
-
   function clearJobProgressTimer() {
     if (ui.jobProgress?.timerId) {
-      clearTimeout(ui.jobProgress.timerId);
+      clearTimer(ui.jobProgress.timerId);
       ui.jobProgress.timerId = null;
     }
   }
@@ -265,7 +269,7 @@
     } else if (isJobAutoCloseHeld()) {
       return;
     }
-    jp.timerId = setTimeout(() => {
+    jp.timerId = setTimer(() => {
       if (ui.jobProgress === jp) {
         clearJobProgress();
       }
@@ -366,8 +370,8 @@
         ui.lastRenderedJobLogText = nextText;
         logEl.textContent = nextText;
         logEl.scrollTop = logEl.scrollHeight;
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => {
+        if (typeof raf === 'function') {
+          raf(() => {
             if (ui.jobProgress === jp) {
               logEl.scrollTop = logEl.scrollHeight;
             }
@@ -644,7 +648,7 @@
     ui.activeOp = op;
 
     if (typeof progressDelayMs === 'number' && progressDelayMs > 0) {
-      op.progressTimerId = setTimeout(() => {
+      op.progressTimerId = setTimer(() => {
         if (ui.activeOp !== op) return;
         op.progressVisible = true;
         syncJobProgressView(ui.snapshot);
@@ -670,7 +674,7 @@
         httpStatus: err.httpStatus ?? null,
       };
     } finally {
-      if (op.progressTimerId) clearTimeout(op.progressTimerId);
+      if (op.progressTimerId) clearTimer(op.progressTimerId);
       ui.activeOp = null;
       ui.actionBusy = false;
     }
@@ -692,7 +696,7 @@
       }
       if (res.state) {
         ui.lastSeenServerError = res.state.lastError || null;
-        G.applySnapshot(res.state);
+        callbacks.applySnapshot?.(res.state);
       } else {
         syncJobProgressView(ui.snapshot);
         syncViewLockUi();
@@ -716,7 +720,7 @@
         line: pauseLine,
       });
       if (ui.rebuildConfirmOpen) {
-        G.setRebuildConfirmOpen(false, { cancelAwaiting: false, sync: false });
+        callbacks.setRebuildConfirmOpen?.(false, { cancelAwaiting: false, sync: false });
       }
       if (res?.state) {
         const nextSnap = res.trust
@@ -732,7 +736,7 @@
             }
           : res.state;
         ui.lastSeenServerError = nextSnap.lastError || null;
-        G.applySnapshot(nextSnap);
+        callbacks.applySnapshot?.(nextSnap);
       } else {
         if (ui.snapshot) {
           const nextSnap = { ...ui.snapshot, activeJob: null };
@@ -751,7 +755,7 @@
         }
         syncJobProgressView(ui.snapshot);
       }
-      G.openAimTrustModal({
+      callbacks.openAimTrustModal?.({
         action,
         payload,
         opOpts: opts,
@@ -772,7 +776,7 @@
       });
       if (res?.state) {
         ui.lastSeenServerError = res.state.lastError || null;
-        G.applySnapshot(res.state);
+        callbacks.applySnapshot?.(res.state);
       } else {
         syncJobProgressView(ui.snapshot);
       }
@@ -784,7 +788,7 @@
               inRamReason: res.migrationPlan.inRamReason || res?.error || 'VM dynamic memory warmup stalled.',
             }
           : res.migrationPlan || null;
-      G.openRebuildModalForSettings({
+      callbacks.openRebuildModalForSettings?.({
         migrationPlan: fallbackPlan,
         fallbackNotice: res?.error || null,
       });
@@ -799,7 +803,7 @@
     });
     ui.lastSeenServerError = res?.state?.lastError || errMsg;
     if (res?.state) {
-      G.applySnapshot(res.state);
+      callbacks.applySnapshot?.(res.state);
     } else {
       if (op.lockView && ui.snapshot?.activeJob && !/Another action\b.*in progress/i.test(errMsg)) {
         ui.snapshot = { ...ui.snapshot, activeJob: null };
@@ -810,13 +814,12 @@
     return res;
   }
 
-  Object.assign(G, {
+  return {
+    bindCallbacks,
     isOperationLocked,
     isViewLocked,
-    formatJobTitle,
     syncFloatingDock,
     syncViewLockUi,
-    computeJobLogLines,
     clearJobProgressTimer,
     isJobAutoCloseHeld,
     canJobAutoClose,
@@ -832,5 +835,5 @@
     showCompactSuccessNotice,
     syncJobProgressView,
     runOperation,
-  });
-})();
+  };
+}

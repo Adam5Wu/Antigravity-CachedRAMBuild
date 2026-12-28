@@ -13,7 +13,6 @@ import {
 } from '../config.mjs';
 import { assertElevatedOk, buildElevatedReason } from '../elevatedClient.mjs';
 import {
-  createDefaultMigrationPlan,
   createVolumeRollbackConfig,
   finalizeVolumeOperation,
   resolveCurrentUserSidOrThrow,
@@ -37,7 +36,6 @@ export function createInstallActions({
   setJobProgress,
   finalizeUiJobSnapshot,
   setLastErrorBanner,
-  probeMigration = null,
 }) {
   const opCtx = {
     configStore,
@@ -49,17 +47,6 @@ export function createInstallActions({
     finalizeUiJobSnapshot,
   };
 
-  async function doProbeMigration(params) {
-    if (typeof probeMigration === 'function') {
-      return probeMigration(params);
-    }
-    return createDefaultMigrationPlan('Driver upgrades require on-disk staging.', {
-      tempRamDriveLetter: null,
-      inRamEligible: false,
-      directMoveEligible: false,
-    });
-  }
-
   async function runMountFlow({ actionName, mountSpec, trustPre = null, prevCfg, oldDriveLetterForRefresh = null }) {
     const driveLetter = validateDriveLetter(mountSpec.driveLetter);
     const sizeGB = validateIntRange(mountSpec.sizeGB, 4, { min: 1, max: 128, name: 'RAMDisk sizeGB' });
@@ -67,6 +54,8 @@ export function createInstallActions({
     const blockSizeExp = validateIntRange(mountSpec.blockSizeExp, 17, { min: 12, max: 30, name: 'blockSizeExp' });
     const label = validateLabel(mountSpec.label ?? 'RAMBUILD');
     const defenderExclusion = Boolean(mountSpec.defenderExclusion);
+    const nextRootSubfolder = validateRootSubfolder(mountSpec.rootSubfolder ?? prevCfg.build.rootSubfolder ?? '');
+    const tempRelPath = nextRootSubfolder ? `${nextRootSubfolder}\\temp` : 'temp';
 
     const userSid = await resolveCurrentUserSidOrThrow(elevatedClient);
 
@@ -90,6 +79,8 @@ export function createInstallActions({
       userSid,
       '-SetDefenderExclusion',
       sys?.defenderAvailable && defenderExclusion ? '1' : '0',
+      '-TempRelPath',
+      tempRelPath,
     ];
 
     return withAcquiredAimInstaller(
@@ -149,17 +140,24 @@ export function createInstallActions({
         assertElevatedOk(elevRes, { onError: setLastErrorBanner });
 
         const prevDrive = mountSpec.previousDriveLetter || null;
-        const newRamRoot = computeRamRoot(driveLetter, prevCfg.build.rootSubfolder);
-        const relinkOldRamRoot =
-          prevDrive && prevDrive.toUpperCase() !== driveLetter.toUpperCase()
-            ? computeRamRoot(prevDrive, prevCfg.build.rootSubfolder)
+        const prevSubfolder =
+          mountSpec.previousRootSubfolder !== undefined && mountSpec.previousRootSubfolder !== null
+            ? validateRootSubfolder(mountSpec.previousRootSubfolder)
+            : prevCfg.build.rootSubfolder;
+        const newRamRoot = computeRamRoot(driveLetter, nextRootSubfolder);
+        const driveDiffers = Boolean(prevDrive && prevDrive.toUpperCase() !== driveLetter.toUpperCase());
+        const subfolderDiffers = prevSubfolder.toLowerCase() !== nextRootSubfolder.toLowerCase();
+        const relinkOldRamRoot = driveDiffers
+          ? computeRamRoot(prevDrive, prevSubfolder)
+          : subfolderDiffers
+            ? computeRamRoot(prevDrive || driveLetter, prevSubfolder)
             : '';
 
         return finalizeVolumeOperation(opCtx, {
           action: actionName,
           rebootRequired: elevRes.rebootRequired,
           driveLetter,
-          rootSubfolder: prevCfg.build.rootSubfolder,
+          rootSubfolder: nextRootSubfolder,
           ccacheMaxSizeMB: prevCfg.build.ccacheMaxSizeMB,
           generateManualReadme: prevCfg.build.generateManualReadme,
           oldDriveLetterForRefresh,
@@ -173,6 +171,8 @@ export function createInstallActions({
             fresh.pendingPostRebootMount || {
               driveLetter,
               previousDriveLetter: mountSpec.previousDriveLetter || null,
+              previousRootSubfolder: prevSubfolder,
+              rootSubfolder: nextRootSubfolder,
               sizeGB,
               dynamic,
               blockSizeExp,
@@ -190,6 +190,14 @@ export function createInstallActions({
             defenderExclusion: sys?.defenderAvailable ? defenderExclusion : fresh.volume.defenderExclusion,
             ...(installerInfo?.version ? { aimVersion: installerInfo.version } : {}),
           }),
+          ...(mountSpec.rootSubfolder !== undefined
+            ? {
+                buildBuildPatch: (fresh) => ({
+                  ...fresh.build,
+                  rootSubfolder: nextRootSubfolder,
+                }),
+              }
+            : {}),
         });
       }
     );
@@ -203,8 +211,6 @@ export function createInstallActions({
     allowUnpinnedInstaller,
     dismountOtherAimDisks,
     forceDismount,
-    preserveData,
-    migrationMode,
     effectiveUpdateAimSource,
     effectiveUpdateCleanReinstall,
   }) {
@@ -212,7 +218,6 @@ export function createInstallActions({
     const updateSid = await resolveCurrentUserSidOrThrow(elevatedClient);
     const activeRamRoot = computeRamRoot(activeUpper, cfg.build.rootSubfolder);
     const tempRelPath = cfg.build.rootSubfolder ? `${cfg.build.rootSubfolder}\\temp` : 'temp';
-    const useOnDisk = migrationMode === 'on-disk' || (migrationMode !== 'wipe' && migrationMode !== 'none' && preserveData);
 
     let elevMountedNewVolume = false;
     return withPendingJob(
@@ -229,29 +234,8 @@ export function createInstallActions({
       },
       async ({ prevCfg }) => {
         try {
-          let psMigrationMode = 'None';
-          let stagingDir = '';
-          if (useOnDisk && fs.existsSync(`${activeUpper}:\\`)) {
-            const plan = await doProbeMigration({
-              targetDriveLetter: activeUpper,
-              sizeGB: prevCfg.volume.sizeGB,
-              dynamic: prevCfg.volume.dynamic,
-              blockSizeExp: prevCfg.volume.blockSizeExp,
-              isDriverUpgrade: true,
-            });
-            if (plan?.hasUserData) {
-              if (!plan.onDisk?.eligible || !plan.onDisk?.stagingBase) {
-                const err = conflictError(
-                  plan.onDisk?.reason || 'No eligible persistent on-disk staging directory is available.'
-                );
-                err.code = 'MIGRATION_CONFIRM_REQUIRED';
-                err.migrationPlan = plan;
-                throw err;
-              }
-              psMigrationMode = 'OnDisk';
-              stagingDir = plan.onDisk.stagingBase;
-            }
-          }
+          // Q4: Skip OnDisk staging on driver-binary upgrades where REBOOT_REQUIRED may discard staged data.
+          const psMigrationMode = 'None';
 
           return await withAcquiredAimInstaller(
             { installer, downloadsDir },
@@ -292,6 +276,8 @@ export function createInstallActions({
                 updateSid,
                 '-TempRelPath',
                 tempRelPath,
+                '-NewTempRelPath',
+                tempRelPath,
                 '-OldSizeGB',
                 String(prevCfg.volume.sizeGB),
                 '-SetDefenderExclusion',
@@ -303,9 +289,6 @@ export function createInstallActions({
                 '-MigrationMode',
                 psMigrationMode,
               ];
-              if (psMigrationMode === 'OnDisk' && stagingDir) {
-                psArgs.push('-StagingDir', stagingDir);
-              }
               if (!installerInfo.isPinned) {
                 psArgs.push('-AllowUnpinnedInstaller');
               }
@@ -351,6 +334,8 @@ export function createInstallActions({
                 buildPendingPostRebootMount: () => ({
                   driveLetter: activeUpper,
                   previousDriveLetter: null,
+                  previousRootSubfolder: prevCfg.build.rootSubfolder || '',
+                  rootSubfolder: prevCfg.build.rootSubfolder || '',
                   sizeGB: prevCfg.volume.sizeGB,
                   dynamic: prevCfg.volume.dynamic,
                   blockSizeExp: prevCfg.volume.blockSizeExp,
@@ -469,6 +454,7 @@ export function createInstallActions({
               if (isAimUpdateOnly) {
                 psArgs.push('-UpdateOnly');
               } else {
+                const tempRelPath = rootSubfolder ? `${rootSubfolder}\\temp` : 'temp';
                 psArgs.push(
                   '-DriveLetter',
                   driveLetter,
@@ -479,7 +465,9 @@ export function createInstallActions({
                   '-Dynamic',
                   dynamic ? '1' : '0',
                   '-BlockSizeExp',
-                  String(blockSizeExp)
+                  String(blockSizeExp),
+                  '-TempRelPath',
+                  tempRelPath
                 );
                 if (userSid) psArgs.push('-UserSid', userSid);
                 psArgs.push('-SetDefenderExclusion', sys?.defenderAvailable && defenderExclusion ? '1' : '0');
@@ -544,6 +532,8 @@ export function createInstallActions({
                     ? {
                         driveLetter,
                         previousDriveLetter: null,
+                        previousRootSubfolder: rootSubfolder || '',
+                        rootSubfolder: rootSubfolder || '',
                         sizeGB,
                         dynamic,
                         blockSizeExp,

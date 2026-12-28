@@ -6,6 +6,13 @@
 
 Set-StrictMode -Version Latest
 
+$_crbTestOrderPath = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'shared\test\TestOrder.ps1'
+if (-not [System.IO.File]::Exists($_crbTestOrderPath)) {
+    throw "Required shared TestOrder helper not found: '$_crbTestOrderPath'."
+}
+. $_crbTestOrderPath
+Remove-Variable -Name _crbTestOrderPath -ErrorAction SilentlyContinue
+
 function Initialize-CrbTestCounters {
     $script:passed = 0
     $script:failed = 0
@@ -24,87 +31,6 @@ function Assert-Test {
         Name = $Name
         Body = $Body
     })
-}
-
-function Get-CrbOrderedTestCasesFallback {
-    param(
-        [object[]]$Items,
-        [string]$Mode = '',
-        [Nullable[int]]$Seed = $null,
-        [string]$Salt = ''
-    )
-
-    $list = @($Items)
-    if ($list.Count -le 1) {
-        return ,$list
-    }
-
-    $effMode = if (-not [string]::IsNullOrWhiteSpace($Mode)) {
-        $Mode.Trim().ToLowerInvariant()
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_ORDER)) {
-        $envMode = $env:AGY_TEST_ORDER.Trim().ToLowerInvariant()
-        if ($envMode -notin @('shuffle', 'reverse', 'canonical')) {
-            throw "Invalid AGY_TEST_ORDER '$($env:AGY_TEST_ORDER)'."
-        }
-        $envMode
-    }
-    else {
-        'shuffle'
-    }
-
-    if ($effMode -eq 'canonical') {
-        return ,$list
-    }
-
-    if ($effMode -eq 'reverse') {
-        $rev = @($list.Clone())
-        [System.Array]::Reverse($rev)
-        return ,$rev
-    }
-
-    $effSeed = if ($null -ne $Seed) {
-        if ([int]$Seed -lt 1) { throw "Seed must be a positive Int32." }
-        [int]$Seed
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_SEED)) {
-        $parsed = 0
-        if (-not [int]::TryParse($env:AGY_TEST_SEED.Trim(), [ref]$parsed) -or $parsed -lt 1) {
-            throw "Invalid AGY_TEST_SEED '$($env:AGY_TEST_SEED)'."
-        }
-        $parsed
-    }
-    else {
-        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-        try {
-            $bytes = New-Object byte[] 4
-            $rng.GetBytes($bytes)
-            $raw = [System.BitConverter]::ToUInt32($bytes, 0)
-            [int](($raw % ([uint32]2147483647)) + ([uint32]1))
-        }
-        finally {
-            $rng.Dispose()
-        }
-    }
-
-    $arr = @($list.Clone())
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        for ($i = $arr.Length - 1; $i -gt 0; $i--) {
-            $tokenBytes = [System.Text.Encoding]::UTF8.GetBytes("${effSeed}:${Salt}:${i}")
-            $hashBytes = $sha.ComputeHash($tokenBytes)
-            $randVal = [System.BitConverter]::ToUInt32($hashBytes, 0)
-            $j = [int]($randVal % [uint32]($i + 1))
-            $tmp = $arr[$i]
-            $arr[$i] = $arr[$j]
-            $arr[$j] = $tmp
-        }
-    }
-    finally {
-        $sha.Dispose()
-    }
-
-    return ,$arr
 }
 
 function Invoke-RegisteredCrbTests {
@@ -129,12 +55,7 @@ function Invoke-RegisteredCrbTests {
     $pending = @($script:registeredCrbTests.ToArray())
     $script:registeredCrbTests.Clear()
 
-    $ordered = if (Get-Command 'Get-OrderedTestItems' -ErrorAction SilentlyContinue) {
-        Get-OrderedTestItems -Items $pending -Mode $Mode -Seed $Seed -Salt $Salt
-    }
-    else {
-        Get-CrbOrderedTestCasesFallback -Items $pending -Mode $Mode -Seed $Seed -Salt $Salt
-    }
+    $ordered = Get-OrderedTestItems -Items $pending -Mode $Mode -Seed $Seed -Salt $Salt
 
     foreach ($tc in $ordered) {
         try {

@@ -72,11 +72,9 @@ try {
         $runtimeJson = Join-Path $mgrDir "runtime.json"
         $logFile = Join-Path $mgrDir "sidecar.log"
         $staleMgrFile = Join-Path $mgrDir "stale_helper.mjs"
-        $staleLegacyAppJs = Join-Path $mgrDir "app.js"
         [System.IO.File]::WriteAllText($runtimeJson, '{"port":1234}', $utf8NoBom)
         [System.IO.File]::WriteAllText($logFile, "log line 1", $utf8NoBom)
         [System.IO.File]::WriteAllText($staleMgrFile, "// stale", $utf8NoBom)
-        [System.IO.File]::WriteAllText($staleLegacyAppJs, "// retired app.js", $utf8NoBom)
 
         & $registerScript -PluginRoot $copyDir | Out-Null
 
@@ -84,7 +82,7 @@ try {
         Assert-True (-not [System.IO.Directory]::Exists($staleNestedDir)) "Stale subdir in tools/ must be pruned"
         Assert-True (-not [System.IO.File]::Exists($staleReadOnlyFile)) "Stale file in tools/lib-readonly/ must be pruned"
         Assert-True (-not [System.IO.File]::Exists($staleMgrFile)) "Stale file in sidecars/manager/ must be pruned"
-        Assert-True (-not [System.IO.File]::Exists($staleLegacyAppJs)) "Retired sidecars/manager/app.js must be pruned"
+        Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "app.js"))) "Copy mode must mirror sidecars/manager/app.js"
         Assert-True ([System.IO.File]::Exists($runtimeJson)) "runtime.json must be preserved across mirror sync"
         Assert-True ([System.IO.File]::Exists($logFile)) "*.log must be preserved across mirror sync"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "sidecar.json"))) "sidecar.json must exist"
@@ -102,10 +100,15 @@ try {
         $actualRoFiles = @(Get-ChildItem -LiteralPath $roDir -File -Force | Sort-Object Name | ForEach-Object { $_.Name })
         Assert-Equal ($actualRoFiles -join ",") ($expectedRoFiles -join ",") "tools/lib-readonly/ must survive tools/ pruning with exact 4 files"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "LICENSE"))) "Copy mode must copy LICENSE"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "assets\panel-dark.png"))) "Copy mode must exclude assets/panel-dark.png"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "assets\panel-light.png"))) "Copy mode must exclude assets/panel-light.png"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\SafeDelete.ps1"))) "Copy mode must mirror shared/ps/SafeDelete.ps1"
-        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\Mirror-PluginFiles.ps1"))) "Copy mode must mirror shared/ps/Mirror-PluginFiles.ps1"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\TestRamScratch.ps1"))) "Copy mode must mirror shared/ps/TestRamScratch.ps1"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "shared\ps\Mirror-PluginFiles.ps1"))) "Copy mode must omit unused shared/ps/Mirror-PluginFiles.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\sidecarBootstrap.mjs"))) "Copy mode must mirror shared/js runtime"
-        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ui\twoClickArm.js"))) "Copy mode must mirror shared/ui runtime"
+        foreach ($sharedUiRel in @("shared\ui\sidecarClient.js", "shared\ui\themeSync.js", "shared\ui\twoClickArm.js")) {
+            Assert-True ([System.IO.File]::Exists((Join-Path $copyDir $sharedUiRel))) "Copy mode must mirror $sharedUiRel"
+        }
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir "shared\lint"))) "Copy mode must exclude dev-only shared/lint"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir "shared\.github"))) "Copy mode must exclude dev-only shared/.github"
         foreach ($excludedRel in @(
@@ -167,6 +170,8 @@ try {
         Assert-True ($regSrcText -notmatch 'InstallAgentToolingShims|AgentToolingDir') "Register-Plugin.ps1 must no longer expose AgentTooling shim generator"
         Assert-True ($regSrcText -notmatch 'WIN11DEV') "Register-Plugin.ps1 must not contain WIN11DEV references"
         Assert-True ($regSrcText -match 'Mirror-PluginFiles\.ps1') "Register-Plugin.ps1 must adopt shared/ps/Mirror-PluginFiles.ps1"
+        Assert-True ($regSrcText -match 'Write-RegisteredSidecarManifest') "Register-Plugin.ps1 must use Write-RegisteredSidecarManifest"
+        Assert-True ($regSrcText -match 'PositionalBinding\s*=\s*\$false') "Register-Plugin.ps1 must enforce PositionalBinding = `$false"
 
         $pngSrcRoot = Join-Path $testRoot "png_exclude_src"
         $pngDestRoot = Join-Path $testRoot "png_exclude_dest"
@@ -188,6 +193,80 @@ try {
         Assert-True (-not [System.IO.File]::Exists((Join-Path $pngDestRoot "assets\screenshot.png"))) "PNG assets must be excluded from registered bundle"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "LICENSE"))) "LICENSE must be copied"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\SafeDelete.ps1"))) "shared/ps/SafeDelete.ps1 must be copied via -PluginDir alias"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\TestRamScratch.ps1"))) "shared/ps/TestRamScratch.ps1 must be copied via -PluginDir alias"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ui\sidecarClient.js"))) "shared/ui/sidecarClient.js must be copied"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ui\themeSync.js"))) "shared/ui/themeSync.js must be copied"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "sidecars\manager\app.js"))) "sidecars/manager/app.js must be copied"
+    }
+
+    Assert-Test "6. Build-PluginRelease with -SharedInclude ps/TestRamScratch.ps1 unpacks & registers standalone" {
+        . (Join-Path $repoRoot "shared\ps\Mirror-PluginFiles.ps1")
+        $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+        $pluginJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "plugin.json"), $utf8Strict)) | ConvertFrom-Json
+        $tagName = "v" + [string]$pluginJson.version
+        $distOut = Join-Path $testRoot "release_dist"
+        $buildReleaseScript = Join-Path $repoRoot "shared\ps\Build-PluginRelease.ps1"
+        $null = & $buildReleaseScript -RepoRoot $repoRoot -TagName $tagName -OutputDir $distOut -SharedInclude @("ps/TestRamScratch.ps1")
+
+        $zipPath = Join-Path $distOut "cached-ram-build-$tagName.zip"
+        $sumsPath = Join-Path $distOut "SHA256SUMS.txt"
+        Assert-True ([System.IO.File]::Exists($zipPath)) "Build-PluginRelease must produce $zipPath"
+        Assert-True ([System.IO.File]::Exists($sumsPath)) "Build-PluginRelease must produce SHA256SUMS.txt"
+
+        $unpackedDir = Join-Path $testRoot "release_unpacked"
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $unpackedDir)
+
+        foreach ($zipRequired in @(
+            "plugin.json",
+            "LICENSE",
+            "Register-Plugin.ps1",
+            "sidecars\manager\app.js",
+            "shared\ps\SafeDelete.ps1",
+            "shared\ps\TestRamScratch.ps1",
+            "shared\ps\Mirror-PluginFiles.ps1",
+            "shared\ui\sidecarClient.js",
+            "shared\ui\themeSync.js",
+            "shared\ui\twoClickArm.js"
+        )) {
+            Assert-True ([System.IO.File]::Exists((Join-Path $unpackedDir $zipRequired))) "Release zip missing '$zipRequired'"
+        }
+        foreach ($zipExcluded in @(".git", "tests", "TODO.md", "shared\test", "shared\py")) {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $unpackedDir $zipExcluded))) "Release zip must exclude '$zipExcluded'"
+        }
+        $zipPngs = @(Get-ChildItem -LiteralPath $unpackedDir -Filter "*.png" -Recurse -File)
+        Assert-Equal $zipPngs.Count 0 "Release zip must exclude PNG screenshots"
+
+        $isoRegDir = Join-Path $testRoot "release_iso_registered"
+        & (Join-Path $unpackedDir "Register-Plugin.ps1") -PluginDir $isoRegDir | Out-Null
+        $null = Test-PluginRegisteredLayout `
+            -PluginRoot $isoRegDir `
+            -RequiredRelPaths @(
+                "plugin.json",
+                "LICENSE",
+                "assets\logo.svg",
+                "tools\Invoke-CachedBuild.ps1",
+                "tools\Invoke-CachedTest.ps1",
+                "tools\lib\CrbTestEnv.ps1",
+                "sidecars\manager\main.mjs",
+                "sidecars\manager\app.js",
+                "sidecars\manager\sidecar.json",
+                "shared\ps\SafeDelete.ps1",
+                "shared\ps\TestRamScratch.ps1",
+                "shared\js\sidecarBootstrap.mjs",
+                "shared\ui\sidecarClient.js",
+                "shared\ui\themeSync.js",
+                "shared\ui\twoClickArm.js"
+            ) `
+            -ForbiddenRelPaths @(
+                "provisioner",
+                "assets\panel-dark.png",
+                "assets\panel-light.png",
+                "TODO.md",
+                "shared\test",
+                "shared\ps\Mirror-PluginFiles.ps1"
+            ) `
+            -ThrowOnFailure
     }
 
     Assert-Test "5. -TestOnlyTrustSource guards, sidecar.json args wiring & cleanup on re-register" {

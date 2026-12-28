@@ -4,10 +4,14 @@ import os from 'node:os';
 import {
   getDirBytesNoFollow,
   getVolumeSpaceStats,
+  isSafeNonSymlinkDir,
+  isSafePathChain,
   isVolumeWritable,
   readJsonSafe,
   runExe,
   runPowerShellJson,
+  splitRamRootChain,
+  splitSubPathSegments,
   stripBom,
 } from './fsSafe.mjs';
 import { computeRamRoot, getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey, PLUGIN_NAME_RE } from './config.mjs';
@@ -164,7 +168,8 @@ export function createScanner({
       return { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
     }
     const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
-    if (!fs.existsSync(ccacheDir)) {
+    const { baseRoot, baseSegments } = splitRamRootChain(ramRoot);
+    if (!isSafePathChain(baseRoot, [...baseSegments, 'cache', 'ccache'], { allowMissing: false })) {
       return { available: true, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
     }
 
@@ -315,8 +320,10 @@ export function createScanner({
     const buildsMap = new Map();
     const buildsDir = path.join(ramRoot, 'builds');
     let buildsBytes = 0;
+    const subSegs = splitSubPathSegments(config.build.rootSubfolder || '');
+    const ramRootSafe = isSafePathChain(driveRoot, subSegs, { allowMissing: false });
 
-    if (fs.existsSync(buildsDir)) {
+    if (ramRootSafe && isSafeNonSymlinkDir(buildsDir)) {
       let lvl1 = [];
       try {
         lvl1 = fs.readdirSync(buildsDir, { withFileTypes: true });
@@ -324,6 +331,7 @@ export function createScanner({
       for (const d1 of lvl1) {
         if (!d1.isDirectory() || d1.isSymbolicLink()) continue;
         const p1 = path.join(buildsDir, d1.name);
+        if (!isSafeNonSymlinkDir(p1)) continue;
         let lvl2 = [];
         try {
           lvl2 = fs.readdirSync(p1, { withFileTypes: true });
@@ -332,6 +340,7 @@ export function createScanner({
           if (!d2.isDirectory() || d2.isSymbolicLink()) continue;
           const projectKey = `${d1.name}\\${d2.name}`;
           const ramBuildRoot = path.join(p1, d2.name);
+          if (!isSafeNonSymlinkDir(ramBuildRoot)) continue;
           const bytes = getDirBytesNoFollow(ramBuildRoot);
           buildsBytes += bytes;
 
@@ -376,16 +385,22 @@ export function createScanner({
     });
     const orphanCount = builds.filter((b) => b.isOrphan).length;
 
-    const ccacheBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'ccache'));
-    const sccacheBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'sccache'));
-    const goBuildBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'go-build'));
-    const pioLibdepsBytes = getDirBytesNoFollow(path.join(ramRoot, 'cache', 'deps', 'pio-libdeps'));
-    const tempBytes = getDirBytesNoFollow(getCrbUserTempDir(ramRoot));
+    const cacheDir = path.join(ramRoot, 'cache');
+    const cacheSafe = ramRootSafe && isSafeNonSymlinkDir(cacheDir);
+    const depsSafe = cacheSafe && isSafeNonSymlinkDir(path.join(cacheDir, 'deps'));
+    const ccacheBytes = cacheSafe ? getDirBytesNoFollow(path.join(cacheDir, 'ccache')) : 0;
+    const sccacheBytes = cacheSafe ? getDirBytesNoFollow(path.join(cacheDir, 'sccache')) : 0;
+    const goBuildBytes = cacheSafe ? getDirBytesNoFollow(path.join(cacheDir, 'go-build')) : 0;
+    const pioLibdepsBytes = depsSafe ? getDirBytesNoFollow(path.join(cacheDir, 'deps', 'pio-libdeps')) : 0;
+    const sharedTempDir = path.join(ramRoot, 'temp');
+    const tempBytes = ramRootSafe && isSafeNonSymlinkDir(sharedTempDir) ? getDirBytesNoFollow(getCrbUserTempDir(ramRoot)) : 0;
     const compilerCacheBytes = ccacheBytes + sccacheBytes + goBuildBytes;
     const cachesBytes = compilerCacheBytes + pioLibdepsBytes + tempBytes;
 
+    const sharedTestsDir = path.join(ramRoot, 'tests');
     const userTestsDir = getCrbUserTestsDir(ramRoot);
-    const testsBytes = getDirBytesNoFollow(userTestsDir);
+    const testsSafe = ramRootSafe && isSafeNonSymlinkDir(sharedTestsDir) && isSafeNonSymlinkDir(userTestsDir);
+    const testsBytes = testsSafe ? getDirBytesNoFollow(userTestsDir) : 0;
     const currentUserKey = getCurrentCrbUserKey().toLowerCase();
     const lockedTestRunDirs = new Set();
     for (const tl of testLocks) {
@@ -394,16 +409,23 @@ export function createScanner({
       }
     }
     let unlockedTestsBytes = 0;
-    if (!hasUnresolvedTestLocks && fs.existsSync(userTestsDir)) {
+    if (!hasUnresolvedTestLocks && testsSafe) {
       try {
-        const userTestsStat = fs.lstatSync(userTestsDir);
-        if (!userTestsStat.isSymbolicLink() && userTestsStat.isDirectory()) {
-          const entries = fs.readdirSync(userTestsDir, { withFileTypes: true });
-          for (const ent of entries) {
-            if (ent.isSymbolicLink() || !ent.isDirectory()) continue;
+        const entries = fs.readdirSync(userTestsDir, { withFileTypes: true });
+        for (const ent of entries) {
+          if (ent.isSymbolicLink()) continue;
+          const full = path.join(userTestsDir, ent.name);
+          if (ent.isDirectory()) {
             if (!lockedTestRunDirs.has(ent.name.toLowerCase())) {
-              unlockedTestsBytes += getDirBytesNoFollow(path.join(userTestsDir, ent.name));
+              unlockedTestsBytes += getDirBytesNoFollow(full);
             }
+          } else if (ent.isFile()) {
+            try {
+              const st = fs.lstatSync(full);
+              if (!st.isSymbolicLink() && st.isFile()) {
+                unlockedTestsBytes += st.size;
+              }
+            } catch {}
           }
         }
       } catch {}
@@ -423,7 +445,7 @@ export function createScanner({
     const pluginsDir = path.join(ramRoot, 'plugins');
     const plugins = [];
     let pluginsBytes = 0;
-    if (fs.existsSync(pluginsDir)) {
+    if (ramRootSafe && isSafeNonSymlinkDir(pluginsDir)) {
       let pEntries = [];
       try {
         pEntries = fs.readdirSync(pluginsDir, { withFileTypes: true });
@@ -486,8 +508,9 @@ export function createScanner({
   }
 
   async function runAdoptionDiscovery(ramRoot) {
+    const { baseRoot, baseSegments } = splitRamRootChain(ramRoot);
+    if (!isSafePathChain(baseRoot, [...baseSegments, 'builds'], { allowMissing: false })) return 0;
     const buildsDir = path.join(ramRoot, 'builds');
-    if (!fs.existsSync(buildsDir)) return 0;
 
     let discovered = 0;
     await configStore.updateProjectsAtomic((store) => {
@@ -499,6 +522,7 @@ export function createScanner({
       for (const d1 of lvl1) {
         if (!d1.isDirectory() || d1.isSymbolicLink()) continue;
         const p1 = path.join(buildsDir, d1.name);
+        if (!isSafeNonSymlinkDir(p1)) continue;
         let lvl2 = [];
         try {
           lvl2 = fs.readdirSync(p1, { withFileTypes: true });
@@ -510,6 +534,7 @@ export function createScanner({
           if (store.projects[projectKey]) continue;
 
           const ramBuildRoot = path.join(p1, d2.name);
+          if (!isSafeNonSymlinkDir(ramBuildRoot)) continue;
           const meta = readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null);
           if (meta && typeof meta === 'object') {
             store.projects[projectKey] = {

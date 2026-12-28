@@ -98,6 +98,58 @@ function Get-TargetRamDynProcessIds {
     return @($pids.ToArray())
 }
 
+function Read-AimRegistrySnapshot {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey
+    )
+
+    $snapshot = @{}
+    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Callback {
+        param($baseKey, $aimKey)
+        if ($null -eq $aimKey) { return }
+        foreach ($vn in @($aimKey.GetValueNames())) {
+            $snapshot[$vn] = $aimKey.GetValue($vn, $null)
+        }
+    } | Out-Null
+    return $snapshot
+}
+
+function Resolve-AimUnprefixedDriveLetter {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [hashtable]$Snapshot,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$AllowRdMountPointFallback
+    )
+
+    if ($Snapshot.ContainsKey('WantedDrive') -and $null -ne $Snapshot['WantedDrive']) {
+        $code = 0
+        if ([int]::TryParse([string]$Snapshot['WantedDrive'], [ref]$code) -and $code -ge 65 -and $code -le 90) {
+            return [pscustomobject]@{
+                DriveLetter = ([char]$code).ToString().ToUpperInvariant()
+                WantedCode  = $code
+            }
+        }
+    }
+    if ($AllowRdMountPointFallback -and $Snapshot.ContainsKey('RDMountPoint') -and $Snapshot['RDMountPoint']) {
+        if ([string]$Snapshot['RDMountPoint'] -match '^([A-Za-z]):') {
+            return [pscustomobject]@{
+                DriveLetter = $Matches[1].ToUpperInvariant()
+                WantedCode  = $null
+            }
+        }
+    }
+    return $null
+}
+
 function Get-AimRegistryDisks {
     [CmdletBinding()]
     param(
@@ -112,14 +164,7 @@ function Get-AimRegistryDisks {
     $findings = New-Object System.Collections.Generic.List[pscustomobject]
 
     if ($null -eq $RegistrySnapshot) {
-        $RegistrySnapshot = @{}
-        Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:AimRegSubKey -Callback {
-            param($baseKey, $aimKey)
-            if ($null -eq $aimKey) { return }
-            foreach ($vn in @($aimKey.GetValueNames())) {
-                $RegistrySnapshot[$vn] = $aimKey.GetValue($vn, $null)
-            }
-        } | Out-Null
+        $RegistrySnapshot = Read-AimRegistrySnapshot
     }
 
     foreach ($k in $RegistrySnapshot.Keys) {
@@ -134,19 +179,15 @@ function Get-AimRegistryDisks {
                 })
             }
         }
-        elseif ($kStr -eq 'WantedDrive') {
-            $code = 0
-            if ([int]::TryParse([string]$RegistrySnapshot[$k], [ref]$code) -and $code -ge 65 -and $code -le 90) {
-                $unprefLetter = ([char]$code).ToString().ToUpperInvariant()
-                if ($unprefLetter -ne $ExcludeDriveUpper) {
-                    $findings.Add([pscustomobject]@{
-                        Source      = 'RegistryUnprefixed'
-                        DriveLetter = $unprefLetter
-                        Detail      = "WantedDrive=$code ($unprefLetter)"
-                    })
-                }
-            }
-        }
+    }
+
+    $unpref = Resolve-AimUnprefixedDriveLetter -Snapshot $RegistrySnapshot
+    if ($null -ne $unpref -and $unpref.DriveLetter -ne $ExcludeDriveUpper) {
+        $findings.Add([pscustomobject]@{
+            Source      = 'RegistryUnprefixed'
+            DriveLetter = $unpref.DriveLetter
+            Detail      = "WantedDrive=$($unpref.WantedCode) ($($unpref.DriveLetter))"
+        })
     }
 
     return @($findings.ToArray())
@@ -265,6 +306,53 @@ function Get-AimListDisks {
     return @($findings.ToArray())
 }
 
+function Get-CimArsenalVirtualDiskRecords {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [switch]$IncludeModelMatch
+    )
+
+    $records = New-Object System.Collections.Generic.List[pscustomobject]
+    $drives = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object {
+        ($null -ne $_.PNPDeviceID -and $_.PNPDeviceID -match '(?i)VEN_ARSENAL.*PROD_VIRTUAL') -or
+        ($IncludeModelMatch -and $null -ne $_.Model -and $_.Model -match '(?i)Arsenal.*Virtual')
+    })
+    foreach ($d in $drives) {
+        $logicalDisks = New-Object System.Collections.Generic.List[pscustomobject]
+        $letters = New-Object System.Collections.Generic.List[string]
+        try {
+            $parts = @(Get-CimAssociatedInstance -InputObject $d -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue)
+            foreach ($pt in $parts) {
+                $lds = @(Get-CimAssociatedInstance -InputObject $pt -ResultClassName Win32_LogicalDisk -ErrorAction SilentlyContinue)
+                foreach ($ld in $lds) {
+                    if ($null -ne $ld.DeviceID -and $ld.DeviceID -match '\A([A-Za-z]):\z') {
+                        $ltr = $matches[1].ToUpperInvariant()
+                        $letters.Add($ltr)
+                        $logicalDisks.Add([pscustomobject]@{
+                            DriveLetter = $ltr
+                            VolumeName  = [string]$ld.VolumeName
+                            TotalBytes  = [int64]$ld.Size
+                            FreeBytes   = [int64]$ld.FreeSpace
+                            FileSystem  = [string]$ld.FileSystem
+                        })
+                    }
+                }
+            }
+        }
+        catch {}
+        $records.Add([pscustomobject]@{
+            DeviceID      = [string]$d.DeviceID
+            PNPDeviceID   = [string]$d.PNPDeviceID
+            DiskSizeBytes = [int64]$d.Size
+            Model         = [string]$d.Model
+            DriveLetters  = @($letters.ToArray())
+            LogicalDisks  = @($logicalDisks.ToArray())
+        })
+    }
+    return @($records.ToArray())
+}
+
 function Get-CimAimDisks {
     [CmdletBinding()]
     param(
@@ -279,32 +367,7 @@ function Get-CimAimDisks {
     $findings = New-Object System.Collections.Generic.List[pscustomobject]
 
     if ($null -eq $CimVirtualDisks) {
-        $cimList = New-Object System.Collections.Generic.List[pscustomobject]
-        $drives = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object {
-            ($null -ne $_.PNPDeviceID -and $_.PNPDeviceID -match '(?i)VEN_ARSENAL.*PROD_VIRTUAL') -or
-            ($null -ne $_.Model -and $_.Model -match '(?i)Arsenal.*Virtual')
-        })
-        foreach ($d in $drives) {
-            $letters = New-Object System.Collections.Generic.List[string]
-            try {
-                $parts = @(Get-CimAssociatedInstance -InputObject $d -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue)
-                foreach ($pt in $parts) {
-                    $lds = @(Get-CimAssociatedInstance -InputObject $pt -ResultClassName Win32_LogicalDisk -ErrorAction SilentlyContinue)
-                    foreach ($ld in $lds) {
-                        if ($null -ne $ld.DeviceID -and $ld.DeviceID -match '\A([A-Za-z]):\z') {
-                            $letters.Add($matches[1].ToUpperInvariant())
-                        }
-                    }
-                }
-            }
-            catch {}
-            $cimList.Add([pscustomobject]@{
-                DeviceID     = [string]$d.DeviceID
-                PNPDeviceID  = [string]$d.PNPDeviceID
-                DriveLetters = @($letters.ToArray())
-            })
-        }
-        $CimVirtualDisks = @($cimList.ToArray())
+        $CimVirtualDisks = @(Get-CimArsenalVirtualDiskRecords -IncludeModelMatch)
     }
 
     foreach ($vd in @($CimVirtualDisks)) {
@@ -488,6 +551,23 @@ function Test-PfroHasAimRebootTrigger {
     return $false
 }
 
+function Get-PendingFileRenameOperations {
+    [CmdletBinding()]
+    param()
+
+    $rawPfro = Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:SessionManagerSubKey -Callback {
+        param($baseKey, $smKey)
+        if ($null -ne $smKey) {
+            return $smKey.GetValue('PendingFileRenameOperations', $null)
+        }
+        return $null
+    }
+    if ($null -ne $rawPfro) {
+        return @($rawPfro | ForEach-Object { [string]$_ })
+    }
+    return @()
+}
+
 function Test-AimRebootRequired {
     [CmdletBinding()]
     param(
@@ -510,17 +590,7 @@ function Test-AimRebootRequired {
 
     # 1. Check PendingFileRenameOperations strictly for AIM/phdskmnt-specific entries
     if ($null -eq $PendingFileRenameOperations) {
-        $PendingFileRenameOperations = @()
-        $rawPfro = Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:SessionManagerSubKey -Callback {
-            param($baseKey, $smKey)
-            if ($null -ne $smKey) {
-                return $smKey.GetValue('PendingFileRenameOperations', $null)
-            }
-            return $null
-        }
-        if ($null -ne $rawPfro) {
-            $PendingFileRenameOperations = @($rawPfro | ForEach-Object { [string]$_ })
-        }
+        $PendingFileRenameOperations = Get-PendingFileRenameOperations
     }
 
     if (Test-PfroHasAimRebootTrigger -PendingFileRenameOperations $PendingFileRenameOperations) {
@@ -577,6 +647,52 @@ function Test-DefenderAvailable {
 # Read-Only Environment Discovery Helpers (Shared by Sidecar ps/detect-env.ps1)
 # ==============================================================================
 
+function ConvertTo-AimRegistryDiskRecord {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [hashtable]$Snapshot,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+
+        [Parameter(Mandatory = $false)]
+        [string]$Prefix = '',
+
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('unprefixed', 'prefixed')]
+        [string]$Source,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$DefaultMountedTrue
+    )
+
+    $getVal = {
+        param([string]$Name, $Def)
+        $fullName = "${Prefix}${Name}"
+        if ($Snapshot.ContainsKey($fullName) -and $null -ne $Snapshot[$fullName]) { $Snapshot[$fullName] } else { $Def }
+    }
+    $rawSize = [int64](& $getVal 'DriveSize' 4)
+    $unit = [int](& $getVal 'Unit' 2)
+    $sizeGB = switch ($unit) {
+        0 { [math]::Max(1, [int][math]::Round($rawSize / 1GB)) }
+        1 { [math]::Max(1, [int][math]::Round($rawSize / 1024)) }
+        2 { [int]$rawSize }
+        default { 4 }
+    }
+    $mountedFlag = if ($DefaultMountedTrue) { $true } else { ([int](& $getVal 'RDMountCurrent' 0)) -ne 0 }
+    return @{
+        driveLetter  = $DriveLetter
+        sizeGB       = $sizeGB
+        dynamic      = ([int](& $getVal 'Dynamic' 1)) -ne 0
+        blockSizeExp = [int](& $getVal 'BlockSize' 17)
+        label        = [string](& $getVal 'Label' 'RAMBUILD')
+        mountedFlag  = $mountedFlag
+        source       = $Source
+    }
+}
+
 function Get-CrbAimRegistryDiskMap {
     [CmdletBinding()]
     param(
@@ -590,60 +706,20 @@ function Get-CrbAimRegistryDiskMap {
     $regDisks = @{}
     $usedAimLetters = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-    $snapshot = @{}
-    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Callback {
-        param($baseKey, $aimKey)
-        if ($null -eq $aimKey) { return }
-        foreach ($vn in @($aimKey.GetValueNames())) {
-            $snapshot[$vn] = $aimKey.GetValue($vn, $null)
-        }
-    } | Out-Null
+    $snapshot = Read-AimRegistrySnapshot -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey
 
     if ($snapshot.Count -gt 0) {
-        $unprefLetter = $null
-        if ($snapshot.ContainsKey('WantedDrive') -and $null -ne $snapshot['WantedDrive']) {
-            try {
-                $wd = [int]$snapshot['WantedDrive']
-                if ($wd -ge 65 -and $wd -le 90) { $unprefLetter = [string][char]$wd }
-            } catch {}
-        }
-        if (-not $unprefLetter -and $snapshot.ContainsKey('RDMountPoint') -and $snapshot['RDMountPoint']) {
-            if ([string]$snapshot['RDMountPoint'] -match '^([A-Za-z]):') { $unprefLetter = $Matches[1].ToUpperInvariant() }
-        }
-        if ($unprefLetter) {
-            [void]$usedAimLetters.Add($unprefLetter)
-            $getUnpref = { param($name, $def) if ($snapshot.ContainsKey($name) -and $null -ne $snapshot[$name]) { $snapshot[$name] } else { $def } }
-            $rawSize = [int64](& $getUnpref 'DriveSize' 4)
-            $unit = [int](& $getUnpref 'Unit' 2)
-            $sizeGB = switch ($unit) { 0 { [math]::Max(1, [int][math]::Round($rawSize / 1GB)) } 1 { [math]::Max(1, [int][math]::Round($rawSize / 1024)) } 2 { [int]$rawSize } default { 4 } }
-            $regDisks[$unprefLetter] = @{
-                driveLetter  = $unprefLetter
-                sizeGB       = $sizeGB
-                dynamic      = ([int](& $getUnpref 'Dynamic' 1)) -ne 0
-                blockSizeExp = [int](& $getUnpref 'BlockSize' 17)
-                label        = [string](& $getUnpref 'Label' 'RAMBUILD')
-                mountedFlag  = ([int](& $getUnpref 'RDMountCurrent' 0)) -ne 0
-                source       = 'unprefixed'
-            }
+        $unpref = Resolve-AimUnprefixedDriveLetter -Snapshot $snapshot -AllowRdMountPointFallback
+        if ($null -ne $unpref) {
+            [void]$usedAimLetters.Add($unpref.DriveLetter)
+            $regDisks[$unpref.DriveLetter] = ConvertTo-AimRegistryDiskRecord -Snapshot $snapshot -DriveLetter $unpref.DriveLetter -Source 'unprefixed'
         }
 
         foreach ($propName in @($snapshot.Keys)) {
             if ([string]$propName -match '^([A-Za-z])_DriveSize$') {
                 $ltr = $Matches[1].ToUpperInvariant()
                 [void]$usedAimLetters.Add($ltr)
-                $getP = { param($suffix, $def) $n = ($ltr + '_' + $suffix); if ($snapshot.ContainsKey($n) -and $null -ne $snapshot[$n]) { $snapshot[$n] } else { $def } }
-                $rawSize = [int64](& $getP 'DriveSize' 4)
-                $unit = [int](& $getP 'Unit' 2)
-                $sizeGB = switch ($unit) { 0 { [math]::Max(1, [int][math]::Round($rawSize / 1GB)) } 1 { [math]::Max(1, [int][math]::Round($rawSize / 1024)) } 2 { [int]$rawSize } default { 4 } }
-                $regDisks[$ltr] = @{
-                    driveLetter  = $ltr
-                    sizeGB       = $sizeGB
-                    dynamic      = ([int](& $getP 'Dynamic' 1)) -ne 0
-                    blockSizeExp = [int](& $getP 'BlockSize' 17)
-                    label        = [string](& $getP 'Label' 'RAMBUILD')
-                    mountedFlag  = $true
-                    source       = 'prefixed'
-                }
+                $regDisks[$ltr] = ConvertTo-AimRegistryDiskRecord -Snapshot $snapshot -DriveLetter $ltr -Prefix "${ltr}_" -Source 'prefixed' -DefaultMountedTrue
             }
         }
     }
@@ -661,25 +737,18 @@ function Get-CimMountedAimDiskMap {
     $mountedByLetter = @{}
     $usedLetters = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-    $cimDisks = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object { $_.PNPDeviceID -like '*VEN_ARSENAL*PROD_VIRTUAL*' })
-    foreach ($dd in $cimDisks) {
-        $parts = @(Get-CimAssociatedInstance -InputObject $dd -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue)
-        foreach ($pt in $parts) {
-            $lds = @(Get-CimAssociatedInstance -InputObject $pt -ResultClassName Win32_LogicalDisk -ErrorAction SilentlyContinue)
-            foreach ($ld in $lds) {
-                if ($ld.DeviceID -match '^([A-Za-z]):$') {
-                    $ltr = $Matches[1].ToUpperInvariant()
-                    [void]$usedLetters.Add($ltr)
-                    $mountedByLetter[$ltr] = @{
-                        driveLetter   = $ltr
-                        volumeName    = [string]$ld.VolumeName
-                        totalBytes    = [int64]$ld.Size
-                        freeBytes     = [int64]$ld.FreeSpace
-                        fileSystem    = [string]$ld.FileSystem
-                        diskSizeBytes = [int64]$dd.Size
-                        model         = [string]$dd.Model
-                    }
-                }
+    foreach ($dd in @(Get-CimArsenalVirtualDiskRecords)) {
+        foreach ($ld in @($dd.LogicalDisks)) {
+            $ltr = $ld.DriveLetter
+            [void]$usedLetters.Add($ltr)
+            $mountedByLetter[$ltr] = @{
+                driveLetter   = $ltr
+                volumeName    = $ld.VolumeName
+                totalBytes    = $ld.TotalBytes
+                freeBytes     = $ld.FreeBytes
+                fileSystem    = $ld.FileSystem
+                diskSizeBytes = $dd.DiskSizeBytes
+                model         = $dd.Model
             }
         }
     }
@@ -904,13 +973,10 @@ function Test-RamDiskSteadyStateAcl {
         [switch]$SkipOwnerCheck
     )
 
-    $rootFull = [System.IO.Path]::GetFullPath($RootPath)
-    if ($rootFull.Length -gt 3) {
-        $rootFull = $rootFull.TrimEnd('\')
-    }
-    if (-not $rootFull.EndsWith('\')) {
-        $rootFull = $rootFull + '\'
-    }
+    $layout = Get-CrbRamLayoutDescriptor -RootPath $RootPath -TempRelPath $TempRelPath
+    $rootFull = $layout.RootPath
+    $baseLayoutRoot = $layout.RamRoot
+    $tempTarget = $layout.TempDir
 
     $checked = New-Object System.Collections.Generic.List[string]
     $reasons = New-Object System.Collections.Generic.List[string]
@@ -920,21 +986,11 @@ function Test-RamDiskSteadyStateAcl {
         $reasons.Add($r)
     }
 
-    $baseLayoutRoot = $rootFull
-    $tempTarget = [System.IO.Path]::Combine($rootFull, 'temp')
-    if (-not [string]::IsNullOrWhiteSpace($TempRelPath)) {
-        $cleanRel = $TempRelPath.Trim().Replace('/', '\').Trim('\')
-        if (-not [string]::IsNullOrEmpty($cleanRel)) {
-            $tempTarget = [System.IO.Path]::Combine($rootFull, $cleanRel)
-            $parentSeg = [System.IO.Path]::GetDirectoryName($cleanRel)
-            if (-not [string]::IsNullOrWhiteSpace($parentSeg)) {
-                $baseLayoutRoot = [System.IO.Path]::Combine($rootFull, $parentSeg)
-                if ($RequireLayoutDirs -or [System.IO.Directory]::Exists($baseLayoutRoot)) {
-                    $checked.Add($baseLayoutRoot)
-                    foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $baseLayoutRoot -SkipOwnerCheck:$SkipOwnerCheck)) {
-                        $reasons.Add($r)
-                    }
-                }
+    foreach ($ancDir in $layout.AncestorDirs) {
+        if ($RequireLayoutDirs -or [System.IO.Directory]::Exists($ancDir)) {
+            $checked.Add($ancDir)
+            foreach ($r in @(Test-CrbSingleSteadyStateAclTarget -TargetPath $ancDir -SkipOwnerCheck:$SkipOwnerCheck)) {
+                $reasons.Add($r)
             }
         }
     }
@@ -1212,21 +1268,14 @@ function Get-CrbEnvironmentDiscovery {
     $phdskSvc = Get-Service -Name 'phdskmnt' -ErrorAction SilentlyContinue
     $phdskmntStatus = if ($null -ne $phdskSvc) { [string]$phdskSvc.Status } else { 'Missing' }
 
-    $pfroRaw = Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:SessionManagerSubKey -Callback {
-        param($baseKey, $smKey)
-        if ($null -eq $smKey) { return $null }
-        return $smKey.GetValue('PendingFileRenameOperations', $null)
-    }
-    $pfroArr = if ($null -ne $pfroRaw) { @($pfroRaw | ForEach-Object { [string]$_ }) } else { @() }
+    $pfroArr = Get-PendingFileRenameOperations
     $rebootPending = Test-PfroHasAimRebootTrigger -PendingFileRenameOperations $pfroArr
 
     $inventory = Get-CrbAimDiskInventory -TempRelPath $TempRelPath -ActiveDriveLetter $ActiveDriveLetter -ConfigPath $ConfigPath
     $usedLettersArr = @($inventory.UsedLetters)
     $freeLetters = @(Get-FreeDriveLetters -ExtraOccupiedLetters $usedLettersArr)
 
-    $winDef = Get-Service -Name 'WinDefend' -ErrorAction SilentlyContinue
-    $mpCmd = Get-Command 'Add-MpPreference' -ErrorAction SilentlyContinue
-    $defenderAvailable = ($null -ne $winDef) -and ($null -ne $mpCmd)
+    $defenderAvailable = Test-DefenderAvailable
 
     $memSizing = Get-CrbSystemMemorySizing
 

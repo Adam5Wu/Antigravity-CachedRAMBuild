@@ -2,14 +2,13 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import vm from 'node:vm';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startManager, deleteDirectorySafe } from '../../sidecars/manager/main.mjs';
 import { readJsonSafe, writeAtomicUtf8 } from '../../sidecars/manager/fsSafe.mjs';
 import { EXPECTED_PROVISIONER_FILES } from '../../sidecars/manager/provisionerCatalog.mjs';
-import { UI_SCRIPTS } from '../../sidecars/manager/uiApi.mjs';
+import { bootCrbUi } from '../../sidecars/manager/app.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -840,6 +839,7 @@ export async function createIsolatedFixture(opts = {}) {
     userSid: opts.userSid !== undefined ? opts.userSid : 'S-1-5-21-1000-2000-3000',
     refreshExplorerVolume: async (info) => { explorerRefreshes.push(info); },
     probeSystem: async () => (typeof probeState === 'function' ? probeState() : probeState),
+    detectCcacheInfo: opts.detectCcacheInfo,
     fetchImpl: (url, init) => {
       if (String(url).startsWith('http://127.0.0.1:')) {
         return globalThis.fetch(url, init);
@@ -1042,16 +1042,6 @@ export function parseHtmlDom(html) {
 }
 
 export async function createAppJsHarness({ initialSnap, actionHandler, migrationPlanHandler, browseHandler, fakeTimers = false } = {}) {
-  const sharedTwoClickCode = fs
-    .readFileSync(path.join(REPO_ROOT, 'shared', 'ui', 'twoClickArm.js'), 'utf8')
-    .replace(/export\s+class\s+TwoClickArmController/, 'class TwoClickArmController');
-  const uiScriptsCode = UI_SCRIPTS.map((rel) => {
-    let code = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', rel), 'utf8');
-    if (rel === 'ui/state.js') {
-      code = code.replace(/^\s*import\s+\{[^}]*\}\s+from\s+['"]\/shared\/ui\/twoClickArm\.js['"];?\s*\r?\n/m, '');
-    }
-    return { rel, code };
-  });
   const elements = new Map();
   const fieldRows = new Map();
   const makeClassList = () => {
@@ -1097,10 +1087,14 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
       append: (...c) => children.push(...c),
       remove: () => {},
       contains: (other) => other === el || children.includes(other),
-      querySelector: (sel) => (sel === '.clear-audit-label' ? el._lbl || null : null),
+      querySelector: (sel) => (sel === '.crb-confirm-label' ? el._lbl || null : null),
       addEventListener: (t, fn) => {
         if (!listeners.has(t)) listeners.set(t, []);
         listeners.get(t).push(fn);
+      },
+      removeEventListener: (t, fn) => {
+        const arr = listeners.get(t);
+        if (arr) listeners.set(t, arr.filter((f) => f !== fn));
       },
       dispatch: async (t, ev = {}) => {
         for (const fn of listeners.get(t) || []) await fn({ preventDefault: () => {}, ...ev });
@@ -1154,6 +1148,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
   const postedActions = [];
   let streamResolver = null;
   const docListeners = new Map();
+  const winListeners = new Map();
   const docEl = { dataset: {}, style: {}, clientWidth: 800, clientHeight: 600, appendChild: () => {} };
   const docObj = {
     documentElement: docEl,
@@ -1183,6 +1178,10 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     addEventListener: (t, fn) => {
       if (!docListeners.has(t)) docListeners.set(t, []);
       docListeners.get(t).push(fn);
+    },
+    removeEventListener: (t, fn) => {
+      const arr = docListeners.get(t);
+      if (arr) docListeners.set(t, arr.filter((f) => f !== fn));
     },
   };
 
@@ -1222,96 +1221,95 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     fakeNow = target;
   };
 
-  const ctx = vm.createContext({
+  const win = {
+    addEventListener: (t, fn) => {
+      if (!winListeners.has(t)) winListeners.set(t, []);
+      winListeners.get(t).push(fn);
+    },
+    removeEventListener: (t, fn) => {
+      const arr = winListeners.get(t);
+      if (arr) winListeners.set(t, arr.filter((f) => f !== fn));
+    },
+    sidecar: {
+      fetch: async (p, opts = {}) => {
+        if (p === '/api/state') return { ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) };
+        if (p === '/api/stream') return new Promise((resolve) => { streamResolver = resolve; });
+        if (p === '/api/migration-plan') {
+          const payload = opts?.body ? JSON.parse(opts.body) : {};
+          if (migrationPlanHandler) {
+            const custom = await migrationPlanHandler(payload, snapObj);
+            if (custom) return custom;
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              plan: {
+                userDataBytes: 0,
+                hasUserData: false,
+                neededMB: 0,
+                directMoveNeededMB: 0,
+                estimatedWriteMB: 0,
+                freeCommitMB: 8192,
+                totalPhysMB: 8192,
+                vmDynamicMemoryEnabled: false,
+                maxMemoryMB: 0,
+                potentialHeadroomMB: 8192,
+                tempRamDriveLetter: 'Z',
+                fitsInNewSize: true,
+                inRamEligible: true,
+                inRamReason: '',
+                needsVmWarmup: false,
+                directMoveEligible: true,
+                onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 0, reason: '' },
+              },
+            }),
+          };
+        }
+        if (p === '/api/browse-aim-installer') {
+          const payload = opts?.body ? JSON.parse(opts.body) : {};
+          if (browseHandler) {
+            const custom = await browseHandler(payload, snapObj);
+            if (custom) return custom;
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, cancelled: true, path: null }) };
+        }
+        if (p === '/api/action') {
+          const payload = opts?.body ? JSON.parse(opts.body) : {};
+          postedActions.push(payload);
+          if (actionHandler) {
+            const custom = await actionHandler(payload, snapObj);
+            if (custom) return custom;
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    },
+  };
+
+  const env = {
     console,
     setTimeout: timerSetTimeout,
     clearTimeout: timerClearTimeout,
     Date,
-    Map,
-    Set,
-    Array,
-    Number,
-    String,
-    Boolean,
-    Math,
-    JSON,
-    Error,
     Headers,
     AbortController,
-    ResizeObserver: class { observe() {} },
-    MutationObserver: class { observe() {} },
-    getComputedStyle: () => ({ color: 'rgb(255, 255, 255)' }),
+    Event: globalThis.Event,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ color: 'rgb(255, 255, 255)', getPropertyValue: () => '' }),
     document: docObj,
-    window: {
-      addEventListener: () => {},
-      sidecar: {
-        fetch: async (p, opts = {}) => {
-          if (p === '/api/state') return { ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) };
-          if (p === '/api/stream') return new Promise((resolve) => { streamResolver = resolve; });
-          if (p === '/api/migration-plan') {
-            const payload = opts?.body ? JSON.parse(opts.body) : {};
-            if (migrationPlanHandler) {
-              const custom = await migrationPlanHandler(payload, snapObj);
-              if (custom) return custom;
-            }
-            return {
-              ok: true,
-              status: 200,
-              json: async () => ({
-                ok: true,
-                plan: {
-                  userDataBytes: 0,
-                  hasUserData: false,
-                  neededMB: 0,
-                  directMoveNeededMB: 0,
-                  estimatedWriteMB: 0,
-                  freeCommitMB: 8192,
-                  totalPhysMB: 8192,
-                  vmDynamicMemoryEnabled: false,
-                  maxMemoryMB: 0,
-                  potentialHeadroomMB: 8192,
-                  tempRamDriveLetter: 'Z',
-                  fitsInNewSize: true,
-                  inRamEligible: true,
-                  inRamReason: '',
-                  needsVmWarmup: false,
-                  directMoveEligible: true,
-                  onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 0, reason: '' },
-                },
-              }),
-            };
-          }
-          if (p === '/api/browse-aim-installer') {
-            const payload = opts?.body ? JSON.parse(opts.body) : {};
-            if (browseHandler) {
-              const custom = await browseHandler(payload, snapObj);
-              if (custom) return custom;
-            }
-            return { ok: true, status: 200, json: async () => ({ ok: true, cancelled: true, path: null }) };
-          }
-          if (p === '/api/action') {
-            const payload = opts?.body ? JSON.parse(opts.body) : {};
-            postedActions.push(payload);
-            if (actionHandler) {
-              const custom = await actionHandler(payload, snapObj);
-              if (custom) return custom;
-            }
-            return { ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) };
-          }
-          return { ok: true, status: 200, json: async () => ({ ok: true }) };
-        },
-      },
-    },
-  });
-  ctx.globalThis = ctx;
-  vm.runInContext(sharedTwoClickCode, ctx, { filename: 'shared/ui/twoClickArm.js' });
-  for (const { rel, code } of uiScriptsCode) {
-    vm.runInContext(code, ctx, { filename: rel });
-  }
+    window: win,
+  };
+
+  const crb = bootCrbUi(env);
   await new Promise((r) => setTimeout(r, 20));
 
   return {
-    ctx,
+    crb,
+    env,
     elements,
     fieldRows,
     getEl,
@@ -1333,5 +1331,6 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
         await fn({ key, preventDefault: () => {} });
       }
     },
+    destroy: () => crb.destroy(),
   };
 }

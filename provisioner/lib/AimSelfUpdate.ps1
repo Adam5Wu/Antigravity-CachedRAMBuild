@@ -1071,6 +1071,260 @@ function Assert-ProvisionerSourceTreeSafe {
     }
 }
 
+function Remove-ProvisionerStagingDirsSafe {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$Paths = @()
+    )
+
+    $cleanupErrors = New-Object System.Collections.Generic.List[string]
+    foreach ($dirPath in @($Paths)) {
+        if ([string]::IsNullOrWhiteSpace($dirPath)) { continue }
+        if (-not [System.IO.Directory]::Exists($dirPath)) { continue }
+        try {
+            Remove-DirectoryReparseSafe -Path $dirPath
+        }
+        catch {
+            $errMsg = $_.Exception.Message
+            [Console]::Error.WriteLine("[cached-ram-build] ERROR: SAFE_DELETE_FAILED path='${dirPath}' message=${errMsg}")
+            $cleanupErrors.Add("Reparse-safe cleanup failed for '${dirPath}': ${errMsg}")
+        }
+    }
+    if ($cleanupErrors.Count -gt 0) {
+        throw ($cleanupErrors -join '; ')
+    }
+}
+
+function Resolve-InstallSelfSourceTree {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$LocalSourcePath = '',
+
+        [Parameter(Mandatory = $true)]
+        [string]$DefaultSourceRoot,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$ReleaseTag = '',
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetFull,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$AllowProtocolAlignment,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource,
+
+        [Parameter(Mandatory = $true)]
+        [ref]$TempExtractDirRef
+    )
+
+    $effectiveSourceDir = ''
+    if (-not [string]::IsNullOrWhiteSpace($LocalSourcePath)) {
+        if ($LocalSourcePath.StartsWith('\\') -or $LocalSourcePath -match '\A[A-Za-z][A-Za-z0-9+.-]*://') {
+            throw "Unsafe -LocalSourcePath '${LocalSourcePath}': UNC paths and URIs are forbidden."
+        }
+        $localFull = [System.IO.Path]::GetFullPath($LocalSourcePath)
+        if ([System.IO.File]::Exists($localFull)) {
+            $safeZipPath = Assert-SafeLocalPathChain -Path $localFull -AllowedExtensions @('.zip')
+            $badZipStreams = @(Get-Item -LiteralPath $safeZipPath -Stream * -ErrorAction Stop | Where-Object { $_.Stream -notin @(':$DATA', 'Zone.Identifier') })
+            if ($badZipStreams.Count -gt 0) {
+                $names = ($badZipStreams | ForEach-Object { $_.Stream }) -join ', '
+                throw "Unsafe -LocalSourcePath '${safeZipPath}': unexpected alternate data stream(s): ${names}."
+            }
+            $zipBytes = [System.IO.File]::ReadAllBytes($safeZipPath)
+            $tempBase = if ($TestOnlyTrustSource) { [System.IO.Path]::GetTempPath() } else { Assert-AdminOnlyStagingBase }
+            $tempDir = [System.IO.Path]::Combine($tempBase, 'crb_inst_zip_' + [guid]::NewGuid().ToString('N'))
+            $TempExtractDirRef.Value = $tempDir
+            $null = Expand-ProvisionerZipBytesToTemp -ZipBytes $zipBytes -DestinationRoot $tempDir -TestOnlyTrustSource:$TestOnlyTrustSource
+            $effectiveSourceDir = $tempDir
+        }
+        elseif ([System.IO.Directory]::Exists($localFull)) {
+            $effectiveSourceDir = Assert-SafeLocalPathChain -Path $localFull -RequireLeafDirectory
+        }
+        else {
+            throw "-LocalSourcePath '${LocalSourcePath}' does not exist."
+        }
+    }
+    else {
+        $effectiveSourceDir = [System.IO.Path]::GetFullPath($DefaultSourceRoot).TrimEnd('\')
+    }
+
+    Assert-ProvisionerSourceTreeSafe -SourceDir $effectiveSourceDir -TestOnlyTrustSource:$TestOnlyTrustSource
+    $targetMeta = Read-ProvisionerManifestMeta -MetaPath ([System.IO.Path]::Combine($effectiveSourceDir, 'manifest-meta.json')) -TestOnlyTrustSource:$TestOnlyTrustSource
+    if (-not [string]::IsNullOrWhiteSpace($ReleaseTag)) {
+        $null = Assert-ValidReleaseTag -Tag $ReleaseTag -TestOnlyTrustSource:$TestOnlyTrustSource
+        if ($targetMeta.releaseTag -ne $ReleaseTag) {
+            throw "ReleaseTag parity mismatch: manifest-meta.json releaseTag is '$($targetMeta.releaseTag)', expected '${ReleaseTag}'."
+        }
+    }
+    $targetCatalog = Read-TrustedAimCatalog -CatalogPath ([System.IO.Path]::Combine($effectiveSourceDir, 'trusted-aim-releases.json'))
+
+    $existingMeta = $null
+    $existingCatalogVersion = 0
+    if ([System.IO.Directory]::Exists($TargetFull)) {
+        $existingMeta = Read-ProvisionerJson -ProvisionerJsonPath ([System.IO.Path]::Combine($TargetFull, 'provisioner.json')) -TestOnlyTrustSource:$TestOnlyTrustSource
+        if ($null -ne $existingMeta) {
+            $existingCatalogVersion = [int]$existingMeta.catalogVersion
+        }
+    }
+
+    Assert-NotSameProtocolDowngrade `
+        -ExistingMeta $existingMeta `
+        -TargetMeta $targetMeta `
+        -ExistingCatalogVersion $existingCatalogVersion `
+        -TargetCatalogVersion ([int]$targetCatalog.catalogVersion) `
+        -AllowProtocolAlignment:$AllowProtocolAlignment
+
+    return [pscustomobject]@{
+        SourceDir     = $effectiveSourceDir
+        TargetMeta    = $targetMeta
+        TargetCatalog = $targetCatalog
+    }
+}
+
+function New-StagedProvisionerInstallDir {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$StageDir,
+
+        [Parameter(Mandatory = $true)]
+        [string]$SourceDir,
+
+        [Parameter(Mandatory = $true)]
+        [pscustomobject]$TargetMeta,
+
+        [Parameter(Mandatory = $true)]
+        [int]$CatalogVersion,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$IsAdmin,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
+    )
+
+    [void][System.IO.Directory]::CreateDirectory($StageDir)
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($StageDir, 'lib'))
+
+    $dirSec = New-Object System.Security.AccessControl.DirectorySecurity
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    $inheritFlags = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $propFlags = [System.Security.AccessControl.PropagationFlags]::None
+    $allowType = [System.Security.AccessControl.AccessControlType]::Allow
+
+    if ($IsAdmin) {
+        $dirSec.SetOwner($adminSid)
+    }
+    $dirSec.SetAccessRuleProtection($true, $false)
+    $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allowType)))
+    $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allowType)))
+    $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inheritFlags, $propFlags, $allowType)))
+    if ((-not $IsAdmin) -and $TestOnlyTrustSource) {
+        $curUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curUserSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allowType)))
+    }
+    [System.IO.Directory]::SetAccessControl($StageDir, $dirSec)
+
+    # Copy ONLY $DATA stream bytes (strips :Zone.Identifier and any ADS)
+    foreach ($rel in $script:ProvisionerExpectedFiles) {
+        $srcFile = [System.IO.Path]::Combine($SourceDir, ($rel -replace '/', '\'))
+        if ($TestOnlyTrustSource -and $rel -eq 'lib/SafeDelete.ps1' -and (-not [System.IO.File]::Exists($srcFile))) {
+            $repoParent = [System.IO.Path]::GetDirectoryName($SourceDir)
+            if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
+                $candSharedSd = [System.IO.Path]::Combine($repoParent, 'shared', 'ps', 'SafeDelete.ps1')
+                if ([System.IO.File]::Exists($candSharedSd)) {
+                    $srcFile = $candSharedSd
+                }
+            }
+        }
+        $dstFile = [System.IO.Path]::Combine($StageDir, ($rel -replace '/', '\'))
+        $bytes = [System.IO.File]::ReadAllBytes($srcFile)
+        [System.IO.File]::WriteAllBytes($dstFile, $bytes)
+    }
+
+    Write-ProvisionerJsonFile `
+        -InstallDir $StageDir `
+        -Meta $TargetMeta `
+        -CatalogVersion $CatalogVersion
+}
+
+function Invoke-SwapProvisionerInstallDirs {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$NewStageDir,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetFull,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OldBackupDir
+    )
+
+    Move-CwdOutOfDirectory -TargetDir $TargetFull
+
+    $movedExisting = $false
+    $movedNew = $false
+    $retryMoveDir = {
+        param([string]$Src, [string]$Dst)
+        for ($attempt = 1; $attempt -le 8; $attempt++) {
+            try {
+                [System.IO.Directory]::Move($Src, $Dst)
+                return
+            }
+            catch {
+                if ($attempt -ge 8) { throw }
+                Start-Sleep -Milliseconds (50 * $attempt)
+            }
+        }
+    }
+
+    try {
+        if ([System.IO.Directory]::Exists($TargetFull)) {
+            $tAttrs = [System.IO.File]::GetAttributes($TargetFull)
+            if (($tAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                [System.IO.Directory]::Delete($TargetFull, $false)
+            }
+            else {
+                & $retryMoveDir $TargetFull $OldBackupDir
+                $movedExisting = $true
+            }
+        }
+        & $retryMoveDir $NewStageDir $TargetFull
+        $movedNew = $true
+    }
+    catch {
+        if ($movedExisting -and (-not $movedNew) -and [System.IO.Directory]::Exists($OldBackupDir) -and (-not [System.IO.Directory]::Exists($TargetFull))) {
+            try { [System.IO.Directory]::Move($OldBackupDir, $TargetFull) } catch {}
+        }
+        throw
+    }
+
+    if ($movedExisting -and [System.IO.Directory]::Exists($OldBackupDir)) {
+        for ($delAttempt = 1; $delAttempt -le 5; $delAttempt++) {
+            try {
+                Remove-DirectoryReparseSafe -Path $OldBackupDir
+                break
+            }
+            catch {
+                if ($delAttempt -lt 5) {
+                    Start-Sleep -Milliseconds (50 * $delAttempt)
+                }
+            }
+        }
+    }
+}
+
 function Invoke-AimActionInstallSelf {
     [CmdletBinding()]
     param(
@@ -1134,66 +1388,16 @@ function Invoke-AimActionInstallSelf {
     $installMutex = Enter-ProvisionerInstallMutex -TestOnlyTrustSource:$TestOnlyTrustSource
     $tempExtractDir = ''
     $newStageDir = ''
-    $oldBackupDir = ''
     try {
-        $effectiveSourceDir = ''
-        if (-not [string]::IsNullOrWhiteSpace($LocalSourcePath)) {
-            if ($LocalSourcePath.StartsWith('\\') -or $LocalSourcePath -match '\A[A-Za-z][A-Za-z0-9+.-]*://') {
-                throw "Unsafe -LocalSourcePath '${LocalSourcePath}': UNC paths and URIs are forbidden."
-            }
-            $localFull = [System.IO.Path]::GetFullPath($LocalSourcePath)
-            if ([System.IO.File]::Exists($localFull)) {
-                $safeZipPath = Assert-SafeLocalPathChain -Path $localFull -AllowedExtensions @('.zip')
-                $badZipStreams = @(Get-Item -LiteralPath $safeZipPath -Stream * -ErrorAction Stop | Where-Object { $_.Stream -notin @(':$DATA', 'Zone.Identifier') })
-                if ($badZipStreams.Count -gt 0) {
-                    $names = ($badZipStreams | ForEach-Object { $_.Stream }) -join ', '
-                    throw "Unsafe -LocalSourcePath '${safeZipPath}': unexpected alternate data stream(s): ${names}."
-                }
-                $zipBytes = [System.IO.File]::ReadAllBytes($safeZipPath)
-                $tempBase = if ($TestOnlyTrustSource) { [System.IO.Path]::GetTempPath() } else { Assert-AdminOnlyStagingBase }
-                $tempExtractDir = [System.IO.Path]::Combine($tempBase, 'crb_inst_zip_' + [guid]::NewGuid().ToString('N'))
-                $null = Expand-ProvisionerZipBytesToTemp -ZipBytes $zipBytes -DestinationRoot $tempExtractDir -TestOnlyTrustSource:$TestOnlyTrustSource
-                $effectiveSourceDir = $tempExtractDir
-            }
-            elseif ([System.IO.Directory]::Exists($localFull)) {
-                $effectiveSourceDir = Assert-SafeLocalPathChain -Path $localFull -RequireLeafDirectory
-            }
-            else {
-                throw "-LocalSourcePath '${LocalSourcePath}' does not exist."
-            }
-        }
-        else {
-            $effectiveSourceDir = [System.IO.Path]::GetFullPath($defaultSourceRoot).TrimEnd('\')
-        }
+        $srcInfo = Resolve-InstallSelfSourceTree `
+            -LocalSourcePath $LocalSourcePath `
+            -DefaultSourceRoot $defaultSourceRoot `
+            -ReleaseTag $ReleaseTag `
+            -TargetFull $targetFull `
+            -AllowProtocolAlignment:$AllowProtocolAlignment `
+            -TestOnlyTrustSource:$TestOnlyTrustSource `
+            -TempExtractDirRef ([ref]$tempExtractDir)
 
-        Assert-ProvisionerSourceTreeSafe -SourceDir $effectiveSourceDir -TestOnlyTrustSource:$TestOnlyTrustSource
-        $targetMeta = Read-ProvisionerManifestMeta -MetaPath ([System.IO.Path]::Combine($effectiveSourceDir, 'manifest-meta.json')) -TestOnlyTrustSource:$TestOnlyTrustSource
-        if (-not [string]::IsNullOrWhiteSpace($ReleaseTag)) {
-            $null = Assert-ValidReleaseTag -Tag $ReleaseTag -TestOnlyTrustSource:$TestOnlyTrustSource
-            if ($targetMeta.releaseTag -ne $ReleaseTag) {
-                throw "ReleaseTag parity mismatch: manifest-meta.json releaseTag is '$($targetMeta.releaseTag)', expected '${ReleaseTag}'."
-            }
-        }
-        $targetCatalog = Read-TrustedAimCatalog -CatalogPath ([System.IO.Path]::Combine($effectiveSourceDir, 'trusted-aim-releases.json'))
-
-        # Read existing installation metadata (if valid) for anti-downgrade check
-        $existingMeta = $null
-        $existingCatalogVersion = 0
-        if ([System.IO.Directory]::Exists($targetFull)) {
-            $existingMeta = Read-ProvisionerJson -ProvisionerJsonPath ([System.IO.Path]::Combine($targetFull, 'provisioner.json')) -TestOnlyTrustSource:$TestOnlyTrustSource
-            if ($null -ne $existingMeta) {
-                $existingCatalogVersion = [int]$existingMeta.catalogVersion
-            }
-        }
-
-        Assert-NotSameProtocolDowngrade `
-            -ExistingMeta $existingMeta `
-            -TargetMeta $targetMeta `
-            -ExistingCatalogVersion $existingCatalogVersion `
-            -TargetCatalogVersion ([int]$targetCatalog.catalogVersion) `
-            -AllowProtocolAlignment:$AllowProtocolAlignment
-
-        # Ensure parent directory exists and is non-reparse
         if (-not [System.IO.Directory]::Exists($targetParent)) {
             [void][System.IO.Directory]::CreateDirectory($targetParent)
         }
@@ -1203,124 +1407,29 @@ function Invoke-AimActionInstallSelf {
         $newStageDir = [System.IO.Path]::Combine($targetParent, "${targetLeaf}.new.${guid}")
         $oldBackupDir = [System.IO.Path]::Combine($targetParent, "${targetLeaf}.old.${guid}")
 
-        [void][System.IO.Directory]::CreateDirectory($newStageDir)
-        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($newStageDir, 'lib'))
+        New-StagedProvisionerInstallDir `
+            -StageDir $newStageDir `
+            -SourceDir $srcInfo.SourceDir `
+            -TargetMeta $srcInfo.TargetMeta `
+            -CatalogVersion ([int]$srcInfo.TargetCatalog.catalogVersion) `
+            -IsAdmin $isAdmin `
+            -TestOnlyTrustSource:$TestOnlyTrustSource
 
-        # Apply hardened protected ACL directly on sibling staging dir BEFORE moving/swapping into $InstallDir
-        $dirSec = New-Object System.Security.AccessControl.DirectorySecurity
-        $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
-        $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
-        $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
-        $inheritFlags = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
-        $propFlags = [System.Security.AccessControl.PropagationFlags]::None
-        $allowType = [System.Security.AccessControl.AccessControlType]::Allow
+        Invoke-SwapProvisionerInstallDirs `
+            -NewStageDir $newStageDir `
+            -TargetFull $targetFull `
+            -OldBackupDir $oldBackupDir
 
-        if ($isAdmin) {
-            $dirSec.SetOwner($adminSid)
-        }
-        $dirSec.SetAccessRuleProtection($true, $false)
-        $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allowType)))
-        $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allowType)))
-        $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inheritFlags, $propFlags, $allowType)))
-        if ((-not $isAdmin) -and $TestOnlyTrustSource) {
-            $curUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-            $dirSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curUserSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allowType)))
-        }
-        [System.IO.Directory]::SetAccessControl($newStageDir, $dirSec)
-
-        # Copy ONLY $DATA stream bytes (strips :Zone.Identifier and any ADS)
-        foreach ($rel in $script:ProvisionerExpectedFiles) {
-            $srcFile = [System.IO.Path]::Combine($effectiveSourceDir, ($rel -replace '/', '\'))
-            if ($TestOnlyTrustSource -and $rel -eq 'lib/SafeDelete.ps1' -and (-not [System.IO.File]::Exists($srcFile))) {
-                $repoParent = [System.IO.Path]::GetDirectoryName($effectiveSourceDir)
-                if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
-                    $candSharedSd = [System.IO.Path]::Combine($repoParent, 'shared', 'ps', 'SafeDelete.ps1')
-                    if ([System.IO.File]::Exists($candSharedSd)) {
-                        $srcFile = $candSharedSd
-                    }
-                }
-            }
-            $dstFile = [System.IO.Path]::Combine($newStageDir, ($rel -replace '/', '\'))
-            $bytes = [System.IO.File]::ReadAllBytes($srcFile)
-            [System.IO.File]::WriteAllBytes($dstFile, $bytes)
-        }
-
-        Write-ProvisionerJsonFile `
-            -InstallDir $newStageDir `
-            -Meta $targetMeta `
-            -CatalogVersion ([int]$targetCatalog.catalogVersion)
-
-        # Release Win32 CWD handles before rename/delete
-        Move-CwdOutOfDirectory -TargetDir $targetFull
-
-        $movedExisting = $false
-        $movedNew = $false
-        $retryMoveDir = {
-            param([string]$Src, [string]$Dst)
-            for ($attempt = 1; $attempt -le 8; $attempt++) {
-                try {
-                    [System.IO.Directory]::Move($Src, $Dst)
-                    return
-                }
-                catch {
-                    if ($attempt -ge 8) { throw }
-                    Start-Sleep -Milliseconds (50 * $attempt)
-                }
-            }
-        }
-
-        try {
-            if ([System.IO.Directory]::Exists($targetFull)) {
-                $tAttrs = [System.IO.File]::GetAttributes($targetFull)
-                if (($tAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    [System.IO.Directory]::Delete($targetFull, $false)
-                }
-                else {
-                    & $retryMoveDir $targetFull $oldBackupDir
-                    $movedExisting = $true
-                }
-            }
-            & $retryMoveDir $newStageDir $targetFull
-            $movedNew = $true
-        }
-        catch {
-            if ($movedExisting -and (-not $movedNew) -and [System.IO.Directory]::Exists($oldBackupDir) -and (-not [System.IO.Directory]::Exists($targetFull))) {
-                try { [System.IO.Directory]::Move($oldBackupDir, $targetFull) } catch {}
-            }
-            throw
-        }
-
-        if ($movedExisting -and [System.IO.Directory]::Exists($oldBackupDir)) {
-            for ($delAttempt = 1; $delAttempt -le 5; $delAttempt++) {
-                try {
-                    Clear-DirectoryContentsReparseSafe -Path $oldBackupDir
-                    [System.IO.Directory]::Delete($oldBackupDir, $false)
-                    break
-                }
-                catch {
-                    if ($delAttempt -lt 5) {
-                        Start-Sleep -Milliseconds (50 * $delAttempt)
-                    }
-                }
-            }
-        }
-
-        [Console]::Out.WriteLine("[cached-ram-build] STATUS=INSTALL_SELF_OK DIR=${targetFull} VERSION=$($targetMeta.version) PROTOCOL=$($targetMeta.protocol)")
+        [Console]::Out.WriteLine("[cached-ram-build] STATUS=INSTALL_SELF_OK DIR=${targetFull} VERSION=$($srcInfo.TargetMeta.version) PROTOCOL=$($srcInfo.TargetMeta.protocol)")
         return 0
     }
     finally {
-        foreach ($cleanupDir in @($tempExtractDir, $newStageDir)) {
-            if (-not [string]::IsNullOrWhiteSpace($cleanupDir) -and [System.IO.Directory]::Exists($cleanupDir)) {
-                try {
-                    Clear-DirectoryContentsReparseSafe -Path $cleanupDir
-                    [System.IO.Directory]::Delete($cleanupDir, $false)
-                }
-                catch {
-                    Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            }
+        try {
+            Remove-ProvisionerStagingDirsSafe -Paths @($tempExtractDir, $newStageDir)
         }
-        Exit-ProvisionerInstallMutex -Handle $installMutex
+        finally {
+            Exit-ProvisionerInstallMutex -Handle $installMutex
+        }
     }
 }
 
@@ -1391,15 +1500,7 @@ function Invoke-StageAndSpawnInstallSelf {
         }
     }
     finally {
-        if ([System.IO.Directory]::Exists($stageDir)) {
-            try {
-                Clear-DirectoryContentsReparseSafe -Path $stageDir
-                [System.IO.Directory]::Delete($stageDir, $false)
-            }
-            catch {
-                Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-        }
+        Remove-ProvisionerStagingDirsSafe -Paths @($stageDir)
     }
 }
 
@@ -1461,6 +1562,344 @@ function Get-VerifiedReleaseSumsAndBytes {
     }
 }
 
+function Read-LocalCatalogVersionInfo {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$CatalogPath
+    )
+
+    $valid = $false
+    $version = 0
+    if ([System.IO.File]::Exists($CatalogPath)) {
+        try {
+            $localCat = Read-TrustedAimCatalog -CatalogPath $CatalogPath
+            $valid = $true
+            $version = [int]$localCat.catalogVersion
+        }
+        catch {
+            $valid = $false
+            $version = 0
+        }
+    }
+    return [pscustomobject]@{
+        Valid   = $valid
+        Version = $version
+    }
+}
+
+function Invoke-ProbeProvisionerZipRelease {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Tag,
+
+        [Parameter(Mandatory = $true)]
+        [int]$TimeoutMs,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ProbePrefix,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$BestEffort,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$MockGitHubBaseUrl = ''
+    )
+
+    $zipData = $null
+    try {
+        $zipData = Get-VerifiedReleaseSumsAndBytes `
+            -Tag $Tag `
+            -AssetName 'CRB-Provisioner.zip' `
+            -TimeoutMs $TimeoutMs `
+            -TestOnlyTrustSource:$TestOnlyTrustSource `
+            -MockGitHubBaseUrl $MockGitHubBaseUrl
+    }
+    catch {
+        if ($BestEffort -and (Test-IsNetworkException -Exception $_.Exception)) {
+            return [pscustomobject]@{ Offline = $true; ZipData = $null; Info = $null }
+        }
+        throw
+    }
+
+    $probeBase = if ($TestOnlyTrustSource) {
+        [System.IO.Path]::GetTempPath()
+    }
+    else {
+        Assert-AdminOnlyStagingBase
+    }
+    $probeDir = [System.IO.Path]::Combine($probeBase, "${ProbePrefix}_" + [guid]::NewGuid().ToString('N'))
+    $info = $null
+    try {
+        $info = Expand-ProvisionerZipBytesToTemp -ZipBytes $zipData.Bytes -DestinationRoot $probeDir -TestOnlyTrustSource:$TestOnlyTrustSource
+    }
+    finally {
+        Remove-ProvisionerStagingDirsSafe -Paths @($probeDir)
+    }
+
+    return [pscustomobject]@{
+        Offline = $false
+        ZipData = $zipData
+        Info    = $info
+    }
+}
+
+function Invoke-SelfUpdateFastPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LatestTag,
+
+        [Parameter(Mandatory = $true)]
+        [pscustomobject]$LatestZipData,
+
+        [Parameter(Mandatory = $true)]
+        [pscustomobject]$LatestInfo,
+
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [pscustomobject]$InstalledMeta,
+
+        [Parameter(Mandatory = $true)]
+        [pscustomobject]$LocalCatalogInfo,
+
+        [Parameter(Mandatory = $true)]
+        [int]$MaxProtocol,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$TargetTag = '',
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetInstallDir,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
+    )
+
+    $needsZipInstall = $false
+    if ($null -eq $InstalledMeta) {
+        $needsZipInstall = $true
+    }
+    elseif ([int]$InstalledMeta.protocol -ne $MaxProtocol) {
+        $meetsFloor = [string]::IsNullOrWhiteSpace($TargetTag) -or ((Compare-SemVerStrings -Left $LatestInfo.Meta.version -Right $TargetTag) -ge 0)
+        if ($meetsFloor) {
+            $needsZipInstall = $true
+        }
+    }
+    else {
+        $verCmp = Compare-SemVerStrings -Left $LatestInfo.Meta.version -Right $InstalledMeta.version
+        if ($verCmp -gt 0) {
+            $needsZipInstall = $true
+        }
+        elseif ($verCmp -eq 0 -and (([int]$LatestInfo.Catalog.catalogVersion -gt $LocalCatalogInfo.Version) -or (-not $LocalCatalogInfo.Valid))) {
+            $needsZipInstall = $true
+        }
+        elseif ($verCmp -lt 0) {
+            throw "Refusing same-protocol version downgrade from $($InstalledMeta.version) to $($LatestInfo.Meta.version)."
+        }
+    }
+
+    if ($needsZipInstall) {
+        $allowAlign = ($null -ne $InstalledMeta) -and ([int]$InstalledMeta.protocol -gt $MaxProtocol)
+        Invoke-StageAndSpawnInstallSelf `
+            -Tag $LatestTag `
+            -InstallDir $TargetInstallDir `
+            -ZipBytes $LatestZipData.Bytes `
+            -AllowProtocolAlignment:$allowAlign `
+            -TestOnlyTrustSource:$TestOnlyTrustSource
+        [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_OK')
+        return $true
+    }
+
+    $canReturnUpToDate = [string]::IsNullOrWhiteSpace($TargetTag) -or (
+        ($null -ne $InstalledMeta) -and
+        ([int]$InstalledMeta.protocol -eq $MaxProtocol) -and
+        ((Compare-SemVerStrings -Left $InstalledMeta.version -Right $TargetTag) -ge 0)
+    )
+    if ($canReturnUpToDate) {
+        [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_UP_TO_DATE')
+        return $true
+    }
+
+    return $false
+}
+
+function Invoke-SelfUpdateTargetAlignment {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TargetTag,
+
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [pscustomobject]$InstalledMeta,
+
+        [Parameter(Mandatory = $true)]
+        [int]$MaxProtocol,
+
+        [Parameter(Mandatory = $true)]
+        [int]$NetTimeoutMs,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetInstallDir,
+
+        [Parameter(Mandatory = $true)]
+        [string]$LocalCatPath,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$BestEffort,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$MockGitHubBaseUrl = ''
+    )
+
+    $needsTargetInstall = ($null -eq $InstalledMeta) -or
+        ([int]$InstalledMeta.protocol -ne $MaxProtocol) -or
+        ((Compare-SemVerStrings -Left $InstalledMeta.version -Right $TargetTag) -lt 0)
+    if (-not $needsTargetInstall) {
+        return [pscustomobject]@{
+            Offline          = $false
+            DidAlignment     = $false
+            InstalledMeta    = $InstalledMeta
+            LocalCatalogInfo = $null
+        }
+    }
+
+    $probe = Invoke-ProbeProvisionerZipRelease `
+        -Tag $TargetTag `
+        -TimeoutMs $NetTimeoutMs `
+        -ProbePrefix 'crb_tgt' `
+        -BestEffort:$BestEffort `
+        -TestOnlyTrustSource:$TestOnlyTrustSource `
+        -MockGitHubBaseUrl $MockGitHubBaseUrl
+    if ($probe.Offline) {
+        return [pscustomobject]@{
+            Offline          = $true
+            DidAlignment     = $false
+            InstalledMeta    = $InstalledMeta
+            LocalCatalogInfo = $null
+        }
+    }
+
+    $targetZipData = $probe.ZipData
+    $targetInfo = $probe.Info
+    if ($targetInfo.Meta.releaseTag -ne $TargetTag) {
+        throw "Target release '${TargetTag}' manifest-meta.json releaseTag mismatch: '$($targetInfo.Meta.releaseTag)'."
+    }
+    if ([int]$targetInfo.Meta.protocol -gt $MaxProtocol) {
+        throw "Target release '${TargetTag}' protocol $($targetInfo.Meta.protocol) exceeds -MaxProtocol ${MaxProtocol}."
+    }
+
+    $allowAlign = ($null -ne $InstalledMeta) -and ([int]$InstalledMeta.protocol -gt $MaxProtocol)
+    Invoke-StageAndSpawnInstallSelf `
+        -Tag $TargetTag `
+        -InstallDir $TargetInstallDir `
+        -ZipBytes $targetZipData.Bytes `
+        -AllowProtocolAlignment:$allowAlign `
+        -TestOnlyTrustSource:$TestOnlyTrustSource
+
+    $newMeta = Read-ProvisionerJson -ProvisionerJsonPath ([System.IO.Path]::Combine($TargetInstallDir, 'provisioner.json')) -TestOnlyTrustSource:$TestOnlyTrustSource
+    $newCatInfo = Read-LocalCatalogVersionInfo -CatalogPath $LocalCatPath
+    return [pscustomobject]@{
+        Offline          = $false
+        DidAlignment     = $true
+        InstalledMeta    = $newMeta
+        LocalCatalogInfo = $newCatInfo
+    }
+}
+
+function Invoke-SelfUpdateCatalogOnly {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LatestTag,
+
+        [Parameter(Mandatory = $true)]
+        [int]$NetTimeoutMs,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetInstallDir,
+
+        [Parameter(Mandatory = $true)]
+        [pscustomobject]$InstalledMeta,
+
+        [Parameter(Mandatory = $true)]
+        [pscustomobject]$LocalCatalogInfo,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$DidAlignment,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$BestEffort,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$MockGitHubBaseUrl = ''
+    )
+
+    $catData = $null
+    try {
+        $catData = Get-VerifiedReleaseSumsAndBytes `
+            -Tag $LatestTag `
+            -AssetName 'trusted-aim-releases.json' `
+            -TimeoutMs $NetTimeoutMs `
+            -TestOnlyTrustSource:$TestOnlyTrustSource `
+            -MockGitHubBaseUrl $MockGitHubBaseUrl
+    }
+    catch {
+        if ($BestEffort -and (Test-IsNetworkException -Exception $_.Exception)) {
+            $status = if ($DidAlignment) { 'SYNC_OK' } else { 'SYNC_SKIPPED_OFFLINE' }
+            [Console]::Out.WriteLine("[cached-ram-build] STATUS=${status}")
+            return $true
+        }
+        throw
+    }
+
+    $rawCatText = ([System.Text.UTF8Encoding]::new($false, $true)).GetString($catData.Bytes)
+    $rawCatObj = $rawCatText | ConvertFrom-Json
+    $remoteSchema = 0
+    if ($null -eq $rawCatObj -or $null -eq $rawCatObj.PSObject.Properties['schemaVersion'] -or (-not [int]::TryParse([string]$rawCatObj.schemaVersion, [ref]$remoteSchema)) -or $remoteSchema -ne 1) {
+        if ($DidAlignment) {
+            $remoteSchemaStr = if ($null -ne $rawCatObj -and $null -ne $rawCatObj.PSObject.Properties['schemaVersion']) { [string]$rawCatObj.schemaVersion } else { 'unknown' }
+            Write-Warning "Cross-major catalog sync skipped (remote schemaVersion '${remoteSchemaStr}' at '${LatestTag}' is incompatible), but provisioner alignment succeeded."
+            [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_OK')
+            return $true
+        }
+        [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_SKIPPED_INCOMPATIBLE_SCHEMA')
+        if ($BestEffort) {
+            return $true
+        }
+        throw "Remote trusted-aim-releases.json at '${LatestTag}' has unsupported schemaVersion '$($rawCatObj.schemaVersion)' (expected 1)."
+    }
+
+    $normRemoteCat = ConvertTo-NormalizedTrustedAimCatalog -RawCatalog $rawCatObj
+    $shouldUpdateCatalog = (-not $LocalCatalogInfo.Valid) -or ([int]$normRemoteCat.catalogVersion -gt $LocalCatalogInfo.Version)
+    if ($shouldUpdateCatalog) {
+        Invoke-SmartCatalogOnlyUpdate `
+            -InstallDir $TargetInstallDir `
+            -CatalogBytes $catData.Bytes `
+            -InstalledMeta $InstalledMeta `
+            -NewCatalogVersion ([int]$normRemoteCat.catalogVersion)
+        [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_CATALOG_ONLY_OK')
+        return $true
+    }
+
+    return $false
+}
+
 function Invoke-AimActionSelfUpdate {
     [CmdletBinding()]
     param(
@@ -1509,23 +1948,10 @@ function Invoke-AimActionSelfUpdate {
     }
 
     $netTimeoutMs = if ($BestEffort) { 5000 } else { 30000 }
-
     $installedMeta = Read-ProvisionerJson -ProvisionerJsonPath ([System.IO.Path]::Combine($targetInstallDir, 'provisioner.json')) -TestOnlyTrustSource:$TestOnlyTrustSource
     $localCatPath = [System.IO.Path]::Combine($targetInstallDir, 'trusted-aim-releases.json')
-    $localCatalogValid = $false
-    $localCatalogVersion = 0
-    if ([System.IO.File]::Exists($localCatPath)) {
-        try {
-            $localCat = Read-TrustedAimCatalog -CatalogPath $localCatPath
-            $localCatalogValid = $true
-            $localCatalogVersion = [int]$localCat.catalogVersion
-        }
-        catch {
-            $localCatalogValid = $false
-        }
-    }
+    $localCatalogInfo = Read-LocalCatalogVersionInfo -CatalogPath $localCatPath
 
-    # Resolve /releases/latest within network timeout
     $latestTag = $null
     try {
         $latestTag = Resolve-LatestGitHubReleaseTag -TimeoutMs $netTimeoutMs -TestOnlyTrustSource:$TestOnlyTrustSource -MockGitHubBaseUrl $MockGitHubBaseUrl
@@ -1538,224 +1964,91 @@ function Invoke-AimActionSelfUpdate {
         throw
     }
 
-    $refMajor = $null
-    if (-not [string]::IsNullOrWhiteSpace($TargetTag)) {
-        $refMajor = (ConvertFrom-SemVerString -Version $TargetTag).Major
+    $refMajor = if (-not [string]::IsNullOrWhiteSpace($TargetTag)) {
+        (ConvertFrom-SemVerString -Version $TargetTag).Major
     }
     elseif ($null -ne $installedMeta) {
-        $refMajor = (ConvertFrom-SemVerString -Version $installedMeta.version).Major
+        (ConvertFrom-SemVerString -Version $installedMeta.version).Major
+    }
+    else {
+        $null
     }
 
-    $latestZipData = $null
     $latestInfo = $null
-    $fastPathCompatible = $false
-
     if (-not [string]::IsNullOrWhiteSpace($latestTag)) {
         $latestSem = ConvertFrom-SemVerString -Version $latestTag
         $sameMajor = ($null -eq $refMajor) -or ($latestSem.Major -eq $refMajor)
         if ($sameMajor) {
-            try {
-                $latestZipData = Get-VerifiedReleaseSumsAndBytes -Tag $latestTag -AssetName 'CRB-Provisioner.zip' -TimeoutMs $netTimeoutMs -TestOnlyTrustSource:$TestOnlyTrustSource -MockGitHubBaseUrl $MockGitHubBaseUrl
+            $probe = Invoke-ProbeProvisionerZipRelease `
+                -Tag $latestTag `
+                -TimeoutMs $netTimeoutMs `
+                -ProbePrefix 'crb_probe' `
+                -BestEffort:$BestEffort `
+                -TestOnlyTrustSource:$TestOnlyTrustSource `
+                -MockGitHubBaseUrl $MockGitHubBaseUrl
+            if ($probe.Offline) {
+                [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_SKIPPED_OFFLINE')
+                return 0
             }
-            catch {
-                if ($BestEffort -and (Test-IsNetworkException -Exception $_.Exception)) {
-                    [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_SKIPPED_OFFLINE')
-                    return 0
-                }
-                throw
-            }
-
-            $probeDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'crb_probe_' + [guid]::NewGuid().ToString('N'))
-            try {
-                $latestInfo = Expand-ProvisionerZipBytesToTemp -ZipBytes $latestZipData.Bytes -DestinationRoot $probeDir -TestOnlyTrustSource:$TestOnlyTrustSource
-            }
-            finally {
-                if ([System.IO.Directory]::Exists($probeDir)) {
-                    try {
-                        Clear-DirectoryContentsReparseSafe -Path $probeDir
-                        [System.IO.Directory]::Delete($probeDir, $false)
-                    }
-                    catch {
-                        Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
-                    }
-                }
-            }
-
+            $latestInfo = $probe.Info
             if ($latestInfo.Meta.releaseTag -ne $latestTag) {
                 throw "Latest release '${latestTag}' manifest-meta.json releaseTag mismatch: '$($latestInfo.Meta.releaseTag)'."
             }
             if ([int]$latestInfo.Meta.protocol -le $MaxProtocol) {
-                $fastPathCompatible = $true
+                $handled = Invoke-SelfUpdateFastPath `
+                    -LatestTag $latestTag `
+                    -LatestZipData $probe.ZipData `
+                    -LatestInfo $latestInfo `
+                    -InstalledMeta $installedMeta `
+                    -LocalCatalogInfo $localCatalogInfo `
+                    -MaxProtocol $MaxProtocol `
+                    -TargetTag $TargetTag `
+                    -TargetInstallDir $targetInstallDir `
+                    -TestOnlyTrustSource:$TestOnlyTrustSource
+                if ($handled) { return 0 }
             }
         }
     }
 
-    # (1) Fast path: compatible /releases/latest
-    if ($fastPathCompatible) {
-        $needsZipInstall = $false
-        if ($null -eq $installedMeta) {
-            $needsZipInstall = $true
-        }
-        elseif ([int]$installedMeta.protocol -ne $MaxProtocol) {
-            $meetsFloor = [string]::IsNullOrWhiteSpace($TargetTag) -or ((Compare-SemVerStrings -Left $latestInfo.Meta.version -Right $TargetTag) -ge 0)
-            if ($meetsFloor) {
-                $needsZipInstall = $true
-            }
-        }
-        else {
-            $verCmp = Compare-SemVerStrings -Left $latestInfo.Meta.version -Right $installedMeta.version
-            if ($verCmp -gt 0) {
-                $needsZipInstall = $true
-            }
-            elseif ($verCmp -eq 0 -and (([int]$latestInfo.Catalog.catalogVersion -gt $localCatalogVersion) -or (-not $localCatalogValid))) {
-                $needsZipInstall = $true
-            }
-            elseif ($verCmp -lt 0) {
-                throw "Refusing same-protocol version downgrade from $($installedMeta.version) to $($latestInfo.Meta.version)."
-            }
-        }
-
-        if ($needsZipInstall) {
-            $allowAlign = ($null -ne $installedMeta) -and ([int]$installedMeta.protocol -gt $MaxProtocol)
-            Invoke-StageAndSpawnInstallSelf `
-                -Tag $latestTag `
-                -InstallDir $targetInstallDir `
-                -ZipBytes $latestZipData.Bytes `
-                -AllowProtocolAlignment:$allowAlign `
-                -TestOnlyTrustSource:$TestOnlyTrustSource
-            [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_OK')
-            return 0
-        }
-
-        $canReturnUpToDate = [string]::IsNullOrWhiteSpace($TargetTag) -or (
-            ($null -ne $installedMeta) -and
-            ([int]$installedMeta.protocol -eq $MaxProtocol) -and
-            ((Compare-SemVerStrings -Left $installedMeta.version -Right $TargetTag) -ge 0)
-        )
-        if ($canReturnUpToDate) {
-            [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_UP_TO_DATE')
-            return 0
-        }
-    }
-
-    # (2) Floor / protocol-alignment path via -TargetTag
     $didAlignment = $false
     if (-not [string]::IsNullOrWhiteSpace($TargetTag)) {
-        $needsTargetInstall = ($null -eq $installedMeta) -or
-            ([int]$installedMeta.protocol -ne $MaxProtocol) -or
-            ((Compare-SemVerStrings -Left $installedMeta.version -Right $TargetTag) -lt 0)
-
-        if ($needsTargetInstall) {
-            $targetZipData = $null
-            try {
-                $targetZipData = Get-VerifiedReleaseSumsAndBytes -Tag $TargetTag -AssetName 'CRB-Provisioner.zip' -TimeoutMs $netTimeoutMs -TestOnlyTrustSource:$TestOnlyTrustSource -MockGitHubBaseUrl $MockGitHubBaseUrl
-            }
-            catch {
-                if ($BestEffort -and (Test-IsNetworkException -Exception $_.Exception)) {
-                    [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_SKIPPED_OFFLINE')
-                    return 0
-                }
-                throw
-            }
-
-            $targetProbeDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'crb_tgt_' + [guid]::NewGuid().ToString('N'))
-            $targetInfo = $null
-            try {
-                $targetInfo = Expand-ProvisionerZipBytesToTemp -ZipBytes $targetZipData.Bytes -DestinationRoot $targetProbeDir -TestOnlyTrustSource:$TestOnlyTrustSource
-            }
-            finally {
-                if ([System.IO.Directory]::Exists($targetProbeDir)) {
-                    try {
-                        Clear-DirectoryContentsReparseSafe -Path $targetProbeDir
-                        [System.IO.Directory]::Delete($targetProbeDir, $false)
-                    }
-                    catch {
-                        Remove-Item -LiteralPath $targetProbeDir -Recurse -Force -ErrorAction SilentlyContinue
-                    }
-                }
-            }
-
-            if ($targetInfo.Meta.releaseTag -ne $TargetTag) {
-                throw "Target release '${TargetTag}' manifest-meta.json releaseTag mismatch: '$($targetInfo.Meta.releaseTag)'."
-            }
-            if ([int]$targetInfo.Meta.protocol -gt $MaxProtocol) {
-                throw "Target release '${TargetTag}' protocol $($targetInfo.Meta.protocol) exceeds -MaxProtocol ${MaxProtocol}."
-            }
-
-            $allowAlign = ($null -ne $installedMeta) -and ([int]$installedMeta.protocol -gt $MaxProtocol)
-            Invoke-StageAndSpawnInstallSelf `
-                -Tag $TargetTag `
-                -InstallDir $targetInstallDir `
-                -ZipBytes $targetZipData.Bytes `
-                -AllowProtocolAlignment:$allowAlign `
-                -TestOnlyTrustSource:$TestOnlyTrustSource
-
+        $alignRes = Invoke-SelfUpdateTargetAlignment `
+            -TargetTag $TargetTag `
+            -InstalledMeta $installedMeta `
+            -MaxProtocol $MaxProtocol `
+            -NetTimeoutMs $netTimeoutMs `
+            -TargetInstallDir $targetInstallDir `
+            -LocalCatPath $localCatPath `
+            -BestEffort:$BestEffort `
+            -TestOnlyTrustSource:$TestOnlyTrustSource `
+            -MockGitHubBaseUrl $MockGitHubBaseUrl
+        if ($alignRes.Offline) {
+            [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_SKIPPED_OFFLINE')
+            return 0
+        }
+        if ($alignRes.DidAlignment) {
             $didAlignment = $true
-            $installedMeta = Read-ProvisionerJson -ProvisionerJsonPath ([System.IO.Path]::Combine($targetInstallDir, 'provisioner.json')) -TestOnlyTrustSource:$TestOnlyTrustSource
-            try {
-                $localCat = Read-TrustedAimCatalog -CatalogPath $localCatPath
-                $localCatalogValid = $true
-                $localCatalogVersion = [int]$localCat.catalogVersion
-            }
-            catch {
-                $localCatalogValid = $false
-                $localCatalogVersion = 0
-            }
+            $installedMeta = $alignRes.InstalledMeta
+            $localCatalogInfo = $alignRes.LocalCatalogInfo
         }
     }
 
-    # (3) Smart catalog-only update when /releases/latest is higher-major or protocol > MaxProtocol
     $isCrossMajorOrHigherProto = (-not [string]::IsNullOrWhiteSpace($latestTag)) -and (
         (($null -ne $refMajor) -and ((ConvertFrom-SemVerString -Version $latestTag).Major -ne $refMajor)) -or
         (($null -ne $latestInfo) -and ([int]$latestInfo.Meta.protocol -gt $MaxProtocol))
     )
-
     if ($isCrossMajorOrHigherProto -and ($null -ne $installedMeta)) {
-        $catData = $null
-        try {
-            $catData = Get-VerifiedReleaseSumsAndBytes -Tag $latestTag -AssetName 'trusted-aim-releases.json' -TimeoutMs $netTimeoutMs -TestOnlyTrustSource:$TestOnlyTrustSource -MockGitHubBaseUrl $MockGitHubBaseUrl
-        }
-        catch {
-            if ($BestEffort -and (Test-IsNetworkException -Exception $_.Exception)) {
-                if ($didAlignment) {
-                    [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_OK')
-                }
-                else {
-                    [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_SKIPPED_OFFLINE')
-                }
-                return 0
-            }
-            throw
-        }
-
-        $rawCatText = ([System.Text.UTF8Encoding]::new($false, $true)).GetString($catData.Bytes)
-        $rawCatObj = $rawCatText | ConvertFrom-Json
-        $remoteSchema = 0
-        if ($null -eq $rawCatObj -or $null -eq $rawCatObj.PSObject.Properties['schemaVersion'] -or (-not [int]::TryParse([string]$rawCatObj.schemaVersion, [ref]$remoteSchema)) -or $remoteSchema -ne 1) {
-            if ($didAlignment) {
-                $remoteSchemaStr = if ($null -ne $rawCatObj -and $null -ne $rawCatObj.PSObject.Properties['schemaVersion']) { [string]$rawCatObj.schemaVersion } else { 'unknown' }
-                Write-Warning "Cross-major catalog sync skipped (remote schemaVersion '${remoteSchemaStr}' at '${latestTag}' is incompatible), but provisioner alignment succeeded."
-                [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_OK')
-                return 0
-            }
-            [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_SKIPPED_INCOMPATIBLE_SCHEMA')
-            if ($BestEffort) {
-                return 0
-            }
-            throw "Remote trusted-aim-releases.json at '${latestTag}' has unsupported schemaVersion '$($rawCatObj.schemaVersion)' (expected 1)."
-        }
-
-        $normRemoteCat = ConvertTo-NormalizedTrustedAimCatalog -RawCatalog $rawCatObj
-        $shouldUpdateCatalog = (-not $localCatalogValid) -or ([int]$normRemoteCat.catalogVersion -gt $localCatalogVersion)
-        if ($shouldUpdateCatalog) {
-            Invoke-SmartCatalogOnlyUpdate `
-                -InstallDir $targetInstallDir `
-                -CatalogBytes $catData.Bytes `
-                -InstalledMeta $installedMeta `
-                -NewCatalogVersion ([int]$normRemoteCat.catalogVersion)
-            [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_CATALOG_ONLY_OK')
-            return 0
-        }
+        $catHandled = Invoke-SelfUpdateCatalogOnly `
+            -LatestTag $latestTag `
+            -NetTimeoutMs $netTimeoutMs `
+            -TargetInstallDir $targetInstallDir `
+            -InstalledMeta $installedMeta `
+            -LocalCatalogInfo $localCatalogInfo `
+            -DidAlignment $didAlignment `
+            -BestEffort:$BestEffort `
+            -TestOnlyTrustSource:$TestOnlyTrustSource `
+            -MockGitHubBaseUrl $MockGitHubBaseUrl
+        if ($catHandled) { return 0 }
     }
 
     if ($didAlignment) {

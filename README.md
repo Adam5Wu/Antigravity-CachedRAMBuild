@@ -20,13 +20,13 @@ A policy-agnostic Google Antigravity Sidecar Plugin that provisions and manages 
 - **Zero-UAC Adoption**: Automatically detects pre-existing AIM virtual disks and adopts them with zero UAC prompts and zero wipes, preserving unrelated directories via a configurable root subfolder.
 - **Admin-Protected High-IL Provisioner**: Elevated actions run through `C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1` (bootstrapped and self-updated over locked-down HTTPS + SHA-256 verification) using compact `@p` trampolines through Elevated Execution. High-IL provisioner modules are excluded from installed user plugin bundles.
 - **Multi-Version Trusted Catalog**: Verified AIM Toolkit releases and file digests are tracked in `trusted-aim-releases.json` as the single Source of Truth, backed by unconditional Authenticode checks and an admin-only HKLM manifest store.
-- **Multi-User Isolation & Smart Migration**: Newly mounted volumes stay admin-only until restore completes, then enforce per-user temp and ephemeral test directories (`<RamRoot>\temp\<userKey>`, `<RamRoot>\tests\<userKey>`) and steady-state ACL drift monitoring. Settings changes route through 3 impact tiers: instant on-volume updates, single-UAC in-place label or drive-letter moves, and data-preserving TempRamDisk or ProgramData OnDisk rebuilds.
+- **Multi-User Isolation & Smart Migration**: Newly mounted volumes stay admin-only until restore completes, then enforce per-user temp and ephemeral test directories (`<RamRoot>\temp\<userKey>`, `<RamRoot>\tests\<userKey>`) and steady-state ACL drift monitoring. Settings changes route through 3 impact tiers: instant on-volume updates, single-UAC in-place settings (`ApplyInPlaceSettings` for label, root subfolder, Defender exclusion, or drive-letter moves), and data-preserving TempRamDisk or ProgramData OnDisk rebuilds (skipping OnDisk staging on driver-binary upgrades with upfront confirmation).
 
 See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), and [Consumer Contract](docs/CONSUMER_CONTRACT.md) for internals and schemas.
 
 ---
 
-## Quick Start & Install
+## Quick Start / Install
 
 ### Prerequisites
 
@@ -49,7 +49,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 Clone with submodules initialized so the `shared` submodule (`Antigravity-PluginCommon`) is present:
 
 ```powershell
-git clone --recursive -b dev https://github.com/Adam5Wu/Antigravity-CachedRAMBuild.git
+git clone --recurse-submodules -b dev https://github.com/Adam5Wu/Antigravity-CachedRAMBuild.git
 cd Antigravity-CachedRAMBuild
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 ```
@@ -72,7 +72,7 @@ Registration options:
 |---|---|---|
 | `-PluginRoot` (`-PluginDir`) | `$HOME\.gemini\config\plugins\cached-ram-build` | Target Antigravity plugin installation directory. |
 | `-LinkSource` | Off | Points sidecar manifest at repo source, prunes stale sidecar copies, and junctions tools and shared folders. |
-| `-TestOnlyTrustSource` | Off | Requires `-LinkSource` and a non-default target root; activates isolated test provisioner mode with a Click-1 warning banner. |
+| `-TestOnlyTrustSource` | Off | Requires `-LinkSource` and a `-PluginRoot` distinct from the source repository; activates isolated test provisioner mode targeting `%LOCALAPPDATA%\CachedRamBuild-Test\` with a Click-1 warning banner. |
 | `-Force` | Off | Overrides non-empty target directory safety check outside the default plugins folder. |
 
 ### Air-Gapped / Manual Provisioner Install
@@ -87,7 +87,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Elevated-AimProvisione
 
 ## Usage
 
-1. Open [Cached RAM Build](sidecar://cached-ram-build/manager/) in Antigravity to adopt an existing AIM volume or install and mount a managed RAMDisk.
+1. Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` in Antigravity to adopt an existing AIM volume or install and mount a managed RAMDisk.
 2. Wrap builds from any project directory, Git clone, or linked Git worktree using `Invoke-CachedBuild.ps1`, or run isolated tests against `<RamRoot>\tests\` using `Invoke-CachedTest.ps1`:
 
 ```powershell
@@ -116,7 +116,7 @@ Projects are keyed at depth 2: linked Git worktrees map to `<safeRepo>\<safeWtId
 
 ---
 
-## Configuration & Environment Variables
+## Configuration / Env Vars
 
 State files reside under the Antigravity app data root (defaulting to `$HOME\.gemini\antigravity` when unset):
 
@@ -138,7 +138,7 @@ External plugins and wrappers integrate against [Consumer Contract](docs/CONSUME
 
 ## Testing
 
-Run the parallelized non-elevated verification suite from the repository root:
+Run the full parallelized non-elevated verification suite from the repository root (routine shuffle, reverse, and canonical runs execute in parallel; local development skips redundant `-CiOnly` runs and reserves `-CiOnly` for GitHub Actions CI):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1
@@ -146,32 +146,35 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 
 | Runner Flag | Purpose |
 |---|---|
-| `-Only <name[]>` | Run only named sub-suites (e.g. `EncodingAndSyntax,SidecarUi,ProvisionerContract`). |
+| `-Only <name[]>` | Run only named sub-suites (including `BrowserUi`, `EncodingAndSyntax`, `SidecarUi`, `ProvisionerContract`). |
 | `-MaxParallel <int>` | Cap concurrent worker suites (`0` auto-tunes to CPU and drive quota). |
-| `-Sequential` (`-Serial`) | Run sub-suites sequentially for isolated debugging. |
+| `-Sequential` (`-Serial`) | Reserved strictly for failure triage or reproduction; routine runs execute in parallel. |
+| `-Order <mode>` | Parallel test order mode: `shuffle` (default), `reverse`, or `canonical`. |
+| `-OrderSeed <int>` | Positive Int32 seed for deterministic `shuffle` order replay. |
+| `-NoRamTemp` | Skip `<RamRoot>\tests\` RAM scratch and keep temporary files on fixed disk. |
 | `-JsonReport <path>` | Write machine-readable slowest-first suite timing and budget JSON. |
-| `-CiOnly` | Run only host-independent suites (used on GitHub Actions runners). |
+| `-CiOnly` | Run only host-independent suites (reserved for GitHub Actions CI; skip locally). |
 | `-QuietPass` | Suppress per-suite output on passing suites while printing failures. |
 | `-FailFast` | Abort remaining suites after the first failure. |
 | `-SkipCrossPlugin` | Skip optional sibling-repo integration checks. |
 
-The test suite runs non-elevated using throwaway `subst` drives, temporary directories, and loopback fixtures, never modifying live RAMDisk volumes or user plugin registrations.
+The suite runs non-elevated using throwaway subst drives, temporary directories, loopback fixtures, and headless Chromium or Edge (`BrowserUi`), enforcing a 60 s per-suite parallel budget (45 s solo target) and 180 s soft total budget with >85% parallel utilization exemption, never modifying live RAMDisk volumes or user plugin registrations.
 
 ---
 
 ## Troubleshooting
 
-- **Active state blocked or unmounted**: Open [Cached RAM Build](sidecar://cached-ram-build/manager/) to remount or finish a pending post-reboot mount, or pass `-AllowSsdFallback` only with user consent.
+- **Active state blocked or unmounted**: Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` to remount or finish a pending post-reboot mount, or pass `-AllowSsdFallback` only with user consent.
 - **409 Conflict / active lock**: Wait for running builds, test runs, exit active `Enter-BuildEnv.ps1` shells (`Exit-BuildEnv`), or stop plugin consumers; never manually delete `.build-locks` or `tests\.locks` files.
 - **ACL drift warning banner**: If multi-user steady-state ACL verification reports drift on `R:\`, run Rebuild or Remount from the side panel to re-apply hardened permissions.
 - **Trust prompt or signature errors**: Use the sidecar Trust modal (Clean Reinstall, Clean Uninstall, or Trust after verifying changes; Authenticode failures are never bypassable).
-- **Elevation failures (`1223` / `1201` / `1207`)**: Exit `1223` indicates user cancellation at UAC; `1201` indicates request cancellation and `1207` indicates process termination in [Elevated Execution](sidecar://elevated-exec/broker/). Do not auto-retry denied prompts.
+- **Elevation failures (`1223` / `1201` / `1207`)**: Exit `1223` indicates user cancellation at UAC; `1201` indicates request cancellation and `1207` indicates process termination in `[Elevated Execution](sidecar://elevated-exec/broker/)`. Do not auto-retry denied prompts.
 
 ---
 
 ## Uninstall
 
-1. Open [Cached RAM Build](sidecar://cached-ram-build/manager/), go to Settings, and select **Remove RAMDisk** (optionally check silent AIM Toolkit driver uninstall to also remove `C:\Program Files\CachedRamBuild\`, `C:\ProgramData\CachedRamBuild\`, and the HKLM trust registry store), or select **Disconnect** for adopted volumes.
+1. Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)`, go to Settings, and select **Remove RAMDisk** (optionally check silent AIM Toolkit driver uninstall to also remove `C:\Program Files\CachedRamBuild\`, `C:\ProgramData\CachedRamBuild\`, and the HKLM trust registry store), or select **Disconnect** for adopted volumes.
 2. Remove the registered plugin folder (`$HOME\.gemini\config\plugins\cached-ram-build` or your custom `-PluginRoot`) and optional user data under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\`.
 
 ---

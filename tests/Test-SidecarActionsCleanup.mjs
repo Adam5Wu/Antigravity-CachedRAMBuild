@@ -1,0 +1,940 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  REPO_ROOT,
+  spawnTestSleeper,
+  createIsolatedFixture,
+  seedProjectJunctionFixture,
+  nodeProjectJunctionHelper,
+} from './lib/sidecarFixture.mjs';
+import { deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
+import { getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
+import { pruneDeadLocks } from '../sidecars/manager/locks.mjs';
+import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
+import { preflightInstalledAimTrust } from '../sidecars/manager/actions/trustPreflight.mjs';
+import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
+
+function makeRelocateElevHandler(ramDrive) {
+  const ramRoot = `${ramDrive}:\\`;
+  const MANAGED = ['builds', 'cache', 'plugins'];
+  return async (req) => {
+    const args = Array.isArray(req?.args) ? req.args : [];
+    const actionIdx = args.indexOf('-Action');
+    const action = actionIdx >= 0 ? args[actionIdx + 1] : '';
+    if (action === 'ApplyInPlaceSettings' || action === 'MoveDriveLetter' || action === 'Rebuild') {
+      const oldTempIdx = args.indexOf('-TempRelPath');
+      const newTempIdx = args.indexOf('-NewTempRelPath');
+      const oldTemp = oldTempIdx >= 0 ? args[oldTempIdx + 1] : '';
+      const newTemp = newTempIdx >= 0 ? args[newTempIdx + 1] : oldTemp;
+      if (oldTempIdx >= 0 && newTempIdx >= 0 && oldTemp !== newTemp) {
+        const toSub = (t) => String(t || '').replace(/^temp$/i, '').replace(/\\temp$/i, '');
+        const oldSub = toSub(oldTemp);
+        const newSub = toSub(newTemp);
+        const oldBase = oldSub ? path.join(ramRoot, ...oldSub.split(/[\\/]+/).filter(Boolean)) : ramRoot;
+        const newBase = newSub ? path.join(ramRoot, ...newSub.split(/[\\/]+/).filter(Boolean)) : ramRoot;
+        fs.mkdirSync(newBase, { recursive: true });
+        for (const sub of MANAGED) {
+          const src = path.join(oldBase, sub);
+          const dst = path.join(newBase, sub);
+          if (fs.existsSync(src) && src.toLowerCase() !== dst.toLowerCase()) {
+            const parentDir = path.dirname(dst);
+            if (!fs.existsSync(parentDir)) {
+              fs.mkdirSync(parentDir, { recursive: true });
+            }
+            fs.renameSync(src, dst);
+          }
+        }
+      }
+    }
+    return {
+      httpStatus: 200,
+      events: [
+        { event: 'stdout', data: { text: `[cached-ram-build] STATUS=OK MOUNTED=${ramDrive}:\n` } },
+        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+      ],
+    };
+  };
+}
+
+registerOrderedTests(test, [
+  {
+    name: '5. delete-build, prune-orphans, delete-plugin-data, clear-caches & clear-pooled-deps preserve NTFS junction targets',
+    fn: async () => {
+      const fx = await createIsolatedFixture({
+        runPsProjectJunctionHelper: (mode, argsObj, ctx) =>
+          mode === 'clean-dangling-libdeps' ? ctx.defaultRun() : nodeProjectJunctionHelper(mode, argsObj, ctx),
+      });
+      const savedUserProfile = process.env.USERPROFILE;
+      const savedPath = process.env.PATH;
+      try {
+        const ramRoot = `${fx.ramDrive}:\\`;
+        fs.writeFileSync(
+          path.join(fx.handle.dataDir, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+          })
+        );
+
+        const activeProj = path.join(fx.workRoot, 'ProjActive');
+        const orphanProj = path.join(fx.workRoot, 'ProjOrphan');
+        fs.mkdirSync(activeProj, { recursive: true });
+        fs.mkdirSync(orphanProj, { recursive: true });
+        fs.writeFileSync(path.join(activeProj, 'platformio.ini'), '[env:esp01]\n');
+        fs.writeFileSync(path.join(orphanProj, 'platformio.ini'), '[env:esp01]\n');
+
+        const activeKey = seedProjectJunctionFixture({
+          projDir: activeProj,
+          ramDrive: fx.ramDrive,
+          appDataDir: fx.appDataDir,
+          dirs: ['.pio'],
+          stack: 'PlatformIO',
+          isGit: false,
+        });
+        const orphanKey = seedProjectJunctionFixture({
+          projDir: orphanProj,
+          ramDrive: fx.ramDrive,
+          appDataDir: fx.appDataDir,
+          dirs: ['.pio'],
+          stack: 'PlatformIO',
+          isGit: false,
+        });
+
+        const poolKeep = path.join(ramRoot, 'cache', 'deps', 'pio-libdeps', 'ProjX', 'h1', 'esp01', 'LibKeep');
+        fs.mkdirSync(poolKeep, { recursive: true });
+        fs.writeFileSync(path.join(poolKeep, 'lib.h'), '// keep me');
+        const extTarget = path.join(fx.workRoot, 'extTarget');
+        fs.mkdirSync(extTarget, { recursive: true });
+        fs.writeFileSync(path.join(extTarget, 'sentinel.txt'), 'ext-sentinel');
+        const missingPool = path.join(fx.workRoot, 'deletedPoolTarget');
+        fs.mkdirSync(missingPool, { recursive: true });
+
+        for (const k of [activeKey, orphanKey]) {
+          const envDir = path.join(ramRoot, 'builds', k, '.pio', 'libdeps', 'esp01');
+          fs.mkdirSync(envDir, { recursive: true });
+          fs.symlinkSync(path.resolve(poolKeep), path.join(envDir, 'LibKeep'), 'junction');
+          fs.symlinkSync(path.resolve(missingPool), path.join(envDir, 'LibDangling'), 'junction');
+        }
+        fs.rmdirSync(missingPool);
+        deleteDirectorySafe(orphanProj);
+
+        assert.equal((await fx.apiPost('/api/action', { action: 'delete-build', projectKey: activeKey })).status, 200);
+        assert.throws(() => fs.lstatSync(path.join(ramRoot, 'builds', activeKey)), { code: 'ENOENT' });
+        assert.equal(fs.readFileSync(path.join(poolKeep, 'lib.h'), 'utf8'), '// keep me');
+
+        const rPrune = await fx.apiPost('/api/action', { action: 'prune-orphans' });
+        assert.equal(rPrune.status, 200);
+        assert.ok(rPrune.json.pruned >= 1);
+        assert.equal(fs.readFileSync(path.join(poolKeep, 'lib.h'), 'utf8'), '// keep me');
+
+        const plugDir = path.join(ramRoot, 'plugins', 'plug-junc');
+        fs.mkdirSync(path.join(plugDir, 'logs'), { recursive: true });
+        fs.writeFileSync(path.join(plugDir, 'logs', 'a.log'), 'log');
+        fs.symlinkSync(path.resolve(extTarget), path.join(plugDir, 'link'), 'junction');
+        assert.equal((await fx.apiPost('/api/action', { action: 'delete-plugin-data', pluginName: 'plug-junc' })).status, 200);
+        assert.equal(fs.readFileSync(path.join(extTarget, 'sentinel.txt'), 'utf8'), 'ext-sentinel');
+
+        const emptyHome = path.join(fx.workRoot, 'emptyHome');
+        fs.mkdirSync(emptyHome, { recursive: true });
+        process.env.USERPROFILE = emptyHome;
+        process.env.PATH = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+
+        const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
+        fs.mkdirSync(ccacheDir, { recursive: true });
+        fs.writeFileSync(path.join(ccacheDir, 'ccache.conf'), 'max_size = 1024Mi\n');
+        fs.symlinkSync(path.resolve(extTarget), path.join(ccacheDir, 'subJ'), 'junction');
+
+        assert.equal((await fx.apiPost('/api/action', { action: 'clear-caches' })).status, 200);
+        assert.throws(() => fs.lstatSync(path.join(ccacheDir, 'subJ')), { code: 'ENOENT' });
+        assert.equal(fs.readFileSync(path.join(extTarget, 'sentinel.txt'), 'utf8'), 'ext-sentinel');
+        assert.equal(fs.readFileSync(path.join(poolKeep, 'lib.h'), 'utf8'), '// keep me');
+
+        process.env.USERPROFILE = savedUserProfile;
+        process.env.PATH = savedPath;
+        assert.equal((await fx.apiPost('/api/action', { action: 'clear-pooled-deps' })).status, 200);
+        assert.equal(fs.readdirSync(path.join(ramRoot, 'cache', 'deps', 'pio-libdeps')).length, 0);
+      } finally {
+        process.env.USERPROFILE = savedUserProfile;
+        process.env.PATH = savedPath;
+        await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '11. Tier A latency, 409 state/seq/activeJob, single-write Defender toggle, batched detach-project, cleanup/disconnect finalization & unnumbered progress',
+    fn: async (t) => {
+      const digestA = 'A'.repeat(64);
+      const digestB = 'B'.repeat(64);
+      const verifiedTrust = {
+        status: 'verified',
+        installedVersion: '20260420',
+        recordedVersion: '20260420',
+        manifestSha256: digestA,
+        recordedManifestSha256: digestA,
+        signatureErrors: [],
+        changedFiles: [],
+      };
+      const driftedTrust = {
+        status: 'drifted',
+        installedVersion: '20260420',
+        recordedVersion: '20260420',
+        manifestSha256: digestA,
+        recordedManifestSha256: digestB,
+        signatureErrors: [],
+        changedFiles: [{ name: 'ramdyn.exe', kind: 'modified', recordedSha256: digestB, actualSha256: digestA }],
+      };
+
+      let probeCount = 0;
+      let currentProbe = null;
+      const syntheticFt = '133500000000000000';
+      const resolvePidMock = async (pids) => {
+        const m = new Map();
+        for (const p of pids) {
+          if (p === process.pid) m.set(p, syntheticFt);
+        }
+        return m;
+      };
+      const fx = await createIsolatedFixture({
+        mountSubst: true,
+        resolveProcessStartTimes: resolvePidMock,
+        runPsProjectJunctionHelper: nodeProjectJunctionHelper,
+        probeState: () => {
+          probeCount++;
+          return currentProbe;
+        },
+      });
+
+      try {
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const cfgPath = path.join(fx.handle.dataDir, 'config.json');
+        const projectsPath = path.join(fx.handle.dataDir, 'projects.json');
+
+        // 11a. Eliminated redundant probeSystem calls across Adopt, TakeOver, Unmount, Install, Mount, UninstallAll
+        fs.mkdirSync(path.join(ramRoot, 'builds', 'LatencyRepo', 'wt1', '.pio'), { recursive: true });
+        currentProbe = {
+          aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: verifiedTrust },
+          aimDisks: [{ driveLetter: fx.ramDrive, mounted: true, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', freeBytes: 1e9 }],
+          defenderAvailable: true,
+          freeDriveLetters: [],
+          recommendedDriveLetter: fx.ramDrive,
+        };
+        await fx.apiPost('/api/state'); // populate cachedSystemProbe
+
+        let before = probeCount;
+        const rAdopt = await fx.apiPost('/api/action', { action: 'adopt', driveLetter: fx.ramDrive });
+        assert.equal(rAdopt.status, 200);
+        assert.equal(probeCount - before, 0, 'Adopt must reuse cachedSystemProbe and pass refreshProbe: false');
+
+        before = probeCount;
+        const rTakeOver = await fx.apiPost('/api/action', { action: 'take-over' });
+        assert.equal(rTakeOver.status, 200);
+        assert.equal(probeCount - before, 1, 'TakeOver must probe once (refreshProbe: false in buildStateSnapshot)');
+
+        // 11b. Single-write Defender toggle in ApplySettings when !buildChanged
+        const origRename = fs.promises.rename.bind(fs.promises);
+        let configRenameCount = 0;
+        const renameMock = t.mock.method(fs.promises, 'rename', async (oldP, newP) => {
+          if (String(newP).toLowerCase() === cfgPath.toLowerCase()) {
+            configRenameCount++;
+          }
+          return origRename(oldP, newP);
+        });
+        let seqBefore409 = 0;
+        try {
+          const nextDef = !rTakeOver.json.state.config.volume.defenderExclusion;
+          const rDef = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { defenderExclusion: nextDef } });
+          assert.equal(rDef.status, 200);
+          assert.equal(rDef.json.tier, 'security');
+          assert.equal(rDef.json.state.activeJob, null);
+          assert.equal(configRenameCount, 1, 'Defender toggle with !buildChanged must write config.json exactly once');
+          seqBefore409 = rDef.json.state.seq;
+        } finally {
+          renameMock.mock.restore();
+        }
+
+        // 11c. Non-2xx 409 responses carry state with activeJob === null, rolled-back config.state, and bumped seq
+        currentProbe = { ...currentProbe, aimToolkit: { ...currentProbe.aimToolkit, trust: driftedTrust } };
+        const rTrust409 = await fx.apiPost('/api/action', {
+          action: 'apply-settings',
+          volume: { sizeGB: 8, label: 'DRIFT409' },
+          confirmRebuild: true,
+        });
+        assert.equal(rTrust409.status, 409);
+        assert.equal(rTrust409.json.code, 'AIM_TRUST_CONFIRM_REQUIRED');
+        assert.ok(rTrust409.json.state, '409 response must carry synchronous state');
+        assert.equal(rTrust409.json.state.activeJob, null);
+        assert.equal(rTrust409.json.state.config.state, 'active');
+        assert.ok(rTrust409.json.state.seq > seqBefore409, '409 response state must bump seq');
+
+        // Lock-conflict 409 inside withPendingJob rolls back state:'rebuilding' -> 'active', pendingJob: null, activeJob: null, bumped seq
+        currentProbe = { ...currentProbe, aimToolkit: { ...currentProbe.aimToolkit, trust: verifiedTrust } };
+        const lockDir = path.join(ramRoot, 'builds', 'LockRepo', 'wt1', '.build-locks');
+        fs.mkdirSync(lockDir, { recursive: true });
+        const myFt = syntheticFt;
+        const lockFile = path.join(lockDir, `${process.pid}-${myFt}-build-1234abcd.json`);
+        fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, startFileTimeUtc: myFt, kind: 'build' }));
+        const seqBeforeLock409 = rTrust409.json.state.seq;
+        const rLock409 = await fx.apiPost('/api/action', {
+          action: 'apply-settings',
+          volume: { sizeGB: 8, label: 'LOCK409' },
+          confirmRebuild: true,
+        });
+        fs.rmSync(lockFile, { force: true });
+        assert.equal(rLock409.status, 409);
+        assert.ok(rLock409.json.state);
+        assert.equal(rLock409.json.state.activeJob, null);
+        assert.equal(rLock409.json.state.config.state, 'active', 'Failed Rebuild must roll back config.state to active');
+        assert.equal(rLock409.json.state.config.pendingJob, null);
+        assert.ok(rLock409.json.state.seq > seqBeforeLock409);
+
+        // 11d. Unmount skips pre-probe (total 1 probe only at finalizing buildStateSnapshot) & UninstallAll shares 1 probe with trustPreflight
+        before = probeCount;
+        const rUnm = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
+        assert.equal(rUnm.status, 200);
+        assert.equal(rUnm.json.state.activeJob, null);
+        assert.equal(probeCount - before, 1, 'Unmount must skip pre-unmount detectSystemEnvironment (1 finalizing probe only)');
+
+        // Mount from unmounted: 1 probe in trustPreflight + 1 in finalizing buildStateSnapshot (0 redundant probe in runMountFlow)
+        const cfgForMount = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        cfgForMount.state = 'unmounted';
+        cfgForMount.ownershipMode = 'managed';
+        cfgForMount.volume.driveLetter = fx.ramDrive;
+        fs.writeFileSync(cfgPath, JSON.stringify(cfgForMount, null, 2));
+        before = probeCount;
+        const rMnt = await fx.apiPost('/api/action', { action: 'mount' });
+        assert.equal(rMnt.status, 200);
+        assert.equal(probeCount - before, 2, 'Mount must reuse trustPre.sys in runMountFlow (2 probes total)');
+
+        // UninstallAll (409 drifted): 1 probe shared between UninstallAll otherAimDisks check and trustPreflight
+        currentProbe = { ...currentProbe, aimToolkit: { ...currentProbe.aimToolkit, trust: driftedTrust } };
+        before = probeCount;
+        const rUniAll409 = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: true });
+        assert.equal(rUniAll409.status, 409);
+        assert.equal(probeCount - before, 1, 'UninstallAll must share sys probe with preflightInstalledAimTrust (1 probe total)');
+
+        // Install (with cached probe, verified trust): 1 probe in trustPreflight + 1 in finalizing snapshot
+        currentProbe = { ...currentProbe, aimToolkit: { ...currentProbe.aimToolkit, trust: verifiedTrust }, aimDisks: [], freeDriveLetters: [fx.ramDrive] };
+        const rBackDorm = await fx.apiPost('/api/action', { action: 'return-to-dormant' });
+        assert.equal(rBackDorm.status, 200);
+        assert.equal(rBackDorm.json.state.activeJob, null);
+        before = probeCount;
+        const rInst = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+        assert.equal(rInst.status, 200);
+        assert.equal(probeCount - before, 2, 'Install with cached probe must reuse trustPre.sys in runMountFlow (2 probes total)');
+
+        // 11e. Batched detach-project.ps1 (multi-project Disconnect + direct batch with warnings)
+        const p1 = path.join(fx.workRoot, 'BatchProj1');
+        const p2 = path.join(fx.workRoot, 'BatchProj2');
+        for (const p of [p1, p2]) {
+          fs.mkdirSync(p, { recursive: true });
+          fs.writeFileSync(path.join(p, 'CMakeLists.txt'), 'cmake_minimum_required(VERSION 3.16)\n');
+          seedProjectJunctionFixture({
+            projDir: p,
+            ramDrive: fx.ramDrive,
+            appDataDir: fx.appDataDir,
+            dirs: ['build'],
+            stack: 'CMake',
+            isGit: false,
+          });
+        }
+        assert.equal(fs.lstatSync(path.join(p1, 'build')).isSymbolicLink(), true);
+        assert.equal(fs.lstatSync(path.join(p2, 'build')).isSymbolicLink(), true);
+
+        const rDisc = await fx.apiPost('/api/action', { action: 'disconnect' });
+        assert.equal(rDisc.status, 200);
+        assert.equal(rDisc.json.state.activeJob, null);
+        assert.equal(rDisc.json.state.config.state, 'dormant');
+        assert.throws(() => fs.lstatSync(path.join(p1, 'build')), { code: 'ENOENT' });
+        assert.throws(() => fs.lstatSync(path.join(p2, 'build')), { code: 'ENOENT' });
+
+        // Direct batched detach-project.ps1 with 2 valid entries + 1 invalid/non-dir entry returning warnings
+        const p3 = path.join(fx.workRoot, 'BatchProj3');
+        const p4 = path.join(fx.workRoot, 'BatchProj4');
+        fs.mkdirSync(path.join(ramRoot, 'builds', 'p3', 'build'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'builds', 'p4', 'build'), { recursive: true });
+        fs.mkdirSync(p3, { recursive: true });
+        fs.mkdirSync(p4, { recursive: true });
+        fs.symlinkSync(path.resolve(path.join(ramRoot, 'builds', 'p3', 'build')), path.join(p3, 'build'), 'junction');
+        fs.symlinkSync(path.resolve(path.join(ramRoot, 'builds', 'p4', 'build')), path.join(p4, 'build'), 'junction');
+        const batchRes = await runPowerShellJson(
+          'detach-project.ps1',
+          {
+            toolsDir: path.join(REPO_ROOT, 'tools'),
+            entries: [
+              { sourcePath: p3, ramRoot, junctionedDirs: ['build'] },
+              { sourcePath: p4, ramRoot, junctionedDirs: ['build'] },
+              { sourcePath: path.join(fx.workRoot, 'MissingProj'), ramRoot: '', junctionedDirs: ['build'] },
+            ],
+          },
+          { psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'), dataDir: fx.handle.dataDir }
+        );
+        assert.equal(batchRes.ok, true);
+        assert.equal(Array.isArray(batchRes.warnings), true);
+        assert.throws(() => fs.lstatSync(path.join(p3, 'build')), { code: 'ENOENT' });
+        assert.throws(() => fs.lstatSync(path.join(p4, 'build')), { code: 'ENOENT' });
+
+        // 11f. All 5 cleanup actions return activeJob === null
+        const cfgActive = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        cfgActive.state = 'active';
+        cfgActive.ownershipMode = 'managed';
+        cfgActive.volume.driveLetter = fx.ramDrive;
+        fs.writeFileSync(cfgPath, JSON.stringify(cfgActive, null, 2));
+
+        fs.mkdirSync(path.join(ramRoot, 'builds', 'CleanRepo', 'wt1'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'builds', 'OrphanRepo', 'wt-orphan'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'plugins', 'clean-plug'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'cache', 'ccache'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'cache', 'deps', 'pio-libdeps', 'Pkg'), { recursive: true });
+        fs.writeFileSync(projectsPath, JSON.stringify({
+          schemaVersion: 1,
+          projects: {
+            'OrphanRepo\\wt-orphan': {
+              projectKey: 'OrphanRepo\\wt-orphan',
+              sourcePath: path.join(fx.workRoot, 'DoesNotExistOrphan'),
+              ramRoot,
+              junctionedDirs: ['.pio'],
+            },
+          },
+        }));
+
+        for (const act of [
+          { action: 'delete-build', projectKey: 'CleanRepo\\wt1' },
+          { action: 'delete-plugin-data', pluginName: 'clean-plug' },
+          { action: 'clear-caches' },
+          { action: 'clear-pooled-deps' },
+          { action: 'prune-orphans' },
+        ]) {
+          const rClean = await fx.apiPost('/api/action', act);
+          assert.equal(rClean.status, 200, `${act.action} failed: ${JSON.stringify(rClean.json)}`);
+          assert.equal(rClean.json.state.activeJob, null, `${act.action} must finalize activeJob to null`);
+          const sAfter = await fx.apiPost('/api/state', { cached: true });
+          assert.equal(sAfter.json.state.activeJob, null, `${act.action} must leave cached activeJob === null`);
+        }
+
+        // 11g. Unit/dispatcher checks: 0-project detach skips PS & log line; onVerifyPids, withPendingJob, trustPreflight, cleanup, uninstall, settings emit unnumbered logs
+        const unitRoot = path.join(fx.root, 'unitDispatcher');
+        const unitData = path.join(unitRoot, 'data');
+        const unitRam = path.join(unitRoot, 'ram');
+        fs.mkdirSync(unitData, { recursive: true });
+        fs.mkdirSync(path.join(unitRam, 'builds', 'UnitRepo', 'wt1', '.build-locks'), { recursive: true });
+        fs.mkdirSync(path.join(unitRam, 'plugins', 'uplug'), { recursive: true });
+        fs.mkdirSync(path.join(unitRam, 'cache', 'ccache'), { recursive: true });
+        fs.mkdirSync(path.join(unitRam, 'cache', 'deps', 'pio-libdeps'), { recursive: true });
+        fs.mkdirSync(path.join(unitRam, 'temp', 'ccache'), { recursive: true });
+
+        let unitCfg = {
+          schemaVersion: 1,
+          state: 'active',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, generateManualReadme: false },
+        };
+        const unitProjects = { schemaVersion: 1, projects: {} };
+        const emittedProgress = [];
+        const mockConfigStore = {
+          readConfigSync: () => JSON.parse(JSON.stringify(unitCfg)),
+          readProjectsSync: () => JSON.parse(JSON.stringify(unitProjects)),
+          updateConfigAtomic: async (fn) => {
+            const next = await fn(JSON.parse(JSON.stringify(unitCfg)));
+            if (next) unitCfg = next;
+            return unitCfg;
+          },
+          removeProjectsKeysSafe: async (keys) => {
+            for (const k of keys || []) delete unitProjects.projects[k];
+          },
+        };
+        const mockScanner = {
+          getCachedSystemProbe: () => currentProbe,
+          detectSystemEnvironment: async () => currentProbe,
+          detectCcacheInfo: async () => ({ installed: false, path: null }),
+          discoverAndScanRamDisk: async () => ({
+            scan: {
+              builds: [{ projectKey: 'UnitOrph\\wt1', ramBuildRoot: path.join(unitRam, 'builds', 'UnitOrph', 'wt1'), isOrphan: true, locked: false, locks: [] }],
+            },
+          }),
+          setRebootRequiredWhileMounted: () => {},
+        };
+        const dispatcher = createActionDispatcher({
+          dataDir: unitData,
+          downloadsDir: path.join(unitRoot, 'downloads'),
+          toolsDir: path.join(REPO_ROOT, 'tools'),
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          configStore: mockConfigStore,
+          scanner: mockScanner,
+          installer: {
+            checkAimLatestRelease: async () => ({ version: '20260420' }),
+            verifyInstalledAgainstUpstream: async () => ({ status: 'matched', matched: true }),
+          },
+          elevatedClient: {
+            getPublicElevatedExecPrereq: () => ({ ready: true }),
+            resolveCurrentUserSid: async () => 'S-1-5-21-1-2-3',
+            invokeElevatedProvisioner: async () => ({ ok: true, rebootRequired: false, exitCode: 0 }),
+            refreshWindowsExplorerVolumeCache: async () => {},
+          },
+          buildStateSnapshot: async () => ({ seq: 99, config: unitCfg, activeJob: null }),
+          setJobProgress: (patch) => { if (patch?.message) emittedProgress.push({ action: patch.action, phase: patch.phase, message: patch.message }); },
+          bumpSeq: () => 99,
+          setLastErrorBanner: () => {},
+          clearActiveUiJob: () => true,
+          resolveProcessStartTimes: resolvePidMock,
+          runPsProjectJunctionHelper: nodeProjectJunctionHelper,
+        });
+
+        // Trigger pruneDeadLocks onVerifyPids with a live lock on current PID (for UnitRepo\wt1)
+        fs.writeFileSync(
+          path.join(unitRam, 'builds', 'UnitRepo', 'wt1', '.build-locks', `${process.pid}-${myFt}.json`),
+          JSON.stringify({ pid: process.pid, startFileTimeUtc: myFt, kind: 'build' })
+        );
+        let verifyPidsCalled = 0;
+        await pruneDeadLocks(unitRam, {
+          scope: 'builds',
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          dataDir: unitData,
+          resolveProcessStartTimes: resolvePidMock,
+          onVerifyPids: () => { verifyPidsCalled++; },
+        });
+        assert.equal(verifyPidsCalled, 1, 'pruneDeadLocks must invoke onVerifyPids when alive candidates exist');
+        fs.rmSync(path.join(unitRam, 'builds', 'UnitRepo', 'wt1', '.build-locks'), { recursive: true, force: true });
+
+        // Cleanup actions + Disconnect emit unnumbered step logs and skip detach log when 0 tracked projects exist
+        fs.mkdirSync(path.join(ramRoot, 'builds', 'UnitRepo', 'wt1'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'builds', 'UnitOrph', 'wt1'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'plugins', 'uplug'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'cache', 'ccache'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'cache', 'deps', 'pio-libdeps'), { recursive: true });
+        fs.mkdirSync(path.join(ramRoot, 'temp', 'ccache'), { recursive: true });
+        mockScanner.discoverAndScanRamDisk = async () => ({
+          scan: {
+            builds: [{ projectKey: 'UnitOrph\\wt1', ramBuildRoot: path.join(ramRoot, 'builds', 'UnitOrph', 'wt1'), isOrphan: true, locked: false, locks: [] }],
+          },
+        });
+        for (const act of [
+          { action: 'delete-build', projectKey: 'UnitRepo\\wt1' },
+          { action: 'delete-plugin-data', pluginName: 'uplug' },
+          { action: 'clear-caches' },
+          { action: 'clear-pooled-deps' },
+          { action: 'prune-orphans' },
+          { action: 'disconnect' },
+        ]) {
+          unitCfg.state = 'active';
+          unitCfg.ownershipMode = 'adopted';
+          unitCfg.pendingJob = null;
+          await dispatcher.handleAction(act);
+        }
+
+        // preflightInstalledAimTrust emits unnumbered inspection + SourceForge check logs
+        await assert.rejects(
+          () =>
+            preflightInstalledAimTrust(
+              { detectSystemEnvironment: async () => ({ aimToolkit: { installed: true, version: '20260420', trust: driftedTrust }, aimDisks: [] }) },
+              {},
+              {
+                installer: { checkAimLatestRelease: async () => ({ version: '20260420' }), verifyInstalledAgainstUpstream: async () => ({ status: 'mismatched', matched: false }) },
+                configStore: mockConfigStore,
+                actionName: 'install',
+                jobAction: 'Install',
+                setJobProgress: (patch) => { if (patch?.message) emittedProgress.push({ action: patch.action, phase: patch.phase, message: patch.message }); },
+              }
+            ),
+          (err) => err?.code === 'AIM_TRUST_CONFIRM_REQUIRED'
+        );
+
+        // withPendingJob emits 'Recording pending operation…' & Disconnect with 0 projects omits 'Detaching tracked project junctions…'
+        const msgs = emittedProgress.map((e) => e.message);
+        assert.ok(msgs.includes('Recording pending operation…'), 'withPendingJob emitProgress must emit preparing log');
+        assert.ok(msgs.includes('Deleting build directory…'));
+        assert.ok(msgs.includes('Deleting plugin data directory…'));
+        assert.ok(msgs.includes('Clearing compiler & temp caches…'));
+        assert.ok(msgs.includes('Clearing pooled PlatformIO dependencies…'));
+        assert.ok(msgs.includes('Scanning orphaned build directories…'));
+        assert.ok(msgs.includes('Inspecting installed AIM Toolkit binaries & signatures…'));
+        assert.ok(msgs.includes('Checking latest AIM Toolkit release on SourceForge…'));
+        assert.equal(
+          emittedProgress.some((e) => e.action === 'Disconnect' && e.message === 'Detaching tracked project junctions…'),
+          false,
+          'Disconnect with 0 existing tracked projects must skip Detaching tracked project junctions…'
+        );
+        assert.equal(
+          msgs.some((m) => /^[1-6]\.\s/.test(m)),
+          false,
+          `Progress messages must never carry numeric 1..6 prefixes: ${JSON.stringify(msgs)}`
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '18. tests/ facility: clearCaches selective & fail-closed pruning, 409 volume-op blocking, settings.mjs overlap/ApplyInPlaceSettings move & test-lock-change IPC',
+    fn: async () => {
+      let sleeper = null;
+      let injectAccessDenied = false;
+      let fx = null;
+      try {
+        sleeper = await spawnTestSleeper(60);
+        const liveFt = sleeper.startFileTimeUtc;
+        const verifiedTrust = {
+          status: 'verified',
+          installedVersion: '20260420',
+          recordedVersion: '20260420',
+          manifestSha256: 'A'.repeat(64),
+          recordedManifestSha256: 'A'.repeat(64),
+          signatureErrors: [],
+          changedFiles: [],
+        };
+
+        fx = await createIsolatedFixture({
+          mountSubst: true,
+          resolveProcessStartTimes: async (pids) => {
+            const m = new Map();
+            for (const p of pids) {
+              if (p === sleeper.pid) {
+                m.set(p, injectAccessDenied ? { alive: true, unverified: true, startFileTimeUtc: null } : liveFt);
+              }
+            }
+            return m;
+          },
+        });
+
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const cfgPath = path.join(fx.handle.dataDir, 'config.json');
+        fs.writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+          })
+        );
+        fx.setProbeState({
+          aimToolkit: { installed: true, version: '20260420', rebootPending: false, trust: verifiedTrust },
+          aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+          defenderAvailable: false,
+          freeDriveLetters: [],
+          recommendedDriveLetter: fx.ramDrive,
+        });
+        fx.setElevHandler(makeRelocateElevHandler(fx.ramDrive));
+
+        // 18a. Pre-upgrade volume without tests\<userKey>: clearCaches() must never create missing tests\<userKey>
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        assert.equal(fs.existsSync(userTestsDir), false);
+        assert.equal((await fx.apiPost('/api/action', { action: 'clear-caches' })).status, 200);
+        assert.equal(fs.existsSync(userTestsDir), false, 'clearCaches() must not create missing tests/<userKey> on pre-upgrade volumes');
+
+        // 18b. Selective pruning under tests\<userKey>\: preserves live-locked runDir and other users, prunes aged dead runs & dead locks
+        const userKey = getCurrentCrbUserKey();
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(testLocksDir, { recursive: true });
+        const liveRunDir = path.join(userTestsDir, 'ProjTests-20261227-live1');
+        const deadRunDir = path.join(userTestsDir, 'ProjTests-20261227-dead1');
+        const otherUserRunFile = path.join(ramRoot, 'tests', 'other_user_9999', 'other-run', 'keep.tmp');
+        fs.mkdirSync(liveRunDir, { recursive: true });
+        fs.mkdirSync(deadRunDir, { recursive: true });
+        fs.mkdirSync(path.dirname(otherUserRunFile), { recursive: true });
+        fs.writeFileSync(path.join(liveRunDir, 'keep.tmp'), 'live');
+        fs.writeFileSync(path.join(deadRunDir, 'prune.tmp'), 'dead');
+        const pastTime = new Date(Date.now() - 30000);
+        fs.utimesSync(deadRunDir, pastTime, pastTime);
+        fs.writeFileSync(otherUserRunFile, 'other');
+
+        const liveTestLock = path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-aabbccdd.json`);
+        const deadTestLock = path.join(testLocksDir, '999999-111111111111111111-test-11223344.json');
+        fs.writeFileSync(
+          liveTestLock,
+          JSON.stringify({
+            pid: sleeper.pid,
+            startFileTimeUtc: liveFt,
+            kind: 'test',
+            nonce: 'aabbccdd',
+            project: 'ProjTests',
+            userKey,
+            runDir: 'ProjTests-20261227-live1',
+          })
+        );
+        fs.writeFileSync(
+          deadTestLock,
+          JSON.stringify({
+            pid: 999999,
+            startFileTimeUtc: '111111111111111111',
+            kind: 'test',
+            nonce: '11223344',
+            project: 'ProjTests',
+            userKey,
+            runDir: 'ProjTests-20261227-dead1',
+          })
+        );
+
+        const rClearSel = await fx.apiPost('/api/action', { action: 'clear-caches' });
+        assert.equal(rClearSel.status, 200);
+        assert.equal(fs.existsSync(liveTestLock), true, 'Live test lock must be preserved');
+        assert.equal(fs.existsSync(deadTestLock), false, 'Dead test lock must be pruned');
+        assert.equal(fs.existsSync(path.join(liveRunDir, 'keep.tmp')), true, 'Live-locked runDir must be preserved');
+        assert.equal(fs.existsSync(deadRunDir), false, 'Aged dead unlocked runDir must be deleted');
+        assert.equal(fs.existsSync(otherUserRunFile), true, 'Other user test dir must never be touched');
+
+        // 18c. 409 blocking on Unmount, Rebuild, MoveRootSubfolder & Uninstall while live/unverified test lock exists
+        for (const adMode of [false, true]) {
+          injectAccessDenied = adMode;
+          fx.elevRequests.length = 0;
+          const rUnmBlk = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
+          assert.equal(rUnmBlk.status, 409);
+          assert.match(rUnmBlk.json.error, /test run 'ProjTests'/);
+          if (adMode) assert.match(rUnmBlk.json.error, /\[unverified: access denied\]/);
+
+          const rRebBlk = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { sizeGB: 8 }, confirmRebuild: true });
+          assert.equal(rRebBlk.status, 409);
+
+          const rMoveBlk = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'moved' } });
+          assert.equal(rMoveBlk.status, 409);
+
+          const rUniBlk = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: true });
+          assert.equal(rUniBlk.status, 409);
+          assert.equal(fx.elevRequests.length, 0, 'Blocked volume ops must never invoke elevated provisioner');
+        }
+        injectAccessDenied = false;
+
+        // 18d. clearCaches() fail-closed when hasUnresolvedTestLocks === true (unparseable .json and fallback runDir===null)
+        fs.rmSync(liveTestLock, { force: true });
+        const unlockedKeepDir = path.join(userTestsDir, 'ProjTests-20261227-keep-unresolved');
+        fs.mkdirSync(unlockedKeepDir, { recursive: true });
+        fs.writeFileSync(path.join(unlockedKeepDir, 'keep-me.tmp'), 'hold');
+        fs.utimesSync(unlockedKeepDir, pastTime, pastTime);
+        const userTempFile = path.join(getCrbUserTempDir(ramRoot), 'temp.tmp');
+        fs.mkdirSync(path.dirname(userTempFile), { recursive: true });
+        fs.writeFileSync(userTempFile, 't');
+        const sccFile = path.join(ramRoot, 'cache', 'sccache', 's.bin');
+        fs.mkdirSync(path.dirname(sccFile), { recursive: true });
+        fs.writeFileSync(sccFile, 's');
+
+        const junkTestLock = path.join(testLocksDir, 'corrupt-test-lock.json');
+        fs.writeFileSync(junkTestLock, '{not valid json', 'utf8');
+        const rClearUnres1 = await fx.apiPost('/api/action', { action: 'clear-caches' });
+        assert.equal(rClearUnres1.status, 200);
+        assert.equal(fs.existsSync(sccFile), false, 'Compiler cache must still be cleared');
+        assert.equal(fs.existsSync(userTempFile), false, 'User temp must still be cleared');
+        assert.equal(fs.existsSync(junkTestLock), true, 'Unparseable test lock must not be deleted');
+        assert.equal(fs.existsSync(path.join(unlockedKeepDir, 'keep-me.tmp')), true, 'tests/<userKey> must fail closed on unparseable lock');
+
+        fs.rmSync(junkTestLock, { force: true });
+        const fallbackLiveLock = path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-eeff0011.json`);
+        fs.writeFileSync(fallbackLiveLock, '{corrupt', 'utf8');
+        const rClearUnres2 = await fx.apiPost('/api/action', { action: 'clear-caches' });
+        assert.equal(rClearUnres2.status, 200);
+        assert.equal(fs.existsSync(path.join(unlockedKeepDir, 'keep-me.tmp')), true, 'tests/<userKey> must fail closed when live lock has runDir===null');
+
+        // Remove fallback test lock so MoveRootSubfolder tests can proceed cleanly
+        fs.rmSync(fallbackLiveLock, { force: true });
+
+        // 18e. ipc.mjs 'test-lock-change' event handling wakes /api/stream
+        const curSeq = (await fx.apiPost('/api/state')).json.seq;
+        const streamP = fx.apiPost('/api/stream', { sinceSeq: curSeq, waitMs: 5000 });
+        await new Promise((r) => setTimeout(r, 60));
+        const ipcRes = await fx.ipcNotify({ event: 'test-lock-change', project: 'ProjTests', state: 'active' });
+        assert.equal(ipcRes.status, 200);
+        assert.equal(ipcRes.json.ok, true);
+        const streamRes = await streamP;
+        assert.equal(streamRes.status, 200);
+        assert.equal(streamRes.json.changed, true);
+        assert.ok(streamRes.json.seq > curSeq);
+
+        // 18f. settings.mjs OVERLAP_SUBDIRS vs High-IL ApplyInPlaceSettings relocation excluding tests/
+        assert.equal((await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'sub1' } })).status, 200);
+        const rOverlapTests = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'sub1\\tests\\nested' } });
+        assert.equal(rOverlapTests.status, 400, 'validateSubfolderNoOverlap must reject overlapping tests subdir');
+        assert.match(rOverlapTests.json.error, /overlap/i);
+
+        const sub1BuildFile = path.join(ramRoot, 'sub1', 'builds', 'R', 'wt', 'f.txt');
+        const sub1TestFile = path.join(ramRoot, 'sub1', 'tests', userKey, 'old-run', 'old.tmp');
+        fs.mkdirSync(path.dirname(sub1BuildFile), { recursive: true });
+        fs.mkdirSync(path.dirname(sub1TestFile), { recursive: true });
+        fs.writeFileSync(sub1BuildFile, 'build-ok');
+        fs.writeFileSync(sub1TestFile, 'ephemeral-old-test');
+
+        fx.elevRequests.length = 0;
+        const rMoveSub2 = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'sub2' } });
+        assert.equal(rMoveSub2.status, 200);
+        assert.equal(fx.elevRequests.length, 1, 'Relocating rootSubfolder uses 1 ApplyInPlaceSettings call');
+        assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-Action') + 1], 'ApplyInPlaceSettings');
+        assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-TempRelPath') + 1], 'sub1\\temp');
+        assert.equal(fx.elevRequests[0].args[fx.elevRequests[0].args.indexOf('-NewTempRelPath') + 1], 'sub2\\temp');
+        assert.equal(fs.readFileSync(path.join(ramRoot, 'sub2', 'builds', 'R', 'wt', 'f.txt'), 'utf8'), 'build-ok');
+        assert.equal(fs.existsSync(path.join(ramRoot, 'sub2', 'tests', userKey, 'old-run', 'old.tmp')), false, 'ApplyInPlaceSettings relocation must exclude tests');
+        assert.equal(fs.existsSync(sub1TestFile), true, 'Old sub1/tests must not be moved on relocation');
+        assert.equal(fs.existsSync(path.join(ramRoot, 'sub2', 'tests', '.locks')), true, 'ensureRamRootLayout must provision new sub2/tests/.locks');
+        assert.equal(fs.existsSync(path.join(ramRoot, 'sub2', 'tests', userKey)), true, 'ensureRamRootLayout must provision new sub2/tests/<userKey>');
+      } finally {
+        sleeper?.kill();
+        if (fx) await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '19. Wave 2 clearCaches TOCTOU snapshot-before-prune, 10s grace cutoff, loose-file accounting, ccache -C fallback & parent-junction guard',
+    fn: async () => {
+      let hookCreateDir = null;
+      let hookRan = false;
+      let fakeCcacheStubPath = '';
+      const fx = await createIsolatedFixture({
+        mountSubst: true,
+        detectCcacheInfo: async () => ({ installed: true, path: fakeCcacheStubPath, version: '4.10', source: 'config' }),
+        resolveProcessStartTimes: async (pids) => {
+          if (typeof hookCreateDir === 'function') {
+            hookCreateDir();
+            hookCreateDir = null;
+            hookRan = true;
+          }
+          const m = new Map();
+          for (const p of pids) m.set(p, '999999999999999999');
+          return m;
+        },
+      });
+      fakeCcacheStubPath = path.join(fx.root, 'fail-ccache.exe');
+      fs.writeFileSync(fakeCcacheStubPath, 'not-a-valid-pe');
+      try {
+        const ramRoot = `${fx.ramDrive}:\\`;
+        fs.writeFileSync(
+          path.join(fx.handle.dataDir, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 1024 },
+          })
+        );
+
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(userTestsDir, { recursive: true });
+        fs.mkdirSync(testLocksDir, { recursive: true });
+
+        // 19a. Loose-file accounting + 10s grace + TOCTOU race protection
+        const freshRun = path.join(userTestsDir, 'FreshRun-recent');
+        const agedRun = path.join(userTestsDir, 'AgedRun-old');
+        const freshLoose = path.join(userTestsDir, 'fresh-loose.log');
+        const agedLoose = path.join(userTestsDir, 'aged-loose.log');
+        fs.mkdirSync(freshRun, { recursive: true });
+        fs.mkdirSync(agedRun, { recursive: true });
+        fs.writeFileSync(path.join(freshRun, 'a.bin'), Buffer.alloc(100));
+        fs.writeFileSync(path.join(agedRun, 'b.bin'), Buffer.alloc(200));
+        fs.writeFileSync(freshLoose, Buffer.alloc(300));
+        fs.writeFileSync(agedLoose, Buffer.alloc(400));
+        const past = new Date(Date.now() - 30000);
+        fs.utimesSync(agedRun, past, past);
+        fs.utimesSync(agedLoose, past, past);
+
+        const stBefore = await fx.apiPost('/api/state');
+        assert.equal(stBefore.status, 200);
+        assert.equal(stBefore.json.state.scan.testsBytes, 1000, 'testsBytes must include both run subdirs and loose files under tests/<userKey>');
+        assert.equal(stBefore.json.state.scan.unlockedTestsBytes, 1000, 'unlockedTestsBytes must include loose files and unlocked run subdirs');
+
+        // Seed a stale recycled-PID test lock on live process.pid so pruneDeadLocks('tests') invokes resolveProcessStartTimes (triggering hookCreateDir)
+        fs.writeFileSync(
+          path.join(testLocksDir, `${process.pid}-000000000000000001-test-deaddead.json`),
+          JSON.stringify({ pid: process.pid, startFileTimeUtc: '000000000000000001', kind: 'test', nonce: 'deaddead' })
+        );
+        const toctouNewRun = path.join(userTestsDir, 'ToctouNewRun-concurrent');
+        hookCreateDir = () => {
+          fs.mkdirSync(toctouNewRun, { recursive: true });
+          fs.writeFileSync(path.join(toctouNewRun, 'in-flight.tmp'), 'concurrent');
+          fs.utimesSync(toctouNewRun, past, past); // even with old mtime, TOCTOU snapshot excludes it!
+        };
+
+        // 19b. ccache -C fallback with inner junction preserved
+        const extTarget = path.join(fx.workRoot, 'extTarget19');
+        fs.mkdirSync(extTarget, { recursive: true });
+        fs.writeFileSync(path.join(extTarget, 'keep.txt'), 'safe-target');
+        const ccacheDir = path.join(ramRoot, 'cache', 'ccache');
+        fs.mkdirSync(path.join(ccacheDir, 'sub'), { recursive: true });
+        fs.writeFileSync(path.join(ccacheDir, 'ccache.conf'), 'max_size = 1024Mi\n');
+        fs.writeFileSync(path.join(ccacheDir, 'sub', 'obj.o'), 'cached-obj');
+        fs.symlinkSync(path.resolve(extTarget), path.join(ccacheDir, 'extJ'), 'junction');
+
+        const rClear = await fx.apiPost('/api/action', { action: 'clear-caches' });
+        assert.equal(rClear.status, 200);
+        assert.equal(hookRan, true, 'resolveProcessStartTimes hook must run inside pruneDeadLocks("tests")');
+        assert.equal(fs.existsSync(freshRun), true, 'Fresh run subdir (<10s old) must be preserved by grace period');
+        assert.equal(fs.existsSync(freshLoose), true, 'Fresh loose file (<10s old) must be preserved by grace period');
+        assert.equal(fs.existsSync(agedRun), false, 'Aged run subdir (>10s old) must be deleted');
+        assert.equal(fs.existsSync(agedLoose), false, 'Aged loose file (>10s old) must be deleted');
+        assert.equal(fs.existsSync(path.join(toctouNewRun, 'in-flight.tmp')), true, 'Entry created during pruneDeadLocks must NOT be in pre-prune snapshot');
+        assert.equal(fs.existsSync(path.join(ccacheDir, 'ccache.conf')), true, 'ccache -C fallback preserves ccache.conf');
+        assert.equal(fs.existsSync(path.join(ccacheDir, 'sub', 'obj.o')), false, 'ccache -C fallback clears cached objects');
+        assert.equal(fs.readFileSync(path.join(extTarget, 'keep.txt'), 'utf8'), 'safe-target', 'ccache -C fallback unlinks junction safely');
+
+        // 19c. Parent-junction guard on <ramRoot>\tests and <ramRoot>\temp
+        const victimTests = path.join(fx.workRoot, 'victimTests19');
+        const victimTemp = path.join(fx.workRoot, 'victimTemp19');
+        const userKey = getCurrentCrbUserKey();
+        fs.mkdirSync(path.join(victimTests, userKey, 'aged-victim'), { recursive: true });
+        fs.mkdirSync(path.join(victimTemp, userKey), { recursive: true });
+        const victimTestFile = path.join(victimTests, userKey, 'aged-victim', 'v.txt');
+        const victimTempFile = path.join(victimTemp, userKey, 'vt.txt');
+        fs.writeFileSync(victimTestFile, 'vtest');
+        fs.writeFileSync(victimTempFile, 'vtemp');
+        fs.utimesSync(path.join(victimTests, userKey, 'aged-victim'), past, past);
+
+        deleteDirectorySafe(path.join(ramRoot, 'tests'));
+        deleteDirectorySafe(path.join(ramRoot, 'temp'));
+        fs.symlinkSync(path.resolve(victimTests), path.join(ramRoot, 'tests'), 'junction');
+        fs.symlinkSync(path.resolve(victimTemp), path.join(ramRoot, 'temp'), 'junction');
+
+        const rGuard = await fx.apiPost('/api/action', { action: 'clear-caches' });
+        assert.equal(rGuard.status, 200);
+        assert.equal(fs.readFileSync(victimTestFile, 'utf8'), 'vtest', 'Parent junction guard must never traverse junctioned tests/');
+        assert.equal(fs.readFileSync(victimTempFile, 'utf8'), 'vtemp', 'Parent junction guard must never traverse junctioned temp/');
+
+        // 19d. Ancestor-chain junction guards on deleteBuild, deletePluginData & clearPooledDeps
+        const decoyBuilds = path.join(fx.workRoot, 'decoyBuilds19');
+        const decoyPlugins = path.join(fx.workRoot, 'decoyPlugins19');
+        const decoyDeps = path.join(fx.workRoot, 'decoyDeps19');
+        const buildSecret = path.join(decoyBuilds, 'wt1', 'secret.txt');
+        const pluginSecret = path.join(decoyPlugins, 'myPlugin', 'secret.txt');
+        const depsSecret = path.join(decoyDeps, 'pio-libdeps', 'secret.txt');
+        fs.mkdirSync(path.dirname(buildSecret), { recursive: true });
+        fs.mkdirSync(path.dirname(pluginSecret), { recursive: true });
+        fs.mkdirSync(path.dirname(depsSecret), { recursive: true });
+        fs.writeFileSync(buildSecret, 'build-secret');
+        fs.writeFileSync(pluginSecret, 'plugin-secret');
+        fs.writeFileSync(depsSecret, 'deps-secret');
+
+        fs.mkdirSync(path.join(ramRoot, 'builds'), { recursive: true });
+        deleteDirectorySafe(path.join(ramRoot, 'builds', 'projJunc'));
+        fs.symlinkSync(path.resolve(decoyBuilds), path.join(ramRoot, 'builds', 'projJunc'), 'junction');
+        const rDelBuildJunc = await fx.apiPost('/api/action', { action: 'delete-build', projectKey: 'projJunc\\wt1' });
+        assert.ok(rDelBuildJunc.status >= 400, `delete-build through junctioned builds\\projJunc must reject cleanly, got ${rDelBuildJunc.status}`);
+        assert.equal(fs.readFileSync(buildSecret, 'utf8'), 'build-secret', 'deleteBuild must leave decoy secret untouched');
+
+        deleteDirectorySafe(path.join(ramRoot, 'plugins'));
+        fs.symlinkSync(path.resolve(decoyPlugins), path.join(ramRoot, 'plugins'), 'junction');
+        const rDelPlugJunc = await fx.apiPost('/api/action', { action: 'delete-plugin-data', pluginName: 'myPlugin' });
+        assert.ok(rDelPlugJunc.status >= 400, `delete-plugin-data through junctioned plugins must reject cleanly, got ${rDelPlugJunc.status}`);
+        assert.equal(fs.readFileSync(pluginSecret, 'utf8'), 'plugin-secret', 'deletePluginData must leave decoy secret untouched');
+
+        fs.mkdirSync(path.join(ramRoot, 'cache'), { recursive: true });
+        deleteDirectorySafe(path.join(ramRoot, 'cache', 'deps'));
+        fs.symlinkSync(path.resolve(decoyDeps), path.join(ramRoot, 'cache', 'deps'), 'junction');
+        const rClearDepsJunc = await fx.apiPost('/api/action', { action: 'clear-pooled-deps' });
+        assert.ok(rClearDepsJunc.status >= 400, `clear-pooled-deps through junctioned cache\\deps must reject cleanly, got ${rClearDepsJunc.status}`);
+        assert.equal(fs.readFileSync(depsSecret, 'utf8'), 'deps-secret', 'clearPooledDeps must leave decoy secret untouched');
+      } finally {
+        await fx.cleanup();
+      }
+    },
+  },
+], { salt: 'crb-sidecar-actions-cleanup' });
