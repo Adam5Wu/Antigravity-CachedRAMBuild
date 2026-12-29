@@ -71,7 +71,7 @@ try {
         Assert-Equal (Test-ValidReleaseTag -Tag '3.0.0') $false "Missing v prefix invalid"
         Assert-Equal (Test-ValidReleaseTag -Tag 'v3.0.0/../../evil') $false "Traversal tag invalid"
 
-        # Wave 1: Invoke-ProbeProvisionerZipRelease routes production ($TestOnlyTrustSource=$false) probe dir through Assert-AdminOnlyStagingBase
+        # Wave 1: Invoke-WithStagedProvisionerRelease routes production ($TestOnlyTrustSource=$false) stage dir through Assert-AdminOnlyStagingBase
         $adminProbeBase = Join-Path $testRoot "adm_probe_stage"
         [System.IO.Directory]::CreateDirectory($adminProbeBase) | Out-Null
         $probeChild = Invoke-ProvisionerDotSourcedChild @"
@@ -80,7 +80,7 @@ try {
 `$script:cleanedProbeDirs = New-Object System.Collections.Generic.List[string]
 function Get-VerifiedReleaseSumsAndBytes {
     param([string]`$Tag, [string]`$AssetName, [int]`$TimeoutMs, [switch]`$TestOnlyTrustSource, [string]`$MockGitHubBaseUrl='')
-    return [pscustomobject]@{ Bytes = [byte[]]@(1, 2, 3); Sha256Hex = ('a' * 64) }
+    return [pscustomobject]@{ Bytes = [byte[]]@(1, 2, 3); Sha256 = ('a' * 64); SumsMap = @{} }
 }
 function Assert-AdminOnlyStagingBase {
     `$script:admProbeCalls++
@@ -92,30 +92,30 @@ function Expand-ProvisionerZipBytesToTemp {
     `$script:expandedDestRoots.Add(`$DestinationRoot)
     return [pscustomobject]@{ Protocol = 1; Version = '3.0.0' }
 }
-function Remove-ProvisionerStagingDirsSafe {
-    param([string[]]`$Paths)
+function Remove-StagingDirsSafe {
+    param([pscustomobject]`$StagedPackage = `$null, [string[]]`$Paths = @())
     foreach (`$p in @(`$Paths)) { `$script:cleanedProbeDirs.Add(`$p) }
 }
 
-`$rProd = Invoke-ProbeProvisionerZipRelease -Tag 'v3.0.0' -TimeoutMs 5000 -ProbePrefix 'prodprobe'
-if (`$script:admProbeCalls -ne 1 -or `$null -eq `$rProd.Info) { throw 'Production probe did not invoke Assert-AdminOnlyStagingBase' }
+`$rProd = Invoke-WithStagedProvisionerRelease -Tag 'v3.0.0' -TimeoutMs 5000 -StagePrefix 'prodprobe' -Callback { param(`$s) return 'CB_PROD' }
+if (`$script:admProbeCalls -ne 1 -or `$null -eq `$rProd.Info -or `$rProd.Offline -or `$rProd.Result -ne 'CB_PROD') { throw 'Production probe did not invoke Assert-AdminOnlyStagingBase / Callback' }
 if (-not `$script:expandedDestRoots[0].StartsWith('$($adminProbeBase.Replace("'", "''"))\prodprobe_', [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Production probe used wrong staging dir: `$(`$script:expandedDestRoots[0])"
 }
 if (`$script:cleanedProbeDirs.Count -ne 1 -or `$script:cleanedProbeDirs[0] -ne `$script:expandedDestRoots[0]) {
-    throw 'Production probe did not clean up probeDir'
+    throw 'Production probe did not clean up stageDir'
 }
 
 `$threwAdmProbe = `$false
 try {
-    Invoke-ProbeProvisionerZipRelease -Tag 'v3.0.0' -TimeoutMs 5000 -ProbePrefix 'prodprobe2' | Out-Null
+    Invoke-WithStagedProvisionerRelease -Tag 'v3.0.0' -TimeoutMs 5000 -StagePrefix 'prodprobe2' -Callback { param(`$s) return `$true } | Out-Null
 } catch {
     `$threwAdmProbe = `$_.Exception.Message -match 'ADMIN_PROBE_FAIL_CLOSED'
 }
-if (-not `$threwAdmProbe) { throw 'Invoke-ProbeProvisionerZipRelease must fail closed when Assert-AdminOnlyStagingBase throws' }
+if (-not `$threwAdmProbe) { throw 'Invoke-WithStagedProvisionerRelease must fail closed when Assert-AdminOnlyStagingBase throws' }
 
-`$rTestMode = Invoke-ProbeProvisionerZipRelease -Tag 'v3.0.0' -TimeoutMs 5000 -ProbePrefix 'testprobe' -TestOnlyTrustSource
-if (`$script:admProbeCalls -ne 2 -or `$null -eq `$rTestMode.Info) { throw '-TestOnlyTrustSource probe must bypass Assert-AdminOnlyStagingBase' }
+`$rTestMode = Invoke-WithStagedProvisionerRelease -Tag 'v3.0.0' -TimeoutMs 5000 -StagePrefix 'testprobe' -TestOnlyTrustSource -Callback { param(`$s) return 'CB_TEST' }
+if (`$script:admProbeCalls -ne 2 -or `$null -eq `$rTestMode.Info -or `$rTestMode.Result -ne 'CB_TEST') { throw '-TestOnlyTrustSource probe must bypass Assert-AdminOnlyStagingBase' }
 Write-Output 'PROBE_ADMIN_STAGING_OK'
 "@
         Assert-Equal $probeChild.ExitCode 0 "Probe admin staging child failed: $($probeChild.Output)"

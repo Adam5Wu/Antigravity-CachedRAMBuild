@@ -10,10 +10,18 @@ import {
   createAppJsHarness,
   parseHtmlDom,
 } from './lib/sidecarFixture.mjs';
-import { UI_SCRIPTS } from '../sidecars/manager/uiApi.mjs';
 import { createConfigStore, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
 import { createScanner } from '../sidecars/manager/scanner.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
+
+const MANAGER_UI_SCRIPTS = [
+  'ui/state.js',
+  'ui/dock.js',
+  'ui/modals.js',
+  'ui/settings.js',
+  'ui/render.js',
+  'ui/events.js',
+];
 
 registerOrderedTests(test, [
   {
@@ -62,7 +70,7 @@ registerOrderedTests(test, [
   assert.match(stylesCss, /\.dock-job-popover\.is-autoclose-running\s+\.dock-job-autoclose-bar/);
   assert.match(stylesCss, /\.dock-job-popover\.is-autoclose-paused\s+\.dock-job-autoclose-bar/);
   assert.equal(/\.dock-error-popover\b|\.toast\b/.test(stylesCss), false, 'Retired .dock-error-popover / .toast styles must be removed');
-  for (const rel of UI_SCRIPTS) {
+  for (const rel of MANAGER_UI_SCRIPTS) {
     const uiSrc = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', rel), 'utf8');
     assert.equal(/\b(showDockError|clearDockError|showToast)\b|dock-error-popover|toast-banner/.test(uiSrc), false, `Retired dock-error-popover / toast-banner references must be removed from ${rel}`);
   }
@@ -240,7 +248,7 @@ registerOrderedTests(test, [
     const appBody = await appResp.text();
     assert.doesNotThrow(() => new vm.Script(appBody), 'GET /app.js must compile as classic JS via vm.Script');
 
-    for (const scriptRel of UI_SCRIPTS) {
+    for (const scriptRel of MANAGER_UI_SCRIPTS) {
       const scriptResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/${scriptRel}`, {
         headers: { 'x-sidecar-token': fxFast.uiToken },
       });
@@ -691,7 +699,7 @@ registerOrderedTests(test, [
     fn: async () => {
   // 8a. Zero numeric index prefixes in progress messages across backend & frontend
   const progressSources = [
-    ...UI_SCRIPTS.map((rel) => `sidecars/manager/${rel}`),
+    ...MANAGER_UI_SCRIPTS.map((rel) => `sidecars/manager/${rel}`),
     'sidecars/manager/elevatedClient.mjs',
     'sidecars/manager/installer.mjs',
     'sidecars/manager/locks.mjs',

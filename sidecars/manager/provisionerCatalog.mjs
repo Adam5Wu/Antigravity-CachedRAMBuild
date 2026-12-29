@@ -197,50 +197,6 @@ export function findTrustedReleaseByArchiveSha256(catalog, sha256) {
   return null;
 }
 
-function normalizeInstalledFilesMap(filesMap) {
-  if (!filesMap || typeof filesMap !== 'object' || Array.isArray(filesMap)) return null;
-  const norm = {};
-  for (const [k, v] of Object.entries(filesMap)) {
-    const key = String(k).trim().toLowerCase();
-    const val = typeof v === 'string' ? v.trim().toUpperCase() : '';
-    if (!key || !SHA256_HEX_RE.test(val)) return null;
-    norm[key] = val;
-  }
-  return Object.keys(norm).length > 0 ? norm : null;
-}
-
-export function findTrustedReleaseByManifest(catalog, { files = null, manifestSha256 = '' } = {}) {
-  if (!catalog || !catalog.releases) return null;
-  const normActual = normalizeInstalledFilesMap(files);
-  const expectedSha = typeof manifestSha256 === 'string' ? manifestSha256.trim().toUpperCase() : '';
-  if (!normActual && !SHA256_HEX_RE.test(expectedSha)) return null;
-
-  const sortedVers = Object.keys(catalog.releases).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-  for (const ver of sortedVers) {
-    const rel = catalog.releases[ver];
-    if (!rel?.installedFiles) continue;
-    if (normActual) {
-      const relKeys = Object.keys(rel.installedFiles);
-      const actKeys = Object.keys(normActual);
-      if (relKeys.length !== actKeys.length) continue;
-      let match = true;
-      for (const rk of relKeys) {
-        if (normActual[rk] !== rel.installedFiles[rk]) {
-          match = false;
-          break;
-        }
-      }
-      if (match) return rel;
-    } else if (SHA256_HEX_RE.test(expectedSha)) {
-      const keys = Object.keys(rel.installedFiles).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      const canonical = keys.map((k) => `${k}=${rel.installedFiles[k]}`).join('\n');
-      const relSha = crypto.createHash('sha256').update(Buffer.from(canonical, 'utf8')).digest('hex').toUpperCase();
-      if (relSha === expectedSha) return rel;
-    }
-  }
-  return null;
-}
-
 export function mergeEffectiveCatalog(authoritativeCatalog, advisoryCatalog) {
   if (!authoritativeCatalog) {
     return advisoryCatalog && advisoryCatalog.schemaVersion === 1 ? advisoryCatalog : null;

@@ -14,7 +14,7 @@ Dynamic NTFS RAMDisk manager (AIM Toolkit via Elevated Execution), policy-agnost
 Use clickable sidecar links when directing the user to manage the RAMDisk or approve UAC:
 
 - **Cached RAM Build**: `[Cached RAM Build](sidecar://cached-ram-build/manager/)`
-- **Elevated Execution** (required for Install, Mount, Rebuild, FinishPostRebootMount, ApplyInPlaceSettings, SetVolumeLabel, MoveDriveLetter, SetDefenderExclusion, InitVolumeAcl, Unmount, UninstallAll, or AIM updates): `[Elevated Execution](sidecar://elevated-exec/broker/)`
+- **Elevated Execution** (required for Install, Mount, Rebuild, FinishPostRebootMount, ApplyInPlaceSettings, MoveDriveLetter, InitVolumeAcl, Unmount, UninstallAll, or AIM updates): `[Elevated Execution](sidecar://elevated-exec/broker/)`
 
 ---
 

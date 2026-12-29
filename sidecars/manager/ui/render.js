@@ -1,4 +1,4 @@
-import { DELAYED_PROGRESS_MS, ELEV_INSTALL_URL, ELEV_RUNNER_URL, formatBytesMB } from './state.js';
+import { DELAYED_PROGRESS_MS, ELEV_INSTALL_URL, formatBytesMB } from './state.js';
 
 /*
  * Cached RAM Build Side Pane — View Rendering & Snapshot Application.
@@ -71,7 +71,7 @@ export function createRenderController(state, dock, modals, settings) {
             'Zero-UAC adoption works without it. To create or manage a volume, ',
             makeLink(
               elev.status === 'runner_not_installed' ? 'install runner here \u2197' : 'install extension here \u2197',
-              elev.status === 'runner_not_installed' ? ELEV_RUNNER_URL : ELEV_INSTALL_URL
+              ELEV_INSTALL_URL
             ),
             '.'
           );
@@ -80,7 +80,7 @@ export function createRenderController(state, dock, modals, settings) {
           line.append('Required to create or manage a RAMDisk. ', makeLink('Install extension here \u2197', ELEV_INSTALL_URL));
         } else if (elev.status === 'runner_not_installed') {
           rem.className = 'callout warn';
-          line.append('High-IL runner missing. ', makeLink('Install runner here \u2197', ELEV_RUNNER_URL));
+          line.append('High-IL runner missing. ', makeLink('Install runner here \u2197', ELEV_INSTALL_URL));
         } else {
           rem.className = 'callout warn';
           line.textContent = 'Broker is stopped \u2014 open the Elevated Execution panel to start it.';

@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Provisioner migration, rebuild, clean-uninstall, driver-upgrade orchestration,
-    and SetVolumeLabel / MoveDriveLetter contract tests.
+    and MoveDriveLetter contract tests.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param()
@@ -401,18 +401,9 @@ Write-Output 'R2_CLEAN_UNINSTALL_OK'
         }
     }
 
-    Assert-Test "3. R3 Provisioner SetVolumeLabel & MoveDriveLetter (REBOOT_REQUIRED guard, robocopy, dismount rollback)" {
+    Assert-Test "3. R3 Provisioner MoveDriveLetter (REBOOT_REQUIRED guard, robocopy, dismount rollback)" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
-            $dummyPkg = Join-Path $testRoot "r3_dummy.zip"
-            [System.IO.File]::WriteAllText($dummyPkg, "zip")
-            $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
-            $dig64 = ("a" * 64)
-
-            $rLblRef = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $dig64)
-            Assert-Equal $rLblRef.ExitCode 1 "SetVolumeLabel must reject -RefreshTrustedAimHashes"
-            $rLblInst = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "SetVolumeLabel", "-DriveLetter", "W", "-Label", "NEWLBL", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
-            Assert-Equal $rLblInst.ExitCode 1 "SetVolumeLabel must reject -InstallerPath"
             $rMoveSame = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
             Assert-Equal $rMoveSame.ExitCode 1 "MoveDriveLetter with same Old/New drive letter must fail"
             $rMoveBadTmp = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "Y", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "..\escape")
@@ -434,38 +425,6 @@ Write-AimDriveRegistryKeys -DriveLetter 'R' -SizeGB 4 -Dynamic 1 -BlockSizeExp 1
 `$ak.SetValue('WantedDrive', 82, [Microsoft.Win32.RegistryValueKind]::DWord)
 `$ak.SetValue('Label', 'OLDLBL', [Microsoft.Win32.RegistryValueKind]::String)
 `$ak.Close()
-
-function Test-AimLlSigned { }
-function Assert-InstalledAimTrusted { throw 'TRUST_MUST_NOT_RUN_FOR_SETVOLUMELABEL' }
-function Test-ActiveAimVolume { param([string]`$DriveLetter) return `$false }
-function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='') return `$false }
-
-`$DriveLetter = 'R'
-`$Label = 'UNMANAGED'
-`$refusedUnm = `$false
-try {
-    Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
-} catch { `$refusedUnm = `$_.Exception.Message -match 'not an active or managed' }
-if (-not `$refusedUnm) { throw 'SetVolumeLabel must refuse unmanaged/inactive drive' }
-
-function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='') return (`$DriveLetter -eq 'R') }
-`$script:setVolCalled = `$false
-function Set-Volume { param([string]`$DriveLetter, [string]`$NewFileSystemLabel, [string]`$ErrorAction='') `$script:setVolCalled = `$true }
-`$DriveLetter = 'R'
-`$Label = 'NEWLBL'
-`$rcLbl = Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub
-if (`$rcLbl -ne 0) { throw "SetVolumeLabel returned `$rcLbl" }
-`$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
-if (`$ak2.GetValue('R_Label') -ne 'NEWLBL' -or `$ak2.GetValue('Label') -ne 'NEWLBL') {
-    `$ak2.Close(); throw 'SetVolumeLabel did not update R_Label and matching unprefixed Label'
-}
-`$ak2.Close()
-
-`$DriveLetter = '$($script:substDrive)'
-`$Label = 'MOUNTED_LBL'
-function Test-ActiveAimVolume { param([string]`$DriveLetter) return (`$DriveLetter -eq '$($script:substDrive)') }
-`$rcLbl2 = Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub
-if (-not `$script:setVolCalled) { throw 'SetVolumeLabel did not call Set-Volume for mounted drive' }
 
 `$r3BootDir = Join-Path '$testRoot' 'r3_boot'
 [System.IO.Directory]::CreateDirectory(`$r3BootDir) | Out-Null
@@ -524,7 +483,7 @@ function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') }
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='', [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='', [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
     if (-not `$SkipPreMountChecks) { Assert-InstalledAimTrusted }
     if (-not `$SuppressStatusLine) { [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=`${DriveLetter}:") }
     return 0
@@ -706,7 +665,7 @@ Write-Output 'R3_PROVISIONER_OK'
             Assert-Equal $rNonRebMode.ExitCode 1 "-MigrationMode on Mount must fail"
 
             # Verify -TempRelPath is rejected on non-tempRel actions, and ACCEPTED on Mount, Install, and Mount -CleanReinstall
-            foreach ($badTmpAct in @('Unmount', 'SetVolumeLabel', 'SetDefenderExclusion')) {
+            foreach ($badTmpAct in @('Unmount', 'UninstallAll')) {
                 $rBadTmpAct = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", $badTmpAct, "-DriveLetter", "W", "-Label", "LBL", "-TempRelPath", "rambuild\temp")
                 Assert-Equal $rBadTmpAct.ExitCode 1 "-TempRelPath on $badTmpAct must fail"
                 Assert-True ($rBadTmpAct.Output -match '-TempRelPath can only be used with -Action') "Expected -TempRelPath action restriction error for $badTmpAct`: $($rBadTmpAct.Output)"
@@ -715,19 +674,20 @@ Write-Output 'R3_PROVISIONER_OK'
             $rTmpAcceptedCli = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", $script:substDrive, "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "rambuild\temp")
             Assert-True ($rTmpAcceptedCli.Output -notmatch '-TempRelPath can only be used with -Action') "-TempRelPath must be accepted on Mount (not rejected by action gate): $($rTmpAcceptedCli.Output)"
 
-            $rTmpFwdChild = Invoke-ProvisionerDotSourcedChild @"
+            $rTmpFwdChild = Invoke-WithProvisionerMutexTestLock {
+                Invoke-ProvisionerDotSourcedChild @"
 `$script:mountTmpCaptured = New-Object System.Collections.Generic.List[string]
 function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
 function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') }
 function Install-AimToolkitFromPackage { param([string]`$InstallerPath, [string]`$ExpectedSha256, [switch]`$AllowUnpinnedInstaller) }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='', [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='', [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
     `$script:mountTmpCaptured.Add(`$TempRelPath)
     return 0
 }
 function Invoke-CleanReinstallAndMount {
-    param([string]`$ScExe, [switch]`$RequireDriveUnoccupiedBeforeTeardown, [switch]`$IsUpdateOnly)
+    param([string]`$ScExe, [string]`$InstallerPath='', [string]`$ExpectedSha256='', [switch]`$AllowUnpinnedInstaller, [string]`$DriveLetter='', [string]`$Label='RAMBUILD', [string]`$UserSid='', [string]`$TempRelPath='', [int]`$SizeGB=4, [int]`$Dynamic=1, [int]`$BlockSizeExp=17, [switch]`$ForceDismount, [int]`$WaitTimeoutSec=30, [int]`$SetDefenderExclusion=1, [switch]`$RequireDriveUnoccupiedBeforeTeardown, [switch]`$IsUpdateOnly, [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
     `$script:mountTmpCaptured.Add("clean:" + (Assert-SafeOptionalTempRelPath -TempRelPath `$TempRelPath))
     return 0
 }
@@ -761,6 +721,7 @@ if ((`$script:mountTmpCaptured -join '|') -ne 'crb\mount\temp|crb\inst\temp|clea
 }
 Write-Output 'TEMPREL_FORWARD_OK'
 "@
+            }
             Assert-Equal $rTmpFwdChild.ExitCode 0 "TempRelPath forwarding child failed: $($rTmpFwdChild.Output)"
             Assert-True ($rTmpFwdChild.Output -match 'TEMPREL_FORWARD_OK') "Expected TEMPREL_FORWARD_OK"
 
@@ -832,7 +793,7 @@ function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Get-SpareTempDriveLetter { param([string[]]`$ExcludeLetters=@()) return `$oldDrv }
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
     `$script:mountSuppressFlags.Add([bool]`$SuppressStatusLine)
     `$script:steps.Add("Mount:`${DriveLetter}:`${Label}")
     if (-not `$SuppressStatusLine) {
@@ -894,7 +855,7 @@ if ((`$script:steps -join '|') -ne `$expectedOrder) {
 `$script:steps.Clear()
 `$script:mountCount = 0
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
     `$script:mountCount++
     `$script:steps.Add("Mount:`$DriveLetter")
     return 0
@@ -929,7 +890,7 @@ if (`$script:dismountedDrives -contains `$oldDrv) {
 }
 
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
     throw 'STEP1_TEMP_MOUNT_FAIL'
 }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
@@ -1055,7 +1016,7 @@ function Invoke-NativeProcess {
 function Test-AimDriverBinaryChanged { param([pscustomobject]`$StagedPackage, [string]`$DriverPath='') return `$false }
 function Invoke-StagedCleanAimTeardown { param([pscustomobject]`$StagedPackage, [string]`$ScExe, [switch]`$Force, [switch]`$PreserveExternalAimConfig, [string]`$CleanupDriveLetter='', [switch]`$SkipDismount) `$script:teardownCalls++ }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
-function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='') return 0 }
+function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource) return 0 }
 function Set-CrbVolumeBootHook { param([string]`$DriveLetter, [string]`$TempRelPath='', `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource) return [pscustomobject]@{ Registered = `$true; Reason = '' } }
 function Remove-CrbVolumeBootHook { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='') }
 
@@ -1153,6 +1114,110 @@ Write-Output 'R5_UPGRADE_OK'
             }
         }
         finally {
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        }
+    }
+
+    Assert-Test "7. MoveDriveLetter dismounts newUpper and removes boot-<New>.cmd on Set-CrbVolumeBootHook failure, leaving oldUpper intact" {
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        $hookFailBacking = Join-Path $testRoot "hook_fail_subst"
+        [System.IO.Directory]::CreateDirectory($hookFailBacking) | Out-Null
+        $hookFailDrive = ''
+        $hookFailMapped = $false
+        $hkcuHook = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
+        try {
+            $hookFailDrive = New-TestSubstDrive -BackingPath $hookFailBacking -ExcludeLetters @($script:substDrive)
+            $hookFailMapped = $true
+            $hookBootDir = Join-Path $testRoot "hook_fail_boot"
+            [System.IO.Directory]::CreateDirectory($hookBootDir) | Out-Null
+
+            $hookChild = Invoke-ProvisionerDotSourcedChild @"
+`$hive = [Microsoft.Win32.RegistryHive]::CurrentUser
+`$aimTkSub = '$hkcuHook\AIM-tk'
+`$oldDrv = '$($script:substDrive)'
+`$newDrv = '$hookFailDrive'
+`$bootDir = '$($hookBootDir.Replace("'", "''"))'
+`$provInstallDir = '$($provDir.Replace("'", "''"))'
+`$isAdminHook = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not `$isAdminHook) {
+    function Set-CrbBootDirAcl { param([string]`$Path) }
+}
+
+Write-AimDriveRegistryKeys -DriveLetter `$oldDrv -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'OLDH' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+Set-CrbVolumeBootHook -DriveLetter `$oldDrv -TempRelPath 'sub\temp' -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$bootDir -ProvisionerInstallDir `$provInstallDir -TestOnlyTrustSource | Out-Null
+Write-AimDriveRegistryKeys -DriveLetter `$newDrv -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'NEWH' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+
+`$script:dismounted = New-Object System.Collections.Generic.List[string]
+function Test-AimLlSigned { }
+function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
+function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
+function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') }
+function Invoke-MountAimVolume {
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
+    return 0
+}
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
+function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$false }
+function Set-RamDiskSteadyStateAcl { param([string]`$DriveLetter, [string]`$TempRelPath='') }
+function Test-RamDiskSteadyStateAcl { param([string]`$RootPath, [string]`$TempRelPath='', [switch]`$RequireLayoutDirs, [switch]`$SkipOwnerCheck) return [ordered]@{ compliant = `$true; reasons = @(); checkedPaths = @() } }
+function Invoke-DismountAimVolume {
+    param([string]`$DriveLetter, [switch]`$Force, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='')
+    `$script:dismounted.Add(`$DriveLetter)
+    if (`$null -ne `$RegistryHive -and -not [string]::IsNullOrWhiteSpace(`$RegistrySubKey)) {
+        Remove-CrbVolumeBootHook -DriveLetter `$DriveLetter -RegistryHive `$RegistryHive -RegistrySubKey `$RegistrySubKey -BootDir `$BootDir
+        Remove-AimDriveRegistryKeys -DriveLetter `$DriveLetter -RegistryHive `$RegistryHive -RegistrySubKey `$RegistrySubKey | Out-Null
+    }
+}
+function Set-CrbVolumeBootHook {
+    param([string]`$DriveLetter, [string]`$TempRelPath='', `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
+    if (`$DriveLetter -eq `$newDrv) {
+        [System.IO.File]::WriteAllText((Join-Path `$BootDir "boot-`${newDrv}.cmd"), 'partial-boot-hook')
+        throw 'BOOT_HOOK_FAIL'
+    }
+    return [pscustomobject]@{ Registered = `$true; Reason = '' }
+}
+
+`$Action = 'MoveDriveLetter'
+`$OldDriveLetter = `$oldDrv
+`$DriveLetter = `$newDrv
+`$Label = 'NEWH'
+`$SizeGB = 4
+`$Dynamic = 1
+`$BlockSizeExp = 17
+`$UserSid = 'S-1-5-21-1-2-3'
+`$TempRelPath = 'sub\temp'
+`$SetDefenderExclusion = 0
+
+`$threwBoot = `$false
+try {
+    Invoke-AimActionMoveDriveLetter -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$bootDir -ProvisionerInstallDir `$provInstallDir -TestOnlyTrustSource | Out-Null
+}
+catch {
+    `$threwBoot = `$_.Exception.Message -match 'BOOT_HOOK_FAIL'
+}
+if (-not `$threwBoot) { throw 'Expected BOOT_HOOK_FAIL to propagate' }
+if ((`$script:dismounted -notcontains `$newDrv) -or (`$script:dismounted -contains `$oldDrv)) {
+    throw "Expected dismount of `$newDrv only, got: `$(`$script:dismounted -join ',')"
+}
+if ([System.IO.File]::Exists((Join-Path `$bootDir "boot-`${newDrv}.cmd"))) {
+    throw 'Rollback must remove partial boot-<New>.cmd'
+}
+if (-not [System.IO.File]::Exists((Join-Path `$bootDir "boot-`${oldDrv}.cmd"))) {
+    throw 'Rollback must preserve boot-<Old>.cmd'
+}
+`$akChk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
+if (`$akChk.GetValue("`${oldDrv}_RunObject", '') -ne (Join-Path `$bootDir "boot-`${oldDrv}.cmd") -or `$null -ne `$akChk.GetValue("`${newDrv}_RunObject", `$null)) {
+    `$akChk.Close(); throw 'Rollback RunObject registry state mismatch'
+}
+`$akChk.Close()
+Write-Output 'MOVE_BOOTHOOK_ROLLBACK_OK'
+"@
+            Assert-Equal $hookChild.ExitCode 0 "MoveDriveLetter boot-hook rollback child failed: $($hookChild.Output)"
+            Assert-True ($hookChild.Output -match 'MOVE_BOOTHOOK_ROLLBACK_OK') "Expected MOVE_BOOTHOOK_ROLLBACK_OK"
+        }
+        finally {
+            if ($hookFailMapped) { Remove-TestSubstDrive -DriveLetter $hookFailDrive }
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($hkcuHook, $false) } catch {}
             Reset-TestSubstBackingDir -BackingPath $script:substBacking
         }
     }

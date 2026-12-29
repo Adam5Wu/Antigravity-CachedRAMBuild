@@ -1,6 +1,12 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+$_crbTestScratchPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\TestRamScratch.ps1"))
+if ((-not (Get-Command 'Resolve-AgyTestSafeRootSubfolder' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbTestScratchPath)) {
+    . $_crbTestScratchPath
+}
+Remove-Variable -Name _crbTestScratchPath -ErrorAction SilentlyContinue
+
 # ==============================================================================
 # Persistent Stores (config.json / projects.json) & RAMDisk Root Helpers
 # ==============================================================================
@@ -426,44 +432,7 @@ function Resolve-SafeRootSubfolder {
         [string]$RootSubfolder = ""
     )
 
-    if ($null -eq $RootSubfolder -or $RootSubfolder -eq "") {
-        return ""
-    }
-
-    if ($RootSubfolder -match '\s') {
-        throw "Invalid rootSubfolder '$RootSubfolder': whitespace is not allowed."
-    }
-    if ($RootSubfolder.Contains(':')) {
-        throw "Invalid rootSubfolder '$RootSubfolder': drive letters and colons are not allowed."
-    }
-    if ($RootSubfolder.StartsWith('\') -or $RootSubfolder.StartsWith('/') -or $RootSubfolder.EndsWith('\') -or $RootSubfolder.EndsWith('/')) {
-        throw "Invalid rootSubfolder '$RootSubfolder': leading/trailing slashes and UNC paths are not allowed."
-    }
-
-    $norm = $RootSubfolder.Replace('/', '\')
-    if ($norm.Contains('\\')) {
-        throw "Invalid rootSubfolder '$RootSubfolder': empty path segments are not allowed."
-    }
-
-    $segments = $norm.Split('\')
-    if ($segments[0] -imatch '^(?:builds|cache|temp|plugins|tests)$') {
-        throw "Invalid rootSubfolder '$RootSubfolder': '$($segments[0])' is a reserved top-level RAMDisk folder name."
-    }
-
-    foreach ($seg in $segments) {
-        if ([string]::IsNullOrEmpty($seg) -or $seg -match '^\.+$') {
-            throw "Invalid rootSubfolder '$RootSubfolder': empty, '.', '..', or dot-only segments are not allowed."
-        }
-        if ($seg -match '[\x00-\x1F<>:"|?*]' -or $seg.EndsWith('.')) {
-            throw "Invalid rootSubfolder '$RootSubfolder': invalid Windows filename characters are not allowed."
-        }
-        $baseName = ($seg.Split('.', 2))[0]
-        if ($baseName -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
-            throw "Invalid rootSubfolder '$RootSubfolder': Windows reserved device name '$seg' is not allowed."
-        }
-    }
-
-    return ($segments -join '\')
+    return (Resolve-AgyTestSafeRootSubfolder -RootSubfolder $RootSubfolder)
 }
 
 function Resolve-RamDiskRoot {
@@ -479,8 +448,8 @@ function Resolve-RamDiskRoot {
 
     return (Resolve-NormalizedPath -Path $RamDiskRoot)
 }
-New-Alias -Name Normalize-RamDiskRoot -Value Resolve-RamDiskRoot -Scope Global -Force
-New-Alias -Name Upsert-CrbProjectEntry -Value Set-CrbProjectEntry -Scope Global -Force
+New-Alias -Name Normalize-RamDiskRoot -Value Resolve-RamDiskRoot -Force
+New-Alias -Name Upsert-CrbProjectEntry -Value Set-CrbProjectEntry -Force
 
 function Resolve-ActiveRamConfig {
     [CmdletBinding()]
@@ -761,4 +730,4 @@ function Initialize-RamDiskBaseLayout {
     Sync-CcacheConfig -RamDiskRoot $normRoot -CcacheMaxSizeMB $CcacheMaxSizeMB | Out-Null
     return $normRoot
 }
-New-Alias -Name Ensure-RamDiskBaseLayout -Value Initialize-RamDiskBaseLayout -Scope Global -Force
+New-Alias -Name Ensure-RamDiskBaseLayout -Value Initialize-RamDiskBaseLayout -Force

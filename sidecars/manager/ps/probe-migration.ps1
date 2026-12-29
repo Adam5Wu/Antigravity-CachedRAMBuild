@@ -5,6 +5,8 @@ $ProgressPreference = 'SilentlyContinue'
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 . (Join-Path $PSScriptRoot '_ps-common.ps1')
+$warmupPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\tools\lib\CrbVmWarmup.ps1'))
+. $warmupPs
 
 $argsObj = Get-CrbPsArgs -Optional
 
@@ -15,23 +17,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 public static class CrbMigrationProbe {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-    public struct MEMORYSTATUSEX {
-        public uint dwLength;
-        public uint dwMemoryLoad;
-        public ulong ullTotalPhys;
-        public ulong ullAvailPhys;
-        public ulong ullTotalPageFile;
-        public ulong ullAvailPageFile;
-        public ulong ullTotalVirtual;
-        public ulong ullAvailVirtual;
-        public ulong ullAvailExtendedVirtual;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
-
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern uint QueryDosDeviceW(string lpDeviceName, StringBuilder lpTargetPath, uint ucchMax);
 
@@ -63,15 +48,6 @@ public static class CrbMigrationProbe {
         out ulong lpFreeBytesAvailableToCaller,
         out ulong lpTotalNumberOfBytes,
         out ulong lpTotalNumberOfFreeBytes);
-
-    public static MEMORYSTATUSEX GetMemStatus() {
-        var ms = new MEMORYSTATUSEX();
-        ms.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
-        if (!GlobalMemoryStatusEx(ref ms)) {
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        }
-        return ms;
-    }
 
     public static string GetFinalVolumeGuidPath(string dirPath) {
         IntPtr h = CreateFileW(dirPath, 0u, 7u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
@@ -192,34 +168,17 @@ $hasUserData = ($userFileCount -gt 0)
 [int64]$directMoveNeededMB = if (-not $dynamic) { [int64][math]::Max($neededMB, ([int64]$newSizeGB * 1024L) + 512L) } else { $neededMB }
 
 # 2. Memory & Hyper-V Dynamic Memory probing
-$ms = [CrbMigrationProbe]::GetMemStatus()
+Initialize-CrbNativeMemType
+$ms = [CrbNativeMem]::GetMemStatus()
 [int64]$freeCommitMB = [int64][math]::Floor([double]$ms.ullAvailPageFile / 1MB)
 [int64]$totalPhysMB = [int64][math]::Floor([double]$ms.ullTotalPhys / 1MB)
 
-$vmDynamicMemoryEnabled = $false
-try {
-    $regVal = [Microsoft.Win32.Registry]::GetValue(
-        'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters',
-        'VirtualMachineDynamicMemoryBalancingEnabled',
-        $null
-    )
-    $vmDynamicMemoryEnabled = ($null -ne $regVal -and ([int]$regVal -eq 1))
-}
-catch {
-    $vmDynamicMemoryEnabled = $false
-}
+$vmDynamicMemoryEnabled = Get-VmDynamicMemoryEnabled
 
 [int64]$maxMemoryMB = 0L
 if ($vmDynamicMemoryEnabled) {
-    try {
-        $hvCounter = Get-CimInstance -ClassName 'Win32_PerfRawData_Counters_HyperVDynamicMemoryIntegrationService' -ErrorAction SilentlyContinue
-        if ($null -ne $hvCounter -and $null -ne $hvCounter.MaximumMemoryMbytes) {
-            $maxMemoryMB = [int64]$hvCounter.MaximumMemoryMbytes
-        }
-    }
-    catch {
-        $maxMemoryMB = 0L
-    }
+    $rawMax = Resolve-VmMaxMemoryCeilingMB
+    $maxMemoryMB = if ($null -ne $rawMax) { [int64]$rawMax } else { 0L }
 }
 
 [int64]$potentialHeadroomMB = if ($vmDynamicMemoryEnabled -and $maxMemoryMB -gt 0) {
@@ -328,11 +287,13 @@ else {
     $inRamEligible = $true
 }
 
-$directMoveEligible = if (-not $hasUserData) {
-    $dynamic -or ($potentialHeadroomMB -ge $directMoveNeededMB)
-} else {
-    (-not [string]::IsNullOrWhiteSpace($targetDriveUpper)) -and ($potentialHeadroomMB -ge $directMoveNeededMB)
-}
+$directMoveEligible = (-not $isDriverUpgrade) -and $fitsStaticCap -and $fitsTargetHeadroom -and $(
+    if (-not $hasUserData) {
+        $dynamic -or ($potentialHeadroomMB -ge $directMoveNeededMB)
+    } else {
+        (-not [string]::IsNullOrWhiteSpace($targetDriveUpper)) -and ($potentialHeadroomMB -ge $directMoveNeededMB)
+    }
+)
 
 $warmupCheckMB = if (-not [string]::IsNullOrWhiteSpace($targetDriveUpper) -and ($targetDriveUpper -ne $currentDriveUpper)) {
     $directMoveNeededMB

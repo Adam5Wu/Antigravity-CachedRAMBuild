@@ -5,97 +5,19 @@ $ProgressPreference = 'SilentlyContinue'
 
 . (Join-Path $PSScriptRoot '_ps-common.ps1')
 
+$procLivenessPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\ProcessLiveness.ps1'))
+if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($procLivenessPs)) {
+    . $procLivenessPs
+}
+
 $argsObj = Get-CrbPsArgs -Optional
-
-$cs = @'
-using System;
-using System.Runtime.InteropServices;
-using FILETIME = System.Runtime.InteropServices.ComTypes.FILETIME;
-
-public static class CrbProcLiveness {
-    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-    private const uint STILL_ACTIVE = 259;
-    private const int ERROR_ACCESS_DENIED = 5;
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr hObject);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetProcessTimes(
-        IntPtr hProcess,
-        out FILETIME lpCreationTime,
-        out FILETIME lpExitTime,
-        out FILETIME lpKernelTime,
-        out FILETIME lpUserTime);
-
-    public sealed class Info {
-        public bool Alive;
-        public bool Unverified;
-        public string StartFileTimeUtc;
-    }
-
-    public static Info Query(int pid) {
-        var res = new Info { Alive = false, Unverified = false, StartFileTimeUtc = null };
-        if (pid <= 0) return res;
-
-        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (h == IntPtr.Zero) {
-            int err = Marshal.GetLastWin32Error();
-            if (err == ERROR_ACCESS_DENIED) {
-                res.Alive = true;
-                res.Unverified = true;
-            }
-            return res;
-        }
-
-        try {
-            uint exitCode = 0;
-            if (!GetExitCodeProcess(h, out exitCode)) {
-                int err = Marshal.GetLastWin32Error();
-                if (err == ERROR_ACCESS_DENIED) {
-                    res.Alive = true;
-                    res.Unverified = true;
-                }
-                return res;
-            }
-
-            if (exitCode != STILL_ACTIVE) {
-                res.Alive = false;
-                return res;
-            }
-
-            res.Alive = true;
-            FILETIME ct, et, kt, ut;
-            if (GetProcessTimes(h, out ct, out et, out kt, out ut)) {
-                ulong ft = ((ulong)(uint)ct.dwHighDateTime << 32) | (uint)ct.dwLowDateTime;
-                res.StartFileTimeUtc = ft.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            } else {
-                res.Unverified = true;
-            }
-            return res;
-        } finally {
-            CloseHandle(h);
-        }
-    }
-}
-'@
-
-if (-not ('CrbProcLiveness' -as [type])) {
-    Add-Type -TypeDefinition $cs -Language CSharp | Out-Null
-}
 
 $out = @{}
 $pidsRaw = Get-CrbPsProp -Object $argsObj -Name 'pids' -Default @()
 foreach ($pRaw in @($pidsRaw)) {
     $pidVal = 0
     if ([int]::TryParse([string]$pRaw, [ref]$pidVal) -and $pidVal -gt 0) {
-        $info = [CrbProcLiveness]::Query($pidVal)
+        $info = Get-AgyProcessLiveness -ProcessId $pidVal
         $out[[string]$pidVal] = [ordered]@{
             alive            = [bool]$info.Alive
             unverified       = [bool]$info.Unverified

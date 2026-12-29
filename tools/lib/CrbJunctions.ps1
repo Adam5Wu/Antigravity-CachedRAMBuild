@@ -263,7 +263,6 @@ function Repair-ProjectDanglingJunctions {
 
     return [string[]]$junctionedList.ToArray()
 }
-New-Alias -Name Heal-ProjectDanglingJunctions -Value Repair-ProjectDanglingJunctions -Scope Global -Force
 
 function Initialize-ProjectBuildJunctions {
     [CmdletBinding()]
@@ -391,7 +390,7 @@ function Initialize-ProjectBuildJunctions {
         SkippedDirs    = [string[]]$skipped.ToArray()
     }
 }
-New-Alias -Name Ensure-ProjectBuildJunctions -Value Initialize-ProjectBuildJunctions -Scope Global -Force
+New-Alias -Name Ensure-ProjectBuildJunctions -Value Initialize-ProjectBuildJunctions -Force
 
 function Find-ProjectRamJunctions {
     [CmdletBinding()]
@@ -625,7 +624,7 @@ function Reset-ProjectJunctions {
         RemovedDanglingLibDeps = $removedDanglingLibDeps
     }
 }
-New-Alias -Name Relink-ProjectJunctions -Value Reset-ProjectJunctions -Scope Global -Force
+New-Alias -Name Relink-ProjectJunctions -Value Reset-ProjectJunctions -Force
 
 function Remove-DanglingPioLibDepsJunctions {
     [CmdletBinding()]

@@ -70,10 +70,13 @@ if (-not $sameLocation) {
     $requiredSourceRelPaths.Add('tools\lib\CrbPioDeps.ps1') | Out-Null
     $requiredSourceRelPaths.Add('tools\lib\CrbTestEnv.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\ps\SafeDelete.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('shared\ps\FileAtomic.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('shared\ps\ProcessLiveness.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\ps\TestRamScratch.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\sidecarBootstrap.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\dataDir.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\elevatedClient.mjs') | Out-Null
+    $requiredSourceRelPaths.Add('shared\js\fsAtomic.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\fsSafeDelete.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\classicUiBundle.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\ui\sidecarClient.js') | Out-Null
@@ -103,6 +106,8 @@ if (-not $sameLocation) {
         foreach ($f in @(
             'package.json', 'main.mjs', 'provisionerCatalog.mjs',
             'config.mjs', 'elevatedClient.mjs', 'fsSafe.mjs', 'installer.mjs', 'ipc.mjs', 'locks.mjs', 'scanner.mjs', 'uiApi.mjs',
+            'actions\adopt.mjs', 'actions\cleanup.mjs', 'actions\helpers.mjs', 'actions\index.mjs',
+            'actions\install.mjs', 'actions\settings.mjs', 'actions\trustPreflight.mjs', 'actions\uninstall.mjs',
             'index.html', 'styles.css', 'app.js',
             'ui\state.js', 'ui\dock.js', 'ui\modals.js', 'ui\settings.js', 'ui\render.js', 'ui\events.js'
         )) {
@@ -225,6 +230,8 @@ if (-not $sameLocation) {
             -DestRoot $regDir `
             -BundleFiles @(
                 'shared\ps\SafeDelete.ps1',
+                'shared\ps\FileAtomic.ps1',
+                'shared\ps\ProcessLiveness.ps1',
                 'shared\ps\TestRamScratch.ps1'
             ) `
             -OptionalFiles @('shared\LICENSE') `
@@ -304,10 +311,13 @@ if (-not $sameLocation) {
         'tools\lib\CrbCore.ps1',
         'tools\lib\CrbTestEnv.ps1',
         'shared\ps\SafeDelete.ps1',
+        'shared\ps\FileAtomic.ps1',
+        'shared\ps\ProcessLiveness.ps1',
         'shared\ps\TestRamScratch.ps1',
         'shared\js\sidecarBootstrap.mjs',
         'shared\js\dataDir.mjs',
         'shared\js\elevatedClient.mjs',
+        'shared\js\fsAtomic.mjs',
         'shared\js\fsSafeDelete.mjs',
         'shared\js\classicUiBundle.mjs',
         'shared\ui\sidecarClient.js',

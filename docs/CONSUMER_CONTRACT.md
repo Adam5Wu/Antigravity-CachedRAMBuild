@@ -124,4 +124,4 @@ On active Managed and Adopted volumes, the sidecar automatically recreates missi
 
 External workflow helpers dot-source `<pluginRoot>\tools\_RamBuildCommon.ps1` (or `_BuildEnvCommon.ps1`) and invoke `Invoke-CachedBuild.ps1`, `Invoke-CachedTest.ps1`, `Enter-BuildEnv.ps1` (which exports Exit-BuildEnv and a scoped prompt override), or `Manage-BuildRamDisk.ps1` (whose status output reports `TestsMB` and active test lock counts alongside build, cache, plugin, and temp usage).
 
-Backward-compatible global PowerShell aliases are exported for legacy helper names: Prepare-ProjectBuildEnv, Apply-CrbEnvOverrides, Acquire-RamBuildLock, Release-RamBuildLock, Upsert-CrbProjectEntry, Ensure-ProjectBuildJunctions, and Normalize-RamDiskRoot.
+Backward-compatible dot-sourced PowerShell aliases are exported for legacy helper names: Prepare-ProjectBuildEnv, Apply-CrbEnvOverrides, Acquire-RamBuildLock, Release-RamBuildLock, Upsert-CrbProjectEntry, Ensure-ProjectBuildJunctions, and Normalize-RamDiskRoot.

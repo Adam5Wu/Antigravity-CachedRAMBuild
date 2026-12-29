@@ -1,7 +1,19 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
-# Thin backward-compatible facade loading tools\lib\ modules in deterministic order.
+# Thin backward-compatible facade loading shared + tools\lib\ modules in deterministic order.
+$_crbSharedPsDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\shared\ps"))
+foreach ($_crbSharedMod in @(
+    "FileAtomic.ps1",
+    "ProcessLiveness.ps1",
+    "TestRamScratch.ps1"
+)) {
+    $_crbSharedPath = Join-Path $_crbSharedPsDir $_crbSharedMod
+    if ([System.IO.File]::Exists($_crbSharedPath)) {
+        . $_crbSharedPath
+    }
+}
+
 $_crbLibDir = Join-Path $PSScriptRoot "lib"
 foreach ($_crbMod in @(
     "CrbCore.ps1",
@@ -16,4 +28,4 @@ foreach ($_crbMod in @(
     . (Join-Path $_crbLibDir $_crbMod)
 }
 $script:CrbRamCommonLoaded = $true
-Remove-Variable -Name _crbLibDir, _crbMod -ErrorAction SilentlyContinue
+Remove-Variable -Name _crbSharedPsDir, _crbSharedMod, _crbSharedPath, _crbLibDir, _crbMod -ErrorAction SilentlyContinue

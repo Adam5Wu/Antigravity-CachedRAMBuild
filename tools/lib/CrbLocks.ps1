@@ -1,143 +1,19 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+$_crbProcLivenessPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\ProcessLiveness.ps1"))
+if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbProcLivenessPath)) {
+    . $_crbProcLivenessPath
+}
+$_crbTestScratchPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\TestRamScratch.ps1"))
+if ((-not (Get-Command 'Send-AgyCrbIpcNotify' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbTestScratchPath)) {
+    . $_crbTestScratchPath
+}
+Remove-Variable -Name _crbProcLivenessPath, _crbTestScratchPath -ErrorAction SilentlyContinue
+
 # ==============================================================================
 # Win32 GetProcessTimes Process Identity & Fail-Closed Lock Liveness
 # ==============================================================================
-
-function Initialize-CrbNativeProcType {
-    [CmdletBinding()]
-    param()
-
-    if ($null -ne ([System.Management.Automation.PSTypeName]'CrbNativeProc').Type) {
-        return
-    }
-
-    Add-Type -TypeDefinition @'
-using System;
-using System.Globalization;
-using System.Runtime.InteropServices;
-
-public static class CrbNativeProc {
-    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-    public const uint STILL_ACTIVE = 259;
-    public const int ERROR_ACCESS_DENIED = 5;
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct FILETIME {
-        public uint dwLowDateTime;
-        public uint dwHighDateTime;
-    }
-
-    public sealed class ProcessLivenessResult {
-        public bool Exists { get; set; }
-        public bool Alive { get; set; }
-        public bool Unverified { get; set; }
-        public string StartFileTimeUtc { get; set; }
-        public int Win32Error { get; set; }
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool CloseHandle(IntPtr hObject);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetProcessTimes(
-        IntPtr hProcess,
-        out FILETIME lpCreationTime,
-        out FILETIME lpExitTime,
-        out FILETIME lpKernelTime,
-        out FILETIME lpUserTime);
-
-    public static ProcessLivenessResult QueryProcess(int pid) {
-        if (pid <= 0) {
-            return new ProcessLivenessResult {
-                Exists = false,
-                Alive = false,
-                Unverified = false,
-                StartFileTimeUtc = null,
-                Win32Error = 87
-            };
-        }
-
-        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
-        if (handle == IntPtr.Zero) {
-            int err = Marshal.GetLastWin32Error();
-            if (err == ERROR_ACCESS_DENIED) {
-                return new ProcessLivenessResult {
-                    Exists = true,
-                    Alive = true,
-                    Unverified = true,
-                    StartFileTimeUtc = null,
-                    Win32Error = err
-                };
-            }
-            return new ProcessLivenessResult {
-                Exists = false,
-                Alive = false,
-                Unverified = false,
-                StartFileTimeUtc = null,
-                Win32Error = err
-            };
-        }
-
-        try {
-            uint exitCode;
-            if (GetExitCodeProcess(handle, out exitCode) && exitCode != STILL_ACTIVE) {
-                return new ProcessLivenessResult {
-                    Exists = false,
-                    Alive = false,
-                    Unverified = false,
-                    StartFileTimeUtc = null,
-                    Win32Error = 0
-                };
-            }
-
-            FILETIME cTime, eTime, kTime, uTime;
-            if (GetProcessTimes(handle, out cTime, out eTime, out kTime, out uTime)) {
-                ulong ft = ((ulong)cTime.dwHighDateTime << 32) | (uint)cTime.dwLowDateTime;
-                if (ft == 0UL) {
-                    return new ProcessLivenessResult {
-                        Exists = true,
-                        Alive = true,
-                        Unverified = true,
-                        StartFileTimeUtc = null,
-                        Win32Error = 0
-                    };
-                }
-                return new ProcessLivenessResult {
-                    Exists = true,
-                    Alive = true,
-                    Unverified = false,
-                    StartFileTimeUtc = ft.ToString(CultureInfo.InvariantCulture),
-                    Win32Error = 0
-                };
-            }
-
-            int ptErr = Marshal.GetLastWin32Error();
-            return new ProcessLivenessResult {
-                Exists = true,
-                Alive = true,
-                Unverified = true,
-                StartFileTimeUtc = null,
-                Win32Error = ptErr
-            };
-        }
-        finally {
-            CloseHandle(handle);
-        }
-    }
-}
-'@
-}
 
 function Get-ProcessLivenessInfo {
     [CmdletBinding()]
@@ -147,8 +23,7 @@ function Get-ProcessLivenessInfo {
     )
 
     $targetPid = if ($null -eq $ProcessId) { [int]$PID } else { [int]$ProcessId }
-    Initialize-CrbNativeProcType
-    $res = [CrbNativeProc]::QueryProcess($targetPid)
+    $res = Get-AgyProcessLiveness -ProcessId $targetPid
     return [pscustomobject]@{
         ProcessId        = $targetPid
         Exists           = [bool]$res.Exists
@@ -459,7 +334,7 @@ function Lock-RamBuildState {
         Nonce            = $nonce
     }
 }
-New-Alias -Name Acquire-RamBuildLock -Value Lock-RamBuildState -Scope Global -Force
+New-Alias -Name Acquire-RamBuildLock -Value Lock-RamBuildState -Force
 
 function Unlock-RamBuildState {
     [CmdletBinding()]
@@ -492,7 +367,7 @@ function Unlock-RamBuildState {
     catch {}
     return $false
 }
-New-Alias -Name Release-RamBuildLock -Value Unlock-RamBuildState -Scope Global -Force
+New-Alias -Name Release-RamBuildLock -Value Unlock-RamBuildState -Force
 
 # ==============================================================================
 # Per-Project Build Serialization Mutex
@@ -646,89 +521,10 @@ function Send-CrbIpcNotify {
         [int]$TimeoutMs = 200
     )
 
-    if ($TimeoutMs -le 0) {
-        $TimeoutMs = 200
-    }
-
-    try {
-        $runtimePath = Get-CrbRuntimePath
-        if (-not [System.IO.File]::Exists($runtimePath)) {
-            return $false
-        }
-
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        $rawText = [System.IO.File]::ReadAllText($runtimePath, $utf8NoBom)
-        if ([string]::IsNullOrWhiteSpace($rawText)) {
-            return $false
-        }
-
-        $rt = $rawText | ConvertFrom-Json
-        if ($null -eq $rt) {
-            return $false
-        }
-
-        $portVal = Get-CrbJsonPropertyValue $rt "port" 0
-        $tokenVal = [string](Get-CrbJsonPropertyValue $rt "token" "")
-        $pidVal = Get-CrbJsonPropertyValue $rt "pid" $null
-        $port = 0
-        if (-not [int]::TryParse([string]$portVal, [ref]$port)) {
-            return $false
-        }
-        if ($port -lt 1 -or $port -gt 65535 -or [string]::IsNullOrWhiteSpace($tokenVal)) {
-            return $false
-        }
-        if ($null -ne $pidVal) {
-            $rtPid = 0
-            if ([int]::TryParse([string]$pidVal, [ref]$rtPid) -and $rtPid -gt 0) {
-                $rtProc = Get-Process -Id $rtPid -ErrorAction SilentlyContinue
-                if ($null -eq $rtProc -or $rtProc.HasExited) {
-                    return $false
-                }
-            }
-        }
-
-        $bodyMap = [ordered]@{ event = $EventName }
-        if ($null -ne $Payload) {
-            foreach ($k in $Payload.Keys) {
-                $kStr = [string]$k
-                if ($kStr -ne "event") {
-                    $bodyMap[$kStr] = $Payload[$k]
-                }
-            }
-        }
-
-        $bodyJson = $bodyMap | ConvertTo-Json -Depth 6 -Compress
-        $bodyBytes = $utf8NoBom.GetBytes($bodyJson)
-
-        $uri = "http://127.0.0.1:$port/ipc/notify"
-        $req = [System.Net.HttpWebRequest]([System.Net.WebRequest]::Create($uri))
-        $req.Method = "POST"
-        $req.Proxy = $null
-        $req.ServicePoint.Expect100Continue = $false
-        $req.Timeout = $TimeoutMs
-        $req.ReadWriteTimeout = $TimeoutMs
-        $req.ContentType = "application/json; charset=utf-8"
-        $req.ContentLength = $bodyBytes.Length
-        $req.Headers.Add("Authorization", "Bearer $($tokenVal.Trim())")
-
-        $reqStream = $req.GetRequestStream()
-        try {
-            $reqStream.Write($bodyBytes, 0, $bodyBytes.Length)
-        }
-        finally {
-            $reqStream.Dispose()
-        }
-
-        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
-        try {
-            $statusCode = [int]$resp.StatusCode
-            return ($statusCode -ge 200 -and $statusCode -lt 300)
-        }
-        finally {
-            $resp.Close()
-        }
-    }
-    catch {
-        return $false
-    }
+    $effTimeout = if ($TimeoutMs -le 0) { 200 } else { $TimeoutMs }
+    return (Send-AgyCrbIpcNotify `
+        -DataDir (Get-CrbDataDir) `
+        -EventName $EventName `
+        -Payload $Payload `
+        -TimeoutMs $effTimeout)
 }

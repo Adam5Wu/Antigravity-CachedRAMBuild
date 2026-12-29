@@ -227,20 +227,6 @@ function Get-TrustedAimCatalog {
     return $loaded
 }
 
-function Get-DefaultTrustedAimRelease {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [object]$Catalog = $null,
-
-        [Parameter(Mandatory = $false)]
-        [string]$CatalogPath = ''
-    )
-
-    $cat = Get-TrustedAimCatalog -Catalog $Catalog -CatalogPath $CatalogPath
-    return $cat.releases[$cat.defaultVersion]
-}
-
 function Find-TrustedAimReleaseByArchiveSha256 {
     [CmdletBinding()]
     param(
@@ -522,7 +508,8 @@ function Read-TrustedAimDigests {
             return $null
         }
 
-        $manifestSha = [string]$rootKey.GetValue('ManifestSha256', '')
+        $rawMan = $rootKey.GetValue('ManifestSha256', $null)
+        $manifestSha = if ($null -ne $rawMan) { ([string]$rawMan).Trim() } else { '' }
         if ([string]::IsNullOrWhiteSpace($manifestSha) -or (-not [regex]::IsMatch($manifestSha, '\A[0-9a-fA-F]{64}\z'))) {
             return $null
         }
@@ -542,7 +529,8 @@ function Read-TrustedAimDigests {
             $files = @{}
             foreach ($vn in @($filesKey.GetValueNames())) {
                 if ([string]::IsNullOrWhiteSpace($vn)) { continue }
-                $val = [string]$filesKey.GetValue($vn, '')
+                $rawVal = $filesKey.GetValue($vn, $null)
+                $val = if ($null -ne $rawVal) { ([string]$rawVal).Trim() } else { '' }
                 if (-not [regex]::IsMatch($val, '\A[0-9a-fA-F]{64}\z')) {
                     return $null
                 }
@@ -967,47 +955,18 @@ function Read-AimTrustInspectionRecord {
         [string]$RegistrySubKey
     )
 
-    return (Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Callback {
-        param($baseKey, $trustKey)
-        if ($null -eq $trustKey) { return $null }
-        $schemaRaw = $trustKey.GetValue('SchemaVersion', $null)
-        $recManRaw = $trustKey.GetValue('ManifestSha256', $null)
-        $schemaInt = 0
-        $schemaOk = ($null -ne $schemaRaw) -and [int]::TryParse([string]$schemaRaw, [ref]$schemaInt) -and ($schemaInt -eq 1)
-        $manOk = ($null -ne $recManRaw) -and (([string]$recManRaw).Trim() -match '\A[0-9a-fA-F]{64}\z')
-        $filesKey = $null
-        try {
-            $filesKey = $trustKey.OpenSubKey('Files', $false)
-            if ($schemaOk -and $manOk -and ($null -ne $filesKey)) {
-                $fileValNames = @($filesKey.GetValueNames())
-                if ($fileValNames.Count -gt 0) {
-                    $recFilesLocal = @{}
-                    foreach ($vn in $fileValNames) {
-                        if ([string]::IsNullOrEmpty($vn)) { continue }
-                        $fv = $filesKey.GetValue($vn, $null)
-                        $fvStr = if ($null -ne $fv) { ([string]$fv).Trim().ToUpperInvariant() } else { '' }
-                        $recFilesLocal[$vn.ToLowerInvariant()] = $fvStr
-                    }
-                    if ($recFilesLocal.Count -gt 0) {
-                        $dvRaw = $trustKey.GetValue('DisplayVersion', $null)
-                        $atRaw = $trustKey.GetValue('RecordedAtUtc', $null)
-                        $srcRaw = $trustKey.GetValue('TrustSource', $null)
-                        return [pscustomobject]@{
-                            ManifestSha256 = ([string]$recManRaw).Trim().ToUpperInvariant()
-                            DisplayVersion = if ($null -ne $dvRaw -and -not [string]::IsNullOrWhiteSpace([string]$dvRaw)) { [string]$dvRaw } else { $null }
-                            RecordedAtUtc  = if ($null -ne $atRaw -and -not [string]::IsNullOrWhiteSpace([string]$atRaw)) { [string]$atRaw } else { $null }
-                            TrustSource    = if ($null -ne $srcRaw -and -not [string]::IsNullOrWhiteSpace([string]$srcRaw)) { [string]$srcRaw } else { $null }
-                            Files          = $recFilesLocal
-                        }
-                    }
-                }
-            }
-        }
-        finally {
-            if ($null -ne $filesKey) { $filesKey.Close() }
-        }
+    $rec = Read-TrustedAimDigests -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey
+    if ($null -eq $rec) {
         return $null
-    })
+    }
+
+    return [pscustomobject]@{
+        ManifestSha256 = $rec.ManifestSha256
+        DisplayVersion = if (-not [string]::IsNullOrWhiteSpace([string]$rec.DisplayVersion)) { [string]$rec.DisplayVersion } else { $null }
+        RecordedAtUtc  = if (-not [string]::IsNullOrWhiteSpace([string]$rec.RecordedAtUtc)) { [string]$rec.RecordedAtUtc } else { $null }
+        TrustSource    = if (-not [string]::IsNullOrWhiteSpace([string]$rec.TrustSource)) { [string]$rec.TrustSource } else { $null }
+        Files          = $rec.Files
+    }
 }
 
 function ConvertTo-AimChangedFileEntries {

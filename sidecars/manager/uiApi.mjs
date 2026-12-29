@@ -1,18 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
-import { injectSidecarVersion, jsonError, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
+import { jsonError, registerClassicUiRoutes } from '../../shared/js/sidecarBootstrap.mjs';
 import { runPowerShellJson } from './fsSafe.mjs';
 
 export const MAX_STREAM_WAIT_MS = 15000;
-export const UI_SCRIPTS = [
-  'ui/state.js',
-  'ui/dock.js',
-  'ui/modals.js',
-  'ui/settings.js',
-  'ui/render.js',
-  'ui/events.js',
-];
 
 function computeSafeInitialDir(rawCurrentPath) {
   if (rawCurrentPath === undefined || rawCurrentPath === null) return '';
@@ -53,78 +44,24 @@ export function registerUiApi(
   }
 ) {
   let browseInFlight = false;
-  const panelVersion = readSidecarVersion(webRoot);
-  const sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui');
-  const bundleServer = createClassicUiBundleServer({
-    entryPath: path.join(webRoot, 'app.js'),
-    allowedRoots: [webRoot, sharedUiDir],
+
+  registerClassicUiRoutes(app, {
+    webRoot,
+    ResponseCtor: Response,
     exposeGlobal: '__CRB_UI__',
-    watchMtimes: true,
+    logoPath,
+    bootAssetVersion,
+    transformIndexHtml(rendered) {
+      const initialSnap = buildCachedStateSnapshotSync();
+      if (!initialSnap) return rendered;
+      const initialStateTag = `<script id="crb-initial-state" type="application/json">${JSON.stringify(initialSnap)
+        .replace(/</g, '\\u003c')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029')}</script>\n  `;
+      const appTag = '<script src="/app.js';
+      return rendered.replace(appTag, () => `${initialStateTag}${appTag}`);
+    },
   });
-
-  function getAssetVersion(filename) {
-    try {
-      return Math.trunc(fs.statSync(path.join(webRoot, filename)).mtimeMs).toString(36);
-    } catch {
-      return bootAssetVersion;
-    }
-  }
-
-  app.page('/', () => {
-    const html = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
-    const initialSnap = buildCachedStateSnapshotSync();
-    const initialStateTag = initialSnap
-      ? `<script id="crb-initial-state" type="application/json">${JSON.stringify(initialSnap)
-          .replace(/</g, '\\u003c')
-          .replace(/\u2028/g, '\\u2028')
-          .replace(/\u2029/g, '\\u2029')}</script>\n  `
-      : '';
-    let rendered = html.replace(
-      'href="/styles.css"',
-      () => `href="/styles.css?v=${getAssetVersion('styles.css')}"`
-    );
-    rendered = rendered.replace(
-      'src="/app.js"',
-      () => `src="/app.js?v=${bundleServer.getVersion()}"`
-    );
-    const appTag = '<script src="/app.js';
-    rendered = rendered.replace(appTag, () => `${initialStateTag}${appTag}`);
-    rendered = injectSidecarVersion(rendered, panelVersion);
-    return new Response(rendered, {
-      contentType: 'text/html; charset=utf-8',
-      headers: { 'Cache-Control': 'no-store' },
-    });
-  });
-
-  app.api(
-    '/styles.css',
-    () =>
-      new Response(fs.readFileSync(path.join(webRoot, 'styles.css'), 'utf8'), {
-        contentType: 'text/css; charset=utf-8',
-        headers: { 'Cache-Control': 'no-store' },
-      }),
-    'GET'
-  );
-
-  app.api(
-    '/app.js',
-    () =>
-      new Response(bundleServer.getBundle().code, {
-        contentType: 'application/javascript; charset=utf-8',
-        headers: { 'Cache-Control': 'no-store' },
-      }),
-    'GET'
-  );
-
-  app.api(
-    '/assets/logo.svg',
-    () =>
-      new Response(fs.readFileSync(logoPath, 'utf8'), {
-        contentType: 'image/svg+xml; charset=utf-8',
-        headers: { 'Cache-Control': 'no-store' },
-      }),
-    'GET'
-  );
 
   app.api(
     '/api/state',

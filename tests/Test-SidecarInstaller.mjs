@@ -13,7 +13,6 @@ import {
 } from './lib/sidecarFixture.mjs';
 import * as installerMod from '../sidecars/manager/installer.mjs';
 import {
-  computeManifestSha256,
   createInstaller,
 } from '../sidecars/manager/installer.mjs';
 import {
@@ -21,7 +20,6 @@ import {
   normalizeCatalog,
   getDefaultTrustedRelease,
   findTrustedReleaseByArchiveSha256,
-  findTrustedReleaseByManifest,
   mergeEffectiveCatalog,
 } from '../sidecars/manager/provisionerCatalog.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
@@ -39,6 +37,16 @@ const CANONICAL_CATALOG = normalizeCatalog(
 );
 const PINNED_AIM_RELEASE = getDefaultTrustedRelease(CANONICAL_CATALOG);
 const PINNED_AIM_INSTALLED_FILES = PINNED_AIM_RELEASE.installedFiles;
+
+function computeTestManifestSha256(filesMap) {
+  const norm = {};
+  for (const [k, v] of Object.entries(filesMap || {})) {
+    norm[String(k).toLowerCase()] = String(v).trim().toUpperCase();
+  }
+  const keys = Object.keys(norm).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonical = keys.map((k) => `${k}=${norm[k]}`).join('\n');
+  return crypto.createHash('sha256').update(Buffer.from(canonical, 'utf8')).digest('hex').toUpperCase();
+}
 
 registerOrderedTests(test, [
   {
@@ -308,7 +316,7 @@ registerOrderedTests(test, [
         ok: true,
         signatureValid: true,
         signatureErrors: [],
-        manifestSha256: computeManifestSha256(expectedPinnedMap),
+        manifestSha256: computeTestManifestSha256(expectedPinnedMap),
         files: expectedPinnedMap,
       }),
       setJobProgress: () => {},
@@ -682,7 +690,7 @@ registerOrderedTests(test, [
       const expected = crypto.createHash('sha256').update(text).digest('hex').toUpperCase();
       assert.equal(res.files[name.toLowerCase()], expected, `SHA-256 mismatch for ${name}`);
     }
-    assert.equal(res.manifestSha256, computeManifestSha256(res.files));
+    assert.equal(res.manifestSha256, computeTestManifestSha256(res.files));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -764,7 +772,6 @@ registerOrderedTests(test, [
   assert.equal(normAuth.releases['20260420'].archiveSha256, shaA.toLowerCase());
   assert.equal(normAuth.releases['20260420'].installedFiles['aim_ll.exe'], 'A'.repeat(64));
   assert.equal(findTrustedReleaseByArchiveSha256(normAuth, shaA.toUpperCase())?.version, '20260420');
-  assert.equal(findTrustedReleaseByManifest(normAuth, { files: mkFiles('A') })?.version, '20260420');
 
   const normAdvNewer = normalizeCatalog({
     schemaVersion: 1,

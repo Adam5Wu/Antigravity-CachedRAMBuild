@@ -120,8 +120,8 @@ function normalizePendingPostRebootMount(raw, def) {
       : null;
   const previousRootSubfolder = sanitizeOptionalRootSubfolder(raw.previousRootSubfolder, '');
   const hasStoredRootSubfolder = raw.rootSubfolder !== undefined && raw.rootSubfolder !== null;
-  const sizeGB = Number.isInteger(Number(raw.sizeGB)) ? Number(raw.sizeGB) : def.volume.sizeGB;
-  const blockSizeExp = Number.isInteger(Number(raw.blockSizeExp)) ? Number(raw.blockSizeExp) : def.volume.blockSizeExp;
+  const sizeGB = sanitizeBoundedInt(raw.sizeGB, 1, 128, def.volume.sizeGB);
+  const blockSizeExp = sanitizeBoundedInt(raw.blockSizeExp, 12, 30, def.volume.blockSizeExp);
   return {
     driveLetter: dl,
     previousDriveLetter: prevDl && prevDl !== 'C' ? prevDl : null,
@@ -129,9 +129,9 @@ function normalizePendingPostRebootMount(raw, def) {
     ...(hasStoredRootSubfolder
       ? { rootSubfolder: sanitizeOptionalRootSubfolder(raw.rootSubfolder, '') }
       : {}),
-    sizeGB: Math.min(128, Math.max(1, sizeGB)),
+    sizeGB,
     dynamic: raw.dynamic !== undefined ? Boolean(raw.dynamic) : def.volume.dynamic,
-    blockSizeExp: Math.min(30, Math.max(12, blockSizeExp)),
+    blockSizeExp,
     label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : def.volume.label,
     defenderExclusion:
       raw.defenderExclusion !== undefined ? Boolean(raw.defenderExclusion) : def.volume.defenderExclusion,
@@ -164,9 +164,11 @@ export function normalizeConfig(raw) {
       ? vol.driveLetter.trim().toUpperCase()
       : null;
 
+  const rawState = typeof raw.state === 'string' ? raw.state.trim() : '';
+
   return {
     schemaVersion: 1,
-    state: typeof raw.state === 'string' && raw.state.trim() ? raw.state.trim() : def.state,
+    state: VALID_STATES.has(rawState) ? rawState : def.state,
     ownershipMode:
       raw.ownershipMode === 'adopted' || raw.ownershipMode === 'managed'
         ? raw.ownershipMode
@@ -175,9 +177,9 @@ export function normalizeConfig(raw) {
     pendingPostRebootMount: normalizePendingPostRebootMount(raw.pendingPostRebootMount, def),
     volume: {
       driveLetter,
-      sizeGB: Number.isFinite(Number(vol.sizeGB)) ? Number(vol.sizeGB) : def.volume.sizeGB,
+      sizeGB: sanitizeBoundedInt(vol.sizeGB, 1, 128, def.volume.sizeGB),
       dynamic: vol.dynamic !== undefined ? Boolean(vol.dynamic) : def.volume.dynamic,
-      blockSizeExp: Number.isFinite(Number(vol.blockSizeExp)) ? Number(vol.blockSizeExp) : def.volume.blockSizeExp,
+      blockSizeExp: sanitizeBoundedInt(vol.blockSizeExp, 12, 30, def.volume.blockSizeExp),
       fileSystem: typeof vol.fileSystem === 'string' && vol.fileSystem.trim() ? vol.fileSystem.trim() : 'NTFS',
       label: typeof vol.label === 'string' && vol.label.trim() ? vol.label.trim() : def.volume.label,
       defenderExclusion:
@@ -185,7 +187,7 @@ export function normalizeConfig(raw) {
       aimVersion: typeof vol.aimVersion === 'string' && vol.aimVersion.trim() ? vol.aimVersion.trim() : null,
     },
     build: {
-      rootSubfolder: typeof bld.rootSubfolder === 'string' ? bld.rootSubfolder : def.build.rootSubfolder,
+      rootSubfolder: sanitizeOptionalRootSubfolder(bld.rootSubfolder, def.build.rootSubfolder),
       ccacheEnabled: bld.ccacheEnabled !== undefined ? Boolean(bld.ccacheEnabled) : def.build.ccacheEnabled,
       ccacheMaxSizeMB: sanitizeBoundedInt(bld.ccacheMaxSizeMB, 1, Number.MAX_SAFE_INTEGER, def.build.ccacheMaxSizeMB),
       ccachePath: typeof bld.ccachePath === 'string' ? bld.ccachePath : def.build.ccachePath,

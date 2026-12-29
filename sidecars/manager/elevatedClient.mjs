@@ -6,8 +6,10 @@ import {
   REQUIRED_ELEVATED_PROTOCOL_VERSION,
   createElevatedIpcClient,
   encodeProvisionerWireArgs as encodeSharedProvisionerWireArgs,
+  inspectElevatedRuntime,
 } from '../../shared/js/elevatedClient.mjs';
-import { queryCurrentUserSid, readJsonSafe, runPowerShellJson } from './fsSafe.mjs';
+import { readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
+import { queryCurrentUserSid, runPowerShellJson } from './fsSafe.mjs';
 import { DRIVE_LETTER_RE, USER_SID_RE } from './config.mjs';
 import { isPidAliveBasic } from './locks.mjs';
 import {
@@ -21,8 +23,7 @@ export { ELEVATED_EXIT_CODES };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DEFAULT_PKG_VERSION =
-  readJsonSafe(path.join(__dirname, 'package.json'), null)?.version || '3.0.0';
+const DEFAULT_PKG_VERSION = readSidecarVersion(__dirname, { prefix: '' }) || '3.0.0';
 
 export const DEFAULT_RUNNER_PATH = 'C:\\Program Files\\AgentElevation\\Invoke-ElevatedRunner.ps1';
 export const UNPINNED_INSTALLER_WARNING_BANNER =
@@ -59,7 +60,43 @@ export function encodeProvisionerWireArgs(psArgs) {
 }
 
 function escapePsSingleQuoted(value) {
-  return String(value ?? '').replace(/'/g, "''");
+  return String(value ?? '').replace(/['\u2018\u2019\u201a\u201b]/g, (ch) => ch + ch);
+}
+
+function buildSplatInvokeLines(escapedEntryScript, testFlag = '') {
+  return [
+    "$p = @{}; for ($i = 0; $i -lt $args.Count; $i++) {",
+    "  if ($args[$i] -match '^-([A-Za-z0-9]+)=(true|false)$') { $p[$Matches[1]] = ($Matches[2] -eq 'true') }",
+    "  elseif ($args[$i] -match '^-([A-Za-z0-9]+)$' -and ($i + 1) -lt $args.Count) { $p[$Matches[1]] = $args[++$i] }",
+    '  else { throw "Invalid arg token: $($args[$i])" }',
+    '}',
+    `& '${escapedEntryScript}'${testFlag} @p`,
+    'exit $LASTEXITCODE',
+  ];
+}
+
+export async function probeProvisionerMutexState({
+  probeProvisionerMutex = null,
+  psDir = null,
+  dataDir = null,
+  logPrefix = 'elevatedClient',
+} = {}) {
+  if (typeof probeProvisionerMutex === 'function') {
+    try {
+      const res = await probeProvisionerMutex();
+      return { held: Boolean(res && typeof res === 'object' ? res.held : res), error: false };
+    } catch (err) {
+      console.warn(`[${logPrefix}] provisioner mutex mock probe failed:`, err?.message || err);
+      return { held: false, error: true };
+    }
+  }
+  try {
+    const res = await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
+    return { held: Boolean(res?.held), error: false };
+  } catch (err) {
+    console.warn(`[${logPrefix}] provisioner mutex probe failed:`, err?.message || err);
+    return { held: false, error: true };
+  }
 }
 
 function hasCompatibleAdvisoryForBootstrap({
@@ -143,15 +180,7 @@ export function buildRoutineTrampoline({
     lines.push('if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }');
   }
 
-  lines.push(
-    "$p = @{}; for ($i = 0; $i -lt $args.Count; $i++) {",
-    "  if ($args[$i] -match '^-([A-Za-z0-9]+)=(true|false)$') { $p[$Matches[1]] = ($Matches[2] -eq 'true') }",
-    "  elseif ($args[$i] -match '^-([A-Za-z0-9]+)$' -and ($i + 1) -lt $args.Count) { $p[$Matches[1]] = $args[++$i] }",
-    '  else { throw "Invalid arg token: $($args[$i])" }',
-    '}',
-    `& '${entryScript}'${testFlag} @p`,
-    'exit $LASTEXITCODE'
-  );
+  lines.push(...buildSplatInvokeLines(entryScript, testFlag));
   return lines.join('\n');
 }
 
@@ -177,13 +206,7 @@ export function buildBootstrapTrampoline({
       '$global:LASTEXITCODE = 0',
       `& '${sourceEntry}' -Action InstallSelf -InstallDir '${escapedInstallDir}' -TestOnlyTrustSource`,
       'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
-      "$p = @{}; for ($i = 0; $i -lt $args.Count; $i++) {",
-      "  if ($args[$i] -match '^-([A-Za-z0-9]+)=(true|false)$') { $p[$Matches[1]] = ($Matches[2] -eq 'true') }",
-      "  elseif ($args[$i] -match '^-([A-Za-z0-9]+)$' -and ($i + 1) -lt $args.Count) { $p[$Matches[1]] = $args[++$i] }",
-      '  else { throw "Invalid arg token: $($args[$i])" }',
-      '}',
-      `& '${entryScript}' -TestOnlyTrustSource @p`,
-      'exit $LASTEXITCODE',
+      ...buildSplatInvokeLines(entryScript, ' -TestOnlyTrustSource'),
     ].join('\n');
   }
 
@@ -316,15 +339,7 @@ export function buildBootstrapTrampoline({
     );
   }
 
-  lines.push(
-    "$p = @{}; for ($i = 0; $i -lt $args.Count; $i++) {",
-    "  if ($args[$i] -match '^-([A-Za-z0-9]+)=(true|false)$') { $p[$Matches[1]] = ($Matches[2] -eq 'true') }",
-    "  elseif ($args[$i] -match '^-([A-Za-z0-9]+)$' -and ($i + 1) -lt $args.Count) { $p[$Matches[1]] = $args[++$i] }",
-    '  else { throw "Invalid arg token: $($args[$i])" }',
-    '}',
-    `& '${entryScript}'${testFlag} @p`,
-    'exit $LASTEXITCODE'
-  );
+  lines.push(...buildSplatInvokeLines(entryScript, testFlag));
 
   return lines.join('\n');
 }
@@ -460,33 +475,17 @@ export function createElevatedClient({
 
   function detectElevatedExecPrereq() {
     const runnerPath = process.env.ELEVATED_EXEC_RUNNER_PATH || DEFAULT_RUNNER_PATH;
-    const elevRtPath = path.join(elevatedDataDir, 'runtime.json');
     const runnerExists = fs.existsSync(runnerPath);
-    const rt = readJsonSafe(elevRtPath, null);
-    const rtPid = Number(rt?.pid || 0);
-    const rtPort = Number(rt?.port || 0);
-    const rtToken = typeof rt?.token === 'string' ? rt.token.trim() : '';
-    const brokerAlive = rtPort >= 1 && rtPort <= 65535 && rtToken.length > 0 && isPidAliveBasic(rtPid);
-
-    let detectedProtocolVersion = null;
-    if (brokerAlive) {
-      const rawProto = rt?.protocolVersion;
-      if (rawProto === undefined || rawProto === null) {
-        detectedProtocolVersion = 1;
-      } else if (Number.isInteger(rawProto) && rawProto >= 1) {
-        detectedProtocolVersion = rawProto;
-      } else {
-        detectedProtocolVersion = null;
-      }
-    }
-    const detectedBrokerVersion =
-      brokerAlive && typeof rt?.version === 'string' && rt.version.trim() ? rt.version.trim() : null;
+    const info = inspectElevatedRuntime(elevatedDataDir, { isPidAlive: isPidAliveBasic });
+    const brokerAlive = Boolean(info.valid && info.alive);
+    const detectedProtocolVersion = brokerAlive ? info.protocolVersion : null;
+    const detectedBrokerVersion = brokerAlive ? info.version : null;
 
     let status = 'not_installed';
     let remediation =
       'Install and enable Antigravity-ElevatedExecution (elevated-exec), then run its installer to set up Invoke-ElevatedRunner.ps1.';
     if (brokerAlive && runnerExists) {
-      if (detectedProtocolVersion !== REQUIRED_ELEVATED_PROTOCOL_VERSION) {
+      if (!info.protocolSupported) {
         status = 'protocol_unsupported';
         if (detectedProtocolVersion === null) {
           remediation = `Elevated Execution broker reported an invalid IPC protocol version (v${REQUIRED_ELEVATED_PROTOCOL_VERSION} required). Update or restart the Elevated Execution plugin.`;
@@ -510,8 +509,8 @@ export function createElevatedClient({
     return {
       status,
       ready: status === 'ready',
-      port: brokerAlive ? rtPort : null,
-      token: brokerAlive ? rtToken : null,
+      port: brokerAlive ? info.port : null,
+      token: brokerAlive ? info.token : null,
       runnerPath,
       runnerExists,
       remediation,
@@ -632,8 +631,6 @@ export function createElevatedClient({
               UninstallAll: 'Removing RAMDisk & AIM Toolkit driver (High IL)…',
               UpdateAim: 'Updating AIM Toolkit (High IL)…',
               ApplyInPlaceSettings: 'Applying RAMDisk settings (High IL)…',
-              SetDefenderExclusion: 'Updating Windows Defender exclusion (High IL)…',
-              SetVolumeLabel: 'Updating volume label (High IL)…',
               MoveDriveLetter: 'Moving RAMDisk drive letter (High IL)…',
               Rebuild: 'Rebuilding RAMDisk (High IL)…',
               Mount: 'Remounting RAMDisk (High IL)…',
@@ -728,23 +725,13 @@ export function createElevatedClient({
     return sid;
   }
 
-  async function probeProvisionerMutexState() {
-    if (typeof probeProvisionerMutex === 'function') {
-      try {
-        const res = await probeProvisionerMutex();
-        return { held: Boolean(res && typeof res === 'object' ? res.held : res), error: false };
-      } catch (err) {
-        console.warn('[elevatedClient] provisioner mutex mock probe failed:', err?.message || err);
-        return { held: false, error: true };
-      }
-    }
-    try {
-      const res = await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
-      return { held: Boolean(res?.held), error: false };
-    } catch (err) {
-      console.warn('[elevatedClient] provisioner mutex probe failed:', err?.message || err);
-      return { held: false, error: true };
-    }
+  async function probeMutexState() {
+    return probeProvisionerMutexState({
+      probeProvisionerMutex,
+      psDir,
+      dataDir,
+      logPrefix: 'elevatedClient',
+    });
   }
 
   async function finalizeReconciledPendingJob() {
@@ -800,7 +787,7 @@ export function createElevatedClient({
         bumpSeq();
         return;
       }
-      const probe = await probeProvisionerMutexState();
+      const probe = await probeMutexState();
       if (isClosed()) return;
       if (probe.held || probe.error) {
         scheduleReconcilePoll();
@@ -817,7 +804,7 @@ export function createElevatedClient({
     const cfg = configStore.readConfigSync();
     if (!cfg.pendingJob) return;
 
-    const probe = await probeProvisionerMutexState();
+    const probe = await probeMutexState();
     if (probe.held || probe.error) {
       setJobProgress({
         action: cfg.pendingJob.action || 'job',

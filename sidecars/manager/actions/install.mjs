@@ -135,7 +135,6 @@ export function createInstallActions({
           uninstallDriver: false,
           requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
           bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
-          targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
         });
         assertElevatedOk(elevRes, { onError: setLastErrorBanner });
 
@@ -315,7 +314,6 @@ export function createInstallActions({
                 uninstallDriver: false,
                 requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
                 bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
-                targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
               });
               assertElevatedOk(elevRes);
 
@@ -502,7 +500,6 @@ export function createInstallActions({
                   uninstallDriver: false,
                   requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
                   bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
-                  targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
                 }
               );
               assertElevatedOk(elevRes);
@@ -608,8 +605,19 @@ export function createInstallActions({
         ? false
         : validateBooleanStrict(rawPayload.preserveData, false, 'preserveData');
     const migrationMode = validateMigrationMode(rawPayload.migrationMode, '');
-    if (isAimUpdateOnly && migrationMode === 'in-ram') {
-      throw badRequest('In-RAM temporary RAMDisk migration cannot be used for AIM Toolkit driver upgrades.');
+    if (preserveData === true) {
+      throw badRequest(
+        isAimUpdateOnly
+          ? 'preserveData is not supported for AIM Toolkit updates.'
+          : 'preserveData is not supported for fresh RAMDisk installation.'
+      );
+    }
+    if (migrationMode !== '' && migrationMode !== 'none') {
+      throw badRequest(
+        isAimUpdateOnly
+          ? `Data migration mode '${migrationMode}' is not supported for AIM Toolkit driver upgrades.`
+          : `Data migration mode '${migrationMode}' is not supported for fresh RAMDisk installation.`
+      );
     }
 
     const defaultSource = localInstallerPath ? 'local' : 'pinned';
@@ -721,8 +729,6 @@ export function createInstallActions({
       allowUnpinnedInstaller,
       dismountOtherAimDisks,
       forceDismount,
-      preserveData,
-      migrationMode,
       effectiveUpdateAimSource,
       effectiveUpdateCleanReinstall,
       installCcache,

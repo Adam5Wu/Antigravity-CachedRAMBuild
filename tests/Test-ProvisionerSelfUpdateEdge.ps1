@@ -65,20 +65,10 @@ try {
             Set-MockReleaseRoutes -Server $srv -Tag 'v4.0.0' -ZipBytes $zipV400BadSchema -CatalogBytes $catSchema2Bytes
 
             $null = Invoke-InRunspaceSession -Session $selfUpSess -CaptureConsoleStreams -ScriptText @'
-function Invoke-StageAndSpawnInstallSelf {
-    param([string]$Tag, [string]$InstallDir, [byte[]]$ZipBytes, [switch]$AllowProtocolAlignment, [switch]$TestOnlyTrustSource)
-    $stageDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'crb_selfup_' + [guid]::NewGuid().ToString('N'))
-    try {
-        $null = Expand-ProvisionerZipBytesToTemp -ZipBytes $ZipBytes -DestinationRoot $stageDir -TestOnlyTrustSource:$TestOnlyTrustSource
-        $rc = Invoke-AimActionInstallSelf -InstallDir $InstallDir -LocalSourcePath $stageDir -ReleaseTag $Tag -AllowProtocolAlignment:$AllowProtocolAlignment -TestOnlyTrustSource:$TestOnlyTrustSource
-        if ($rc -ne 0) { throw "In-runspace InstallSelf for '${Tag}' failed (exit $rc)." }
-    }
-    finally {
-        if ([System.IO.Directory]::Exists($stageDir)) {
-            try { Remove-DirectoryReparseSafe -Path $stageDir }
-            catch { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
-        }
-    }
+function Invoke-SpawnStagedInstallSelf {
+    param([string]$StageDir, [string]$Tag, [string]$InstallDir, [switch]$AllowProtocolAlignment, [switch]$TestOnlyTrustSource)
+    $rc = Invoke-AimActionInstallSelf -InstallDir $InstallDir -LocalSourcePath $StageDir -ReleaseTag $Tag -AllowProtocolAlignment:$AllowProtocolAlignment -TestOnlyTrustSource:$TestOnlyTrustSource
+    if ($rc -ne 0) { throw "In-runspace InstallSelf for '${Tag}' failed (exit $rc)." }
 }
 '@
 

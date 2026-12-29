@@ -499,7 +499,7 @@ foreach (`$sub in @('builds', 'cache', 'plugins')) {
 }
 `$tp = Join-Path `$aclRoot 'temp'
 [System.IO.Directory]::CreateDirectory(`$tp) | Out-Null
-Set-CrbDirectorySteadyStateAcl -Path `$tp -IsTempDir
+Set-CrbDirectorySteadyStateAcl -Path `$tp -DirectoryRole 'PrivateUserParent'
 
 `$testsDir = Join-Path `$aclRoot 'tests'
 [System.IO.Directory]::CreateDirectory(`$testsDir) | Out-Null
@@ -508,14 +508,6 @@ Set-CrbDirectorySteadyStateAcl -Path `$testsDir -DirectoryRole 'PrivateUserParen
 `$testsLocksDir = Join-Path `$testsDir '.locks'
 [System.IO.Directory]::CreateDirectory(`$testsLocksDir) | Out-Null
 Set-CrbDirectorySteadyStateAcl -Path `$testsLocksDir -DirectoryRole 'SharedLocksDir'
-
-`$threwConflict = `$false
-try {
-    Set-CrbDirectorySteadyStateAcl -Path `$testsDir -IsTempDir -DirectoryRole 'Standard'
-} catch {
-    `$threwConflict = `$_.Exception.Message -match 'Conflicting parameters'
-}
-if (-not `$threwConflict) { throw 'Expected conflicting -IsTempDir/-DirectoryRole error' }
 
 foreach (`$protDir in @(`$aclRoot, `$tp, `$testsDir)) {
     if (-not ([System.IO.Directory]::GetAccessControl(`$protDir)).AreAccessRulesProtected) {
@@ -545,7 +537,7 @@ foreach (`$expectedChecked in @("`${aclRoot}\", (Join-Path `$aclRoot 'builds'), 
 `$createBothBits = [int64]0x6L
 `$isAdminRun = `$(if ('$($script:IsCurrentAdmin)' -eq 'True') { `$true } else { `$false })
 
-# Verify unconditional kernel-materialized owner ACE allowance on inheriting roles
+# Verify SharedContainer audit without SkipOwnerCheck
 `$buildsPath = Join-Path `$aclRoot 'builds'
 `$sharedAuditNoSkip = @(Test-CrbSingleSteadyStateAclTarget -TargetPath `$buildsPath -DirectoryRole 'SharedContainer')
 if (`$isAdminRun) {
@@ -556,16 +548,6 @@ else {
     if (`$nonOwnerShared.Count -ne 0) {
         throw ("Non-elevated SharedContainer audit must allow kernel-materialized owner ACE and emit only Non-admin owner (got: " + (`$nonOwnerShared -join '; ') + ')')
     }
-}
-
-# Verify legacy 'Standard' maps cleanly to 'SharedContainer'
-Set-CrbDirectorySteadyStateAcl -Path `$buildsPath -DirectoryRole 'Standard'
-if (([System.IO.Directory]::GetAccessControl(`$buildsPath)).AreAccessRulesProtected) {
-    throw 'Legacy Standard alias must map to SharedContainer (AreAccessRulesProtected=false)'
-}
-if ((@(Test-CrbSingleSteadyStateAclTarget -TargetPath `$buildsPath -DirectoryRole 'SharedContainer' -SkipOwnerCheck)).Count -ne 0 -or
-    (@(Test-CrbSingleSteadyStateAclTarget -TargetPath `$buildsPath -DirectoryRole 'Standard' -SkipOwnerCheck)).Count -ne 0) {
-    throw 'Legacy Standard alias must pass both SharedContainer and Standard audit'
 }
 
 # Verify PrivateUserParent (temp\, tests\): Users:(None)RX + AuthUsers:(None)CreateFiles|CreateDirs, child subtree private
@@ -686,7 +668,7 @@ foreach (`$rt in `$roleTargets) {
 `$script:hardenCalls = New-Object System.Collections.Generic.List[string]
 try {
     function Set-CrbDirectorySteadyStateAcl {
-        param([string]`$Path, [string]`$DirectoryRole='Root', [switch]`$IsTempDir)
+        param([string]`$Path, [string]`$DirectoryRole='Root')
         `$script:hardenCalls.Add("`${DirectoryRole}|`${Path}")
     }
     Set-RamDiskSteadyStateAcl -DriveLetter '$($script:substDrive)' -TempRelPath 'sub\temp'
@@ -1009,7 +991,7 @@ Write-Output 'INVENTORY_REQUIRE_LAYOUT_OK'
         try {
             $d = $script:substDrive
 
-            foreach ($badAct in @('Mount', 'Install', 'Unmount', 'SetVolumeLabel')) {
+            foreach ($badAct in @('Mount', 'Install', 'Unmount')) {
                 $rBadNewTmp = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", $badAct, "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-NewTempRelPath", "work\temp")
                 Assert-Equal $rBadNewTmp.ExitCode 1 "-NewTempRelPath must be rejected on -Action $badAct"
                 Assert-True ($rBadNewTmp.Output -match '-NewTempRelPath can only be used with -Action') "Unexpected msg on $badAct`: $($rBadNewTmp.Output)"
@@ -1194,7 +1176,7 @@ function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
 function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') }
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
     return 0
 }
 function New-OnDiskStagingRunDir {
@@ -1265,7 +1247,7 @@ function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) }
 function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
 function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) }
 function Invoke-MountAimVolume {
-    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='')
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
     return 0
 }
 function New-OnDiskStagingRunDir {
@@ -1767,6 +1749,53 @@ Write-Output 'BOOT_HOOK_LIFECYCLE_OK'
         $npInh = & $newSplitRules $true $false $true $true $true $false
         $rNp = @(Test-CrbSteadyStateAclRuleSet -TargetPath 'R:\builds' -DirectoryRole 'SharedContainer' -AreAccessRulesProtected $false -OwnerSid 'S-1-5-32-544' -AccessRules $npInh)
         Assert-True (($rNp -join '; ') -match 'Missing Administrators:\(OI\)\(CI\)F') ("(I)(F) + (I)(OI)(CI)(NP)(IO)(F) must fail; got: " + ($rNp -join '; '))
+    }
+
+    Assert-Test "10. Negative -LinkSource -TestOnlyTrustSource boot-hook isolation (never defaults to Program Files or writes HKLM RunObject)" {
+        $isoChild = Invoke-WithProvisionerMutexTestLock {
+            Invoke-ProvisionerDotSourcedChild @"
+`$script:capturedMountProvDir = ''
+`$script:capturedMountTestOnly = `$false
+function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') }
+function Assert-DriveUnoccupied { param([string]`$DriveLetter, [string]`$MessagePrefix='') }
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
+function Invoke-MountAimVolume {
+    param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$RefreshTrustedAimHashes, `$ExpectedInstalledDigest='', [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource)
+    `$script:capturedMountProvDir = `$ProvisionerInstallDir
+    `$script:capturedMountTestOnly = [bool]`$TestOnlyTrustSource
+    return 0
+}
+
+`$Action = 'Mount'
+`$DriveLetter = 'W'
+`$Label = 'RAMBUILD'
+`$SizeGB = 4
+`$Dynamic = 1
+`$BlockSizeExp = 17
+`$UserSid = 'S-1-5-21-1-2-3'
+`$InstallDir = ''
+`$TestOnlyTrustSource = `$true
+`$rcMount = Invoke-ProvisionerMain -BoundParams @{}
+if (`$rcMount -ne 0) { throw "Mount returned `$rcMount" }
+if (-not `$script:capturedMountTestOnly) { throw 'Mount must propagate -TestOnlyTrustSource to Invoke-MountAimVolume' }
+if ([string]::IsNullOrWhiteSpace(`$script:capturedMountProvDir)) { throw 'Mount must propagate non-empty ProvisionerInstallDir' }
+if (`$script:capturedMountProvDir.TrimEnd('\').Equals('C:\Program Files\CachedRamBuild\Provisioner', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "TestOnlyTrustSource must never default ProvisionerInstallDir to Program Files (got `$(`$script:capturedMountProvDir))"
+}
+
+`$threwHklm = `$false
+try {
+    Set-CrbVolumeBootHook -DriveLetter 'W' -TempRelPath '' -RegistryHive ([Microsoft.Win32.RegistryHive]::LocalMachine) -ProvisionerInstallDir `$script:capturedMountProvDir -TestOnlyTrustSource | Out-Null
+}
+catch {
+    `$threwHklm = `$_.Exception.Message -match 'Refusing to register -TestOnlyTrustSource boot hook into production HKLM'
+}
+if (-not `$threwHklm) { throw 'Set-CrbVolumeBootHook must refuse writing production HKLM RunObject under -TestOnlyTrustSource' }
+Write-Output 'BOOT_HOOK_ISOLATION_OK'
+"@
+        }
+        Assert-Equal $isoChild.ExitCode 0 "Boot-hook isolation child failed: $($isoChild.Output)"
+        Assert-True ($isoChild.Output -match 'BOOT_HOOK_ISOLATION_OK') "Expected BOOT_HOOK_ISOLATION_OK"
     }
 
     Invoke-RegisteredCrbTests -Salt 'ProvisionerVolumeAndAcl'

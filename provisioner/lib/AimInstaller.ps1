@@ -160,8 +160,20 @@ function Remove-StagingDirsSafe {
 
         [Parameter(Mandatory = $false)]
         [AllowEmptyString()]
-        [string]$ExtractDir = ''
+        [string]$ExtractDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$Paths = @()
     )
+
+    $targets = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($Paths)) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) {
+            $targets.Add($p)
+        }
+    }
 
     $eDir = $ExtractDir
     $sDir = $StageDir
@@ -173,9 +185,11 @@ function Remove-StagingDirsSafe {
             $sDir = [string]$StagedPackage.StageDir
         }
     }
+    if (-not [string]::IsNullOrWhiteSpace($eDir)) { $targets.Add($eDir) }
+    if (-not [string]::IsNullOrWhiteSpace($sDir)) { $targets.Add($sDir) }
 
     $cleanupErrors = New-Object System.Collections.Generic.List[string]
-    foreach ($dirToRemove in @($eDir, $sDir)) {
+    foreach ($dirToRemove in $targets) {
         if ([string]::IsNullOrWhiteSpace($dirToRemove)) { continue }
         if (-not [System.IO.Directory]::Exists($dirToRemove)) { continue }
         try {
@@ -968,10 +982,69 @@ function Invoke-CleanReinstallAndMount {
         [string]$ScExe,
 
         [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$InstallerPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ExpectedSha256 = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$AllowUnpinnedInstaller,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$DriveLetter = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$Label = 'RAMBUILD',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$UserSid = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [int]$SizeGB = 4,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Dynamic = 1,
+
+        [Parameter(Mandatory = $false)]
+        [int]$BlockSizeExp = 17,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$ForceDismount,
+
+        [Parameter(Mandatory = $false)]
+        [int]$WaitTimeoutSec = 30,
+
+        [Parameter(Mandatory = $false)]
+        [int]$SetDefenderExclusion = 1,
+
+        [Parameter(Mandatory = $false)]
         [switch]$RequireDriveUnoccupiedBeforeTeardown,
 
         [Parameter(Mandatory = $false)]
-        [switch]$IsUpdateOnly
+        [switch]$IsUpdateOnly,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
     )
 
     $stagedPkg = Expand-VerifiedAimPackage `
@@ -1030,7 +1103,9 @@ function Invoke-CleanReinstallAndMount {
             -UserSid $validSid `
             -WaitTimeoutSec $WaitTimeoutSec `
             -DefenderExclusionFlag $SetDefenderExclusion `
-            -TempRelPath $relTemp)
+            -TempRelPath $relTemp `
+            -ProvisionerInstallDir $ProvisionerInstallDir `
+            -TestOnlyTrustSource:$TestOnlyTrustSource)
     }
     finally {
         Remove-StagingDirsSafe -StagedPackage $stagedPkg

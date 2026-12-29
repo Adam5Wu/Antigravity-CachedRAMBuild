@@ -587,7 +587,10 @@ function Invoke-VmMemoryRampLoop {
                 $allocSz = [math]::Min($stepBytes, ($freeCommit - $allocFloorBytes))
                 if ($allocSz -ge (64L * 1MB)) {
                     $ptr = [CrbNativeMem]::VirtualAlloc([IntPtr]::Zero, [UIntPtr]::new([uint64]$allocSz), 0x3000, 0x04)
-                    if ($ptr -eq [IntPtr]::Zero) { break }
+                    if ($ptr -eq [IntPtr]::Zero) {
+                        $rampStopReason = "AllocFailed"
+                        break
+                    }
                     $chunks.Add([pscustomobject]@{ Ptr = $ptr; Size = $allocSz })
                     $heldBytes += $allocSz
                 }

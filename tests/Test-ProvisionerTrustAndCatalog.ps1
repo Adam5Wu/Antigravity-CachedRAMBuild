@@ -91,7 +91,8 @@ try {
     $script:cliRunspaceSess = New-TestRunspaceSession
 
     Assert-Test "1. Trusted catalog 20260420 default contract, v1.3.0 parameter validation matrix & removal of legacy symbols" {
-        $defRel = Get-DefaultTrustedAimRelease
+        $cat = Get-TrustedAimCatalog
+        $defRel = $cat.releases[[string]$cat.defaultVersion]
         Assert-Equal $defRel.version '20260420' "Default catalog release must be 20260420"
         Assert-Equal $defRel.archiveSha256 '83B88E533DD10917EE38E6B2DE3181C7DABB830C9AFC76CEA366DDC662BBC400' "Default archiveSha256 mismatch"
         foreach ($oldVar in @('PinnedAimVersion', 'PinnedAimInstallerSha256', 'PinnedAimInstalledFiles', 'PinnedAimManifestSha256', 'PinnedAimBinaryHashes')) {
@@ -131,7 +132,7 @@ try {
 
         foreach ($badActArgs in @(
             @("-Action", "Unmount", "-DriveLetter", "W", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest),
-            @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
+            @("-Action", "ApplyInPlaceSettings", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-SetDefenderExclusion", "1", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
         )) {
             $rSignedOnly = Invoke-TestProvisionerCliInProcess -CliArgs $badActArgs
             Assert-Equal $rSignedOnly.ExitCode 1 "Signed-only action with -RefreshTrustedAimHashes must fail ($($badActArgs -join ' '))"
@@ -358,7 +359,8 @@ if ([System.IO.Directory]::Exists(`$staged.StageDir) -or [System.IO.Directory]::
     throw 'Remove-StagingDirsSafe did not clean up staging dirs'
 }
 
-`$baseDef = Get-DefaultTrustedAimRelease
+`$baseCat = Get-TrustedAimCatalog
+`$baseDef = `$baseCat.releases[[string]`$baseCat.defaultVersion]
 `$synthFilesMap = @{}
 foreach (`$k in `$baseDef.installedFiles.Keys) { `$synthFilesMap[`$k] = `$baseDef.installedFiles[`$k] }
 `$synthCat = ConvertTo-NormalizedTrustedAimCatalog -RawCatalog @{
@@ -567,7 +569,7 @@ Write-Output 'ASSERT_TRUST_MATRIX_OK'
         }
     }
 
-    Assert-Test "5. Test-AimLlSigned signed-only escape hatch (Unmount / SetDefenderExclusion / UninstallDriver:false under unsigned drift)" {
+    Assert-Test "5. Test-AimLlSigned signed-only escape hatch (Unmount / ApplyInPlaceSettings -SetDefenderExclusion / UninstallDriver:false under unsigned drift)" {
         $aimEscDir = Join-Path $testRoot "fake_aim_escape"
         $drvEscDir = Join-Path $testRoot "fake_drivers_escape"
         [System.IO.Directory]::CreateDirectory($aimEscDir) | Out-Null
@@ -611,10 +613,11 @@ function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter, `$RegistryH
 function Remove-CrbVolumeBootHook { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='') `$script:removedBootHooks.Add(`$DriveLetter) }
 function Remove-AimDriveRegistryKeys { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='') return @() }
 
-`$Action = 'SetDefenderExclusion'
+`$Action = 'ApplyInPlaceSettings'
 `$DriveLetter = '$testEscDrive'
+`$UserSid = 'S-1-5-21-1-2-3'
 `$SetDefenderExclusion = 1
-if ((Invoke-ProvisionerMain -BoundParams @{}) -ne 0) { throw 'SetDefenderExclusion failed under unsigned drift' }
+if ((Invoke-ProvisionerMain -BoundParams @{ SetDefenderExclusion = 1 }) -ne 0) { throw 'ApplyInPlaceSettings -SetDefenderExclusion failed under unsigned drift' }
 
 `$Action = 'Unmount'
 `$OldDriveLetter = ''
@@ -644,7 +647,8 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
     }
 
     Assert-Test "6. Multi-version catalog auto-seed (matched version/sha), post-install matched check, -CleanReinstall & staged teardown" {
-        $defCatRel = Get-DefaultTrustedAimRelease
+        $cat6 = Get-TrustedAimCatalog
+        $defCatRel = $cat6.releases[[string]$cat6.defaultVersion]
         Assert-Equal $defCatRel.installedFiles.Count 10 "Default release installedFiles must have 10 entries"
         Assert-True ($defCatRel.manifestSha256 -match '^[0-9A-F]{64}$') "manifestSha256 must be uppercase 64-hex"
         Assert-Equal $defCatRel.manifestSha256 (Get-CanonicalAimManifestSha256 -Files $defCatRel.installedFiles) "manifestSha256 must match canonical digest"
@@ -689,8 +693,8 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
         Assert-Equal $rCrUnmount.ExitCode 1 "-CleanReinstall on Unmount must fail"
         Assert-True ($rCrUnmount.Output -match '-CleanReinstall cannot be used with action') "Unexpected msg: $($rCrUnmount.Output)"
 
-        $rCrDef = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "SetDefenderExclusion", "-DriveLetter", "W", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
-        Assert-Equal $rCrDef.ExitCode 1 "-CleanReinstall on SetDefenderExclusion must fail"
+        $rCrDef = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "ApplyInPlaceSettings", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        Assert-Equal $rCrDef.ExitCode 1 "-CleanReinstall on ApplyInPlaceSettings must fail"
 
         $rMountInstNoClean = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
         Assert-Equal $rMountInstNoClean.ExitCode 1 "-InstallerPath on Mount without -CleanReinstall must fail"

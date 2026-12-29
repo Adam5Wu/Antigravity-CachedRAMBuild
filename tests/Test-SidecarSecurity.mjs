@@ -57,7 +57,6 @@ import {
 import {
   hardenDataDirAcls,
   isSubPath,
-  moveDirSameVolume,
   readJsonSafe,
   writeAtomicUtf8,
   runPowerShellJson,
@@ -355,7 +354,6 @@ registerOrderedTests(test, [
     assert.deepEqual(readJsonSafe(path.join(tmpSafe, 'missing.json'), { fallback: 1 }), { fallback: 1 });
     assert.equal(isSubPath(tmpSafe, path.join(tmpSafe, 'sub')), true);
     assert.equal(isSubPath(path.join(tmpSafe, 'sub'), tmpSafe), false);
-    assert.equal(moveDirSameVolume(path.join(tmpSafe, 'missing'), path.join(tmpSafe, 'dest')), false);
   } finally {
     deleteDirectorySafe(tmpSafe);
   }
@@ -797,7 +795,7 @@ registerOrderedTests(test, [
     assert.equal(rebuildArgs[stageIdx + 1], serverStagingDir, 'Server must ignore client-supplied stagingDir');
     assert.equal(rebuildArgs.includes(evilStagingDir), false);
 
-    // Server-side stagingDir authority on update-aim + rejection of migrationMode: 'in-ram'
+    // Server-side stagingDir authority on update-aim + rejection of migrationMode / preserveData
     const rUpdInRam = await fx.apiPost('/api/action', {
       action: 'update-aim',
       updateAim: true,
@@ -807,7 +805,7 @@ registerOrderedTests(test, [
 
     const localPkg = path.join(fx.root, 'local_aim.zip');
     fs.writeFileSync(localPkg, buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-sec') }]));
-    const rUpdOnDisk = await fx.apiPost('/api/action', {
+    const rUpdOnDiskReject = await fx.apiPost('/api/action', {
       action: 'update-aim',
       updateAim: true,
       aimSource: 'local',
@@ -817,7 +815,19 @@ registerOrderedTests(test, [
       preserveData: true,
       stagingDir: evilStagingDir,
     });
-    assert.equal(rUpdOnDisk.status, 200);
+    assert.equal(rUpdOnDiskReject.status, 400, 'update-aim must reject migrationMode: on-disk / preserveData: true with HTTP 400');
+
+    const rUpdNoneOk = await fx.apiPost('/api/action', {
+      action: 'update-aim',
+      updateAim: true,
+      aimSource: 'local',
+      localInstallerPath: localPkg,
+      allowUnpinnedInstaller: true,
+      migrationMode: 'none',
+      preserveData: false,
+      stagingDir: evilStagingDir,
+    });
+    assert.equal(rUpdNoneOk.status, 200);
     const updArgs = fx.elevRequests.at(-1).args;
     const updModeIdx = updArgs.indexOf('-MigrationMode');
     assert.ok(updModeIdx >= 0);
@@ -1623,6 +1633,67 @@ registerOrderedTests(test, [
   } finally {
     await fx.cleanup();
   }
+    },
+  },
+  {
+    name: '11. normalizeConfig & normalizePendingPostRebootMount reject invalid state, sizeGB, blockSizeExp & rootSubfolder',
+    fn: () => {
+  for (const badState of ['', 'bogus', 'ACTIVE', null, 123, {}]) {
+    const cfg = normalizeConfig({ state: badState });
+    assert.equal(cfg.state, 'dormant', `Invalid state=${JSON.stringify(badState)} must fall back to dormant`);
+  }
+  assert.equal(normalizeConfig({ state: ' active ' }).state, 'active');
+
+  for (const badSize of [0, -1, 129, 1.5, '', '   ', true, false, null, 'abc', Number.NaN, Infinity]) {
+    const cfg = normalizeConfig({
+      volume: { sizeGB: badSize },
+      pendingPostRebootMount: { driveLetter: 'R', sizeGB: badSize },
+    });
+    assert.equal(cfg.volume.sizeGB, 4, `volume.sizeGB=${JSON.stringify(badSize)} must fall back to 4`);
+    assert.equal(cfg.pendingPostRebootMount.sizeGB, 4, `pendingPostRebootMount.sizeGB=${JSON.stringify(badSize)} must fall back to 4`);
+  }
+  const okSize = normalizeConfig({
+    volume: { sizeGB: 16 },
+    pendingPostRebootMount: { driveLetter: 'R', sizeGB: 32 },
+  });
+  assert.equal(okSize.volume.sizeGB, 16);
+  assert.equal(okSize.pendingPostRebootMount.sizeGB, 32);
+
+  for (const badBlock of [11, 31, 17.5, '', '  ', true, false, null, 'xyz', -17]) {
+    const cfg = normalizeConfig({
+      volume: { blockSizeExp: badBlock },
+      pendingPostRebootMount: { driveLetter: 'R', blockSizeExp: badBlock },
+    });
+    assert.equal(cfg.volume.blockSizeExp, 17, `volume.blockSizeExp=${JSON.stringify(badBlock)} must fall back to 17`);
+    assert.equal(cfg.pendingPostRebootMount.blockSizeExp, 17, `pendingPostRebootMount.blockSizeExp=${JSON.stringify(badBlock)} must fall back to 17`);
+  }
+  const okBlock = normalizeConfig({
+    volume: { blockSizeExp: 20 },
+    pendingPostRebootMount: { driveLetter: 'R', blockSizeExp: 14 },
+  });
+  assert.equal(okBlock.volume.blockSizeExp, 20);
+  assert.equal(okBlock.pendingPostRebootMount.blockSizeExp, 14);
+
+  for (const badSub of ['../evil', 'bad space', 'builds', 'cache/sub', 'C:\\foo', 'CON', 123, true]) {
+    const cfg = normalizeConfig({
+      build: { rootSubfolder: badSub },
+      pendingPostRebootMount: {
+        driveLetter: 'R',
+        rootSubfolder: badSub,
+        previousRootSubfolder: badSub,
+      },
+    });
+    assert.equal(cfg.build.rootSubfolder, '', `build.rootSubfolder=${JSON.stringify(badSub)} must fall back to ''`);
+    assert.equal(cfg.pendingPostRebootMount.rootSubfolder, '', `pendingPostRebootMount.rootSubfolder=${JSON.stringify(badSub)} must fall back to ''`);
+    assert.equal(cfg.pendingPostRebootMount.previousRootSubfolder, '', `pendingPostRebootMount.previousRootSubfolder=${JSON.stringify(badSub)} must fall back to ''`);
+  }
+  const okSub = normalizeConfig({
+    build: { rootSubfolder: 'work/crb' },
+    pendingPostRebootMount: { driveLetter: 'R', rootSubfolder: 'next/crb', previousRootSubfolder: 'prev/crb' },
+  });
+  assert.equal(okSub.build.rootSubfolder, 'work\\crb');
+  assert.equal(okSub.pendingPostRebootMount.rootSubfolder, 'next\\crb');
+  assert.equal(okSub.pendingPostRebootMount.previousRootSubfolder, 'prev\\crb');
     },
   },
 ], { salt: 'crb-sidecar-security' });

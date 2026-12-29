@@ -17,9 +17,7 @@ $neededMB = 0
 [void][int]::TryParse([string](Get-CrbPsProp -Object $argsObj -Name 'neededMB' -Default 0), [ref]$neededMB)
 if ($neededMB -lt 0) { $neededMB = 0 }
 
-$corePs = Join-Path $toolsDir 'lib\CrbCore.ps1'
 $warmupPs = Join-Path $toolsDir 'lib\CrbVmWarmup.ps1'
-. $corePs
 . $warmupPs
 
 try {

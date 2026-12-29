@@ -12,7 +12,7 @@ function Test-ProvisionerMutexName {
             $m = [System.Threading.Mutex]::OpenExisting($MutexName)
         }
         catch [System.Threading.WaitHandleCannotBeOpenedException] {
-            return [ordered]@{ found = $true; held = $false; abandoned = $false; unverified = $false }
+            return [ordered]@{ found = $false; held = $false; abandoned = $false; unverified = $false }
         }
         catch [System.UnauthorizedAccessException] {
             return [ordered]@{ found = $true; held = $true; abandoned = $false; unverified = $true }

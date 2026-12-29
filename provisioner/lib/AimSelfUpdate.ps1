@@ -9,55 +9,6 @@
 # Version, Tag, Manifest & Path Helpers (Zero C# Type Compilation)
 # ==============================================================================
 
-function Test-IsProgramFilesSubpath {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$Path = ''
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        return $false
-    }
-
-    try {
-        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
-    }
-    catch {
-        return $false
-    }
-
-    $pfCandidates = New-Object System.Collections.Generic.List[string]
-    foreach ($p in @(
-        $env:ProgramFiles,
-        ${env:ProgramFiles(x86)},
-        $env:ProgramW6432,
-        [System.Environment]::GetFolderPath('ProgramFiles'),
-        [System.Environment]::GetFolderPath('ProgramFilesX86')
-    )) {
-        if (-not [string]::IsNullOrWhiteSpace($p)) {
-            try {
-                $pfFull = [System.IO.Path]::GetFullPath($p).TrimEnd('\')
-                if (-not ($pfCandidates -contains $pfFull)) {
-                    $pfCandidates.Add($pfFull)
-                }
-            }
-            catch {}
-        }
-    }
-
-    foreach ($pf in $pfCandidates) {
-        if ($full.Equals($pf, [System.StringComparison]::OrdinalIgnoreCase) -or
-            $full.StartsWith($pf + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-            return $true
-        }
-    }
-
-    return $false
-}
-
 function Test-ValidReleaseTag {
     [CmdletBinding()]
     param(
@@ -1071,33 +1022,6 @@ function Assert-ProvisionerSourceTreeSafe {
     }
 }
 
-function Remove-ProvisionerStagingDirsSafe {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyCollection()]
-        [AllowNull()]
-        [string[]]$Paths = @()
-    )
-
-    $cleanupErrors = New-Object System.Collections.Generic.List[string]
-    foreach ($dirPath in @($Paths)) {
-        if ([string]::IsNullOrWhiteSpace($dirPath)) { continue }
-        if (-not [System.IO.Directory]::Exists($dirPath)) { continue }
-        try {
-            Remove-DirectoryReparseSafe -Path $dirPath
-        }
-        catch {
-            $errMsg = $_.Exception.Message
-            [Console]::Error.WriteLine("[cached-ram-build] ERROR: SAFE_DELETE_FAILED path='${dirPath}' message=${errMsg}")
-            $cleanupErrors.Add("Reparse-safe cleanup failed for '${dirPath}': ${errMsg}")
-        }
-    }
-    if ($cleanupErrors.Count -gt 0) {
-        throw ($cleanupErrors -join '; ')
-    }
-}
-
 function Resolve-InstallSelfSourceTree {
     [CmdletBinding()]
     param(
@@ -1425,7 +1349,7 @@ function Invoke-AimActionInstallSelf {
     }
     finally {
         try {
-            Remove-ProvisionerStagingDirsSafe -Paths @($tempExtractDir, $newStageDir)
+            Remove-StagingDirsSafe -Paths @($tempExtractDir, $newStageDir)
         }
         finally {
             Exit-ProvisionerInstallMutex -Handle $installMutex
@@ -1437,17 +1361,17 @@ function Invoke-AimActionInstallSelf {
 # Unified Autonomous SelfUpdate (Zero C# Type Compilation)
 # ==============================================================================
 
-function Invoke-StageAndSpawnInstallSelf {
+function Invoke-SpawnStagedInstallSelf {
     [CmdletBinding()]
     param(
+        [Parameter(Mandatory = $true)]
+        [string]$StageDir,
+
         [Parameter(Mandatory = $true)]
         [string]$Tag,
 
         [Parameter(Mandatory = $true)]
         [string]$InstallDir,
-
-        [Parameter(Mandatory = $true)]
-        [byte[]]$ZipBytes,
 
         [Parameter(Mandatory = $false)]
         [switch]$AllowProtocolAlignment,
@@ -1456,51 +1380,37 @@ function Invoke-StageAndSpawnInstallSelf {
         [switch]$TestOnlyTrustSource
     )
 
-    $stageBase = if ($TestOnlyTrustSource) {
-        [System.IO.Path]::GetTempPath()
+    $stagedEntry = [System.IO.Path]::Combine($StageDir, 'Elevated-AimProvisioner.ps1')
+
+    $psExe = Join-Path $PSHOME 'powershell.exe'
+    $childArgs = New-Object System.Collections.Generic.List[string]
+    $childArgs.Add('-NoProfile')
+    $childArgs.Add('-ExecutionPolicy')
+    $childArgs.Add('Bypass')
+    $childArgs.Add('-File')
+    $childArgs.Add($stagedEntry)
+    $childArgs.Add('-Action')
+    $childArgs.Add('InstallSelf')
+    $childArgs.Add('-InstallDir')
+    $childArgs.Add($InstallDir)
+    $childArgs.Add('-ReleaseTag')
+    $childArgs.Add($Tag)
+    if ($AllowProtocolAlignment) {
+        $childArgs.Add('-AllowProtocolAlignment')
     }
-    else {
-        Assert-AdminOnlyStagingBase
+    if ($TestOnlyTrustSource) {
+        $childArgs.Add('-TestOnlyTrustSource')
     }
 
-    $stageDir = [System.IO.Path]::Combine($stageBase, 'crb_selfup_' + [guid]::NewGuid().ToString('N'))
-    try {
-        $null = Expand-ProvisionerZipBytesToTemp -ZipBytes $ZipBytes -DestinationRoot $stageDir -TestOnlyTrustSource:$TestOnlyTrustSource
-        $stagedEntry = [System.IO.Path]::Combine($stageDir, 'Elevated-AimProvisioner.ps1')
-
-        $psExe = Join-Path $PSHOME 'powershell.exe'
-        $childArgs = New-Object System.Collections.Generic.List[string]
-        $childArgs.Add('-NoProfile')
-        $childArgs.Add('-ExecutionPolicy')
-        $childArgs.Add('Bypass')
-        $childArgs.Add('-File')
-        $childArgs.Add($stagedEntry)
-        $childArgs.Add('-Action')
-        $childArgs.Add('InstallSelf')
-        $childArgs.Add('-InstallDir')
-        $childArgs.Add($InstallDir)
-        $childArgs.Add('-ReleaseTag')
-        $childArgs.Add($Tag)
-        if ($AllowProtocolAlignment) {
-            $childArgs.Add('-AllowProtocolAlignment')
-        }
-        if ($TestOnlyTrustSource) {
-            $childArgs.Add('-TestOnlyTrustSource')
-        }
-
-        $res = Invoke-NativeProcess -FilePath $psExe -Arguments @($childArgs.ToArray()) -TimeoutMs 120000
-        if (-not [string]::IsNullOrWhiteSpace($res.StdOut)) {
-            [Console]::Out.Write($res.StdOut)
-        }
-        if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
-            [Console]::Error.Write($res.StdErr)
-        }
-        if ($res.ExitCode -ne 0) {
-            throw "Child InstallSelf for '${Tag}' failed (exit $($res.ExitCode))."
-        }
+    $res = Invoke-NativeProcess -FilePath $psExe -Arguments @($childArgs.ToArray()) -TimeoutMs 120000
+    if (-not [string]::IsNullOrWhiteSpace($res.StdOut)) {
+        [Console]::Out.Write($res.StdOut)
     }
-    finally {
-        Remove-ProvisionerStagingDirsSafe -Paths @($stageDir)
+    if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
+        [Console]::Error.Write($res.StdErr)
+    }
+    if ($res.ExitCode -ne 0) {
+        throw "Child InstallSelf for '${Tag}' failed (exit $($res.ExitCode))."
     }
 }
 
@@ -1588,7 +1498,7 @@ function Read-LocalCatalogVersionInfo {
     }
 }
 
-function Invoke-ProbeProvisionerZipRelease {
+function Invoke-WithStagedProvisionerRelease {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -1597,8 +1507,8 @@ function Invoke-ProbeProvisionerZipRelease {
         [Parameter(Mandatory = $true)]
         [int]$TimeoutMs,
 
-        [Parameter(Mandatory = $true)]
-        [string]$ProbePrefix,
+        [Parameter(Mandatory = $false)]
+        [string]$StagePrefix = 'crb_stage',
 
         [Parameter(Mandatory = $false)]
         [switch]$BestEffort,
@@ -1608,7 +1518,10 @@ function Invoke-ProbeProvisionerZipRelease {
 
         [Parameter(Mandatory = $false)]
         [AllowEmptyString()]
-        [string]$MockGitHubBaseUrl = ''
+        [string]$MockGitHubBaseUrl = '',
+
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Callback
     )
 
     $zipData = $null
@@ -1622,30 +1535,37 @@ function Invoke-ProbeProvisionerZipRelease {
     }
     catch {
         if ($BestEffort -and (Test-IsNetworkException -Exception $_.Exception)) {
-            return [pscustomobject]@{ Offline = $true; ZipData = $null; Info = $null }
+            return [pscustomobject]@{ Offline = $true; Info = $null; Result = $null }
         }
         throw
     }
 
-    $probeBase = if ($TestOnlyTrustSource) {
+    $stageBase = if ($TestOnlyTrustSource) {
         [System.IO.Path]::GetTempPath()
     }
     else {
         Assert-AdminOnlyStagingBase
     }
-    $probeDir = [System.IO.Path]::Combine($probeBase, "${ProbePrefix}_" + [guid]::NewGuid().ToString('N'))
+    $stageDir = [System.IO.Path]::Combine($stageBase, "${StagePrefix}_" + [guid]::NewGuid().ToString('N'))
     $info = $null
+    $cbResult = $null
     try {
-        $info = Expand-ProvisionerZipBytesToTemp -ZipBytes $zipData.Bytes -DestinationRoot $probeDir -TestOnlyTrustSource:$TestOnlyTrustSource
+        $info = Expand-ProvisionerZipBytesToTemp -ZipBytes $zipData.Bytes -DestinationRoot $stageDir -TestOnlyTrustSource:$TestOnlyTrustSource
+        $staged = [pscustomobject]@{
+            StageDir = $stageDir
+            ZipData  = $zipData
+            Info     = $info
+        }
+        $cbResult = & $Callback $staged
     }
     finally {
-        Remove-ProvisionerStagingDirsSafe -Paths @($probeDir)
+        Remove-StagingDirsSafe -Paths @($stageDir)
     }
 
     return [pscustomobject]@{
         Offline = $false
-        ZipData = $zipData
         Info    = $info
+        Result  = $cbResult
     }
 }
 
@@ -1656,7 +1576,7 @@ function Invoke-SelfUpdateFastPath {
         [string]$LatestTag,
 
         [Parameter(Mandatory = $true)]
-        [pscustomobject]$LatestZipData,
+        [string]$StageDir,
 
         [Parameter(Mandatory = $true)]
         [pscustomobject]$LatestInfo,
@@ -1681,6 +1601,10 @@ function Invoke-SelfUpdateFastPath {
         [Parameter(Mandatory = $false)]
         [switch]$TestOnlyTrustSource
     )
+
+    if ((-not [string]::IsNullOrWhiteSpace($TargetTag)) -and ((Compare-SemVerStrings -Left $TargetTag -Right $LatestInfo.Meta.version) -gt 0)) {
+        return $false
+    }
 
     $needsZipInstall = $false
     if ($null -eq $InstalledMeta) {
@@ -1707,10 +1631,10 @@ function Invoke-SelfUpdateFastPath {
 
     if ($needsZipInstall) {
         $allowAlign = ($null -ne $InstalledMeta) -and ([int]$InstalledMeta.protocol -gt $MaxProtocol)
-        Invoke-StageAndSpawnInstallSelf `
+        Invoke-SpawnStagedInstallSelf `
+            -StageDir $StageDir `
             -Tag $LatestTag `
             -InstallDir $TargetInstallDir `
-            -ZipBytes $LatestZipData.Bytes `
             -AllowProtocolAlignment:$allowAlign `
             -TestOnlyTrustSource:$TestOnlyTrustSource
         [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_OK')
@@ -1775,14 +1699,33 @@ function Invoke-SelfUpdateTargetAlignment {
         }
     }
 
-    $probe = Invoke-ProbeProvisionerZipRelease `
+    $stageRes = Invoke-WithStagedProvisionerRelease `
         -Tag $TargetTag `
         -TimeoutMs $NetTimeoutMs `
-        -ProbePrefix 'crb_tgt' `
+        -StagePrefix 'crb_tgt' `
         -BestEffort:$BestEffort `
         -TestOnlyTrustSource:$TestOnlyTrustSource `
-        -MockGitHubBaseUrl $MockGitHubBaseUrl
-    if ($probe.Offline) {
+        -MockGitHubBaseUrl $MockGitHubBaseUrl `
+        -Callback {
+            param($Staged)
+            $targetInfo = $Staged.Info
+            if ($targetInfo.Meta.releaseTag -ne $TargetTag) {
+                throw "Target release '${TargetTag}' manifest-meta.json releaseTag mismatch: '$($targetInfo.Meta.releaseTag)'."
+            }
+            if ([int]$targetInfo.Meta.protocol -gt $MaxProtocol) {
+                throw "Target release '${TargetTag}' protocol $($targetInfo.Meta.protocol) exceeds -MaxProtocol ${MaxProtocol}."
+            }
+
+            $allowAlign = ($null -ne $InstalledMeta) -and ([int]$InstalledMeta.protocol -gt $MaxProtocol)
+            Invoke-SpawnStagedInstallSelf `
+                -StageDir $Staged.StageDir `
+                -Tag $TargetTag `
+                -InstallDir $TargetInstallDir `
+                -AllowProtocolAlignment:$allowAlign `
+                -TestOnlyTrustSource:$TestOnlyTrustSource
+            return $true
+        }
+    if ($stageRes.Offline) {
         return [pscustomobject]@{
             Offline          = $true
             DidAlignment     = $false
@@ -1790,23 +1733,6 @@ function Invoke-SelfUpdateTargetAlignment {
             LocalCatalogInfo = $null
         }
     }
-
-    $targetZipData = $probe.ZipData
-    $targetInfo = $probe.Info
-    if ($targetInfo.Meta.releaseTag -ne $TargetTag) {
-        throw "Target release '${TargetTag}' manifest-meta.json releaseTag mismatch: '$($targetInfo.Meta.releaseTag)'."
-    }
-    if ([int]$targetInfo.Meta.protocol -gt $MaxProtocol) {
-        throw "Target release '${TargetTag}' protocol $($targetInfo.Meta.protocol) exceeds -MaxProtocol ${MaxProtocol}."
-    }
-
-    $allowAlign = ($null -ne $InstalledMeta) -and ([int]$InstalledMeta.protocol -gt $MaxProtocol)
-    Invoke-StageAndSpawnInstallSelf `
-        -Tag $TargetTag `
-        -InstallDir $TargetInstallDir `
-        -ZipBytes $targetZipData.Bytes `
-        -AllowProtocolAlignment:$allowAlign `
-        -TestOnlyTrustSource:$TestOnlyTrustSource
 
     $newMeta = Read-ProvisionerJson -ProvisionerJsonPath ([System.IO.Path]::Combine($TargetInstallDir, 'provisioner.json')) -TestOnlyTrustSource:$TestOnlyTrustSource
     $newCatInfo = Read-LocalCatalogVersionInfo -CatalogPath $LocalCatPath
@@ -1979,34 +1905,39 @@ function Invoke-AimActionSelfUpdate {
         $latestSem = ConvertFrom-SemVerString -Version $latestTag
         $sameMajor = ($null -eq $refMajor) -or ($latestSem.Major -eq $refMajor)
         if ($sameMajor) {
-            $probe = Invoke-ProbeProvisionerZipRelease `
+            $stageRes = Invoke-WithStagedProvisionerRelease `
                 -Tag $latestTag `
                 -TimeoutMs $netTimeoutMs `
-                -ProbePrefix 'crb_probe' `
+                -StagePrefix 'crb_probe' `
                 -BestEffort:$BestEffort `
                 -TestOnlyTrustSource:$TestOnlyTrustSource `
-                -MockGitHubBaseUrl $MockGitHubBaseUrl
-            if ($probe.Offline) {
+                -MockGitHubBaseUrl $MockGitHubBaseUrl `
+                -Callback {
+                    param($Staged)
+                    $info = $Staged.Info
+                    if ($info.Meta.releaseTag -ne $latestTag) {
+                        throw "Latest release '${latestTag}' manifest-meta.json releaseTag mismatch: '$($info.Meta.releaseTag)'."
+                    }
+                    if ([int]$info.Meta.protocol -le $MaxProtocol) {
+                        return (Invoke-SelfUpdateFastPath `
+                            -LatestTag $latestTag `
+                            -StageDir $Staged.StageDir `
+                            -LatestInfo $info `
+                            -InstalledMeta $installedMeta `
+                            -LocalCatalogInfo $localCatalogInfo `
+                            -MaxProtocol $MaxProtocol `
+                            -TargetTag $TargetTag `
+                            -TargetInstallDir $targetInstallDir `
+                            -TestOnlyTrustSource:$TestOnlyTrustSource)
+                    }
+                    return $false
+                }
+            if ($stageRes.Offline) {
                 [Console]::Out.WriteLine('[cached-ram-build] STATUS=SYNC_SKIPPED_OFFLINE')
                 return 0
             }
-            $latestInfo = $probe.Info
-            if ($latestInfo.Meta.releaseTag -ne $latestTag) {
-                throw "Latest release '${latestTag}' manifest-meta.json releaseTag mismatch: '$($latestInfo.Meta.releaseTag)'."
-            }
-            if ([int]$latestInfo.Meta.protocol -le $MaxProtocol) {
-                $handled = Invoke-SelfUpdateFastPath `
-                    -LatestTag $latestTag `
-                    -LatestZipData $probe.ZipData `
-                    -LatestInfo $latestInfo `
-                    -InstalledMeta $installedMeta `
-                    -LocalCatalogInfo $localCatalogInfo `
-                    -MaxProtocol $MaxProtocol `
-                    -TargetTag $TargetTag `
-                    -TargetInstallDir $targetInstallDir `
-                    -TestOnlyTrustSource:$TestOnlyTrustSource
-                if ($handled) { return 0 }
-            }
+            $latestInfo = $stageRes.Info
+            if ($stageRes.Result -eq $true) { return 0 }
         }
     }
 

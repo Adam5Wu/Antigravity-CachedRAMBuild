@@ -452,3 +452,78 @@ function Exit-ProvisionerActiveMutex {
         try { $Handle.Mutex.Dispose() } catch {}
     }
 }
+
+function Test-IsProgramFilesSubpath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [Alias('Candidate')]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$Path = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $false
+    }
+
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    }
+    catch {
+        return $false
+    }
+
+    $pfCandidates = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramW6432,
+        [System.Environment]::GetFolderPath('ProgramFiles'),
+        [System.Environment]::GetFolderPath('ProgramFilesX86')
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) {
+            try {
+                $pfFull = [System.IO.Path]::GetFullPath($p).TrimEnd('\')
+                if (-not ($pfCandidates -contains $pfFull)) {
+                    $pfCandidates.Add($pfFull)
+                }
+            }
+            catch {}
+        }
+    }
+
+    foreach ($pf in $pfCandidates) {
+        if ($full.Equals($pf, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $full.StartsWith($pf + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function ConvertFrom-TempRelPathBase64 {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPathB64 = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($TempRelPathB64)) {
+        return $null
+    }
+    if ($TempRelPathB64.Length -gt 512) {
+        throw '-TempRelPathB64 exceeds maximum length (512 characters).'
+    }
+    try {
+        $b64Bytes = [System.Convert]::FromBase64String($TempRelPathB64)
+        $b64Str = ([System.Text.UTF8Encoding]::new($false, $true)).GetString($b64Bytes)
+    }
+    catch {
+        throw "Invalid -TempRelPathB64: $($_.Exception.Message)"
+    }
+    return (Assert-SafeOptionalTempRelPath -TempRelPath $b64Str)
+}

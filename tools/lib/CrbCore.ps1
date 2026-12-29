@@ -1,6 +1,16 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+$_crbFileAtomicPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\FileAtomic.ps1"))
+if ((-not (Get-Command 'Write-FileAtomicUtf8' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbFileAtomicPath)) {
+    . $_crbFileAtomicPath
+}
+$_crbTestScratchPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\TestRamScratch.ps1"))
+if ((-not (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbTestScratchPath)) {
+    . $_crbTestScratchPath
+}
+Remove-Variable -Name _crbFileAtomicPath, _crbTestScratchPath -ErrorAction SilentlyContinue
+
 $script:CrbProjectsMutexName = "Local\Crb-ProjectsJson"
 $script:CrbConfigMutexName = "Local\Crb-ConfigJson"
 $script:CrbBuildMutexPrefix = "Local\Antigravity-CRB-Build-"
@@ -60,7 +70,7 @@ function Get-CrbJsonPropertyValue {
 
     return $val
 }
-New-Alias -Name Get-CrbPsProp -Value Get-CrbJsonPropertyValue -Scope Global -Force
+New-Alias -Name Get-CrbPsProp -Value Get-CrbJsonPropertyValue -Force
 
 function Format-CrbNativeArgument {
     [CmdletBinding()]
@@ -753,27 +763,6 @@ function Resolve-CrbCallerPath {
     return (Resolve-NormalizedPath -Path $combined)
 }
 
-function Test-IsSubPath {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$ParentPath,
-
-        [Parameter(Mandatory = $true)]
-        [string]$ChildPath
-    )
-
-    $normParent = Resolve-NormalizedPath -Path $ParentPath
-    $normChild = Resolve-NormalizedPath -Path $ChildPath
-
-    if ($normChild.Equals($normParent, [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $true
-    }
-
-    $prefix = $normParent.TrimEnd('\') + "\"
-    return $normChild.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
-}
-
 function Get-CrbAppDataDir {
     [CmdletBinding()]
     param()
@@ -842,51 +831,7 @@ function Write-TextFileAtomicUtf8NoBom {
         [string]$Content
     )
 
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $parentDir = [System.IO.Path]::GetDirectoryName($fullPath)
-    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and (-not [System.IO.Directory]::Exists($parentDir))) {
-        [System.IO.Directory]::CreateDirectory($parentDir) | Out-Null
-    }
-
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $tmpPath = "$fullPath.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
-
-    try {
-        [System.IO.File]::WriteAllText($tmpPath, $Content, $utf8NoBom)
-
-        $maxAttempts = 8
-        $lastErr = $null
-        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-            try {
-                if ([System.IO.File]::Exists($fullPath)) {
-                    [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
-                }
-                else {
-                    [System.IO.File]::Move($tmpPath, $fullPath)
-                }
-                $lastErr = $null
-                break
-            }
-            catch {
-                $lastErr = $_
-                if ($attempt -lt $maxAttempts) {
-                    Start-Sleep -Milliseconds (25 * $attempt)
-                }
-            }
-        }
-
-        if ($null -ne $lastErr) {
-            throw $lastErr
-        }
-    }
-    finally {
-        if ([System.IO.File]::Exists($tmpPath)) {
-            try {
-                [System.IO.File]::Delete($tmpPath)
-            }
-            catch {}
-        }
-    }
+    Write-FileAtomicUtf8 -Path $Path -Content $Content -EnsureParentDir
 }
 
 function Invoke-WithCrbMutex {
@@ -1045,34 +990,10 @@ function Get-SanitizedCrbUserKey {
         [string]$UserSid = ''
     )
 
-    $effectiveUser = $Username
-    if ([string]::IsNullOrWhiteSpace($effectiveUser)) {
-        $effectiveUser = [Environment]::UserName
-    }
-    $rawUser = if ($null -eq $effectiveUser) { '' } else { $effectiveUser.Trim().ToLowerInvariant() }
-    $safeUser = [regex]::Replace($rawUser, '[^a-z0-9._-]+', '_')
-    $safeUser = [regex]::Replace($safeUser, '^[._]+|[._]+$', '')
-    if ([string]::IsNullOrWhiteSpace($safeUser) -or ($safeUser -match '^\.+$')) {
-        $safeUser = 'user'
-    }
-    $userStem = ($safeUser.Split('.', 2))[0]
-    if ($userStem -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
-        $safeUser = "u_$safeUser"
-    }
-
-    $effectiveSid = $UserSid
-    if (-not $PSBoundParameters.ContainsKey('UserSid')) {
-        try {
-            $effectiveSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        }
-        catch {
-            $effectiveSid = ''
-        }
-    }
-    $sidStr = if ($null -eq $effectiveSid) { '' } else { $effectiveSid.Trim() }
-    $rid = if ($sidStr -match '-(\d+)$') { $Matches[1] } else { '0' }
-
-    return "${safeUser}_${rid}"
+    $fwd = @{}
+    if ($PSBoundParameters.ContainsKey('Username')) { $fwd['Username'] = $Username }
+    if ($PSBoundParameters.ContainsKey('UserSid')) { $fwd['UserSid'] = $UserSid }
+    return (Get-AgyTestSanitizedUserKey @fwd)
 }
 
 function Get-CrbUserTempDir {

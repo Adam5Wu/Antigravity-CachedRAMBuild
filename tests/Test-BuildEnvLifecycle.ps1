@@ -234,6 +234,29 @@ foreach (`$helper in @('Get-ProjectRamContext', 'Acquire-RamBuildLock', 'Prepare
         throw "Enter-BuildEnv leaked helper function '`$helper' into caller scope!"
     }
 }
+`$retainedAliases = @(
+    'Apply-CrbEnvOverrides', 'Prepare-ProjectBuildEnv', 'Normalize-RamDiskRoot',
+    'Upsert-CrbProjectEntry', 'Ensure-RamDiskBaseLayout', 'Get-CrbPsProp',
+    'Ensure-ProjectBuildJunctions', 'Relink-ProjectJunctions',
+    'Acquire-RamBuildLock', 'Release-RamBuildLock'
+)
+`$deadAliases = @('Ensure-GitExcludePattern', 'Heal-ProjectDanglingJunctions')
+foreach (`$al in (`$retainedAliases + `$deadAliases)) {
+    if (Test-Path -LiteralPath "Alias:\`$al") {
+        throw "Enter-BuildEnv leaked alias '`$al' into caller Alias:\ scope!"
+    }
+}
+# Verify inside an isolated child scriptblock that dot-sourcing _RamBuildCommon.ps1 defines all 10 retained aliases and omits the 2 dead aliases
+& {
+    param(`$commonPs, `$ret, `$dead)
+    . `$commonPs
+    foreach (`$a in `$ret) {
+        if (-not (Test-Path -LiteralPath "Alias:\`$a")) { throw "Expected retained alias '`$a' in _RamBuildCommon.ps1 scope" }
+    }
+    foreach (`$d in `$dead) {
+        if (Test-Path -LiteralPath "Alias:\`$d") { throw "Dead alias '`$d' must be removed from _RamBuildCommon.ps1 scope" }
+    }
+} '$commonScript' `$retainedAliases `$deadAliases
 if (-not (Test-Path -LiteralPath 'Function:\global:Invoke-VmMemoryWarmup')) {
     throw 'Invoke-VmMemoryWarmup not exported globally'
 }
@@ -345,6 +368,35 @@ Write-Output 'CATCHABLE_THROW_OK'
             $detachDormantRes = Invoke-InRunspaceSession -Session $sessShared -WorkingDirectory $wtDir -ScriptText "& '$manageScript' -Detach -ProjectPath '$wtDir'"
             Assert-Equal $detachDormantRes.ExitCode 0 "Manage-BuildRamDisk -Detach in Dormant failed: $($detachDormantRes.Output)"
             Assert-True (-not (Test-PathEntryExists -Path (Join-Path $wtDir ".pio"))) "Detach must unlink .pio junction in Dormant"
+
+            # Active-lock refusal for Manage-BuildRamDisk -Attach [-Migrate]
+            Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
+            $ssdPioDir = Join-Path $wtDir ".pio"
+            [System.IO.Directory]::CreateDirectory($ssdPioDir) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $ssdPioDir "ssd_marker.txt"), "ssd-data")
+            [System.IO.Directory]::CreateDirectory($wtLockDir) | Out-Null
+            $lockSleeper2 = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\ping.exe") -ArgumentList @("-n", "61", "127.0.0.1") -WindowStyle Hidden -PassThru
+            $lFt2 = $lockSleeper2.StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)
+            $wtLockFile2 = Join-Path $wtLockDir "$($lockSleeper2.Id)-$lFt2.json"
+            [System.IO.File]::WriteAllText($wtLockFile2, "{`"pid`":$($lockSleeper2.Id),`"startFileTimeUtc`":`"$lFt2`",`"kind`":`"build`"}")
+            try {
+                $attachLocked = & $invokeViaPs "& '$manageScript' -Attach -Migrate -ProjectPath '$wtDir'"
+                Assert-True ($attachLocked.ExitCode -ne 0) "Manage-BuildRamDisk -Attach -Migrate -ProjectPath must fail closed when active lock is held: $($attachLocked.Output)"
+                Assert-True ($attachLocked.Output -match 'Cannot -Attach.*active RAMDisk lock') "Expected active-lock refusal message on -Attach -Migrate -ProjectPath: $($attachLocked.Output)"
+                Assert-True (-not (Test-IsDirectoryJunction -Path $ssdPioDir)) "-Attach -Migrate must NOT replace .pio with junction while active lock is held"
+                Assert-True ([System.IO.File]::Exists((Join-Path $ssdPioDir "ssd_marker.txt"))) "SSD .pio data must remain untouched when -Attach -Migrate refuses active lock"
+
+                $attachOmitted = & $invokeViaPs "& '$manageScript' -Attach -Migrate"
+                Assert-Equal $attachOmitted.ExitCode 0 "Manage-BuildRamDisk -Attach -Migrate without -ProjectPath must warn and skip cleanly: $($attachOmitted.Output)"
+                Assert-True ($attachOmitted.Output -match 'Skipping -Attach.*active RAMDisk lock') "Expected Skipping -Attach warning without -ProjectPath: $($attachOmitted.Output)"
+                Assert-True (-not (Test-IsDirectoryJunction -Path $ssdPioDir)) "Omitted -ProjectPath -Attach -Migrate must NOT replace .pio with junction while active lock is held"
+                Assert-True ([System.IO.File]::Exists((Join-Path $ssdPioDir "ssd_marker.txt"))) "SSD .pio data must remain untouched when omitted -ProjectPath -Attach -Migrate skips active lock"
+            }
+            finally {
+                Remove-Item -LiteralPath $wtLockFile2 -Force -ErrorAction SilentlyContinue
+                if (-not $lockSleeper2.HasExited) { try { $lockSleeper2.Kill(); $lockSleeper2.WaitForExit(3000) | Out-Null } catch {} }
+                Remove-DirectoryTreeSafe -Path $ssdPioDir
+            }
         }
         finally {
             if ($null -ne $lockSleeper -and (-not $lockSleeper.HasExited)) {

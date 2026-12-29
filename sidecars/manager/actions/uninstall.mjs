@@ -193,7 +193,6 @@ export function createUninstallActions({
               uninstallDriver: Boolean(uninstallDriver),
               requiresCatalogSync: Boolean(installerInfo?.requiresCatalogSync),
               bestEffortCatalogSync: Boolean(installerInfo?.bestEffortCatalogSync),
-              targetVersion: installerInfo?.matchedTrustedVersion || installerInfo?.version || null,
             });
             assertElevatedOk(elevRes, { onError: setLastErrorBanner });
 

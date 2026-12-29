@@ -645,33 +645,91 @@ $skippedLockedCount = 0
 
 if ($Attach) {
     foreach ($proj in $existingProjects) {
-        $res = Initialize-ProjectBuildJunctions `
-            -ProjectContext $proj.Context `
-            -RamDiskRoot $targetRamRoot `
-            -BuildDirs $BuildDirs `
-            -ExtraDefaultBuildDirs $extraDefaultDirs `
-            -Migrate:$Migrate
+        $candRootsList = New-Object System.Collections.Generic.List[string]
+        [void]$candRootsList.Add($targetRamRoot)
+        if (-not [string]::IsNullOrWhiteSpace([string]$proj.RamRoot)) {
+            try {
+                $normProjRam = Resolve-NormalizedPath -Path ([string]$proj.RamRoot)
+                if (-not ($candRootsList -contains $normProjRam)) {
+                    [void]$candRootsList.Add($normProjRam)
+                }
+            }
+            catch {}
+        }
+        [string[]]$candRoots = [string[]]$candRootsList.ToArray()
 
-        $jDirs = @($res.JunctionedDirs)
-        $attachedCount += $jDirs.Count
-        if ($jDirs.Count -gt 0) {
-            Write-Host ("    Attached [$($proj.ProjectKey)]: {0}" -f ($jDirs -join ", ")) -ForegroundColor Cyan
-            Write-ProjectRamMeta -ProjectContext $proj.Context -RamBuildRoot $res.RamBuildRoot -Stack $proj.Stack | Out-Null
-            Set-CrbProjectEntry -ProjectContext $proj.Context -RamRoot $targetRamRoot -JunctionedDirs $jDirs -Stack $proj.Stack | Out-Null
-            if ($ramCfg.GenerateManualReadme) {
-                Write-ProjectManualBuildReadme `
-                    -ProjectContext $proj.Context `
-                    -RedirectedDirs $jDirs `
-                    -RamDiskRoot $targetRamRoot `
-                    -RamDiskAvailable $true `
-                    -PluginToolsDir $PSScriptRoot | Out-Null
+        $attachOutcome = Invoke-WithProjectBuildMutex -ProjectKey $proj.ProjectKey -DisplayId $proj.Context.DisplayId -ScriptBlock {
+            $lockedMsg = $null
+            foreach ($cr in $candRoots) {
+                if (-not (Test-RamDiskAvailable -RamDiskRoot $cr -CheckWritable $false)) {
+                    continue
+                }
+                $ramBuildRoot = Get-ProjectRamBuildRoot -ProjectKey $proj.ProjectKey -RamDiskRoot $cr
+                if ([System.IO.Directory]::Exists($ramBuildRoot)) {
+                    $liveLocks = @(Get-RamBuildLocks -RamBuildRoot $ramBuildRoot -PruneDead)
+                    if ($liveLocks.Count -gt 0) {
+                        $lockDesc = ($liveLocks | ForEach-Object { "$($_.Kind) PID $($_.Pid)" }) -join ", "
+                        $lockedMsg = "active RAMDisk lock(s) held ($lockDesc)"
+                        break
+                    }
+                }
+            }
+
+            if ($null -ne $lockedMsg) {
+                return [pscustomobject]@{
+                    Skipped   = $true
+                    LockedMsg = $lockedMsg
+                    Result    = $null
+                }
+            }
+
+            $res = Initialize-ProjectBuildJunctions `
+                -ProjectContext $proj.Context `
+                -RamDiskRoot $targetRamRoot `
+                -BuildDirs $BuildDirs `
+                -ExtraDefaultBuildDirs $extraDefaultDirs `
+                -Migrate:$Migrate
+
+            $jDirs = @($res.JunctionedDirs)
+            if ($jDirs.Count -gt 0) {
+                Write-ProjectRamMeta -ProjectContext $proj.Context -RamBuildRoot $res.RamBuildRoot -Stack $proj.Stack | Out-Null
+                Set-CrbProjectEntry -ProjectContext $proj.Context -RamRoot $targetRamRoot -JunctionedDirs $jDirs -Stack $proj.Stack | Out-Null
+                if ($ramCfg.GenerateManualReadme) {
+                    Write-ProjectManualBuildReadme `
+                        -ProjectContext $proj.Context `
+                        -RedirectedDirs $jDirs `
+                        -RamDiskRoot $targetRamRoot `
+                        -RamDiskAvailable $true `
+                        -PluginToolsDir $PSScriptRoot | Out-Null
+                }
+                else {
+                    Remove-ProjectManualBuildReadme -ProjectRoot $proj.ProjectRoot | Out-Null
+                }
             }
             else {
                 Remove-ProjectManualBuildReadme -ProjectRoot $proj.ProjectRoot | Out-Null
             }
+
+            return [pscustomobject]@{
+                Skipped   = $false
+                LockedMsg = $null
+                Result    = $res
+            }
         }
-        else {
-            Remove-ProjectManualBuildReadme -ProjectRoot $proj.ProjectRoot | Out-Null
+
+        if ($attachOutcome.Skipped) {
+            if (-not [string]::IsNullOrWhiteSpace($ProjectPath)) {
+                throw "Cannot -Attach '$($proj.ProjectRoot)': $($attachOutcome.LockedMsg)."
+            }
+            Write-Warning "Skipping -Attach for '$($proj.ProjectRoot)': $($attachOutcome.LockedMsg)."
+            $skippedLockedCount++
+            continue
+        }
+
+        $jDirs = @($attachOutcome.Result.JunctionedDirs)
+        $attachedCount += $jDirs.Count
+        if ($jDirs.Count -gt 0) {
+            Write-Host ("    Attached [$($proj.ProjectKey)]: {0}" -f ($jDirs -join ", ")) -ForegroundColor Cyan
         }
     }
 }

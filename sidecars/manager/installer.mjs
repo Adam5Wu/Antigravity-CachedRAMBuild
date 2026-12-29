@@ -5,7 +5,8 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildChildEnv, ensureDirSync, readJsonSafe, runPowerShellJson } from './fsSafe.mjs';
+import { readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
+import { buildChildEnv, ensureDirSync, runPowerShellJson } from './fsSafe.mjs';
 import {
   createProvisionerCatalog,
   findTrustedReleaseByArchiveSha256,
@@ -13,7 +14,7 @@ import {
 } from './provisionerCatalog.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PKG_VERSION = readJsonSafe(path.join(__dirname, 'package.json'), null)?.version || '3.0.0';
+const PKG_VERSION = readSidecarVersion(__dirname, { prefix: '' }) || '3.0.0';
 const USER_AGENT = `cached-ram-build/${PKG_VERSION}`;
 
 export const SOURCEFORGE_BEST_RELEASE_URL = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
@@ -21,16 +22,6 @@ export const CCACHE_LATEST_RELEASE_URL = 'https://api.github.com/repos/ccache/cc
 
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 150;
 const UPSTREAM_VERIFY_CACHE_TTL_MS = 10 * 60 * 1000;
-
-export function computeManifestSha256(filesMap) {
-  const norm = {};
-  for (const [k, v] of Object.entries(filesMap || {})) {
-    norm[String(k).toLowerCase()] = String(v).trim().toUpperCase();
-  }
-  const keys = Object.keys(norm).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const canonical = keys.map((k) => `${k}=${norm[k]}`).join('\n');
-  return crypto.createHash('sha256').update(Buffer.from(canonical, 'utf8')).digest('hex').toUpperCase();
-}
 
 export function diffManifestFiles(expectedFiles, actualFiles) {
   const exp = {};

@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
+import { hardenDataDirAcls } from '../../shared/js/dataDir.mjs';
+import { writeFileAtomicAsync, writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
 import {
   deleteDirectorySafeSync,
   emptyDirectoryReparseSafeSync,
 } from '../../shared/js/fsSafeDelete.mjs';
 
+export { hardenDataDirAcls };
 export const deleteDirectorySafe = deleteDirectorySafeSync;
 export const emptyDirectoryReparseSafe = emptyDirectoryReparseSafeSync;
 
@@ -35,42 +37,11 @@ export function ensureDirSync(dirPath) {
 }
 
 export function writeAtomicUtf8(targetPath, content) {
-  const dir = path.dirname(targetPath);
-  ensureDirSync(dir);
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmpPath, content, 'utf8');
-  try {
-    fs.renameSync(tmpPath, targetPath);
-    return;
-  } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {}
-    throw err;
-  }
+  writeFileAtomicSync(targetPath, content, { encoding: 'utf8', ensureDir: true });
 }
 
 export async function writeAtomicUtf8Async(targetPath, content) {
-  const dir = path.dirname(targetPath);
-  ensureDirSync(dir);
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-  await fs.promises.writeFile(tmpPath, content, 'utf8');
-  let lastErr = null;
-  for (let attempt = 1; attempt <= 6; attempt++) {
-    try {
-      await fs.promises.rename(tmpPath, targetPath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (attempt < 6) {
-        await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
-      }
-    }
-  }
-  try {
-    await fs.promises.rm(tmpPath, { force: true });
-  } catch {}
-  throw lastErr;
+  await writeFileAtomicAsync(targetPath, content, { encoding: 'utf8', ensureDir: true });
 }
 
 export function isSubPath(parentDir, childDir) {
@@ -185,23 +156,6 @@ export function assertSafeAncestorChain(baseRoot, relSegments = [], opts = {}) {
   err.httpStatus = 409;
   err.code = code;
   throw err;
-}
-
-export function moveDirSameVolume(srcDir, destDir) {
-  if (isSubPath(srcDir, destDir) || isSubPath(destDir, srcDir)) {
-    const err = new Error(`Cannot move overlapping paths: '${srcDir}' -> '${destDir}'.`);
-    err.httpStatus = 400;
-    throw err;
-  }
-  try {
-    fs.lstatSync(srcDir);
-  } catch (err) {
-    if (err?.code === 'ENOENT') return false;
-    throw err;
-  }
-  ensureDirSync(path.dirname(destDir));
-  fs.renameSync(srcDir, destDir);
-  return true;
 }
 
 export function getDirBytesNoFollow(rootDir) {
@@ -364,64 +318,5 @@ export function queryCurrentUserSid({ timeoutMs = 10000, strict = false } = {}) 
       if (sid) cachedUserSidSync = sid;
       resolve(sid);
     });
-  });
-}
-
-function resolveUserSidStrict(execFileImpl = execFile, { timeoutMs = 2000 } = {}) {
-  return new Promise((resolve, reject) => {
-    execFileImpl(
-      'whoami.exe',
-      ['/user', '/fo', 'csv', '/nh'],
-      { timeout: timeoutMs, windowsHide: true },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error(`whoami.exe failed: ${String(stderr || err.message || err).trim()}`));
-          return;
-        }
-        const match = String(stdout || '').match(/"(S-1-[0-9-]+)"/);
-        if (!match) {
-          reject(new Error('whoami.exe did not return a valid Windows user SID.'));
-          return;
-        }
-        resolve(match[1]);
-      }
-    );
-  });
-}
-
-// Fail-closed ACL hardening: throws if whoami.exe or icacls.exe fails or exits non-zero.
-// Must complete BEFORE binding the IPC server or writing runtime.json.
-export async function hardenDataDirAcls(dataDir, { execFileImpl = execFile } = {}) {
-  const sid =
-    execFileImpl === execFile && cachedUserSidSync
-      ? cachedUserSidSync
-      : await resolveUserSidStrict(execFileImpl, { timeoutMs: 2000 });
-  if (execFileImpl === execFile && sid) {
-    cachedUserSidSync = sid;
-  }
-  await new Promise((resolve, reject) => {
-    execFileImpl(
-      'icacls.exe',
-      [
-        dataDir,
-        '/inheritance:r',
-        '/grant:r',
-        '*S-1-5-18:(OI)(CI)F',
-        '*S-1-5-32-544:(OI)(CI)F',
-        `*${sid}:(OI)(CI)F`,
-      ],
-      { timeout: 3000, windowsHide: true },
-      (err, _stdout, stderr) => {
-        if (err) {
-          reject(
-            new Error(
-              `icacls.exe ACL hardening failed for '${dataDir}': ${String(stderr || err.message || err).trim()}`
-            )
-          );
-          return;
-        }
-        resolve();
-      }
-    );
   });
 }

@@ -186,7 +186,7 @@ if (-not [string]::IsNullOrEmpty(`$tr1Out)) { Write-Output `$tr1Out }
 Write-Output "TR1_EC=`$tr1Ec"
 Write-Output '---TR1_END---'
 Write-Output '---TR2_BEGIN---'
-`$tr2Out = (& '$($trampolineScript.Replace("'", "''"))' -Action SetVolumeLabel -DriveLetter C -Label '-Action' -TestOnlyTrustSource=true 2>&1 | Out-String).TrimEnd()
+`$tr2Out = (& '$($trampolineScript.Replace("'", "''"))' -Action ApplyInPlaceSettings -DriveLetter C -Label '-Action' -UserSid 'S-1-5-21-1-2-3' -TestOnlyTrustSource=true 2>&1 | Out-String).TrimEnd()
 `$tr2Ec = `$LASTEXITCODE
 if (-not [string]::IsNullOrEmpty(`$tr2Out)) { Write-Output `$tr2Out }
 Write-Output "TR2_EC=`$tr2Ec"
@@ -488,10 +488,10 @@ Write-Output 'DOT_AND_PF_OK'
         Assert-Equal $LASTEXITCODE 0 "mklink /J j3 failed"
         $null = & cmd /c mklink /J "`"$j4`"" "`"$outsideKeepDir`""
         Assert-Equal $LASTEXITCODE 0 "mklink /J j4 failed"
-        Remove-ProvisionerStagingDirsSafe -Paths @($suStageTrap, $suBakTrap)
+        Remove-StagingDirsSafe -Paths @($suStageTrap, $suBakTrap)
         Assert-Equal ([System.IO.Directory]::Exists($suStageTrap)) $false "SelfUpdate staging dir must be removed"
         Assert-Equal ([System.IO.Directory]::Exists($suBakTrap)) $false "SelfUpdate backup dir must be removed"
-        Assert-True ([System.IO.File]::Exists($outsideSentinel)) "Outside sentinel must survive Remove-ProvisionerStagingDirsSafe"
+        Assert-True ([System.IO.File]::Exists($outsideSentinel)) "Outside sentinel must survive Remove-StagingDirsSafe"
 
         $volBase = Join-Path $testRoot "vol_stg_base"
         $volRun = Join-Path $volBase "run_trap"

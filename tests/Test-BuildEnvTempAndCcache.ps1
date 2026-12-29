@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Tests PlatformIO libdeps pooling & lazy GC, CrbTestEnv RAM scratch lifecycle (incl. publish-then-check
-    via Write-AgyTestAtomicUtf8NoBom), TOCTOU-safe orphan GC with fail-closed invalid/corrupt lock handling,
+    via Write-FileAtomicUtf8), TOCTOU-safe orphan GC with fail-closed invalid/corrupt lock handling,
     Invoke-CachedBuild omitted Command / -NoCache parity (incl. RUSTC_WRAPPER), and Dormant/Active exit codes.
 #>
 [CmdletBinding(PositionalBinding = $false)]
@@ -258,16 +258,16 @@ exit /b 1
         [System.IO.Directory]::CreateDirectory($reparseTarget) | Out-Null
 
         try {
-            Assert-Equal (Get-SafeCrbTestProjectName -ProjectName "  My App/v2:beta  ") "My_App_v2_beta" "Disallowed chars must normalize to _"
-            Assert-Equal (Get-SafeCrbTestProjectName -ProjectName "__..demo..__") "demo" "Leading/trailing dots and underscores must strip"
-            Assert-Equal (Get-SafeCrbTestProjectName -ProjectName "..") "test" ".. must fall back to test"
+            Assert-Equal (Get-AgyTestSanitizedProjectName -ProjectName "  My App/v2:beta  ") "My_App_v2_beta" "Disallowed chars must normalize to _"
+            Assert-Equal (Get-AgyTestSanitizedProjectName -ProjectName "__..demo..__") "demo" "Leading/trailing dots and underscores must strip"
+            Assert-Equal (Get-AgyTestSanitizedProjectName -ProjectName "..") "test" ".. must fall back to test"
             foreach ($devName in @("CON", "prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9", "nul.txt")) {
-                Assert-Equal (Get-SafeCrbTestProjectName -ProjectName $devName) "test" "Reserved device '$devName' must fall back to test"
+                Assert-Equal (Get-AgyTestSanitizedProjectName -ProjectName $devName) "test" "Reserved device '$devName' must fall back to test"
             }
             $longName = ("a" * 80)
-            Assert-Equal (Get-SafeCrbTestProjectName -ProjectName $longName).Length 64 "ProjectName must cap at 64 chars"
+            Assert-Equal (Get-AgyTestSanitizedProjectName -ProjectName $longName).Length 64 "ProjectName must cap at 64 chars"
             $longDot = ("a" * 63) + ".." + ("b" * 10)
-            Assert-Equal (Get-SafeCrbTestProjectName -ProjectName $longDot) ("a" * 63) "Truncated trailing dots must strip"
+            Assert-Equal (Get-AgyTestSanitizedProjectName -ProjectName $longDot) ("a" * 63) "Truncated trailing dots must strip"
 
             $dataDir = Get-CrbDataDir
             [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
@@ -414,12 +414,12 @@ finally {
             }
             [System.IO.File]::WriteAllText($cfgPath, (($actCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
 
-            # 12e. Publish-then-check rollback when config transitions to pendingJob != null after lock write (via Write-AgyTestAtomicUtf8NoBom)
+            # 12e. Publish-then-check rollback when config transitions to pendingJob != null after lock write (via Write-FileAtomicUtf8)
             $raceScript = @"
 `$ErrorActionPreference = 'Stop'
 . '$buildEnvScript'
-function Write-AgyTestAtomicUtf8NoBom {
-    param([string]`$Path, [string]`$Content)
+function Write-FileAtomicUtf8 {
+    param([string]`$Path, [AllowEmptyString()][string]`$Content, [switch]`$EnsureParentDir)
     [System.IO.File]::WriteAllText(`$Path, `$Content, (New-Object System.Text.UTF8Encoding(`$false)))
     `$cfg = [ordered]@{ schemaVersion = 1; state = 'active'; ownershipMode = 'managed'; pendingJob = @{ requestId = 'r-race'; action = 'Rebuild' }; volume = [ordered]@{ driveLetter = '$ramDrive' }; build = [ordered]@{ rootSubfolder = '' } }
     [System.IO.File]::WriteAllText('$cfgPath', ((`$cfg | ConvertTo-Json -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding(`$false)))
@@ -512,7 +512,7 @@ Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
             [System.IO.File]::WriteAllText($liveLockPath, "{`"pid`":$livePid,`"startFileTimeUtc`":`"$liveFt`",`"kind`":`"test`",`"runDir`":`"live-run`"}")
 
             # 13a. Normal GC prunes dead lock + old-orphan-run, preserves fresh-run, live-run, and reparse target
-            $gcRes = Invoke-PruneDeadCrbTestRuns -RamDiskRoot "${ramDrive}:\"
+            $gcRes = Invoke-AgyTestOrphanGc -RamDiskRoot "${ramDrive}:\"
             Assert-Equal $gcRes.HasUnresolvedTestLocks $false "Expected HasUnresolvedTestLocks=false"
             Assert-Equal $gcRes.PrunedLocks 1 "Expected 1 dead lock pruned"
             Assert-Equal $gcRes.PrunedDirs 1 "Expected 1 old orphan dir pruned"
@@ -531,7 +531,7 @@ Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
             [System.IO.File]::WriteAllText($junkLock, "{corrupt")
             [System.IO.File]::WriteAllText($deadLockPath, '{"pid":999998,"startFileTimeUtc":"222222222222222222","kind":"test"}')
 
-            $gcJunk = Invoke-PruneDeadCrbTestRuns -RamDiskRoot "${ramDrive}:\"
+            $gcJunk = Invoke-AgyTestOrphanGc -RamDiskRoot "${ramDrive}:\"
             Assert-Equal $gcJunk.HasUnresolvedTestLocks $true "Unparseable junk must set HasUnresolvedTestLocks=true"
             Assert-Equal $gcJunk.PrunedLocks 1 "Confirmed dead lock must still prune even when unresolved lock exists"
             Assert-Equal $gcJunk.PrunedDirs 0 "Directory GC must abort when HasUnresolvedTestLocks=true"
@@ -541,7 +541,7 @@ Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
 
             # 13c. Live filename-fallback lock with corrupt JSON (RunDir=$null) triggers hasUnresolvedTestLocks = $true
             [System.IO.File]::WriteAllText($liveLockPath, "{corrupt")
-            $gcFallback = Invoke-PruneDeadCrbTestRuns -RamDiskRoot "${ramDrive}:\"
+            $gcFallback = Invoke-AgyTestOrphanGc -RamDiskRoot "${ramDrive}:\"
             Assert-Equal $gcFallback.HasUnresolvedTestLocks $true "Corrupt live filename-fallback lock must set HasUnresolvedTestLocks=true"
             Assert-Equal $gcFallback.PrunedDirs 0 "Directory GC must abort on live filename-fallback lock"
             Assert-True ([System.IO.Directory]::Exists($oldOrphanDir)) "old-orphan-run must survive live filename-fallback abort"
@@ -561,11 +561,11 @@ Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
                 $badLockPath = Join-Path $locksDir $badLockCase.File
                 [System.IO.File]::WriteAllText($badLockPath, $badLockCase.Content)
                 try {
-                    $snapBad = Get-CrbTestLocksSnapshot -LocksDir $locksDir
+                    $snapBad = Get-AgyTestLocksSnapshot -LocksDir $locksDir
                     Assert-Equal $snapBad.HasUnresolvedTestLocks $true "$($badLockCase.Label) must set HasUnresolvedTestLocks=true"
                     Assert-Equal $snapBad.DeadLockFiles.Count 0 "$($badLockCase.Label) must NOT be classified into DeadLockFiles"
 
-                    $gcBad = Invoke-PruneDeadCrbTestRuns -RamDiskRoot "${ramDrive}:\"
+                    $gcBad = Invoke-AgyTestOrphanGc -RamDiskRoot "${ramDrive}:\"
                     Assert-Equal $gcBad.HasUnresolvedTestLocks $true "$($badLockCase.Label) must abort orphan GC"
                     Assert-Equal $gcBad.PrunedLocks 0 "$($badLockCase.Label) must NOT auto-prune"
                     Assert-Equal $gcBad.PrunedDirs 0 "$($badLockCase.Label) must NOT prune directories"

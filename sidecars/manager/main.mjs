@@ -15,6 +15,7 @@ import {
   createSidecarApp,
   isEntrypoint as isSharedEntrypoint,
   loadSidecarSdk,
+  readSidecarVersion,
 } from '../../shared/js/sidecarBootstrap.mjs';
 import {
   deleteDirectorySafe,
@@ -48,7 +49,7 @@ import { createActionDispatcher } from './actions/index.mjs';
 export { ensureDirSync, deleteDirectorySafe };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PKG_VERSION = readJsonSafe(path.join(__dirname, 'package.json'), null)?.version || '3.0.0';
+const PKG_VERSION = readSidecarVersion(__dirname, { prefix: '' }) || '3.0.0';
 const EXPECTED_PROTOCOL = 1;
 
 export function parseCliArgs(argv = []) {

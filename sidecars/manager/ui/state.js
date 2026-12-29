@@ -12,7 +12,6 @@ export const DOCK_JOB_AUTOCLOSE_MS = 5000;
 export const COMPACT_SUCCESS_AUTOCLOSE_MS = 3600;
 export const DELAYED_PROGRESS_MS = 200;
 export const ELEV_INSTALL_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#quick-start--install';
-export const ELEV_RUNNER_URL = 'https://github.com/Adam5Wu/Antigravity-ElevatedExecution#quick-start--install';
 
 const SETTINGS_FIELD_DEFS = [
   { path: 'volume.driveLetter', id: 'set-drive', type: 'string' },

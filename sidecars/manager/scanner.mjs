@@ -23,6 +23,7 @@ import {
   PLUGIN_NAME_RE,
 } from './config.mjs';
 import { scanLocks } from './locks.mjs';
+import { probeProvisionerMutexState as probeSharedProvisionerMutexState } from './elevatedClient.mjs';
 
 function createEmptyScan() {
   return {
@@ -106,22 +107,12 @@ export function createScanner({
   }
 
   async function probeProvisionerMutexState() {
-    if (typeof probeProvisionerMutex === 'function') {
-      try {
-        const res = await probeProvisionerMutex();
-        return { held: Boolean(res && typeof res === 'object' ? res.held : res), error: false };
-      } catch (err) {
-        console.warn('[scanner] provisioner mutex mock probe failed:', err?.message || err);
-        return { held: false, error: true };
-      }
-    }
-    try {
-      const res = await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
-      return { held: Boolean(res?.held), error: false };
-    } catch (err) {
-      console.warn('[scanner] provisioner mutex probe failed:', err?.message || err);
-      return { held: false, error: true };
-    }
+    return probeSharedProvisionerMutexState({
+      probeProvisionerMutex,
+      psDir,
+      dataDir,
+      logPrefix: 'scanner',
+    });
   }
 
   function ensureBootMutexWatcher(watchScanGen) {

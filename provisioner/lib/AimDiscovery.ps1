@@ -966,23 +966,14 @@ function Test-CrbSingleSteadyStateAclTarget {
         [string]$TargetPath,
 
         [Parameter(Mandatory = $false)]
-        [ValidateSet('Root', 'SharedContainer', 'PrivateUserParent', 'SharedLocksDir', 'Standard')]
+        [ValidateSet('Root', 'SharedContainer', 'PrivateUserParent', 'SharedLocksDir')]
         [string]$DirectoryRole = 'SharedContainer',
-
-        [Parameter(Mandatory = $false)]
-        [switch]$IsTempDir,
 
         [Parameter(Mandatory = $false)]
         [switch]$SkipOwnerCheck
     )
 
-    $effectiveRole = if ($DirectoryRole -eq 'Standard') { 'SharedContainer' } else { $DirectoryRole }
-    if ($IsTempDir) {
-        if ($PSBoundParameters.ContainsKey('DirectoryRole') -and $DirectoryRole -ne 'PrivateUserParent') {
-            throw "Conflicting parameters: -IsTempDir cannot be combined with -DirectoryRole '${DirectoryRole}'."
-        }
-        $effectiveRole = 'PrivateUserParent'
-    }
+    $effectiveRole = $DirectoryRole
 
     $reasons = New-Object System.Collections.Generic.List[string]
     if (-not [System.IO.Directory]::Exists($TargetPath)) {

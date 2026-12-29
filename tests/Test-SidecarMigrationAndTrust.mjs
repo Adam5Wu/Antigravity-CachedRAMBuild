@@ -614,7 +614,7 @@ registerOrderedTests(test, [
           })
         );
 
-        // 15a. 0 other AIM disks: Q4 skips OnDisk staging on driver upgrade -> Rebuild -MigrationMode None (no -StagingDir), zero reboot -> active
+        // 15a. update-aim rejects migrationMode: 'on-disk' / preserveData: true with 400; 0 other AIM disks -> Rebuild -MigrationMode None -> active
         fx.setProbeState({
           aimToolkit: { installed: true, version: '20250101', rebootPending: false },
           aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
@@ -623,7 +623,7 @@ registerOrderedTests(test, [
         });
         fx.elevRequests.length = 0;
         probeMigrationCalls = 0;
-        const rZeroOther = await fx.apiPost('/api/action', {
+        const rZeroOtherBadMode = await fx.apiPost('/api/action', {
           action: 'update-aim',
           updateAim: true,
           aimSource: 'local',
@@ -631,6 +631,16 @@ registerOrderedTests(test, [
           allowUnpinnedInstaller: true,
           migrationMode: 'on-disk',
           preserveData: true,
+        });
+        assert.equal(rZeroOtherBadMode.status, 400, '15a: update-aim must reject migrationMode=on-disk / preserveData=true with 400');
+        assert.equal(fx.elevRequests.length, 0);
+
+        const rZeroOther = await fx.apiPost('/api/action', {
+          action: 'update-aim',
+          updateAim: true,
+          aimSource: 'local',
+          localInstallerPath: localPkg,
+          allowUnpinnedInstaller: true,
         });
         assert.equal(rZeroOther.status, 200);
         assert.equal(rZeroOther.json.rebootRequired, false);
@@ -642,7 +652,17 @@ registerOrderedTests(test, [
         assert.equal(zArgs.includes('-StagingDir'), false);
         assert.equal(zArgs.some((a) => /^-DismountOtherAimDisks(?:=|$)/.test(a)), false);
 
-        // 15b. 0 other AIM disks + REBOOT_REQUIRED -> state: 'reboot_required' + pendingPostRebootMount
+        // 15b. update-aim rejects preserveData: true with 400; 0 other AIM disks + REBOOT_REQUIRED -> state: 'reboot_required' + pendingPostRebootMount
+        const rRebUpdBadPreserve = await fx.apiPost('/api/action', {
+          action: 'update-aim',
+          updateAim: true,
+          aimSource: 'local',
+          localInstallerPath: localPkg,
+          allowUnpinnedInstaller: true,
+          preserveData: true,
+        });
+        assert.equal(rRebUpdBadPreserve.status, 400, '15b: update-aim must reject preserveData=true with 400');
+
         fx.setElevHandler(async () => ({
           httpStatus: 200,
           events: [
@@ -656,8 +676,6 @@ registerOrderedTests(test, [
           aimSource: 'local',
           localInstallerPath: localPkg,
           allowUnpinnedInstaller: true,
-          migrationMode: 'on-disk',
-          preserveData: true,
         });
         assert.equal(rRebUpd.status, 200);
         assert.equal(rRebUpd.json.rebootRequired, true);
@@ -712,8 +730,6 @@ registerOrderedTests(test, [
           localInstallerPath: localPkg,
           allowUnpinnedInstaller: true,
           dismountOtherAimDisks: true,
-          migrationMode: 'on-disk',
-          preserveData: true,
         });
         assert.equal(rMultiDismount.status, 200);
         const mdArgs = fx.elevRequests[0].args;
@@ -779,8 +795,6 @@ registerOrderedTests(test, [
           action: 'update-aim',
           updateAim: true,
           aimSource: 'pinned',
-          migrationMode: 'on-disk',
-          preserveData: true,
         });
         assert.equal(rPin404.status, 409);
         assert.equal(rPin404.json.code, 'AIM_PINNED_UNAVAILABLE');
@@ -792,8 +806,6 @@ registerOrderedTests(test, [
           updateAim: true,
           aimSource: 'latest',
           allowUnpinnedInstaller: true,
-          migrationMode: 'on-disk',
-          preserveData: true,
         });
         assert.equal(rRetryLatest.status, 200);
         assert.equal(fx.elevRequests.length, 1);
@@ -806,8 +818,6 @@ registerOrderedTests(test, [
           aimTrustResolution: 'clean_reinstall_latest',
           confirmCleanReinstall: true,
           allowUnpinnedInstaller: true,
-          migrationMode: 'on-disk',
-          preserveData: true,
         });
         assert.equal(rRetryCleanLatest.status, 200);
         assert.equal(fx.elevRequests.length, 2);
@@ -975,9 +985,9 @@ registerOrderedTests(test, [
       }
 
       // 16d. encodeProvisionerWireArgs (-Switch=true, omitted false switches, /^-.*:/ rejection) & real PS 5.1 @p splat with leading-'-' value
-      assert.throws(() => encodeProvisionerWireArgs(['-Action', 'SetVolumeLabel', '-Label', '-Foo:Bar']), /colon-prefixed/i);
-      const wire = encodeProvisionerWireArgs(['-Action', 'SetVolumeLabel', '-DriveLetter', 'R', '-Label', '-Action', '-ForceDismount']);
-      assert.deepEqual(wire, ['-Action', 'SetVolumeLabel', '-DriveLetter', 'R', '-Label', '-Action', '-ForceDismount=true']);
+      assert.throws(() => encodeProvisionerWireArgs(['-Action', 'ApplyInPlaceSettings', '-Label', '-Foo:Bar']), /colon-prefixed/i);
+      const wire = encodeProvisionerWireArgs(['-Action', 'ApplyInPlaceSettings', '-DriveLetter', 'R', '-Label', '-Action', '-ForceDismount']);
+      assert.deepEqual(wire, ['-Action', 'ApplyInPlaceSettings', '-DriveLetter', 'R', '-Label', '-Action', '-ForceDismount=true']);
       assert.equal(wire.some((t) => t.startsWith('-UninstallDriver')), false, 'Absent switches must be omitted');
 
       const splatTmp = fs.mkdtempSync(path.join(osMod.default.tmpdir(), 'crb-ps-splat-'));
@@ -1005,7 +1015,7 @@ registerOrderedTests(test, [
             windowsHide: true,
           }).trim()
         );
-        assert.equal(splatRes.Action, 'SetVolumeLabel');
+        assert.equal(splatRes.Action, 'ApplyInPlaceSettings');
         assert.equal(splatRes.DriveLetter, 'R');
         assert.equal(splatRes.Label, '-Action', '@p splat must preserve leading-dash value "-Action" without treating it as a switch');
         assert.equal(splatRes.ForceDismount, true);

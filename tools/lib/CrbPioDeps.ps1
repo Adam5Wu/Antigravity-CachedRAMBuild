@@ -600,6 +600,10 @@ function Invoke-PioLibDepsPopulate {
                 & pio pkg install --project-dir $NormProject | ForEach-Object { Write-Host ($_.ToString()) }
                 $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
             }
+            catch {
+                Remove-DirectoryTreeSafe -Path $newPoolRoot
+                throw
+            }
             finally {
                 $ErrorActionPreference = $prevEap
             }

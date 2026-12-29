@@ -103,9 +103,12 @@ try {
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "assets\panel-dark.png"))) "Copy mode must exclude assets/panel-dark.png"
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "assets\panel-light.png"))) "Copy mode must exclude assets/panel-light.png"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\SafeDelete.ps1"))) "Copy mode must mirror shared/ps/SafeDelete.ps1"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\FileAtomic.ps1"))) "Copy mode must mirror shared/ps/FileAtomic.ps1"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\ProcessLiveness.ps1"))) "Copy mode must mirror shared/ps/ProcessLiveness.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\TestRamScratch.ps1"))) "Copy mode must mirror shared/ps/TestRamScratch.ps1"
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "shared\ps\Mirror-PluginFiles.ps1"))) "Copy mode must omit unused shared/ps/Mirror-PluginFiles.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\sidecarBootstrap.mjs"))) "Copy mode must mirror shared/js runtime"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\fsAtomic.mjs"))) "Copy mode must mirror shared/js/fsAtomic.mjs"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\classicUiBundle.mjs"))) "Copy mode must mirror shared/js/classicUiBundle.mjs"
         foreach ($sharedUiRel in @("shared\ui\sidecarClient.js", "shared\ui\themeSync.js", "shared\ui\twoClickArm.js")) {
             Assert-True ([System.IO.File]::Exists((Join-Path $copyDir $sharedUiRel))) "Copy mode must mirror $sharedUiRel"
@@ -224,8 +227,11 @@ try {
             "Register-Plugin.ps1",
             "sidecars\manager\app.js",
             "shared\ps\SafeDelete.ps1",
+            "shared\ps\FileAtomic.ps1",
+            "shared\ps\ProcessLiveness.ps1",
             "shared\ps\TestRamScratch.ps1",
             "shared\ps\Mirror-PluginFiles.ps1",
+            "shared\js\fsAtomic.mjs",
             "shared\ui\sidecarClient.js",
             "shared\ui\themeSync.js",
             "shared\ui\twoClickArm.js"
@@ -253,8 +259,11 @@ try {
                 "sidecars\manager\app.js",
                 "sidecars\manager\sidecar.json",
                 "shared\ps\SafeDelete.ps1",
+                "shared\ps\FileAtomic.ps1",
+                "shared\ps\ProcessLiveness.ps1",
                 "shared\ps\TestRamScratch.ps1",
                 "shared\js\sidecarBootstrap.mjs",
+                "shared\js\fsAtomic.mjs",
                 "shared\js\classicUiBundle.mjs",
                 "shared\ui\sidecarClient.js",
                 "shared\ui\themeSync.js",

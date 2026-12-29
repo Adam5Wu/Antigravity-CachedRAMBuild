@@ -92,7 +92,6 @@ function Add-GitExcludePattern {
     Write-TextFileAtomicUtf8NoBom -Path $excludePath -Content $newText
     return $true
 }
-New-Alias -Name Ensure-GitExcludePattern -Value Add-GitExcludePattern -Scope Global -Force
 
 function Remove-ProjectManualBuildReadme {
     [CmdletBinding()]
@@ -393,7 +392,7 @@ function Set-CrbEnvOverrides {
 
     Set-CrbEnvDictionary -Values $EnvOverrides
 }
-New-Alias -Name Apply-CrbEnvOverrides -Value Set-CrbEnvOverrides -Scope Global -Force
+New-Alias -Name Apply-CrbEnvOverrides -Value Set-CrbEnvOverrides -Force
 
 function Restore-CrbEnvSnapshot {
     [CmdletBinding()]
@@ -745,4 +744,4 @@ function Initialize-ProjectBuildEnv {
         -EnvOverrides $envInfo.EnvOverrides -CcacheExe $envInfo.CcacheExe -CcacheEnabled (-not $effectiveNoCache) `
         -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB -DepsPool $depsPool -MemWarmup $warmupRes -SlowDepsFetch $slowDepsFetch)
 }
-New-Alias -Name Prepare-ProjectBuildEnv -Value Initialize-ProjectBuildEnv -Scope Global -Force
+New-Alias -Name Prepare-ProjectBuildEnv -Value Initialize-ProjectBuildEnv -Force

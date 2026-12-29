@@ -10,7 +10,9 @@ $_crbTestScratchPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".
 if (-not [System.IO.File]::Exists($_crbTestScratchPath)) {
     throw "Required shared TestRamScratch helper not found: '$_crbTestScratchPath'."
 }
-. $_crbTestScratchPath
+if (-not (Get-Command 'Enter-TestRamScratch' -ErrorAction SilentlyContinue)) {
+    . $_crbTestScratchPath
+}
 Remove-Variable -Name _crbTestScratchPath -ErrorAction SilentlyContinue
 
 function Get-CrbUserTestsDir {
@@ -36,97 +38,6 @@ function Get-CrbUserTestsDir {
     return (Get-AgyTestUserTestsDir @fwd)
 }
 
-function Get-CrbTestLocksDir {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$RamDiskRoot
-    )
-
-    return (Get-AgyTestLocksDir -RamDiskRoot $RamDiskRoot)
-}
-
-function Get-SafeCrbTestProjectName {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$ProjectName = ""
-    )
-
-    return (Get-AgyTestSanitizedProjectName -ProjectName $ProjectName)
-}
-
-function Test-CrbTestDirectoryNonReparse {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-
-        [Parameter(Mandatory = $false)]
-        [switch]$RequireExists
-    )
-
-    return (Test-AgyTestDirectoryNonReparse -Path $Path -RequireExists:$RequireExists)
-}
-
-function Resolve-CrbTestConfigTarget {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$RamDiskRoot = ""
-    )
-
-    if (-not [string]::IsNullOrWhiteSpace($RamDiskRoot)) {
-        $ramCfg = Resolve-ActiveRamConfig -RamDiskRoot $RamDiskRoot
-        return [pscustomobject]@{
-            Available      = [bool]$ramCfg.IsActive
-            IsOverride     = $true
-            RamRoot        = $ramCfg.RamRoot
-            DriveRoot      = $ramCfg.DriveRoot
-            BlockingReason = $ramCfg.BlockingReason
-        }
-    }
-
-    $configPath = if (Test-Path -LiteralPath 'Function:\Get-CrbConfigPath') {
-        Get-CrbConfigPath
-    }
-    else {
-        Join-Path (Resolve-AgyTestCrbDataDir) 'config.json'
-    }
-    $resolved = Resolve-AgyTestActiveRamRootFromConfig -ConfigPath $configPath
-    if ($null -eq $resolved) {
-        return [pscustomobject]@{
-            Available      = $false
-            IsOverride     = $false
-            RamRoot        = $null
-            DriveRoot      = $null
-            BlockingReason = 'crb-inactive-or-missing'
-        }
-    }
-
-    return [pscustomobject]@{
-        Available      = $true
-        IsOverride     = $false
-        RamRoot        = $resolved.RamRoot
-        DriveRoot      = $resolved.DriveRoot
-        BlockingReason = $null
-    }
-}
-
-function Get-CrbTestLocksSnapshot {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LocksDir
-    )
-
-    return (Get-AgyTestLocksSnapshot -LocksDir $LocksDir)
-}
-
 function Get-CrbTestLocks {
     [CmdletBinding()]
     param(
@@ -137,28 +48,6 @@ function Get-CrbTestLocks {
     $locksDir = Get-AgyTestLocksDir -RamDiskRoot $RamDiskRoot
     $snap = Get-AgyTestLocksSnapshot -LocksDir $locksDir
     return @($snap.LiveLocks)
-}
-
-function Invoke-PruneDeadCrbTestRuns {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$RamDiskRoot = "",
-
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$UserTestsDir = "",
-
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$LocksDir = ""
-    )
-
-    return (Invoke-AgyTestOrphanGc -RamDiskRoot $RamDiskRoot -UserTestsDir $UserTestsDir -LocksDir $LocksDir)
 }
 
 function Enter-CrbTestRamScratch {
