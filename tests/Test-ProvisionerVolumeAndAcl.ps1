@@ -710,9 +710,12 @@ if (`$isAdminRun) {
     # Verify two-step SetOwner before unprotecting on inheriting roles when elevated
     `$twoStepDir = Join-Path `$aclRoot 'two_step_owner'
     [System.IO.Directory]::CreateDirectory(`$twoStepDir) | Out-Null
+    `$curUserSidObj = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     `$nonAdmSec = New-Object System.Security.AccessControl.DirectorySecurity
-    `$nonAdmSec.SetOwner(`$usersSid)
+    `$nonAdmSec.SetOwner(`$curUserSidObj)
     `$nonAdmSec.SetAccessRuleProtection(`$true, `$false)
+    `$nonAdmSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$curUserSidObj, [System.Security.AccessControl.FileSystemRights]::FullControl, `$inhOiCi, `$propNone, `$allowType)))
+    `$nonAdmSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), [System.Security.AccessControl.FileSystemRights]::FullControl, `$inhOiCi, `$propNone, `$allowType)))
     [System.IO.Directory]::SetAccessControl(`$twoStepDir, `$nonAdmSec)
     Set-CrbDirectorySteadyStateAcl -Path `$twoStepDir -DirectoryRole 'SharedContainer'
     `$afterTwoStep = [System.IO.Directory]::GetAccessControl(`$twoStepDir, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
