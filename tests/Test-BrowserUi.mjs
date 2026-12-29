@@ -360,6 +360,18 @@ registerOrderedTests(test, [
 
               await page.click('#btn-unmounted-settings');
               await page.waitForSelector('#view-settings', { visible: true });
+              const lowSpaceMeta = await page.evaluate(() => {
+                const row = document.querySelector('.field-row[data-field="build.lowSpaceWarnPct"]');
+                const lbl = row?.querySelector('label[for="set-low-space"]');
+                return {
+                  labelText: lbl ? lbl.textContent.trim() : '',
+                  title: row?.getAttribute('title') || '',
+                  noteCount: row ? row.querySelectorAll('.muted-note').length : -1,
+                };
+              });
+              assert.match(lowSpaceMeta.labelText, /Min Free Headroom \(5–20%\)/);
+              assert.equal(lowSpaceMeta.noteCount, 0, 'Min Free Headroom must not render an inline .muted-note');
+              assert.match(lowSpaceMeta.title, /Warns on dashboard.*gates rebuild migration.*test-runner scratch headroom/i);
               await page.fill('#set-low-space', '15');
               await page.setChecked('#set-warmup-enabled', false);
               await page.waitForSelector('#settings-dirty-count', { visible: true });

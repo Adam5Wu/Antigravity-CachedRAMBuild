@@ -356,10 +356,9 @@
                 <label for="set-subfolder">Root Subfolder <span class="mod-pill">Modified</span></label>
                 <input type="text" id="set-subfolder" placeholder="blank = drive root" />
               </div>
-              <div class="field-row" data-field="build.lowSpaceWarnPct">
-                <label for="set-low-space">Min Free Headroom (%) <span class="mod-pill">Modified</span></label>
+              <div class="field-row" data-field="build.lowSpaceWarnPct" title="Warns on dashboard, gates rebuild migration, and sets default test-runner scratch headroom.">
+                <label for="set-low-space">Min Free Headroom (5–20%) <span class="mod-pill">Modified</span></label>
                 <input type="number" id="set-low-space" min="5" max="20" />
-                <div class="muted-note">Warns on dashboard, gates rebuild migration, and sets default test-runner scratch headroom (5–20%).</div>
               </div>
             </div>
             <fieldset id="set-ccache-group" class="setting-group">
