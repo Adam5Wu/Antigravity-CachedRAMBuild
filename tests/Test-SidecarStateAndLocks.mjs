@@ -1657,6 +1657,7 @@ registerOrderedTests(test, [
 
       const fx = await createIsolatedFixture({
         mountSubst: true,
+        detectCcacheInfo: async () => ({ installed: false, path: null, version: null, source: null }),
         probeProvisionerMutex: async () => {
           if (!mutexHeld && resolveInFlight) {
             settledWhileResolveInFlight = true;
@@ -1730,8 +1731,11 @@ registerOrderedTests(test, [
         assert.equal(cachedRes.json.cached, true);
         const seqAtCached = cachedRes.json.seq;
 
-        // Wait briefly so backgroundRefreshPromise is mid-flight inside resolveProcessStartTimes, then release mutex
-        await new Promise((r) => setTimeout(r, 120));
+        // Wait until backgroundRefreshPromise is mid-flight inside resolveProcessStartTimes, then release mutex
+        for (let i = 0; i < 50 && !resolveInFlight; i++) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(resolveInFlight, true, 'backgroundRefreshPromise must enter resolveProcessStartTimes before releasing mutex');
         mutexHeld = false;
 
         // Wait for the queued follow-up refresh (after the 900ms resolve finishes) to re-probe, auto-layout & clear drift
