@@ -117,7 +117,7 @@ function writeTestConfig(dataDir, overrides = {}, defaultDriveLetter = getFreeDr
       vmWarmupEnabled: true,
       vmWarmupTriggerMB: 1024,
       vmWarmupTargetMB: 2048,
-      lowSpaceWarnMB: 1024,
+      lowSpaceWarnPct: 10,
       generateManualReadme: true,
       extraDefaultBuildDirs: [],
     },
@@ -190,6 +190,7 @@ registerOrderedTests(test, [
     'ANTIGRAVITY_SIDECAR_WEB_PORT',
     'ANTIGRAVITY_SIDECAR_UI_TOKEN',
     'CACHED_RAM_BUILD_DATA_DIR',
+    'ELEVATED_EXEC_RUNNER_PATH',
   ]);
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-browser-ui-'));
   const makeSubtestDirs = (label) => {
@@ -264,6 +265,7 @@ registerOrderedTests(test, [
               await page.goto(boot.baseUrl);
               await page.waitForSelector('#view-dormant', { visible: true });
               await page.waitForSelector('#adopt-card', { visible: true });
+              assert.equal(await page.getText('#panel-version'), 'v3.0.0');
               await page.assertNoHorizontalOverflow();
               await page.assertThemeAndApiContract({
                 token: boot.token,
@@ -275,6 +277,9 @@ registerOrderedTests(test, [
 
               await page.click('#btn-toggle-create-new');
               await page.waitForSelector('#install-form-card', { visible: true });
+              const instDriveOpts = await page.evaluate(() => Array.from(document.querySelectorAll('#inst-drive option')).map((o) => o.textContent));
+              assert.ok(instDriveOpts.length >= 2 && instDriveOpts.every((t) => /^[M-Z]:$/.test(t)), `Expected M:-Z: without \\, got ${JSON.stringify(instDriveOpts)}`);
+              assert.deepEqual(instDriveOpts, [...instDriveOpts].sort());
               await page.setChecked('#inst-ccache', false);
               await page.waitForSelector('#ccache-tradeoff-callout', { visible: true });
               await page.setChecked('#inst-ccache', true);
@@ -297,8 +302,17 @@ registerOrderedTests(test, [
         name: 'unmounted managed view, settings dirty tracking, apply & rebuild modal',
         fn: async () => {
           const { dataDir, elevDir } = makeSubtestDirs('sub2-unmounted');
+          const runnerStub = path.join(elevDir, 'Invoke-ElevatedRunner.ps1');
+          fs.writeFileSync(runnerStub, '# stub runner\n');
+          fs.writeFileSync(
+            path.join(elevDir, 'runtime.json'),
+            JSON.stringify({ port: 45000, token: 'test-tok', pid: process.pid, protocolVersion: 2 }),
+          );
+          const prevRunnerEnv = process.env.ELEVATED_EXEC_RUNNER_PATH;
+          process.env.ELEVATED_EXEC_RUNNER_PATH = runnerStub;
           writeTestConfig(dataDir, { state: 'unmounted', ownershipMode: 'managed' }, testDriveLetter);
-          await withManager(
+          try {
+            await withManager(
             dataDir,
             elevDir,
             {
@@ -319,10 +333,10 @@ registerOrderedTests(test, [
                 vmDynamicMemoryEnabled: false,
                 maxMemoryMB: 0,
                 potentialHeadroomMB: 8192,
-                tempRamDriveLetter: null,
+                tempRamDriveLetter: 'Z',
                 fitsInNewSize: true,
-                inRamEligible: false,
-                inRamReason: 'Requires migration',
+                inRamEligible: true,
+                inRamReason: '',
                 needsVmWarmup: false,
                 directMoveEligible: true,
                 onDisk: {
@@ -341,29 +355,36 @@ registerOrderedTests(test, [
               await page.goto(boot.baseUrl);
               await page.waitForSelector('#view-unmounted', { visible: true });
               await page.waitForSelector('#unmounted-managed-actions', { visible: true });
+              assert.equal(await page.isDisabled('#btn-remount'), false);
               await page.assertNoHorizontalOverflow();
 
               await page.click('#btn-unmounted-settings');
               await page.waitForSelector('#view-settings', { visible: true });
-              await page.fill('#set-low-space', '512');
+              await page.fill('#set-low-space', '15');
               await page.setChecked('#set-warmup-enabled', false);
               await page.waitForSelector('#settings-dirty-count', { visible: true });
               assert.match(await page.getText('#settings-dirty-count'), /2 changed/);
               await page.waitForSelector('#settings-sticky-footer', { visible: true });
-              assert.equal(await page.hasClass('.field-row[data-field="build.lowSpaceWarnMB"]', 'is-dirty'), true);
+              assert.equal(await page.hasClass('.field-row[data-field="build.lowSpaceWarnPct"]', 'is-dirty'), true);
 
               await page.click('#btn-settings-reset');
               await page.waitForHidden('#settings-sticky-footer');
-              assert.equal(await page.getValue('#set-low-space'), '1024');
+              assert.equal(await page.getValue('#set-low-space'), '10');
 
-              await page.fill('#set-low-space', '768');
+              await page.fill('#set-low-space', '12');
               await page.click('#btn-settings-apply');
               await page.waitForHidden('#settings-sticky-footer');
 
               await page.fill('#set-size', '6');
+              assert.equal(await page.isDisabled('#btn-settings-apply'), false);
               await page.click('#btn-settings-apply');
               await page.waitForSelector('#rebuild-modal', { visible: true });
               assert.equal(await page.isVisible('#floating-dock'), true);
+              assert.equal(await page.isVisible('#rebuild-migration-mode-wrap'), true);
+              assert.equal(await page.evaluate(() => document.getElementById('rebuild-mode-inram')?.checked), true);
+              await page.click('#rebuild-mode-ondisk');
+              assert.equal(await page.evaluate(() => document.getElementById('rebuild-mode-ondisk')?.checked), true);
+              assert.match(await page.getText('#rebuild-preserve-data-note'), /Temporarily writes ~1 MB to C:/);
               await page.click('#btn-cancel-rebuild');
               await page.waitForHidden('#rebuild-modal');
               await page.click('#btn-settings-reset');
@@ -373,6 +394,10 @@ registerOrderedTests(test, [
               await page.assertClean();
             },
           );
+          } finally {
+            if (prevRunnerEnv === undefined) delete process.env.ELEVATED_EXEC_RUNNER_PATH;
+            else process.env.ELEVATED_EXEC_RUNNER_PATH = prevRunnerEnv;
+          }
         },
       },
       {
@@ -420,8 +445,17 @@ registerOrderedTests(test, [
         name: 'active adopted dashboard, dock job hover pause & AIM trust modal UI',
         fn: async () => {
           const { dataDir, elevDir } = makeSubtestDirs('sub4-active');
+          const runnerStub = path.join(elevDir, 'Invoke-ElevatedRunner.ps1');
+          fs.writeFileSync(runnerStub, '# stub runner\n');
+          fs.writeFileSync(
+            path.join(elevDir, 'runtime.json'),
+            JSON.stringify({ port: 1, token: 'test-tok', pid: process.pid, protocolVersion: 2, version: '2.0.0' }),
+          );
+          const prevRunnerEnv = process.env.ELEVATED_EXEC_RUNNER_PATH;
+          process.env.ELEVATED_EXEC_RUNNER_PATH = runnerStub;
           writeTestConfig(dataDir, { state: 'unmounted', ownershipMode: 'adopted', pendingPostRebootMount: null }, testDriveLetter);
-          await withManager(
+          try {
+            await withManager(
             dataDir,
             elevDir,
             {
@@ -494,6 +528,28 @@ registerOrderedTests(test, [
                         locks: [],
                       },
                     ],
+                    tests: [
+                      {
+                        runDir: 'zw-run-1',
+                        project: 'zw-scanner',
+                        path: 'R:\\tests\\u_1\\zw-run-1',
+                        bytes: 32 * 1024 * 1024,
+                        locked: true,
+                        currentUser: true,
+                        unverified: false,
+                        locks: [{ pid: 4455, unverified: false }],
+                      },
+                      {
+                        runDir: 'old-cached-run',
+                        project: 'crb',
+                        path: 'R:\\tests\\u_1\\old-cached-run',
+                        bytes: 32 * 1024 * 1024,
+                        locked: false,
+                        currentUser: true,
+                        unverified: false,
+                        locks: [],
+                      },
+                    ],
                     ccacheStats: {
                       available: true,
                       cacheSizeMB: 64,
@@ -509,6 +565,10 @@ registerOrderedTests(test, [
 
               await page.waitForSelector('#view-active', { visible: true });
               assert.equal(await page.isVisible('#plugins-section'), true);
+              assert.equal(await page.isVisible('#tests-section'), true);
+              assert.equal(await page.getText('#tests-count-badge'), '2');
+              assert.match(await page.getText('#view-active'), /Cached Builds/);
+              assert.match(await page.getText('#view-active'), /Cached Tests/);
               assert.equal(await page.isVisible('#btn-prune-orphans'), true);
               assert.equal(await page.isVisible('#seg-tests'), true);
               assert.match(await page.getText('#usage-legend'), /Test Runs:/);
@@ -577,10 +637,12 @@ registerOrderedTests(test, [
                     unlockedTestsBytes: 0,
                     hasUnresolvedTestLocks: false,
                     testLocks: [],
+                    tests: [],
                   },
                 });
               });
               assert.equal(await page.isVisible('#seg-tests'), false);
+              assert.equal(await page.isVisible('#tests-section'), false);
               assert.equal(await page.isVisible('#test-locks-badge'), false);
               assert.equal(await page.isDisabled('#btn-clear-caches'), false);
 
@@ -649,6 +711,10 @@ registerOrderedTests(test, [
               await page.assertClean();
             },
           );
+          } finally {
+            if (prevRunnerEnv === undefined) delete process.env.ELEVATED_EXEC_RUNNER_PATH;
+            else process.env.ELEVATED_EXEC_RUNNER_PATH = prevRunnerEnv;
+          }
         },
       },
       {
@@ -914,7 +980,7 @@ registerOrderedTests(test, [
                     state: 'active',
                     ownershipMode: 'managed',
                     volume: { ...G.ui.snapshot.config.volume, driveLetter, sizeGB: 4 },
-                    build: { ...G.ui.snapshot.config.build, lowSpaceWarnMB: 1024 },
+                    build: { ...G.ui.snapshot.config.build, lowSpaceWarnPct: 10 },
                   },
                   activeJob: null,
                   otherAimDisksCount: 1,
@@ -1084,6 +1150,93 @@ registerOrderedTests(test, [
               assert.ok(digIdx >= 0 && refreshArgs[digIdx + 1] === DIGEST_A, `Expected -ExpectedInstalledDigest ${DIGEST_A}`);
               await page.assertClean();
             }),
+          );
+        },
+      },
+      {
+        name: 'disabled EE protocol_unsupported gating & directional banner',
+        fn: async () => {
+          const { dataDir, elevDir } = makeSubtestDirs('sub6-ee-proto');
+          const runnerStub = path.join(elevDir, 'Invoke-ElevatedRunner.ps1');
+          fs.writeFileSync(runnerStub, '# stub runner\n');
+          fs.writeFileSync(
+            path.join(elevDir, 'runtime.json'),
+            JSON.stringify({ port: 45000, token: 'test-tok', pid: process.pid, protocolVersion: 1, version: '1.0.0' }),
+          );
+          process.env.ELEVATED_EXEC_RUNNER_PATH = runnerStub;
+
+          await withManager(
+            dataDir,
+            elevDir,
+            {
+              probeSystem: async () => adoptProbe,
+              detectCcacheInfo: async () => ({ installed: true, path: 'C:\\tools\\ccache.exe', version: '4.10', source: 'scoop' }),
+            },
+            browser,
+            'crb-browser-ui-ee-proto',
+            async (page, boot) => {
+              await page.goto(boot.baseUrl);
+              await page.waitForSelector('#view-dormant', { visible: true });
+              assert.match(await page.getText('#prereq-elev-row'), /Update Required/);
+              assert.equal(await page.isVisible('#prereq-remediation'), true);
+              assert.match(await page.getText('#prereq-remediation'), /Zero-UAC adoption works without it/);
+              assert.equal(await page.isDisabled('#btn-install'), true);
+              assert.equal(await page.isDisabled('#btn-adopt-disk'), false);
+              assert.equal(await page.isDisabled('#btn-toggle-create-new'), false);
+              assert.equal(await page.isDisabled('#btn-refresh'), false);
+
+              await page.evaluate(async (drv) => {
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
+                G.applySnapshot({
+                  ...G.ui.snapshot,
+                  seq: (G.ui.seq || 0) + 10,
+                  config: {
+                    ...G.ui.snapshot.config,
+                    state: 'active',
+                    ownershipMode: 'managed',
+                    volume: { ...G.ui.snapshot.config.volume, driveLetter: drv, sizeGB: 4 },
+                  },
+                  scan: {
+                    mounted: true,
+                    totalBytes: 4e9,
+                    usedBytes: 1e6,
+                    freeBytes: 3.999e9,
+                    buildsBytes: 1e5,
+                    cachesBytes: 1e5,
+                    compilerCacheBytes: 1e5,
+                    pioLibdepsBytes: 0,
+                    tempBytes: 0,
+                    testsBytes: 0,
+                    unlockedTestsBytes: 0,
+                    hasUnresolvedTestLocks: false,
+                    testLocks: [],
+                    pluginsBytes: 0,
+                    otherBytes: 0,
+                    orphanCount: 0,
+                    builds: [],
+                    plugins: [],
+                    tests: [],
+                  },
+                });
+              }, testDriveLetter);
+
+              await page.waitForSelector('#view-active', { visible: true });
+              await page.waitForSelector('#elev-compat-banner', { visible: true });
+              assert.equal(await page.isDisabled('#btn-clear-caches'), false);
+
+              await page.click('#btn-settings');
+              await page.waitForSelector('#view-settings', { visible: true });
+              assert.equal(await page.isDisabled('#btn-uninstall'), true);
+              await page.fill('#set-low-space', '15');
+              assert.equal(await page.isDisabled('#btn-settings-apply'), false);
+              await page.fill('#set-size', '8');
+              assert.equal(await page.isDisabled('#btn-settings-apply'), true);
+              await page.click('#btn-settings-reset');
+              await page.waitForHidden('#settings-sticky-footer');
+              await page.assertNoHorizontalOverflow();
+              await page.assertClean();
+            },
           );
         },
       },

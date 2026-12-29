@@ -26,6 +26,7 @@ export function formatJobTitle(action, fallback = 'Running Operation') {
     moverootsubfolder: 'Moving Root Subfolder',
     deletebuild: 'Deleting Build',
     deleteplugindata: 'Deleting Plugin Data',
+    deletetestrun: 'Deleting Test Run',
     clearcaches: 'Clearing Caches',
     clearpooleddeps: 'Clearing Pooled Dependencies',
     pruneorphans: 'Pruning Orphan Builds',
@@ -114,15 +115,16 @@ export function createDockController(state, env = globalThis) {
     if ($('btn-refresh')) $('btn-refresh').disabled = viewLocked;
     if ($('btn-settings')) $('btn-settings').disabled = opLocked;
 
+    const elevReady = Boolean(snap?.prerequisites?.elevatedExec?.ready);
+    const ccInstalled = Boolean(snap?.prerequisites?.ccache?.installed);
+
     if (ui.armedConfirm && (opLocked || (viewLocked && ui.armedConfirm.role !== 'aim-trust-confirm'))) {
       disarmConfirm();
     }
     if (ui.aimTrustModal && $('btn-confirm-aim-trust')) {
-      $('btn-confirm-aim-trust').disabled = opLocked;
+      $('btn-confirm-aim-trust').disabled = opLocked || !elevReady;
     }
 
-    const elevReady = Boolean(snap?.prerequisites?.elevatedExec?.ready);
-    const ccInstalled = Boolean(snap?.prerequisites?.ccache?.installed);
     const dormantIds = [
       'adopt-disk-select',
       'adopt-root-subfolder',
@@ -138,29 +140,39 @@ export function createDockController(state, env = globalThis) {
       'inst-ccache-size',
       'inst-aim-source',
       'inst-local-aim',
-      'dormant-update-aim',
     ];
     for (const id of dormantIds) {
       const el = $(id);
       if (el) el.disabled = viewLocked;
     }
+    const dormUpdateEl = $('dormant-update-aim');
+    if (dormUpdateEl) {
+      dormUpdateEl.disabled = viewLocked || !elevReady;
+      if (!elevReady) dormUpdateEl.checked = false;
+    }
     if ($('btn-browse-local-aim')) $('btn-browse-local-aim').disabled = ui.browseOpen || viewLocked;
     if ($('inst-ccache')) $('inst-ccache').disabled = viewLocked || ccInstalled;
     if ($('btn-install')) $('btn-install').disabled = viewLocked || !elevReady;
 
-    const simpleIds = [
-      'btn-remount',
+    const nonElevatedIds = [
       'btn-unmounted-settings',
       'btn-unmounted-dormant',
       'btn-recheck-unmounted',
       'btn-disconnect-unmounted',
-      'btn-finish-post-reboot-mount',
       'btn-recheck-reboot',
       'btn-reboot-dormant',
     ];
-    for (const id of simpleIds) {
+    for (const id of nonElevatedIds) {
       const el = $(id);
       if (el) el.disabled = viewLocked;
+    }
+    const elevatedOnlyIds = [
+      'btn-remount',
+      'btn-finish-post-reboot-mount',
+    ];
+    for (const id of elevatedOnlyIds) {
+      const el = $(id);
+      if (el) el.disabled = viewLocked || !elevReady;
     }
 
     const scan = snap?.scan || {};
@@ -175,7 +187,7 @@ export function createDockController(state, env = globalThis) {
       $('btn-prune-orphans').disabled = viewLocked || builds.some((b) => b.isOrphan && b.locked);
     }
     if (typeof doc?.querySelectorAll === 'function') {
-      for (const btn of doc.querySelectorAll('#builds-list button, #plugins-list button')) {
+      for (const btn of doc.querySelectorAll('#builds-list button, #plugins-list button, #tests-list button')) {
         btn.disabled = viewLocked || btn.dataset.baseDisabled === '1';
       }
     }
@@ -701,8 +713,9 @@ export function createDockController(state, env = globalThis) {
         syncJobProgressView(ui.snapshot);
         syncViewLockUi();
       }
-      if (successToast && !keptPopover) {
-        showCompactSuccessNotice({ title: title || 'Done', message: successToast });
+      const toastMsg = typeof successToast === 'function' ? successToast(res) : successToast;
+      if (toastMsg && !keptPopover) {
+        showCompactSuccessNotice({ title: title || 'Done', message: toastMsg });
       }
       return res;
     }

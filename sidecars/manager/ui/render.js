@@ -32,7 +32,9 @@ export function createRenderController(state, dock, modals, settings) {
             ? 'Sidecar Stopped'
             : elev.status === 'runner_not_installed'
               ? 'Runner Missing'
-              : 'Manual Setup Required';
+              : elev.status === 'protocol_unsupported'
+                ? 'Update Required'
+                : 'Manual Setup Required';
       elevRow.append(spanName, badge);
     }
 
@@ -51,7 +53,19 @@ export function createRenderController(state, dock, modals, settings) {
           return a;
         };
         const line = doc.createElement('div');
-        if (hasDetectedDisk && (elev.status === 'not_installed' || elev.status === 'runner_not_installed')) {
+        if (elev.status === 'protocol_unsupported') {
+          rem.className = hasDetectedDisk ? 'callout info' : 'callout warn';
+          const detVer = elev.detectedProtocolVersion;
+          const msg = elev.remediation || 'Elevated Execution IPC protocol version is unsupported.';
+          if (hasDetectedDisk) {
+            line.append('Zero-UAC adoption works without it. ', msg);
+          } else {
+            line.append(msg);
+          }
+          if (detVer === null || detVer === undefined || detVer < 2) {
+            line.append(' ', makeLink('Update Elevated Execution \u2197', ELEV_INSTALL_URL));
+          }
+        } else if (hasDetectedDisk && (elev.status === 'not_installed' || elev.status === 'runner_not_installed')) {
           rem.className = 'callout info';
           line.append(
             'Zero-UAC adoption works without it. To create or manage a volume, ',
@@ -276,14 +290,15 @@ export function createRenderController(state, dock, modals, settings) {
 
     const driveSel = $('inst-drive');
     const prevDrive = driveSel.value;
+    const sortedFreeLetters = [...(snap.freeDriveLetters || ['R'])].sort();
     driveSel.innerHTML = '';
-    for (const ltr of snap.freeDriveLetters || ['R']) {
+    for (const ltr of sortedFreeLetters) {
       const opt = doc.createElement('option');
       opt.value = ltr;
-      opt.textContent = `${ltr}:\\`;
+      opt.textContent = `${ltr}:`;
       driveSel.appendChild(opt);
     }
-    if (prevDrive && (snap.freeDriveLetters || []).includes(prevDrive)) {
+    if (prevDrive && sortedFreeLetters.includes(prevDrive)) {
       driveSel.value = prevDrive;
     } else if (snap.recommendedDriveLetter) {
       driveSel.value = snap.recommendedDriveLetter;
@@ -377,7 +392,7 @@ export function createRenderController(state, dock, modals, settings) {
     const legend = $('usage-legend');
     legend.innerHTML = '';
     const legItems = [
-      { cls: 'builds', label: `Active Builds: ${formatBytesMB(buildsB)}`, show: true },
+      { cls: 'builds', label: `Cached Builds: ${formatBytesMB(buildsB)}`, show: true },
       { cls: 'caches', label: `Shared Caches: ${formatBytesMB(cachesB)}`, show: true },
       { cls: 'plugins', label: `Plugin Data: ${formatBytesMB(pluginsB)}`, show: pluginsB > 0 },
       { cls: 'tests', label: `Test Runs: ${formatBytesMB(testsB)}`, show: testsB > 0 || testLocks.length > 0 },
@@ -396,10 +411,12 @@ export function createRenderController(state, dock, modals, settings) {
       legend.appendChild(span);
     }
 
-    const lowWarnMB = Number(snap.config?.build?.lowSpaceWarnMB ?? 1024);
+    const lowWarnPct = Number(snap.config?.build?.lowSpaceWarnPct ?? 10);
+    const rawTotalBytes = Number(scan.totalBytes || 0);
+    const freePct = rawTotalBytes > 0 ? (freeB / rawTotalBytes) * 100 : 100;
     const lowWarnEl = $('low-space-warn');
-    if (scan.mounted && Number.isFinite(lowWarnMB) && lowWarnMB > 0 && freeB < lowWarnMB * 1024 * 1024) {
-      lowWarnEl.textContent = `Low free space on RAMDisk: ${formatBytesMB(freeB)} remaining (threshold ${lowWarnMB} MB).`;
+    if (scan.mounted && rawTotalBytes > 0 && Number.isFinite(lowWarnPct) && lowWarnPct > 0 && freePct < lowWarnPct) {
+      lowWarnEl.textContent = `Low free space on RAMDisk: ${formatBytesMB(freeB)} remaining (${freePct.toFixed(1)}% free, threshold ${lowWarnPct}%).`;
       lowWarnEl.classList.remove('hidden');
     } else {
       lowWarnEl.classList.add('hidden');
@@ -598,6 +615,94 @@ export function createRenderController(state, dock, modals, settings) {
       row.append(main, actions);
       pluginsList.appendChild(row);
     }
+
+    const tests = scan.tests || [];
+    const testsSection = $('tests-section');
+    if (testsSection) {
+      testsSection.classList.toggle('hidden', tests.length === 0);
+      const testsCountBadge = $('tests-count-badge');
+      if (testsCountBadge) testsCountBadge.textContent = String(tests.length);
+      const testsList = $('tests-list');
+      if (testsList) {
+        testsList.innerHTML = '';
+        for (const t of tests) {
+          const row = doc.createElement('div');
+          row.className = 'item-row';
+          if (t.runDir) row.setAttribute('data-run-dir', String(t.runDir));
+
+          const main = doc.createElement('div');
+          main.className = 'item-main';
+          const titleLine = doc.createElement('div');
+          titleLine.className = 'item-title-line';
+
+          const nameEl = doc.createElement('span');
+          nameEl.className = 'item-name';
+          nameEl.textContent = t.project || t.runDir || 'test';
+          titleLine.appendChild(nameEl);
+
+          if (t.locked) {
+            const lk = (t.locks || [])[0];
+            const badge = doc.createElement('span');
+            badge.className = 'summary-badge info';
+            badge.textContent = 'Running…';
+            const tipParts = [lk?.pid ? `PID ${lk.pid}` : '', lk?.startedAt ? `started ${lk.startedAt}` : ''].filter(Boolean);
+            if (tipParts.length > 0) badge.title = tipParts.join(' · ');
+            titleLine.appendChild(badge);
+          }
+          if (t.unverified) {
+            const badge = doc.createElement('span');
+            badge.className = 'summary-badge warn';
+            badge.textContent = 'Unverified';
+            titleLine.appendChild(badge);
+          }
+          if (!t.locked && !t.unverified) {
+            const badge = doc.createElement('span');
+            badge.className = 'summary-badge';
+            badge.textContent = 'Cached';
+            titleLine.appendChild(badge);
+          }
+
+          const sub = doc.createElement('div');
+          sub.className = 'item-sub mono';
+          const sizeText = t.bytes === null || t.bytes === undefined ? 'Other user' : formatBytesMB(t.bytes);
+          sub.textContent = t.runDir ? `${sizeText} · ${t.runDir}` : sizeText;
+          if (t.path) sub.title = t.path;
+          main.append(titleLine, sub);
+
+          const actions = doc.createElement('div');
+          actions.className = 'item-actions';
+          const delBtn = doc.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
+          const baseDisabled = Boolean(t.locked || !t.currentUser || scan.hasUnresolvedTestLocks || !t.runDir);
+          delBtn.dataset.baseDisabled = baseDisabled ? '1' : '0';
+          delBtn.disabled = baseDisabled || isViewLocked();
+          delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
+          delBtn.addEventListener('click', () => {
+            if (!t.runDir) return;
+            handleTwoClickConfirm(delBtn, 'delete-test-run', t.runDir, () => {
+              runOperation(
+                'delete-test-run',
+                { runDir: t.runDir },
+                {
+                  lockView: true,
+                  progressDelayMs: DELAYED_PROGRESS_MS,
+                  title: 'Deleting Test Run',
+                  initialMessage: `Deleting test run ${t.runDir}…`,
+                  completionMessage: `Deleted test run ${t.runDir}.`,
+                  errorTitle: 'Failed to Delete Test Run',
+                  successToast: `Deleted test run ${t.runDir}.`,
+                }
+              );
+            });
+          });
+          actions.appendChild(delBtn);
+
+          row.append(main, actions);
+          testsList.appendChild(row);
+        }
+      }
+    }
   }
 
   function applySnapshot(snap) {
@@ -612,6 +717,20 @@ export function createRenderController(state, dock, modals, settings) {
     renderPluginUpdateBanner(snap);
 
     const cfg = snap.config;
+    const elevCompatBanner = $('elev-compat-banner');
+    if (elevCompatBanner) {
+      const elev = snap.prerequisites?.elevatedExec || {};
+      if (cfg.state !== 'dormant' && elev.status === 'protocol_unsupported') {
+        elevCompatBanner.textContent =
+          elev.remediation ||
+          'Elevated Execution IPC protocol version is incompatible. Elevated operations are disabled.';
+        elevCompatBanner.classList.remove('hidden');
+      } else {
+        elevCompatBanner.textContent = '';
+        elevCompatBanner.classList.add('hidden');
+      }
+    }
+
     const statusBadge = $('status-badge');
     const ownerBadge = $('ownership-badge');
     statusBadge.className = 'summary-badge';
@@ -704,9 +823,15 @@ export function createRenderController(state, dock, modals, settings) {
       const postReboot = cfg.pendingPostRebootMount || null;
       const diagEl = $('reboot-diag');
       if (diagEl) {
-        diagEl.textContent = postReboot
-          ? `Windows must reboot to activate the updated AIM Toolkit driver. After rebooting, click Finish Mount After Reboot to mount ${postReboot.driveLetter}:\\ (${postReboot.sizeGB} GB, ${postReboot.dynamic ? 'Dynamic' : 'Static'}).`
-          : 'Windows must reboot before the AIM Toolkit phdskmnt driver can mount the configured RAMDisk volume. After rebooting, click Recheck to activate the dashboard.';
+        if (postReboot) {
+          diagEl.textContent = `Windows must reboot to activate the updated AIM Toolkit driver. After rebooting, click Finish Mount After Reboot to mount ${postReboot.driveLetter}:\\ (${postReboot.sizeGB} GB, ${postReboot.dynamic ? 'Dynamic' : 'Static'}).`;
+        } else if (snap.scan?.mounted) {
+          const driveLabel = cfg.volume?.driveLetter || (snap.scan?.driveRoot ? snap.scan.driveRoot[0] : '') || '?';
+          diagEl.textContent = `Windows must reboot to activate the updated AIM Toolkit driver. ${driveLabel}:\\ remains mounted until reboot (RAMDisk contents will not survive the reboot). After rebooting, click Recheck to resume.`;
+        } else {
+          diagEl.textContent =
+            'Windows must reboot before the AIM Toolkit phdskmnt driver can mount the configured RAMDisk volume. After rebooting, click Recheck to activate the dashboard.';
+        }
       }
       $('btn-finish-post-reboot-mount')?.classList.toggle('hidden', !postReboot);
     }

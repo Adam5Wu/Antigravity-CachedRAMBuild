@@ -82,7 +82,7 @@ export function createDefaultConfig() {
       vmWarmupEnabled: true,
       vmWarmupTriggerMB: 1024,
       vmWarmupTargetMB: 2048,
-      lowSpaceWarnMB: 1024,
+      lowSpaceWarnPct: 10,
       generateManualReadme: true,
       extraDefaultBuildDirs: [],
     },
@@ -192,7 +192,7 @@ export function normalizeConfig(raw) {
       vmWarmupEnabled: bld.vmWarmupEnabled !== undefined ? Boolean(bld.vmWarmupEnabled) : def.build.vmWarmupEnabled,
       vmWarmupTriggerMB: sanitizeBoundedInt(bld.vmWarmupTriggerMB, 0, Number.MAX_SAFE_INTEGER, def.build.vmWarmupTriggerMB),
       vmWarmupTargetMB: sanitizeBoundedInt(bld.vmWarmupTargetMB, 0, Number.MAX_SAFE_INTEGER, def.build.vmWarmupTargetMB),
-      lowSpaceWarnMB: sanitizeBoundedInt(bld.lowSpaceWarnMB, 0, Number.MAX_SAFE_INTEGER, def.build.lowSpaceWarnMB),
+      lowSpaceWarnPct: sanitizeBoundedInt(bld.lowSpaceWarnPct, 5, 20, def.build.lowSpaceWarnPct),
       generateManualReadme:
         bld.generateManualReadme !== undefined ? Boolean(bld.generateManualReadme) : def.build.generateManualReadme,
       extraDefaultBuildDirs: Array.isArray(bld.extraDefaultBuildDirs)
@@ -546,9 +546,10 @@ export function validateApplySettings(rawPayload, cfg, sys) {
       min: 0,
       name: 'vmWarmupTargetMB',
     }),
-    lowSpaceWarnMB: validateIntRange(nextBuildRaw.lowSpaceWarnMB, cfg.build.lowSpaceWarnMB, {
-      min: 0,
-      name: 'lowSpaceWarnMB',
+    lowSpaceWarnPct: validateIntRange(nextBuildRaw.lowSpaceWarnPct, cfg.build.lowSpaceWarnPct, {
+      min: 5,
+      max: 20,
+      name: 'lowSpaceWarnPct',
     }),
     generateManualReadme: validateBooleanStrict(
       nextBuildRaw.generateManualReadme,

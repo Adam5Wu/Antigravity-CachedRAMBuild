@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ELEVATED_EXIT_CODES,
+  REQUIRED_ELEVATED_PROTOCOL_VERSION,
   createElevatedIpcClient,
   encodeProvisionerWireArgs as encodeSharedProvisionerWireArgs,
 } from '../../shared/js/elevatedClient.mjs';
@@ -328,6 +329,9 @@ export function toPublicElevatedExecPrereq(internal) {
     runnerPath: internal?.runnerPath || DEFAULT_RUNNER_PATH,
     runnerExists: Boolean(internal?.runnerExists),
     remediation: internal?.remediation || '',
+    detectedProtocolVersion: internal?.detectedProtocolVersion ?? null,
+    requiredProtocolVersion: internal?.requiredProtocolVersion ?? REQUIRED_ELEVATED_PROTOCOL_VERSION,
+    detectedBrokerVersion: internal?.detectedBrokerVersion ?? null,
   };
 }
 
@@ -457,12 +461,37 @@ export function createElevatedClient({
     const rtToken = typeof rt?.token === 'string' ? rt.token.trim() : '';
     const brokerAlive = rtPort >= 1 && rtPort <= 65535 && rtToken.length > 0 && isPidAliveBasic(rtPid);
 
+    let detectedProtocolVersion = null;
+    if (brokerAlive) {
+      const rawProto = rt?.protocolVersion;
+      if (rawProto === undefined || rawProto === null) {
+        detectedProtocolVersion = 1;
+      } else if (Number.isInteger(rawProto) && rawProto >= 1) {
+        detectedProtocolVersion = rawProto;
+      } else {
+        detectedProtocolVersion = null;
+      }
+    }
+    const detectedBrokerVersion =
+      brokerAlive && typeof rt?.version === 'string' && rt.version.trim() ? rt.version.trim() : null;
+
     let status = 'not_installed';
     let remediation =
       'Install and enable Antigravity-ElevatedExecution (elevated-exec), then run its installer to set up Invoke-ElevatedRunner.ps1.';
     if (brokerAlive && runnerExists) {
-      status = 'ready';
-      remediation = '';
+      if (detectedProtocolVersion !== REQUIRED_ELEVATED_PROTOCOL_VERSION) {
+        status = 'protocol_unsupported';
+        if (detectedProtocolVersion === null) {
+          remediation = `Elevated Execution broker reported an invalid IPC protocol version (v${REQUIRED_ELEVATED_PROTOCOL_VERSION} required). Update or restart the Elevated Execution plugin.`;
+        } else if (detectedProtocolVersion < REQUIRED_ELEVATED_PROTOCOL_VERSION) {
+          remediation = `Elevated Execution broker is running an older IPC protocol (v${detectedProtocolVersion}; v${REQUIRED_ELEVATED_PROTOCOL_VERSION} required). Update the Elevated Execution plugin to v2.0.0+.`;
+        } else {
+          remediation = `Elevated Execution broker is running a newer IPC protocol (v${detectedProtocolVersion}; v${REQUIRED_ELEVATED_PROTOCOL_VERSION} expected). Update the calling plugin (Cached RAM Build).`;
+        }
+      } else {
+        status = 'ready';
+        remediation = '';
+      }
     } else if (!runnerExists && brokerAlive) {
       status = 'runner_not_installed';
       remediation = `High-IL runner '${runnerPath}' is missing. Open the Elevated Execution side panel and install the runner.`;
@@ -479,6 +508,9 @@ export function createElevatedClient({
       runnerPath,
       runnerExists,
       remediation,
+      detectedProtocolVersion,
+      requiredProtocolVersion: REQUIRED_ELEVATED_PROTOCOL_VERSION,
+      detectedBrokerVersion,
     };
   }
 
@@ -490,7 +522,14 @@ export function createElevatedClient({
     const elev = detectElevatedExecPrereq();
     if (!elev.ready) {
       const err = new Error(elev.remediation || 'Elevated Execution is not ready.');
-      err.code = elev.status === 'runner_not_installed' ? 1204 : 1203;
+      err.exitCode = elev.status === 'runner_not_installed' ? 1204 : 1203;
+      if (elev.status === 'protocol_unsupported') {
+        err.code = 'ELEVATED_PROTOCOL_UNSUPPORTED';
+        err.detectedProtocolVersion = elev.detectedProtocolVersion;
+        err.requiredProtocolVersion = elev.requiredProtocolVersion;
+      } else {
+        err.code = err.exitCode;
+      }
       throw err;
     }
 

@@ -53,9 +53,13 @@ export function createSettingsActions({
     if (typeof probeMigration === 'function') {
       return probeMigration(params);
     }
+    const minFreePct = Number.isInteger(Number(params?.minFreePct))
+      ? Math.min(20, Math.max(5, Number(params.minFreePct)))
+      : 10;
     return createDefaultMigrationPlan('', {
       directMoveNeededMB: params?.dynamic ? 0 : Number(params?.sizeGB || 4) * 1024 + 512,
       inRamEligible: !params?.isDriverUpgrade,
+      minFreePct,
     });
   }
 
@@ -298,6 +302,7 @@ export function createSettingsActions({
           dynamic: nextDynamic,
           blockSizeExp: nextBlockExp,
           isDriverUpgrade: false,
+          minFreePct: nextBuild.lowSpaceWarnPct,
         });
         if (prePlan && prePlan.directMoveEligible === false && prePlan.inRamEligible) {
           return { handled: false, precomputedTrustPre: trustPre };
@@ -339,6 +344,7 @@ export function createSettingsActions({
             dynamic: nextDynamic,
             blockSizeExp: nextBlockExp,
             isDriverUpgrade: false,
+            minFreePct: nextBuild.lowSpaceWarnPct,
           });
           const directMoveNeededMB = !nextDynamic
             ? Math.max(Number(plan?.neededMB || 0), nextSizeGB * 1024 + 512)
@@ -535,8 +541,19 @@ export function createSettingsActions({
               dynamic: nextDynamic,
               blockSizeExp: nextBlockExp,
               isDriverUpgrade: false,
+              minFreePct: nextBuild.lowSpaceWarnPct,
             });
             if (plan?.hasUserData) {
+              if (plan.fitsInNewSize === false) {
+                const err = conflictError(
+                  plan.inRamReason ||
+                    plan.onDisk?.reason ||
+                    'Target RAMDisk size cannot fit existing data with required free headroom.'
+                );
+                err.code = 'MIGRATION_CONFIRM_REQUIRED';
+                err.migrationPlan = plan;
+                throw err;
+              }
               if (migrationMode === 'on-disk') {
                 if (!plan.onDisk?.eligible || !plan.onDisk?.stagingBase) {
                   const err = conflictError(

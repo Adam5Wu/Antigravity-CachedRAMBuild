@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createClassicUiBundleServer } from '../../shared/js/classicUiBundle.mjs';
-import { jsonError } from '../../shared/js/sidecarBootstrap.mjs';
+import { injectSidecarVersion, jsonError, readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { runPowerShellJson } from './fsSafe.mjs';
 
 export const MAX_STREAM_WAIT_MS = 15000;
@@ -53,6 +53,7 @@ export function registerUiApi(
   }
 ) {
   let browseInFlight = false;
+  const panelVersion = readSidecarVersion(webRoot);
   const sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui');
   const bundleServer = createClassicUiBundleServer({
     entryPath: path.join(webRoot, 'app.js'),
@@ -88,6 +89,7 @@ export function registerUiApi(
     );
     const appTag = '<script src="/app.js';
     rendered = rendered.replace(appTag, () => `${initialStateTag}${appTag}`);
+    rendered = injectSidecarVersion(rendered, panelVersion);
     return new Response(rendered, {
       contentType: 'text/html; charset=utf-8',
       headers: { 'Cache-Control': 'no-store' },

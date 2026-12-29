@@ -575,7 +575,7 @@ registerOrderedTests(test, [
             ownershipMode: 'managed',
             pendingJob: null,
             volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
-            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 1024, lowSpaceWarnMB: 512 },
+            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 1024, lowSpaceWarnPct: 10 },
           })
         );
 
@@ -594,14 +594,14 @@ registerOrderedTests(test, [
         assert.ok(seqAfter > seqBefore);
 
         const [rSet1, rRefresh] = await Promise.all([
-          fx.apiPost('/api/action', { action: 'apply-settings', build: { ccacheMaxSizeMB: 3072, lowSpaceWarnMB: 256 } }),
+          fx.apiPost('/api/action', { action: 'apply-settings', build: { ccacheMaxSizeMB: 3072, lowSpaceWarnPct: 15 } }),
           fx.apiPost('/api/action', { action: 'refresh' }),
         ]);
         assert.equal(rSet1.status, 200);
         assert.equal(rRefresh.status, 200);
         const savedCfg = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
         assert.equal(savedCfg.build.ccacheMaxSizeMB, 3072);
-        assert.equal(savedCfg.build.lowSpaceWarnMB, 256);
+        assert.equal(savedCfg.build.lowSpaceWarnPct, 15);
 
         // 6b. Real cold-PS probe-provisioner-mutex.ps1 in reconcilePendingJobOnStartup (NO mock!)
         await withProvisionerMutexTestLock(async () => {
@@ -1072,6 +1072,145 @@ registerOrderedTests(test, [
         }
       } finally {
         await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '10. Item 5 scan.tests[] enumeration (current-user, stray file, cross-user lock, sort order) & Item 10 protocol_unsupported adopt',
+    fn: async () => {
+      let sleeper = null;
+      let fx = null;
+      try {
+        sleeper = await spawnTestSleeper(60);
+        const liveFt = sleeper.startFileTimeUtc;
+        fx = await createIsolatedFixture({
+          mountSubst: true,
+          resolveProcessStartTimes: async (pids) => {
+            const m = new Map();
+            for (const p of pids) {
+              if (p === sleeper.pid) m.set(p, liveFt);
+            }
+            return m;
+          },
+        });
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(userTestsDir, { recursive: true });
+        fs.mkdirSync(testLocksDir, { recursive: true });
+
+        // Current-user runs: locked smaller run, unlocked larger run, unlocked smaller run, stray file, and cross-user lock
+        const lockedRunName = 'MyApp-20261229-010000-aabbcc';
+        const bigUnlockedName = 'BigProj-20261229-010000-112233';
+        const smallUnlockedName = 'SmallProj-20261229-010000-445566';
+        const strayFileName = 'stray-log.txt';
+        fs.mkdirSync(path.join(userTestsDir, lockedRunName), { recursive: true });
+        fs.mkdirSync(path.join(userTestsDir, bigUnlockedName), { recursive: true });
+        fs.mkdirSync(path.join(userTestsDir, smallUnlockedName), { recursive: true });
+        fs.writeFileSync(path.join(userTestsDir, lockedRunName, 'out.bin'), Buffer.alloc(128));
+        fs.writeFileSync(path.join(userTestsDir, bigUnlockedName, 'big.bin'), Buffer.alloc(1024));
+        fs.writeFileSync(path.join(userTestsDir, smallUnlockedName, 'sm.bin'), Buffer.alloc(64));
+        fs.writeFileSync(path.join(userTestsDir, strayFileName), Buffer.alloc(256));
+
+        // Cross-user directory exists on disk with 4096 bytes, MUST NOT be stat-ed for cross-user lock!
+        const crossUserDir = path.join(ramRoot, 'tests', 'other_user_9999', 'OtherProj-20261229-010000-ddeeff');
+        fs.mkdirSync(crossUserDir, { recursive: true });
+        fs.writeFileSync(path.join(crossUserDir, 'secret.bin'), Buffer.alloc(4096));
+
+        fs.writeFileSync(
+          path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-aa11bb22.json`),
+          JSON.stringify({
+            pid: sleeper.pid,
+            startFileTimeUtc: liveFt,
+            kind: 'test',
+            nonce: 'aa11bb22',
+            project: 'MyApp',
+            runDir: lockedRunName,
+            startedAt: '2026-12-29T01:00:00.000Z',
+          })
+        );
+        fs.writeFileSync(
+          path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-cc33dd44.json`),
+          JSON.stringify({
+            pid: sleeper.pid,
+            startFileTimeUtc: liveFt,
+            kind: 'test',
+            nonce: 'cc33dd44',
+            project: 'OtherProj',
+            userKey: 'other_user_9999',
+            runDir: 'OtherProj-20261229-010000-ddeeff',
+            startedAt: '2026-12-29T01:00:01.000Z',
+          })
+        );
+
+        fs.writeFileSync(
+          path.join(fx.handle.dataDir, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, lowSpaceWarnPct: 10 },
+          })
+        );
+
+        const st = await fx.apiPost('/api/state');
+        assert.equal(st.status, 200);
+        const testsList = st.json.state.scan.tests;
+        assert.equal(Array.isArray(testsList), true);
+        assert.equal(testsList.length, 5, `Expected 5 scan.tests entries, got ${JSON.stringify(testsList)}`);
+
+        // Locked entries sort first (current-user locked bytes=128 before cross-user bytes=null), then unlocked by bytes descending (1024 -> 256 -> 64)
+        assert.equal(testsList[0].runDir, lockedRunName);
+        assert.equal(testsList[0].locked, true);
+        assert.equal(testsList[0].currentUser, true);
+        assert.equal(testsList[0].bytes, 128);
+        assert.equal(testsList[0].project, 'MyApp');
+
+        assert.equal(testsList[1].runDir, 'OtherProj-20261229-010000-ddeeff');
+        assert.equal(testsList[1].locked, true);
+        assert.equal(testsList[1].currentUser, false);
+        assert.equal(testsList[1].path, null, 'Cross-user entry must not expose path');
+        assert.equal(testsList[1].bytes, null, 'Cross-user entry must not stat other user dir');
+
+        assert.deepEqual(
+          testsList.slice(2).map((x) => [x.runDir, x.bytes, x.locked, x.currentUser]),
+          [
+            [bigUnlockedName, 1024, false, true],
+            [strayFileName, 256, false, true],
+            [smallUnlockedName, 64, false, true],
+          ]
+        );
+
+        // Item 10: protocol_unsupported in dormant allows zero-UAC adopt while blocking elevated install
+        fs.rmSync(path.join(fx.handle.dataDir, 'config.json'));
+        const rtPath = path.join(fx.elevatedDataDir, 'runtime.json');
+        const rt = JSON.parse(fs.readFileSync(rtPath, 'utf8'));
+        fs.writeFileSync(rtPath, JSON.stringify({ ...rt, protocolVersion: 1, version: '1.0.0' }));
+        fx.setProbeState({
+          aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+          aimDisks: [{ driveLetter: fx.ramDrive, mounted: true, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', freeBytes: 1e9 }],
+          defenderAvailable: false,
+          freeDriveLetters: [],
+          recommendedDriveLetter: fx.ramDrive,
+        });
+        const sDormProto = await fx.apiPost('/api/state');
+        assert.equal(sDormProto.json.state.prerequisites.elevatedExec.status, 'protocol_unsupported');
+        assert.equal(sDormProto.json.state.prerequisites.elevatedExec.ready, false);
+
+        const rInstBlocked = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+        assert.ok(rInstBlocked.status >= 400);
+        assert.equal(fx.elevRequests.length, 0);
+
+        const rAdoptOk = await fx.apiPost('/api/action', { action: 'adopt', driveLetter: fx.ramDrive });
+        assert.equal(rAdoptOk.status, 200);
+        assert.equal(rAdoptOk.json.state.config.state, 'active');
+        assert.equal(rAdoptOk.json.state.config.ownershipMode, 'adopted');
+      } finally {
+        sleeper?.kill();
+        if (fx) await fx.cleanup();
       }
     },
   },

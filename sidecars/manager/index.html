@@ -25,6 +25,7 @@
         <div class="title-group">
           <img src="/assets/logo.svg" alt="Cached RAM Build" class="header-logo" width="20" height="20" />
           <h1 class="title">Cached RAM Build</h1>
+          <span id="panel-version" class="title-version"><!--SIDECAR_VERSION--></span>
           <span id="status-badge" class="summary-badge hidden"></span>
           <span id="ownership-badge" class="summary-badge hidden"></span>
         </div>
@@ -46,6 +47,7 @@
     </header>
 
     <main id="main-scroll" class="main-scroll">
+      <div id="elev-compat-banner" class="callout warn hidden" role="alert"></div>
       <div id="plugin-update-banner" class="callout info plugin-update-banner hidden" role="status"></div>
       <!-- VIEW: DORMANT / ADOPTION -->
       <section id="view-dormant" class="view-stack hidden">
@@ -212,7 +214,7 @@
 
         <div class="card">
           <div class="card-header">
-            <span class="card-title">Active Builds</span>
+            <span class="card-title">Cached Builds</span>
             <span id="builds-count-badge" class="summary-badge">0</span>
           </div>
           <div id="builds-list" class="item-list"></div>
@@ -225,6 +227,14 @@
             <span id="plugins-count-badge" class="summary-badge">0</span>
           </div>
           <div id="plugins-list" class="item-list"></div>
+        </div>
+
+        <div id="tests-section" class="card hidden">
+          <div class="card-header">
+            <span class="card-title">Cached Tests</span>
+            <span id="tests-count-badge" class="summary-badge">0</span>
+          </div>
+          <div id="tests-list" class="item-list"></div>
         </div>
       </section>
 
@@ -260,7 +270,7 @@
           </div>
           <p id="reboot-diag" class="muted-note">
             Windows must reboot before the AIM Toolkit <code>phdskmnt</code> driver can mount the configured RAMDisk volume.
-            After rebooting, click <strong>Recheck Now</strong> to activate the dashboard.
+            After rebooting, click <strong>Recheck</strong> to activate the dashboard.
           </p>
           <div class="btn-row wrap-row">
             <button id="btn-finish-post-reboot-mount" type="button" class="btn primary hidden">
@@ -346,9 +356,10 @@
                 <label for="set-subfolder">Root Subfolder <span class="mod-pill">Modified</span></label>
                 <input type="text" id="set-subfolder" placeholder="blank = drive root" />
               </div>
-              <div class="field-row" data-field="build.lowSpaceWarnMB">
-                <label for="set-low-space">Low Space Warn (MB) <span class="mod-pill">Modified</span></label>
-                <input type="number" id="set-low-space" min="64" max="65536" />
+              <div class="field-row" data-field="build.lowSpaceWarnPct">
+                <label for="set-low-space">Min Free Headroom (%) <span class="mod-pill">Modified</span></label>
+                <input type="number" id="set-low-space" min="5" max="20" />
+                <div class="muted-note">Warns on dashboard, gates rebuild migration, and sets default test-runner scratch headroom (5–20%).</div>
               </div>
             </div>
             <fieldset id="set-ccache-group" class="setting-group">
@@ -481,6 +492,16 @@
             <input type="checkbox" id="rebuild-preserve-data" />
             <span id="rebuild-preserve-data-label">Preserve RAMDisk contents during migration</span>
           </label>
+          <div id="rebuild-migration-mode-wrap" class="rebuild-migration-modes hidden" role="radiogroup" aria-label="Migration staging mode">
+            <label class="check-row compact">
+              <input type="radio" id="rebuild-mode-inram" name="rebuild-migration-mode" value="in-ram" checked />
+              <span id="rebuild-mode-inram-label">In-RAM: Temp Dynamic RAMDisk (Recommended)</span>
+            </label>
+            <label class="check-row compact">
+              <input type="radio" id="rebuild-mode-ondisk" name="rebuild-migration-mode" value="on-disk" />
+              <span id="rebuild-mode-ondisk-label">On-Disk Staging</span>
+            </label>
+          </div>
           <div id="rebuild-preserve-data-note" class="muted-note hidden"></div>
         </div>
         <label id="rebuild-force-dismount-wrap" class="check-row">

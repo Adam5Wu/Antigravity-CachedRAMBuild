@@ -937,4 +937,134 @@ registerOrderedTests(test, [
       }
     },
   },
+
+  {
+    name: '20. Item 5 delete-test-run: locked, unverified, hasUnresolvedTestLocks, 10s birth grace, cross-user, ENOENT, symlink & unlocked aged',
+    fn: async () => {
+      let sleeper = null;
+      let injectAccessDenied = false;
+      let fx = null;
+      try {
+        sleeper = await spawnTestSleeper(60);
+        const liveFt = sleeper.startFileTimeUtc;
+        fx = await createIsolatedFixture({
+          mountSubst: true,
+          resolveProcessStartTimes: async (pids) => {
+            const m = new Map();
+            for (const p of pids) {
+              if (p === sleeper.pid) {
+                m.set(p, injectAccessDenied ? { alive: true, unverified: true, startFileTimeUtc: null } : liveFt);
+              }
+            }
+            return m;
+          },
+        });
+
+        const ramRoot = `${fx.ramDrive}:\\`;
+        fs.writeFileSync(
+          path.join(fx.handle.dataDir, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, lowSpaceWarnPct: 10 },
+          })
+        );
+
+        const userKey = getCurrentCrbUserKey();
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(userTestsDir, { recursive: true });
+        fs.mkdirSync(testLocksDir, { recursive: true });
+
+        const past = new Date(Date.now() - 30000);
+        const lockedRun = 'ProjLive-20261229-010000-aa11bb';
+        const unlockedAgedRun = 'ProjAged-20261229-010000-cc22dd';
+        const freshRun = 'ProjFresh-20261229-010000-ee33ff';
+        const juncRun = 'ProjJunc-20261229-010000-445566';
+
+        for (const r of [lockedRun, unlockedAgedRun]) {
+          const p = path.join(userTestsDir, r);
+          fs.mkdirSync(p, { recursive: true });
+          fs.writeFileSync(path.join(p, 'out.bin'), 'data');
+          fs.utimesSync(path.join(p, 'out.bin'), past, past);
+          fs.utimesSync(p, past, past);
+        }
+        fs.mkdirSync(path.join(userTestsDir, freshRun), { recursive: true });
+        fs.writeFileSync(path.join(userTestsDir, freshRun, 'fresh.bin'), 'fresh');
+
+        const extTarget = path.join(fx.workRoot, 'extTestTarget20');
+        fs.mkdirSync(extTarget, { recursive: true });
+        fs.writeFileSync(path.join(extTarget, 'keep.txt'), 'secret');
+        fs.symlinkSync(path.resolve(extTarget), path.join(userTestsDir, juncRun), 'junction');
+
+        const otherUserRun = path.join(ramRoot, 'tests', 'other_user_9999', 'OtherUserRun-20261229-010000-778899');
+        fs.mkdirSync(otherUserRun, { recursive: true });
+        fs.writeFileSync(path.join(otherUserRun, 'other.txt'), 'other-user-keep');
+
+        const liveLockFile = path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-aabb1122.json`);
+        fs.writeFileSync(
+          liveLockFile,
+          JSON.stringify({
+            pid: sleeper.pid,
+            startFileTimeUtc: liveFt,
+            kind: 'test',
+            nonce: 'aabb1122',
+            project: 'ProjLive',
+            userKey,
+            runDir: lockedRun,
+          })
+        );
+
+        // 20a. Locked run & AccessDenied (unverified) lock -> 409
+        for (const ad of [false, true]) {
+          injectAccessDenied = ad;
+          const rLocked = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: lockedRun });
+          assert.equal(rLocked.status, 409, `Locked run must return 409 (ad=${ad})`);
+          assert.equal(fs.existsSync(path.join(userTestsDir, lockedRun)), true);
+        }
+        injectAccessDenied = false;
+
+        // 20b. hasUnresolvedTestLocks === true (unparseable junk .json) blocks even unlocked aged run -> 409
+        const junkLock = path.join(testLocksDir, 'junk-unresolved.json');
+        fs.writeFileSync(junkLock, '{bad', 'utf8');
+        const rUnres = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: unlockedAgedRun });
+        assert.equal(rUnres.status, 409, 'delete-test-run must fail closed (409) when hasUnresolvedTestLocks is true');
+        assert.equal(fs.existsSync(path.join(userTestsDir, unlockedAgedRun)), true);
+        fs.rmSync(junkLock, { force: true });
+        fs.rmSync(liveLockFile, { force: true });
+
+        // 20c. 10s birth-grace window blocks fresh run -> 409
+        const rFresh = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: freshRun });
+        assert.equal(rFresh.status, 409, 'delete-test-run must reject run within 10s birth-grace window');
+        assert.equal(fs.existsSync(path.join(userTestsDir, freshRun)), true);
+
+        // 20d. Symlink / junction targetPath -> fails closed & leaves external target intact
+        const rJunc = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: juncRun });
+        assert.ok(rJunc.status >= 400, `delete-test-run on symlink/junction must reject, got ${rJunc.status}`);
+        assert.equal(fs.readFileSync(path.join(extTarget, 'keep.txt'), 'utf8'), 'secret');
+
+        // 20e. Cross-user runDir & ENOENT -> idempotent 200 without touching other user's directory
+        const rOther = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: 'OtherUserRun-20261229-010000-778899' });
+        assert.equal(rOther.status, 200);
+        assert.equal(rOther.json.state.activeJob, null);
+        assert.equal(fs.readFileSync(path.join(otherUserRun, 'other.txt'), 'utf8'), 'other-user-keep');
+
+        const rEnoent = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: 'NonExistent-20261229-010000-000000' });
+        assert.equal(rEnoent.status, 200);
+        assert.equal(rEnoent.json.state.activeJob, null);
+
+        // 20f. Unlocked aged run -> 200, deletes directory, activeJob === null
+        const rOk = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: unlockedAgedRun });
+        assert.equal(rOk.status, 200);
+        assert.equal(rOk.json.state.activeJob, null);
+        assert.equal(fs.existsSync(path.join(userTestsDir, unlockedAgedRun)), false);
+      } finally {
+        sleeper?.kill();
+        if (fx) await fx.cleanup();
+      }
+    },
+  },
 ], { salt: 'crb-sidecar-actions-cleanup' });

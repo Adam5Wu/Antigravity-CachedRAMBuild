@@ -48,7 +48,8 @@ function Write-TestConfig {
         [int]$VmWarmupTargetMB = 2048,
 
         [Parameter(Mandatory = $false)]
-        [int]$LowSpaceWarnMB = 64,
+        [ValidateRange(5, 20)]
+        [int]$LowSpaceWarnPct = 10,
 
         [Parameter(Mandatory = $false)]
         [bool]$GenerateManualReadme = $false,
@@ -74,7 +75,7 @@ function Write-TestConfig {
         vmWarmupEnabled       = $VmWarmupEnabled
         vmWarmupTriggerMB     = $VmWarmupTriggerMB
         vmWarmupTargetMB      = $VmWarmupTargetMB
-        lowSpaceWarnMB        = $LowSpaceWarnMB
+        lowSpaceWarnPct       = $LowSpaceWarnPct
         generateManualReadme  = $GenerateManualReadme
         extraDefaultBuildDirs = @($ExtraDefaultBuildDirs)
     }

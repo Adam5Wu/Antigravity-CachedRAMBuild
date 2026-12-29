@@ -115,6 +115,15 @@ $dynamic = [bool]$dynRaw
 $isDriverUpgradeRaw = Get-CrbPsProp -Object $argsObj -Name 'isDriverUpgrade' -Default $false
 $isDriverUpgrade = [bool]$isDriverUpgradeRaw
 
+$minFreePct = 10
+$rawMinFreePct = Get-CrbPsProp -Object $argsObj -Name 'minFreePct' -Default $null
+if ($null -ne $rawMinFreePct -and -not ($rawMinFreePct -is [bool])) {
+    $parsedMinFree = 0
+    if ([int]::TryParse([string]$rawMinFreePct, [ref]$parsedMinFree) -and $parsedMinFree -ge 5 -and $parsedMinFree -le 20) {
+        $minFreePct = $parsedMinFree
+    }
+}
+
 $rootSubfolder = ([string](Get-CrbPsProp -Object $argsObj -Name 'rootSubfolder' -Default '')).Trim().Replace('/', '\').Trim('\')
 $tempRelArg = ([string](Get-CrbPsProp -Object $argsObj -Name 'tempRelPath' -Default '')).Trim().Replace('/', '\').Trim('\')
 $tempRelNorm = if (-not [string]::IsNullOrWhiteSpace($tempRelArg)) {
@@ -286,19 +295,26 @@ if ($maxStaticSizeGB -le 0) {
     }
 }
 
-$fitsInNewSize = ($dynamic -or ($newSizeGB -le $maxStaticSizeGB)) -and ((-not $hasUserData) -or (([double]$userDataBytes * 1.10) -le ([double]$newSizeGB * 1073741824.0)))
+$fitsStaticCap = $dynamic -or ($newSizeGB -le $maxStaticSizeGB)
+$usableFraction = (100.0 - [double]$minFreePct) / 100.0
+$fitsTargetHeadroom = (-not $hasUserData) -or ([double]$userDataBytes -le ([double]$newSizeGB * 1073741824.0 * $usableFraction))
+$fitsInNewSize = $fitsStaticCap -and $fitsTargetHeadroom
 
 $inRamReason = ''
 if ($isDriverUpgrade) {
     $inRamEligible = $false
-    $inRamReason = 'Temporary RAMDisk migration cannot stay mounted during AIM Toolkit driver upgrades.'
+    $inRamReason = 'Data migration is not offered for AIM Toolkit driver upgrades.'
+}
+elseif (-not $fitsStaticCap) {
+    $inRamEligible = $false
+    $inRamReason = "Static target size (${newSizeGB} GB) exceeds safe static capacity (${maxStaticSizeGB} GB)."
+}
+elseif (-not $fitsTargetHeadroom) {
+    $inRamEligible = $false
+    $inRamReason = "User data (${estimatedWriteMB} MiB) exceeds target volume capacity with ${minFreePct}% free headroom (${newSizeGB} GB)."
 }
 elseif (-not $hasUserData) {
     $inRamEligible = $true
-}
-elseif (-not $fitsInNewSize) {
-    $inRamEligible = $false
-    $inRamReason = "User data (${estimatedWriteMB} MiB) or static target (${newSizeGB} GB) does not fit in the target volume."
 }
 elseif ($null -eq $tempRamDriveLetter) {
     $inRamEligible = $false
@@ -395,7 +411,13 @@ $onDisk = [ordered]@{
 $rejectReasons = New-Object 'System.Collections.Generic.List[string]'
 
 if ($isDriverUpgrade) {
-    $rejectReasons.Add('On-disk staging is skipped for AIM Toolkit driver upgrades because a reboot may be required.')
+    $rejectReasons.Add('Data migration is not offered for AIM Toolkit driver upgrades.')
+}
+elseif (-not $fitsStaticCap) {
+    $rejectReasons.Add("Static target size (${newSizeGB} GB) exceeds safe static capacity (${maxStaticSizeGB} GB).")
+}
+elseif (-not $fitsTargetHeadroom) {
+    $rejectReasons.Add("User data (${estimatedWriteMB} MiB) exceeds target volume capacity with ${minFreePct}% free headroom (${newSizeGB} GB).")
 }
 else {
 foreach ($cand in $candidates) {
@@ -499,6 +521,9 @@ if (-not $onDisk.eligible) {
     maxMemoryMB            = $maxMemoryMB
     potentialHeadroomMB    = $potentialHeadroomMB
     tempRamDriveLetter     = $tempRamDriveLetter
+    minFreePct             = $minFreePct
+    fitsStaticCap          = $fitsStaticCap
+    fitsTargetHeadroom     = $fitsTargetHeadroom
     fitsInNewSize          = $fitsInNewSize
     inRamEligible          = $inRamEligible
     inRamReason            = $inRamReason

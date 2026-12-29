@@ -151,6 +151,14 @@ code, pre, .mono {
   white-space: nowrap;
 }
 
+.title-version {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--crb-fg-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .header-actions {
   display: flex;
   align-items: center;
@@ -1228,6 +1236,18 @@ code, pre, .mono {
 
 .rebuild-option-block .muted-note {
   padding-left: 20px;
+}
+
+.rebuild-migration-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 20px;
+}
+
+.rebuild-migration-modes .check-row input[type="radio"] {
+  margin-top: 2px;
+  flex-shrink: 0;
 }
 
 .rebuild-popover.is-safe-migration {

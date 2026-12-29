@@ -28,7 +28,7 @@ const SETTINGS_FIELD_DEFS = [
   { path: 'build.vmWarmupEnabled', id: 'set-warmup-enabled', type: 'bool' },
   { path: 'build.vmWarmupTriggerMB', id: 'set-warmup-trigger', type: 'int' },
   { path: 'build.vmWarmupTargetMB', id: 'set-warmup-target', type: 'int' },
-  { path: 'build.lowSpaceWarnMB', id: 'set-low-space', type: 'int' },
+  { path: 'build.lowSpaceWarnPct', id: 'set-low-space', type: 'int' },
   { path: 'build.generateManualReadme', id: 'set-manual-readme', type: 'bool' },
 ];
 

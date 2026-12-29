@@ -656,7 +656,8 @@ function Initialize-ProjectBuildEnv {
     $effectiveTriggerMB = if ($null -ne $MemWarmupTriggerMB) { [int]$MemWarmupTriggerMB } else { [int]$ramCfg.VmWarmupTriggerMB }
     $effectiveTargetMB = if ($null -ne $MemWarmupTargetMB) { [int]$MemWarmupTargetMB } else { [int]$ramCfg.VmWarmupTargetMB }
     $effectiveCcacheMaxSizeMB = if ($ramCfg.CcacheMaxSizeMB -gt 0) { [int]$ramCfg.CcacheMaxSizeMB } else { 2048 }
-    $effectiveLowSpaceWarnMB = if ($ramCfg.LowSpaceWarnMB -gt 0) { [int]$ramCfg.LowSpaceWarnMB } else { 0 }
+    $rawWarnPct = if ($null -ne $ramCfg.PSObject.Properties['LowSpaceWarnPct']) { [int]$ramCfg.LowSpaceWarnPct } else { 10 }
+    $effectiveLowSpaceWarnPct = if ($rawWarnPct -ge 5 -and $rawWarnPct -le 20) { $rawWarnPct } else { 10 }
     $effectiveNoCache = [bool]$NoCache -or (-not [bool]$ramCfg.CcacheEnabled)
     $extraDefaults = @($ramCfg.ExtraDefaultBuildDirs)
     Assert-SafeBuildDirs -BuildDirs $BuildDirs -ExtraDefaultBuildDirs $extraDefaults -ProjectContext $ctx
@@ -677,9 +678,28 @@ function Initialize-ProjectBuildEnv {
     } else { $null }
 
     $freeBytes = Get-RamDiskFreeBytes -RamDiskRoot $normRam
-    if (($effectiveLowSpaceWarnMB -gt 0) -and ($null -ne $freeBytes) -and ($freeBytes -lt ([int64]$effectiveLowSpaceWarnMB * 1MB))) {
-        $freeMB = [math]::Round($freeBytes / 1MB, 0)
-        Write-Warning "RAMDisk '$normRam' has only ${freeMB} MB free (< ${effectiveLowSpaceWarnMB} MB threshold). Consider running 'Manage-BuildRamDisk.ps1 -Prune' or 'ccache -C' to reclaim space."
+    if ($null -ne $freeBytes) {
+        $driveRootForWarn = if (-not [string]::IsNullOrWhiteSpace([string]$ramCfg.DriveRoot)) {
+            [string]$ramCfg.DriveRoot
+        }
+        else {
+            [System.IO.Path]::GetPathRoot($normRam)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($driveRootForWarn)) {
+            try {
+                $driveInfoForWarn = New-Object System.IO.DriveInfo($driveRootForWarn)
+                if ($driveInfoForWarn.IsReady -and ([int64]$driveInfoForWarn.TotalSize -gt 0)) {
+                    $totalSizeBytes = [int64]$driveInfoForWarn.TotalSize
+                    $minFreeBytes = [int64][math]::Ceiling([double]$totalSizeBytes * ($effectiveLowSpaceWarnPct / 100.0))
+                    if ([int64]$freeBytes -lt $minFreeBytes) {
+                        $freeMB = [math]::Round($freeBytes / 1MB, 0)
+                        $freePct = [math]::Round(([double]$freeBytes / [double]$totalSizeBytes) * 100.0, 1)
+                        Write-Warning "RAMDisk '$normRam' has only ${freeMB} MB free (${freePct}% free, < ${effectiveLowSpaceWarnPct}% threshold). Consider running 'Manage-BuildRamDisk.ps1 -Prune' or 'ccache -C' to reclaim space."
+                    }
+                }
+            }
+            catch {}
+        }
     }
 
     Initialize-RamDiskBaseLayout -RamDiskRoot $normRam -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB | Out-Null

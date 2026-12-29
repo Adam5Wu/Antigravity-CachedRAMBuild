@@ -242,6 +242,99 @@ export function createCleanupActions({
     );
   }
 
+  async function deleteTestRun(rawPayload = {}) {
+    if (typeof rawPayload?.runDir !== 'string' || !rawPayload.runDir.trim()) {
+      throw badRequest('Invalid runDir.');
+    }
+    const runDir = rawPayload.runDir.trim();
+    if (
+      /[\x00-\x1f<>:"/\\|?*]/.test(runDir) ||
+      /^\.+$/.test(runDir) ||
+      runDir.endsWith('.')
+    ) {
+      throw badRequest(`Invalid runDir '${rawPayload.runDir}'.`);
+    }
+
+    const cfg = configStore.readConfigSync();
+    const loc = getRamRootLocation(cfg);
+    if (!loc) {
+      throw conflictError('No active RAMDisk configured.');
+    }
+    const { ramRoot } = loc;
+    const userKey = getCurrentCrbUserKey();
+    const userTestsDir = getCrbUserTestsDir(ramRoot);
+    const targetPath = path.join(userTestsDir, runDir);
+    if (path.dirname(path.resolve(targetPath)).toLowerCase() !== path.resolve(userTestsDir).toLowerCase()) {
+      throw badRequest('Invalid runDir path containment.');
+    }
+
+    const ancestorSegs = [...loc.subSegs, 'tests', userKey];
+    assertSafeAncestorChain(loc.driveRoot, ancestorSegs, { allowMissing: true });
+
+    return withPendingJob(
+      {
+        action: 'DeleteTestRun',
+        targetDriveLetter: cfg.volume.driveLetter,
+        scope: 'test-run',
+        targetKey: runDir,
+        ramRoot,
+        emitProgress: true,
+      },
+      async () => {
+        const { testLocks, hasUnresolvedTestLocks } = await pruneDeadLocks(ramRoot, {
+          scope: 'tests',
+          psDir,
+          dataDir,
+          resolveProcessStartTimes,
+        });
+        if (hasUnresolvedTestLocks) {
+          throw conflictError('Cannot delete test run while unresolved test locks exist.');
+        }
+        const currentUserKey = userKey.toLowerCase();
+        const matchingLock = testLocks.find(
+          (tl) =>
+            tl.runDir &&
+            String(tl.runDir).toLowerCase() === runDir.toLowerCase() &&
+            (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)
+        );
+        if (matchingLock) {
+          throw conflictError(
+            `Cannot delete test run '${runDir}': locked by active test process (PID ${matchingLock.pid}).`
+          );
+        }
+
+        assertSafeAncestorChain(loc.driveRoot, ancestorSegs, { allowMissing: true });
+
+        let st = null;
+        try {
+          st = fs.lstatSync(targetPath);
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            return finalizeCleanupJob('DeleteTestRun');
+          }
+          throw err;
+        }
+        if (st.isSymbolicLink()) {
+          throw conflictError(`Refusing to delete symbolic link or reparse point at '${targetPath}'.`);
+        }
+        if (!st.isDirectory() && !st.isFile()) {
+          throw conflictError(`Refusing to delete unsupported entry at '${targetPath}'.`);
+        }
+        if (Date.now() - st.mtimeMs < 10000) {
+          throw conflictError(`Test run '${runDir}' was modified less than 10 seconds ago; wait before deleting.`);
+        }
+
+        setJobProgress({
+          action: 'DeleteTestRun',
+          phase: 'deleting',
+          message: `Deleting test run '${runDir}'…`,
+        });
+        deleteDirectorySafe(targetPath);
+        return finalizeCleanupJob('DeleteTestRun');
+      }
+    );
+  }
+
   async function clearCaches() {
     const cfg = configStore.readConfigSync();
     const loc = getRamRootLocation(cfg);
@@ -501,6 +594,7 @@ export function createCleanupActions({
   return {
     deleteBuild,
     deletePluginData,
+    deleteTestRun,
     clearCaches,
     clearPooledDeps,
     pruneOrphans,

@@ -38,9 +38,25 @@ function Resolve-EspRemoteSerialRoot {
         (Join-Path $env:USERPROFILE '.gemini\config\plugins\serial-monitor')
     )
     foreach ($c in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($c) -and [System.IO.File]::Exists((Join-Path $c 'tools\serial_monitor.py'))) {
-            return $c
+        if ([string]::IsNullOrWhiteSpace($c)) { continue }
+        if (-not [System.IO.File]::Exists((Join-Path $c 'tools\serial_monitor.py'))) { continue }
+        $uiApiPath = Join-Path $c 'sidecars\monitor\uiApi.mjs'
+        if ([System.IO.File]::Exists($uiApiPath)) {
+            $uiApiText = [System.IO.File]::ReadAllText($uiApiPath)
+            if ($uiApiText -match 'sidecarBootstrap\.mjs') {
+                $bootPath = Join-Path $c 'shared\js\sidecarBootstrap.mjs'
+                if (-not [System.IO.File]::Exists($bootPath)) { continue }
+                if ($uiApiText -match '\breadSidecarVersion\b') {
+                    $bootText = [System.IO.File]::ReadAllText($bootPath)
+                    if ($bootText -notmatch '\breadSidecarVersion\b') { continue }
+                }
+            }
+            if ($uiApiText -match 'classicUiBundle\.mjs') {
+                $bundlePath = Join-Path $c 'shared\js\classicUiBundle.mjs'
+                if (-not [System.IO.File]::Exists($bundlePath)) { continue }
+            }
         }
+        return $c
     }
     return $null
 }

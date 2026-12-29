@@ -7,7 +7,8 @@
     - Policy-agnostic and safe in canonical clones, Git worktrees, and non-Git directories (creates zero junctions).
     - Acquires a per-process test lock under <RamRoot>\tests\.locks\ and scopes TEMP/TMP to a private
       per-run directory under <RamRoot>\tests\<userKey>\ when CRB is active (or -RamDiskRoot is passed)
-      with sufficient free space (>= -MinFreeMB, default 1024 MiB).
+      with sufficient free space (default 10%, configurable 5-20% via config.json build.lowSpaceWarnPct,
+      or explicit -MinFreeMB override).
     - Preserves pre-existing CRB_TEST_FIXED_TEMP_DIR / AGY_TEST_FIXED_TEMP_DIR (or populates them with
       the original fixed-disk TEMP directory) and skips double-acquisition when re-entrant.
     - Falls back cleanly to system %TEMP% when dormant, unmounted, low on space, or -NoRamTemp is passed.
@@ -28,8 +29,8 @@ param(
     [string]$ProjectName = "",
 
     [Parameter(Mandatory = $false)]
-    [ValidateRange(1, 1048576)]
-    [int]$MinFreeMB = 1024,
+    [ValidateRange(0, 1048576)]
+    [int]$MinFreeMB = 0,
 
     [Parameter(Mandatory = $false)]
     [switch]$NoRamTemp,

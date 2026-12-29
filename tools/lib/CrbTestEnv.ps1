@@ -170,8 +170,8 @@ function Enter-CrbTestRamScratch {
         [string]$ProjectName = "",
 
         [Parameter(Mandatory = $false)]
-        [ValidateRange(1, 1048576)]
-        [int]$MinFreeMB = 1024,
+        [ValidateRange(0, 1048576)]
+        [int]$MinFreeMB = 0,
 
         [Parameter(Mandatory = $false)]
         [switch]$NoRamTemp,

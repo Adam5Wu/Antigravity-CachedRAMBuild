@@ -526,6 +526,11 @@ export async function startManager(options = {}) {
       name: 'blockSizeExp',
     });
     const isDriverUpgrade = validateBooleanStrict(params?.isDriverUpgrade, false, 'isDriverUpgrade');
+    const minFreePct = validateIntRange(params?.minFreePct, cfg.build.lowSpaceWarnPct, {
+      min: 5,
+      max: 20,
+      name: 'minFreePct',
+    });
     const rootSubfolder = cfg.build.rootSubfolder || '';
     const tempRelPath = rootSubfolder ? `${rootSubfolder}\\temp` : 'temp';
 
@@ -538,6 +543,7 @@ export async function startManager(options = {}) {
       rootSubfolder,
       tempRelPath,
       isDriverUpgrade,
+      minFreePct,
       ...(Number.isInteger(sys?.maxStaticSizeGB) && sys.maxStaticSizeGB > 0
         ? { maxStaticSizeGB: sys.maxStaticSizeGB }
         : {}),

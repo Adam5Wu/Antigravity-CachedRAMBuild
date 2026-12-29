@@ -1170,16 +1170,18 @@ registerOrderedTests(test, [
           $r2 = (& $probe) | ConvertFrom-Json
           $env:CRB_PS_ARGS_B64 = '${b64Arg({ ...baseProbeArgs, isDriverUpgrade: true })}'
           $r3 = (& $probe) | ConvertFrom-Json
+          $env:CRB_PS_ARGS_B64 = '${b64Arg({ ...baseProbeArgs, dynamic: false, sizeGB: 4, maxStaticSizeGB: 2, minFreePct: 20 })}'
+          $r4 = (& $probe) | ConvertFrom-Json
           $warmup = '${warmupScript.replace(/'/g, "''")}'
           $env:CRB_PS_ARGS_B64 = '${b64Arg({ toolsDir, neededMB: 0 })}'
           $wRes = (& $warmup) | ConvertFrom-Json
-          [ordered]@{ pfro = $pfroResults; plans = @($r1, $r2, $r3); warmup = $wRes } | ConvertTo-Json -Depth 6 -Compress
+          [ordered]@{ pfro = $pfroResults; plans = @($r1, $r2, $r3, $r4); warmup = $wRes } | ConvertTo-Json -Depth 6 -Compress
         `;
         const combinedEnv = { ...process.env, CACHED_RAM_BUILD_DATA_DIR: fx.handle.dataDir };
         delete combinedEnv.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
         const {
           pfro: pfroResults,
-          plans: [planEmpty, planWithData, planUpgrade],
+          plans: [planEmpty, planWithData, planUpgrade, planStaticTooBig],
           warmup: warmupRes,
         } = JSON.parse(
           execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', combinedCmd], {
@@ -1204,8 +1206,20 @@ registerOrderedTests(test, [
         assert.equal(planWithData.hasUserData, true);
         assert.equal(planWithData.userDataBytes, 4096);
         assert.equal(planWithData.neededMB, 513);
+        assert.equal(planWithData.minFreePct, 10);
+        assert.equal(planWithData.fitsStaticCap, true);
+        assert.equal(planWithData.fitsTargetHeadroom, true);
+        assert.equal(planWithData.fitsInNewSize, true);
 
         assert.equal(planUpgrade.inRamEligible, false, 'Driver upgrade must disallow TempRamDisk');
+        assert.equal(planUpgrade.onDisk.eligible, false, 'Driver upgrade must disallow On-Disk staging');
+        assert.equal(planUpgrade.inRamReason, 'Data migration is not offered for AIM Toolkit driver upgrades.');
+
+        assert.equal(planStaticTooBig.minFreePct, 20);
+        assert.equal(planStaticTooBig.fitsStaticCap, false);
+        assert.equal(planStaticTooBig.fitsInNewSize, false);
+        assert.equal(planStaticTooBig.inRamEligible, false, 'Unified fitsInNewSize=false must block In-RAM migration');
+        assert.equal(planStaticTooBig.onDisk.eligible, false, 'Unified fitsInNewSize=false must block On-Disk migration');
 
         assert.equal(warmupRes.ok, true);
         assert.equal(typeof warmupRes.finalFreeCommitMB, 'number');
@@ -1505,12 +1519,15 @@ registerOrderedTests(test, [
         });
 
         // /api/migration-plan succeeds without mutating config.json and does not block on actionInFlight
-        const rPlan1 = await fx.apiPost('/api/migration-plan', { sizeGB: 8, dynamic: true });
+        const rPlan1 = await fx.apiPost('/api/migration-plan', { sizeGB: 8, dynamic: true, minFreePct: 15 });
         assert.equal(rPlan1.status, 200);
         assert.equal(rPlan1.json.plan.tempRamDriveLetter, 'Z');
         assert.equal(fs.existsSync(path.join(fx.handle.dataDir, 'config.json')), false, '/api/migration-plan must not create config.json');
         assert.equal((await fx.apiPost('/api/migration-plan', { sizeGB: 0 })).status, 400);
         assert.equal((await fx.apiPost('/api/migration-plan', { targetDriveLetter: 'C' })).status, 400);
+        for (const badMinPct of [4, 21, 10.5, 'bad']) {
+          assert.equal((await fx.apiPost('/api/migration-plan', { sizeGB: 8, minFreePct: badMinPct })).status, 400, `Expected 400 for minFreePct=${JSON.stringify(badMinPct)}`);
+        }
 
         fs.writeFileSync(
           path.join(fx.handle.dataDir, 'config.json'),
@@ -1589,6 +1606,26 @@ registerOrderedTests(test, [
         const args2 = fx.elevRequests.at(-1).args;
         assert.equal(args2[args2.indexOf('-MigrationMode') + 1], 'OnDisk');
         assert.equal(args2[args2.indexOf('-StagingDir') + 1], 'C:\\AuthStage');
+
+        // Unified fitsInNewSize === false blocks BOTH In-RAM and On-Disk migration before UAC
+        mockPlan.fitsInNewSize = false;
+        mockPlan.fitsTargetHeadroom = false;
+        mockPlan.inRamEligible = false;
+        mockPlan.inRamReason = 'Target volume headroom insufficient';
+        mockPlan.onDisk = { ...mockPlan.onDisk, eligible: false, reason: 'Target volume headroom insufficient' };
+        const elevCountBeforeFit = fx.elevRequests.length;
+        for (const mode of ['in-ram', 'on-disk', 'auto']) {
+          const rNoFit = await fx.apiPost('/api/action', {
+            action: 'apply-settings',
+            volume: { sizeGB: 1 },
+            confirmRebuild: true,
+            migrationMode: mode,
+            preserveData: true,
+          });
+          assert.equal(rNoFit.status, 409, `fitsInNewSize=false must return 409 MIGRATION_CONFIRM_REQUIRED for migrationMode=${mode}`);
+          assert.equal(rNoFit.json.code, 'MIGRATION_CONFIRM_REQUIRED');
+        }
+        assert.equal(fx.elevRequests.length, elevCountBeforeFit, 'fitsInNewSize=false must abort before UAC');
       } finally {
         await fx.cleanup();
       }

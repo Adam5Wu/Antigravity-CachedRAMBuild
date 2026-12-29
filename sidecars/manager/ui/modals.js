@@ -124,7 +124,7 @@ export function createModalsController(state, dock) {
             const warnLine = doc.createElement('div');
             warnLine.className = 'trust-disk-item';
             warnLine.textContent =
-              'On-disk staging is skipped for driver clean re-installs \u2014 build and cache data will not survive a reboot-required upgrade.';
+              'Data migration is not offered for AIM Toolkit driver clean re-installs. If a Windows reboot is required to complete the driver change, RAMDisk contents will not survive the reboot.';
             disksWrap.appendChild(warnLine);
           }
         }
@@ -151,10 +151,11 @@ export function createModalsController(state, dock) {
       btnLbl.textContent = labelText;
       if (btnLbl.dataset) btnLbl.dataset.idleLabel = labelText;
     }
+    const elevReady = Boolean(ui.snapshot?.prerequisites?.elevatedExec?.ready);
     if (btn) {
       const variant = selected?.buttonVariant || 'warn';
       btn.className = `btn ${variant} crb-confirm-btn`;
-      btn.disabled = isOperationLocked();
+      btn.disabled = isOperationLocked() || !elevReady;
     }
   }
 
@@ -163,7 +164,9 @@ export function createModalsController(state, dock) {
     if (!btn) return;
     const blockerEl = $('rebuild-lock-blocker');
     const hasLockBlocker = Boolean(blockerEl && !blockerEl.classList.contains('hidden'));
-    btn.disabled = isOperationLocked() || hasLockBlocker;
+    const elevReady = Boolean(ui.snapshot?.prerequisites?.elevatedExec?.ready);
+    const needsElev = ui.rebuildModal?.mode === 'rebuild' || ui.rebuildModal?.mode === 'update-aim';
+    btn.disabled = isOperationLocked() || hasLockBlocker || (needsElev && !elevReady);
   }
 
   function openAimTrustModal({ action, payload = {}, opOpts = {}, trust = null, resolutionPlan = null, code = null }) {
@@ -427,10 +430,16 @@ export function createModalsController(state, dock) {
     const chk = $('rebuild-preserve-data');
     const lbl = $('rebuild-preserve-data-label');
     const note = $('rebuild-preserve-data-note');
+    const modeWrap = $('rebuild-migration-mode-wrap');
+    const inRamRadio = $('rebuild-mode-inram');
+    const onDiskRadio = $('rebuild-mode-ondisk');
+    const inRamLbl = $('rebuild-mode-inram-label');
+    const onDiskLbl = $('rebuild-mode-ondisk-label');
     if (!wrap || !chk) return;
 
     if (!plan) {
       wrap.classList.add('hidden');
+      modeWrap?.classList.add('hidden');
       chk.checked = false;
       chk.disabled = true;
       if (note) {
@@ -443,9 +452,10 @@ export function createModalsController(state, dock) {
     wrap.classList.remove('hidden');
     const hasUserData = Boolean(plan.hasUserData);
     if (!hasUserData) {
+      modeWrap?.classList.add('hidden');
       if (resetChecked) chk.checked = false;
       chk.disabled = true;
-      if (lbl) lbl.textContent = 'Preserve RAMDisk data during migration';
+      if (lbl) lbl.textContent = 'Preserve RAMDisk contents during migration';
       if (note) {
         note.textContent = 'No user data on volume (0 user files outside temp) — staging is unnecessary.';
         note.classList.remove('hidden');
@@ -453,8 +463,53 @@ export function createModalsController(state, dock) {
       return;
     }
 
-    if (allowInRam && plan.inRamEligible) {
-      if (resetChecked) chk.checked = Boolean(defaultCheckedIfInRam);
+    const inRamOk = Boolean(allowInRam && plan.inRamEligible);
+    const onDisk = plan.onDisk || {};
+    const onDiskOk = Boolean(onDisk.eligible);
+
+    if (inRamOk && onDiskOk) {
+      if (resetChecked) {
+        chk.checked = Boolean(defaultCheckedIfInRam);
+        if (ui.rebuildModal) ui.rebuildModal.selectedMigrationMode = 'in-ram';
+      }
+      chk.disabled = false;
+      if (lbl) lbl.textContent = 'Preserve RAMDisk contents during migration';
+
+      const selectedMode = ui.rebuildModal?.selectedMigrationMode === 'on-disk' ? 'on-disk' : 'in-ram';
+      if (ui.rebuildModal && !ui.rebuildModal.selectedMigrationMode) {
+        ui.rebuildModal.selectedMigrationMode = selectedMode;
+      }
+      if (inRamRadio) inRamRadio.checked = selectedMode === 'in-ram';
+      if (onDiskRadio) onDiskRadio.checked = selectedMode === 'on-disk';
+
+      const driveText = formatStagingDriveLabel(onDisk);
+      const estMb = onDisk.estimatedWriteMB ?? plan.estimatedWriteMB ?? 0;
+      if (inRamLbl) {
+        inRamLbl.textContent = `In-RAM: Temp Dynamic RAMDisk ${plan.tempRamDriveLetter || '?'}:\\ (Recommended)`;
+      }
+      if (onDiskLbl) {
+        onDiskLbl.textContent = `On-Disk Staging: ${driveText} (~${estMb} MB)`;
+      }
+      modeWrap?.classList.toggle('hidden', !chk.checked);
+
+      if (note) {
+        if (selectedMode === 'on-disk') {
+          note.textContent = `Temporarily writes ~${estMb} MB to ${driveText} while the volume is rebuilt.`;
+        } else {
+          note.textContent = `Stages ${formatBytesMB(plan.userDataBytes)} in RAM via ${plan.tempRamDriveLetter || '?'}:\\ (zero SSD wear)${plan.needsVmWarmup ? ' · warms up Hyper-V dynamic memory first' : ''}.`;
+        }
+        note.classList.remove('hidden');
+      }
+      return;
+    }
+
+    modeWrap?.classList.add('hidden');
+
+    if (inRamOk) {
+      if (resetChecked) {
+        chk.checked = Boolean(defaultCheckedIfInRam);
+        if (ui.rebuildModal) ui.rebuildModal.selectedMigrationMode = 'in-ram';
+      }
       chk.disabled = false;
       if (lbl) lbl.textContent = `Preserve RAMDisk data in memory (Temp Dynamic RAMDisk ${plan.tempRamDriveLetter || '?'}:\\)`;
       if (note) {
@@ -464,9 +519,11 @@ export function createModalsController(state, dock) {
       return;
     }
 
-    const onDisk = plan.onDisk || {};
-    if (onDisk.eligible) {
-      if (resetChecked) chk.checked = false;
+    if (onDiskOk) {
+      if (resetChecked) {
+        chk.checked = false;
+        if (ui.rebuildModal) ui.rebuildModal.selectedMigrationMode = 'on-disk';
+      }
       chk.disabled = false;
       const driveText = formatStagingDriveLabel(onDisk);
       const estMb = onDisk.estimatedWriteMB ?? plan.estimatedWriteMB ?? 0;
@@ -483,10 +540,17 @@ export function createModalsController(state, dock) {
     chk.disabled = true;
     if (lbl) lbl.textContent = 'Preserve RAMDisk data (staging unavailable)';
     if (note) {
-      const reasons = [];
-      if (allowInRam && plan.inRamReason) reasons.push(`In-RAM: ${plan.inRamReason}`);
-      if (onDisk.reason) reasons.push(`On-Disk: ${onDisk.reason}`);
-      note.textContent = reasons.join(' · ') || 'No staging location has sufficient free space.';
+      if (plan.fitsInNewSize === false) {
+        note.textContent =
+          plan.inRamReason ||
+          onDisk.reason ||
+          'Target volume does not meet size or free-headroom requirements.';
+      } else {
+        const reasons = [];
+        if (allowInRam && plan.inRamReason) reasons.push(`In-RAM: ${plan.inRamReason}`);
+        if (onDisk.reason) reasons.push(`On-Disk: ${onDisk.reason}`);
+        note.textContent = reasons.join(' · ') || 'No staging location has sufficient free space.';
+      }
       note.classList.remove('hidden');
     }
   }
@@ -521,6 +585,7 @@ export function createModalsController(state, dock) {
     refreshRebuildModalLocks(snap);
 
     if (modal.mode === 'update-aim') {
+      $('rebuild-migration-mode-wrap')?.classList.add('hidden');
       renderUpdateAimDiff(modal.installedVersion, modal.targetVersion, modal.isPinnedTarget);
       const hasOther = modal.otherCount > 0;
       const otherLetters = (modal.otherAimDisks || []).map((d) => `${String(d.driveLetter).toUpperCase()}:\\`).join(', ') || `${modal.otherCount} disk(s)`;
@@ -537,7 +602,7 @@ export function createModalsController(state, dock) {
           otherNote.className = 'callout warn';
           otherNote.classList.remove('hidden');
           otherNote.textContent = dismountOther
-            ? `All other AIM virtual disks (${otherLetters}) will be dismounted and their data lost so the upgrade can complete with zero reboot.`
+            ? `All other AIM virtual disks (${otherLetters}) will be dismounted and their data lost so the upgrade can attempt to complete without a reboot (best-effort).${modal.rebootPending ? ' Windows already has a pending AIM driver reboot, so a reboot will still be required.' : ''}`
             : `Other AIM virtual disks (${otherLetters}) detected. Leaving this unchecked keeps them mounted and guarantees a reboot is required.`;
         }
       } else {
@@ -548,6 +613,10 @@ export function createModalsController(state, dock) {
 
       const dismountOther = Boolean(hasOther && otherChk?.checked);
       const willDismountManaged = !hasOther || dismountOther;
+      const rebootGuaranteed = Boolean(modal.rebootPending || (hasOther && !dismountOther));
+      const rebootReasons = [];
+      if (modal.rebootPending) rebootReasons.push('Windows already has a pending AIM driver reboot');
+      if (hasOther && !dismountOther) rebootReasons.push(`other AIM virtual disks (${otherLetters}) remain mounted`);
 
       if (!willDismountManaged) {
         if (forceWrap) forceWrap.classList.add('hidden');
@@ -557,9 +626,9 @@ export function createModalsController(state, dock) {
           preserveChk.checked = false;
           preserveChk.disabled = true;
         }
-        if (preserveLbl) preserveLbl.textContent = 'Preserve RAMDisk data (skipped for driver upgrade)';
+        if (preserveLbl) preserveLbl.textContent = 'Preserve RAMDisk data (not offered for driver upgrades)';
         if (preserveNote) {
-          preserveNote.textContent = `On-disk staging is skipped while other AIM virtual disks remain mounted (${driveLabel} stays live until reboot, and build/cache data will not survive the reboot).`;
+          preserveNote.textContent = 'Data migration is not offered across AIM Toolkit driver upgrades.';
           preserveNote.classList.remove('hidden');
         }
         modalEl?.classList.remove('danger-card');
@@ -567,7 +636,7 @@ export function createModalsController(state, dock) {
         if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
         if (impactEl) {
           impactEl.className = 'callout warn';
-          impactEl.textContent = `Runs AIM Toolkit upgrade in-place while keeping ${driveLabel} and ${otherLetters} mounted. A Windows reboot will be required to activate the updated driver \u2014 build and cache data on ${driveLabel} will not survive the reboot.`;
+          impactEl.textContent = `Runs AIM Toolkit upgrade in-place while keeping ${driveLabel} and ${otherLetters} mounted. A Windows reboot will be required to activate the updated driver (${rebootReasons.join('; ')}). RAMDisk contents on ${driveLabel} will not survive the reboot.`;
         }
         setRebuildConfirmButtonAppearance('warn', 'Update In-Place (Reboot Required)');
       } else {
@@ -582,22 +651,27 @@ export function createModalsController(state, dock) {
           modalEl?.classList.add('is-safe-migration');
           if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
           if (impactEl) {
-            impactEl.className = 'callout info';
-            impactEl.textContent = `Dismounts ${driveLabel}, upgrades AIM Toolkit, and remounts cleanly. Note: if a Windows reboot is required to complete the driver upgrade, RAMDisk contents will not survive the reboot.`;
+            if (rebootGuaranteed) {
+              impactEl.className = 'callout warn';
+              impactEl.textContent = `Dismounts ${driveLabel}, upgrades AIM Toolkit, and prepares configuration. A Windows reboot will be required to activate the updated driver (${rebootReasons.join('; ')}). RAMDisk contents will not survive the reboot.`;
+            } else {
+              impactEl.className = 'callout info';
+              impactEl.textContent = `Dismounts ${driveLabel}, upgrades AIM Toolkit, and attempts to remount without a reboot (best-effort). Note: if Windows requires a reboot to complete the driver upgrade, RAMDisk contents will not survive the reboot.`;
+            }
           }
-          setRebuildConfirmButtonAppearance('primary', 'Update AIM');
+          setRebuildConfirmButtonAppearance(
+            rebootGuaranteed ? 'warn' : 'primary',
+            rebootGuaranteed ? 'Update AIM (Reboot Required)' : 'Update AIM'
+          );
         } else {
           if (preserveWrap) preserveWrap.classList.remove('hidden');
           if (preserveChk) {
             preserveChk.checked = false;
             preserveChk.disabled = true;
           }
-          if (preserveLbl) preserveLbl.textContent = 'Preserve RAMDisk data (skipped for driver upgrade)';
+          if (preserveLbl) preserveLbl.textContent = 'Preserve RAMDisk data (not offered for driver upgrades)';
           if (preserveNote) {
-            const skipReason = plan?.onDisk?.reason && !plan?.onDisk?.eligible ? plan.onDisk.reason : '';
-            preserveNote.textContent = skipReason
-              ? `${skipReason} Build and cache data will not survive a reboot-required upgrade.`
-              : 'On-disk staging is skipped for driver upgrades; build and cache data will not survive a reboot-required upgrade.';
+            preserveNote.textContent = 'Data migration is not offered across AIM Toolkit driver upgrades.';
             preserveNote.classList.remove('hidden');
           }
           modalEl?.classList.add('danger-card');
@@ -605,9 +679,15 @@ export function createModalsController(state, dock) {
           if (titleEl) titleEl.textContent = 'Update AIM Toolkit';
           if (impactEl) {
             impactEl.className = 'callout warn';
-            impactEl.textContent = `Dismounts ${driveLabel} (wiping ${buildCount} build(s) (${formatBytesMB(scan.buildsBytes)}), caches (${formatBytesMB(scan.cachesBytes)}), and plugin data (${formatBytesMB(scan.pluginsBytes)})), upgrades AIM Toolkit, remounts, and relinks tracked junctions. On-disk staging is skipped for driver upgrades \u2014 build and cache data will not survive a reboot-required upgrade.`;
+            const wipeSummary = `Dismounts ${driveLabel} (wiping ${buildCount} build(s) (${formatBytesMB(scan.buildsBytes)}), caches (${formatBytesMB(scan.cachesBytes)}), and plugin data (${formatBytesMB(scan.pluginsBytes)})), upgrades AIM Toolkit, and relinks tracked junctions.`;
+            impactEl.textContent = rebootGuaranteed
+              ? `${wipeSummary} A Windows reboot will be required to activate the updated driver (${rebootReasons.join('; ')}). RAMDisk contents will not survive the reboot.`
+              : `${wipeSummary} Attempts to remount without a reboot (best-effort); if Windows requires a reboot to complete the driver upgrade, RAMDisk contents will not survive the reboot.`;
           }
-          setRebuildConfirmButtonAppearance('danger', 'Update AIM');
+          setRebuildConfirmButtonAppearance(
+            'danger',
+            rebootGuaranteed ? 'Update AIM (Reboot Required)' : 'Update AIM'
+          );
         }
       }
 
@@ -645,7 +725,11 @@ export function createModalsController(state, dock) {
     if (impactEl) {
       const noticePrefix = modal.fallbackNotice ? `${modal.fallbackNotice} ` : '';
       if (preserveChecked) {
-        const stageLoc = plan.inRamEligible
+        const bothEligible = Boolean(plan.inRamEligible && plan.onDisk?.eligible);
+        const useOnDisk = bothEligible
+          ? modal.selectedMigrationMode === 'on-disk'
+          : !plan.inRamEligible && Boolean(plan.onDisk?.eligible);
+        const stageLoc = !useOnDisk
           ? `Temp Dynamic RAMDisk ${plan.tempRamDriveLetter || '?'}:\\`
           : `${formatStagingDriveLabel(plan.onDisk, 'disk')} (~${plan.onDisk?.estimatedWriteMB ?? plan.estimatedWriteMB ?? 0} MB)`;
         impactEl.className = 'callout info';
@@ -737,6 +821,7 @@ export function createModalsController(state, dock) {
     ui.rebuildModal = {
       mode: 'rebuild',
       migrationPlan,
+      selectedMigrationMode: 'in-ram',
       nextSettings,
       driveChanged,
       geometryChanged,
@@ -761,6 +846,7 @@ export function createModalsController(state, dock) {
       mode: 'update-aim',
       migrationPlan,
       isPinnedTarget: Boolean(isPinnedTarget),
+      rebootPending: Boolean(aimPrereq.rebootPending),
       activeDriveLetter: activeDriveUpper,
       otherAimDisks,
       otherCount,

@@ -798,7 +798,12 @@ export async function createIsolatedFixture(opts = {}) {
   const elevToken = opts.elevToken || 'elev-tok';
   fs.writeFileSync(
     path.join(elevatedDataDir, 'runtime.json'),
-    JSON.stringify({ port: elevPort, token: elevToken, pid: process.pid })
+    JSON.stringify({
+      port: elevPort,
+      token: elevToken,
+      pid: process.pid,
+      ...(opts.elevProtocolVersion === null ? {} : { protocolVersion: opts.elevProtocolVersion ?? 2 }),
+    })
   );
 
   let probeState = opts.probeState || {
@@ -1114,21 +1119,43 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     'chk-uninstall-driver', 'rebuild-force-dismount', 'rebuild-dismount-other-disks', 'rebuild-preserve-data',
     'set-update-confirm-unpinned', 'aim-trust-force-dismount',
   ]);
+  const radioIds = new Set(['rebuild-mode-inram', 'rebuild-mode-ondisk']);
+  const divIds = new Set(['rebuild-migration-mode-wrap', 'elev-compat-banner', 'tests-section', 'tests-list']);
+  const spanIds = new Set(['rebuild-mode-inram-label', 'rebuild-mode-ondisk-label', 'tests-count-badge']);
   const getEl = (id) => {
     if (!elements.has(id)) {
-      const tag = id.startsWith('set-drive') || id.startsWith('set-block') || id.startsWith('inst-drive') || id.startsWith('inst-block') || id.startsWith('adopt-disk-select') || id === 'inst-aim-source' ? 'SELECT' : 'INPUT';
+      let tag = 'INPUT';
+      if (id.startsWith('set-drive') || id.startsWith('set-block') || id.startsWith('inst-drive') || id.startsWith('inst-block') || id.startsWith('adopt-disk-select') || id === 'inst-aim-source') {
+        tag = 'SELECT';
+      } else if (divIds.has(id)) {
+        tag = 'DIV';
+      } else if (spanIds.has(id)) {
+        tag = 'SPAN';
+      }
       const el = makeEl(id, tag);
       if (checkboxIds.has(id)) el.type = 'checkbox';
+      if (radioIds.has(id)) {
+        el.type = 'radio';
+        el.name = 'rebuild-migration-mode';
+        el.value = id === 'rebuild-mode-inram' ? 'in-ram' : 'on-disk';
+      }
       if (id === 'inst-aim-source') el.value = 'pinned';
       elements.set(id, el);
       if (id === 'btn-confirm-aim-trust') el._lbl = getEl('btn-confirm-aim-trust-label');
     }
     return elements.get(id);
   };
+  for (const preId of [
+    'rebuild-mode-inram', 'rebuild-mode-ondisk', 'rebuild-migration-mode-wrap',
+    'rebuild-mode-inram-label', 'rebuild-mode-ondisk-label', 'elev-compat-banner',
+    'tests-section', 'tests-count-badge', 'tests-list',
+  ]) {
+    getEl(preId);
+  }
   for (const f of [
     'volume.driveLetter', 'volume.sizeGB', 'volume.blockSizeExp', 'volume.label', 'volume.dynamic', 'volume.defenderExclusion',
     'build.rootSubfolder', 'build.ccacheEnabled', 'build.ccacheMaxSizeMB', 'build.ccachePath',
-    'build.vmWarmupEnabled', 'build.vmWarmupTriggerMB', 'build.vmWarmupTargetMB', 'build.lowSpaceWarnMB', 'build.generateManualReadme',
+    'build.vmWarmupEnabled', 'build.vmWarmupTriggerMB', 'build.vmWarmupTargetMB', 'build.lowSpaceWarnPct', 'build.generateManualReadme',
   ]) {
     fieldRows.set(f, makeEl(`row-${f}`));
   }
@@ -1139,11 +1166,11 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
       state: 'active',
       ownershipMode: 'managed',
       volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-      build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+      build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
     },
     prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '1' }, ccache: { installed: true }, defenderAvailable: true },
     freeDriveLetters: ['R'],
-    scan: { totalBytes: 1000, usedBytes: 100, freeBytes: 900, buildsBytes: 0, cachesBytes: 100, compilerCacheBytes: 100, pioLibdepsBytes: 0, tempBytes: 0, pluginsBytes: 0, otherBytes: 0, builds: [], plugins: [], orphanCount: 0 },
+    scan: { totalBytes: 1000, usedBytes: 100, freeBytes: 900, buildsBytes: 0, cachesBytes: 100, compilerCacheBytes: 100, pioLibdepsBytes: 0, tempBytes: 0, pluginsBytes: 0, otherBytes: 0, builds: [], plugins: [], tests: [], orphanCount: 0 },
   };
   const postedActions = [];
   let streamResolver = null;
@@ -1160,9 +1187,12 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
       return m ? fieldRows.get(m[1]) || null : null;
     },
     querySelectorAll: (sel) => {
-      if (sel === '#builds-list button, #plugins-list button') {
+      if (sel === '#builds-list button, #plugins-list button, #tests-list button' || sel === '#builds-list button, #plugins-list button') {
+        const listIds = sel.includes('#tests-list')
+          ? ['builds-list', 'plugins-list', 'tests-list']
+          : ['builds-list', 'plugins-list'];
         const btns = [];
-        for (const listId of ['builds-list', 'plugins-list']) {
+        for (const listId of listIds) {
           const listEl = getEl(listId);
           for (const row of listEl.children || []) {
             const act = row.children?.[1];

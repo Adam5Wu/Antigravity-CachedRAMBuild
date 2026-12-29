@@ -238,7 +238,7 @@ registerOrderedTests(test, [
           ccacheMaxSizeMB: 2048,
           vmWarmupTriggerMB: 1024,
           vmWarmupTargetMB: 2048,
-          lowSpaceWarnMB: 1024,
+          lowSpaceWarnPct: 10,
         },
       })
     );
@@ -246,11 +246,15 @@ registerOrderedTests(test, [
       const r = await fx.apiPost('/api/action', { action: 'apply-settings', build: { ccacheMaxSizeMB: badMax } });
       assert.equal(r.status, 400);
     }
-    for (const field of ['lowSpaceWarnMB', 'vmWarmupTriggerMB', 'vmWarmupTargetMB']) {
+    for (const field of ['vmWarmupTriggerMB', 'vmWarmupTargetMB']) {
       for (const badNonNeg of ['', null, false, -1, 1.5, 'abc']) {
         const r = await fx.apiPost('/api/action', { action: 'apply-settings', build: { [field]: badNonNeg } });
         assert.equal(r.status, 400);
       }
+    }
+    for (const badPct of ['', null, false, 0, -1, 4, 21, 10.5, 'abc']) {
+      const r = await fx.apiPost('/api/action', { action: 'apply-settings', build: { lowSpaceWarnPct: badPct } });
+      assert.equal(r.status, 400, `Expected 400 for out-of-range/invalid lowSpaceWarnPct=${JSON.stringify(badPct)}`);
     }
 
     // Strict boolean rejection (string 'false' / 'true' / 1 must be 400)
@@ -260,13 +264,19 @@ registerOrderedTests(test, [
       assert.equal(rBool.status, 400, `Expected 400 for non-boolean ccacheEnabled=${JSON.stringify(badBool)}`);
     }
 
-    // 0 is valid for non-negative fields
+    // 0 is valid for non-negative warmup fields; 5..20 valid for lowSpaceWarnPct
     const rSetZeroOk = await fx.apiPost('/api/action', {
       action: 'apply-settings',
-      build: { lowSpaceWarnMB: 0, vmWarmupTriggerMB: 0, vmWarmupTargetMB: 0 },
+      build: { lowSpaceWarnPct: 5, vmWarmupTriggerMB: 0, vmWarmupTargetMB: 0 },
     });
     assert.equal(rSetZeroOk.status, 200);
-    assert.equal(rSetZeroOk.json.state.config.build.lowSpaceWarnMB, 0);
+    assert.equal(rSetZeroOk.json.state.config.build.lowSpaceWarnPct, 5);
+    const rSetMaxPctOk = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      build: { lowSpaceWarnPct: 20 },
+    });
+    assert.equal(rSetMaxPctOk.status, 200);
+    assert.equal(rSetMaxPctOk.json.state.config.build.lowSpaceWarnPct, 20);
 
     // normalizeConfig fallbacks
     const norm = normalizeConfig({
@@ -274,12 +284,15 @@ registerOrderedTests(test, [
       state: 'dormant',
       ownershipMode: 'managed',
       volume: { driveLetter: null },
-      build: { ccacheMaxSizeMB: -9, lowSpaceWarnMB: -5, vmWarmupTriggerMB: false, vmWarmupTargetMB: 1.5 },
+      build: { ccacheMaxSizeMB: -9, lowSpaceWarnPct: 4, vmWarmupTriggerMB: false, vmWarmupTargetMB: 1.5 },
     });
     assert.equal(norm.build.ccacheMaxSizeMB, 2048);
-    assert.equal(norm.build.lowSpaceWarnMB, 1024);
+    assert.equal(norm.build.lowSpaceWarnPct, 10);
     assert.equal(norm.build.vmWarmupTriggerMB, 1024);
     assert.equal(norm.build.vmWarmupTargetMB, 2048);
+    assert.equal(normalizeConfig({ build: { lowSpaceWarnPct: 21 } }).build.lowSpaceWarnPct, 10);
+    assert.equal(normalizeConfig({ build: { lowSpaceWarnMB: 512 } }).build.lowSpaceWarnPct, 10);
+    assert.equal(normalizeConfig({ build: { lowSpaceWarnPct: 12 } }).build.lowSpaceWarnPct, 12);
 
     // validateCcachePath guards
     assert.equal(validateCcachePath(''), '');
@@ -1225,14 +1238,14 @@ registerOrderedTests(test, [
     assert.equal(rt.pid, process.pid);
     assert.equal(typeof rt.startedAt === 'string' && !Number.isNaN(Date.parse(rt.startedAt)), true);
 
-    await fx.apiPost('/api/action', { action: 'apply-settings', build: { lowSpaceWarnMB: 512 } });
+    await fx.apiPost('/api/action', { action: 'apply-settings', build: { lowSpaceWarnPct: 15 } });
     const cfg = JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'));
     assert.equal(cfg.schemaVersion, 1);
     assert.equal(['dormant', 'provisioning', 'active', 'unmounted', 'rebuilding', 'reboot_required'].includes(cfg.state), true);
     assert.equal(['managed', 'adopted'].includes(cfg.ownershipMode), true);
     assert.equal(typeof cfg.volume, 'object');
     assert.equal(typeof cfg.build, 'object');
-    assert.equal(cfg.build.lowSpaceWarnMB, 512);
+    assert.equal(cfg.build.lowSpaceWarnPct, 15);
     assert.equal(Array.isArray(cfg.build.extraDefaultBuildDirs), true);
     for (const reservedSub of ['tests', 'TESTS', 'Tests\\nested']) {
       const rSub = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: reservedSub } });
@@ -1444,6 +1457,105 @@ registerOrderedTests(test, [
     assert.equal(fs.existsSync(path.join(ccacheDir, 'ccache.conf')), true, 'ccache -C fallback must preserve ccache.conf');
     assert.equal(fs.existsSync(path.join(ccacheDir, 'sub', 'obj.o')), false, 'ccache -C fallback must clear cached objects');
     assert.equal(fs.readFileSync(extCcacheFile, 'utf8'), 'victim-ccache-ext', 'ccache -C fallback must unlink junction without deleting target');
+  } finally {
+    await fx.cleanup();
+  }
+    },
+  },
+
+  {
+    name: '12. Item 10 EE protocol_unsupported (v1, v3, invalid, zero token leak, fail-fast) & Item 5 delete-test-run 400 guards',
+    fn: async () => {
+  const secretToken = 'SUP3R-S3CR3T-EE-PR0T0-T0K3N-12345';
+  const fx = await createIsolatedFixture({ elevToken: secretToken, mountSubst: false });
+  try {
+    const rtPath = path.join(fx.elevatedDataDir, 'runtime.json');
+    const baseRt = JSON.parse(fs.readFileSync(rtPath, 'utf8'));
+    const secretPort = String(baseRt.port);
+
+    // toPublicElevatedExecPrereq preserves protocol fields and strips token/port/pid
+    const strippedProto = toPublicElevatedExecPrereq({
+      ready: false,
+      status: 'protocol_unsupported',
+      port: baseRt.port,
+      token: secretToken,
+      pid: process.pid,
+      runnerExists: true,
+      sidecarRunning: true,
+      detectedProtocolVersion: 1,
+      requiredProtocolVersion: 2,
+      detectedBrokerVersion: '1.0.0',
+      remediation: 'Update Elevated Execution',
+    });
+    assert.equal(strippedProto.status, 'protocol_unsupported');
+    assert.equal(strippedProto.ready, false);
+    assert.equal(strippedProto.detectedProtocolVersion, 1);
+    assert.equal(strippedProto.requiredProtocolVersion, 2);
+    assert.equal(strippedProto.detectedBrokerVersion, '1.0.0');
+    assert.equal('token' in strippedProto, false);
+    assert.equal('port' in strippedProto, false);
+    assert.equal('pid' in strippedProto, false);
+
+    // Check v1 (explicit & omitted), v3 (newer), and invalid protocolVersion in runtime.json
+    const cases = [
+      { label: 'v1', patch: { protocolVersion: 1, version: '1.0.0' }, expectedDetected: 1, re: /older IPC protocol.*Update.*Elevated Execution/i },
+      { label: 'omitted', omitProto: true, expectedDetected: 1, re: /older IPC protocol.*Update.*Elevated Execution/i },
+      { label: 'v3', patch: { protocolVersion: 3, version: '3.0.0' }, expectedDetected: 3, re: /newer IPC protocol.*Update/i },
+      { label: 'invalid-str', patch: { protocolVersion: 'bad' }, expectedDetected: null, re: /invalid|unrecognized|restart/i },
+      { label: 'invalid-zero', patch: { protocolVersion: 0 }, expectedDetected: null, re: /invalid|unrecognized|restart/i },
+    ];
+
+    for (const c of cases) {
+      const nextRt = { ...baseRt, ...(c.patch || {}) };
+      if (c.omitProto) delete nextRt.protocolVersion;
+      fs.writeFileSync(rtPath, JSON.stringify(nextRt));
+
+      const rState = await fx.apiPost('/api/state');
+      assert.equal(rState.status, 200);
+      const ee = rState.json.state.prerequisites.elevatedExec;
+      assert.equal(ee.status, 'protocol_unsupported', `${c.label}: expected status=protocol_unsupported`);
+      assert.equal(ee.ready, false, `${c.label}: expected ready=false`);
+      assert.equal(ee.detectedProtocolVersion, c.expectedDetected, `${c.label}: detectedProtocolVersion mismatch`);
+      assert.equal(ee.requiredProtocolVersion, 2, `${c.label}: requiredProtocolVersion must be 2`);
+      assert.match(ee.remediation || '', c.re, `${c.label}: directional remediation mismatch`);
+
+      // Zero token/port leak across GET /, POST /api/state, POST /api/stream
+      const htmlText = await fetch(`http://127.0.0.1:${fx.handle.webPort}/`, {
+        headers: { 'x-sidecar-token': fx.uiToken },
+      }).then((r) => r.text());
+      const rStream = await fx.apiPost('/api/stream', { sinceSeq: 0, waitMs: 0 });
+      for (const [epLabel, bodyText] of [
+        [`${c.label} GET /`, htmlText],
+        [`${c.label} POST /api/state`, rState.text],
+        [`${c.label} POST /api/stream`, rStream.text],
+      ]) {
+        assert.equal(bodyText.includes(secretToken), false, `${epLabel} must not leak elevated broker token`);
+        assert.equal(bodyText.includes(secretPort), false, `${epLabel} must not leak elevated broker port`);
+      }
+
+      // Elevated action fails fast before contacting mock EE server
+      fx.elevRequests.length = 0;
+      const rFailFast = await fx.apiPost('/api/action', { action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+      assert.ok(rFailFast.status >= 400, `${c.label}: elevated install must fail when protocol_unsupported`);
+      assert.equal(fx.elevRequests.length, 0, `${c.label}: fail-fast must not send HTTP request to EE broker`);
+    }
+
+    // delete-test-run invalid runDir 400 guards
+    fs.writeFileSync(
+      path.join(fx.handle.dataDir, 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        state: 'active',
+        ownershipMode: 'managed',
+        pendingJob: null,
+        volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, lowSpaceWarnPct: 10 },
+      })
+    );
+    for (const badRunDir of [undefined, null, '', '.', '..', 'a/b', 'a\\b', 'C:foo', 'run\x00bad', 123]) {
+      const rBad = await fx.apiPost('/api/action', { action: 'delete-test-run', ...(badRunDir === undefined ? {} : { runDir: badRunDir }) });
+      assert.equal(rBad.status, 400, `delete-test-run must reject runDir=${JSON.stringify(badRunDir)} with 400, got ${rBad.status}`);
+    }
   } finally {
     await fx.cleanup();
   }

@@ -17,6 +17,7 @@ import {
 import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { createProvisionerCatalog } from '../sidecars/manager/provisionerCatalog.mjs';
+import { createElevatedClient } from '../sidecars/manager/elevatedClient.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 function makeRelocateElevHandler(ramDrive, { onRelocate = null } = {}) {
@@ -922,6 +923,114 @@ registerOrderedTests(test, [
         assert.ok(Array.isArray(detRes.freeDriveLetters));
       } finally {
         await fxPs.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '18. Item 10 invokeElevatedProvisioner fail-fast on protocol_unsupported & Item 6/7 minFreePct forwarding to probeMigration',
+    fn: async () => {
+      let capturedProbeMinFreePct = null;
+      const fx = await createIsolatedFixture({
+        mountSubst: false,
+        probeMigration: async (args) => {
+          capturedProbeMinFreePct = args?.minFreePct;
+          return {
+            userDataBytes: 0,
+            hasUserData: false,
+            neededMB: 0,
+            directMoveNeededMB: 0,
+            estimatedWriteMB: 0,
+            freeCommitMB: 8192,
+            totalPhysMB: 8192,
+            vmDynamicMemoryEnabled: false,
+            maxMemoryMB: 0,
+            potentialHeadroomMB: 8192,
+            tempRamDriveLetter: 'Z',
+            fitsInNewSize: true,
+            inRamEligible: true,
+            inRamReason: '',
+            needsVmWarmup: false,
+            directMoveEligible: true,
+            onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 0, reason: '' },
+          };
+        },
+      });
+      try {
+        // Verify /api/migration-plan forwards config default lowSpaceWarnPct and explicit minFreePct
+        fs.writeFileSync(
+          path.join(fx.handle.dataDir, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, lowSpaceWarnPct: 14 },
+          })
+        );
+        const rPlanDef = await fx.apiPost('/api/migration-plan', { sizeGB: 8 });
+        assert.equal(rPlanDef.status, 200);
+        assert.equal(capturedProbeMinFreePct, 14, '/api/migration-plan must forward config lowSpaceWarnPct when minFreePct is omitted');
+
+        const rPlanExp = await fx.apiPost('/api/migration-plan', { sizeGB: 8, minFreePct: 18 });
+        assert.equal(rPlanExp.status, 200);
+        assert.equal(capturedProbeMinFreePct, 18, '/api/migration-plan must forward explicit minFreePct');
+
+        // Swap EE runtime.json to v1, v3, invalid -> direct invokeElevatedProvisioner fails fast before fetchFn
+        const rtPath = path.join(fx.elevatedDataDir, 'runtime.json');
+        const baseRt = JSON.parse(fs.readFileSync(rtPath, 'utf8'));
+        let fetchCalls = 0;
+        const elevCli = createElevatedClient({
+          dataDir: fx.handle.dataDir,
+          elevatedDataDir: fx.elevatedDataDir,
+          toolsDir: path.join(REPO_ROOT, 'tools'),
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          fetchFn: async () => {
+            fetchCalls++;
+            throw new Error('fetchFn must not be called when protocol is unsupported');
+          },
+          configStore: {
+            readConfigSync: () => JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8')),
+          },
+          scanner: { getCachedSystemProbe: () => null },
+          getActiveUiJob: () => null,
+          setJobProgress: () => {},
+          clearActiveUiJob: () => true,
+          bumpSeq: () => 1,
+          isClosed: () => false,
+          userSid: 'S-1-5-21-1000-2000-3000',
+          skipExplorerRefresh: true,
+        });
+
+        for (const [proto, expectedDet] of [[1, 1], [3, 3], ['bad', null]]) {
+          fs.writeFileSync(rtPath, JSON.stringify({ ...baseRt, protocolVersion: proto }));
+          await assert.rejects(
+            () =>
+              elevCli.invokeElevatedProvisioner('Test fail-fast', ['-Action', 'Install'], { actionName: 'Install' }),
+            (err) => {
+              assert.equal(err.exitCode, 1203);
+              assert.equal(err.code, 'ELEVATED_PROTOCOL_UNSUPPORTED');
+              assert.equal(err.detectedProtocolVersion, expectedDet);
+              assert.equal(err.requiredProtocolVersion, 2);
+              return true;
+            }
+          );
+          assert.equal(fetchCalls, 0);
+        }
+
+        // Instant (zero-UAC) settings succeed under protocol_unsupported while elevated label change fails fast
+        fs.writeFileSync(rtPath, JSON.stringify({ ...baseRt, protocolVersion: 1 }));
+        const rInstant = await fx.apiPost('/api/action', { action: 'apply-settings', build: { lowSpaceWarnPct: 12 } });
+        assert.equal(rInstant.status, 200);
+        assert.equal(rInstant.json.state.config.build.lowSpaceWarnPct, 12);
+
+        fx.elevRequests.length = 0;
+        const rElevBlocked = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { label: 'BLOCKED' } });
+        assert.ok(rElevBlocked.status >= 400);
+        assert.equal(fx.elevRequests.length, 0);
+      } finally {
+        await fx.cleanup();
       }
     },
   },

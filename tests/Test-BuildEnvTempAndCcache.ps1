@@ -368,6 +368,52 @@ Write-Output 'PRESERVE_FIXED_OK'
                 Assert-True ($lowRes.Output -match 'ACTIVE=False\|REASON=low-free-space') "Expected low-free-space fallback: $($lowRes.Output)"
             }
 
+            # 12d-2. lowSpaceWarnPct normalization & omitted -MinFreeMB percentage gate
+            $normDef = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{ schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ lowSpaceWarnMB = 512 } })
+            Assert-Equal $normDef.build.lowSpaceWarnPct 10 "Legacy lowSpaceWarnMB-only config must normalize lowSpaceWarnPct to 10"
+            $normLow = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{ schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ lowSpaceWarnPct = 4 } })
+            Assert-Equal $normLow.build.lowSpaceWarnPct 10 "Out-of-range lowSpaceWarnPct < 5 must fall back to 10"
+            $normHigh = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{ schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ lowSpaceWarnPct = 21 } })
+            Assert-Equal $normHigh.build.lowSpaceWarnPct 10 "Out-of-range lowSpaceWarnPct > 20 must fall back to 10"
+            $normCustom = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{ schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ lowSpaceWarnPct = 15 } })
+            Assert-Equal $normCustom.build.lowSpaceWarnPct 15 "Valid lowSpaceWarnPct 15 must be preserved"
+
+            $pctCfg = [ordered]@{ schemaVersion = 1; state = 'active'; ownershipMode = 'managed'; pendingJob = $null; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ rootSubfolder = ''; lowSpaceWarnPct = 5 } }
+            [System.IO.File]::WriteAllText($cfgPath, (($pctCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+            $resolvedPctCfg = Resolve-ActiveRamConfig
+            Assert-Equal $resolvedPctCfg.LowSpaceWarnPct 5 "Resolve-ActiveRamConfig must expose LowSpaceWarnPct=5"
+            Assert-True (-not $resolvedPctCfg.PSObject.Properties['LowSpaceWarnMB']) "Resolve-ActiveRamConfig must not expose legacy LowSpaceWarnMB"
+
+            $diPct = New-Object System.IO.DriveInfo("${ramDrive}:\")
+            if ($diPct.TotalSize -gt 0) {
+                $freePct = (100.0 * [double]$diPct.AvailableFreeSpace) / [double]$diPct.TotalSize
+                $omittedScript = @"
+`$ErrorActionPreference = 'Stop'
+. '$buildEnvScript'
+`$h = Enter-CrbTestRamScratch -ProjectName 'OmitMinFree' -Quiet
+try {
+    Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
+}
+finally {
+    Exit-CrbTestRamScratch -Handle `$h
+}
+"@
+                $omitRes = Invoke-InProcessPowerShell -ScriptText $omittedScript -EnvOverrides @{
+                    TEMP                        = $fakeOrigTemp
+                    TMP                         = $fakeOrigTemp
+                    CI                          = $null
+                    GITHUB_ACTIONS              = $null
+                    AGY_TEST_RAM_SCRATCH_ACTIVE = $null
+                }
+                Assert-Equal $omitRes.ExitCode 0 "Omitted -MinFreeMB Enter-CrbTestRamScratch failed: $($omitRes.Output)"
+                if ($freePct -ge 5.0) {
+                    Assert-True ($omitRes.Output -match 'ACTIVE=True\|REASON=') "Omitted -MinFreeMB should succeed when freePct ($freePct) >= 5%: $($omitRes.Output)"
+                } else {
+                    Assert-True ($omitRes.Output -match 'ACTIVE=False\|REASON=low-free-space') "Omitted -MinFreeMB should report low-free-space when freePct ($freePct) < 5%: $($omitRes.Output)"
+                }
+            }
+            [System.IO.File]::WriteAllText($cfgPath, (($actCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+
             # 12e. Publish-then-check rollback when config transitions to pendingJob != null after lock write (via Write-AgyTestAtomicUtf8NoBom)
             $raceScript = @"
 `$ErrorActionPreference = 'Stop'

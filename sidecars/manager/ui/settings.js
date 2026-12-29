@@ -48,6 +48,7 @@ export function createSettingsController(state, dock, modals) {
     let driveDirty = false;
     let geometryDirty = false;
     let securityDirty = false;
+    let subfolderDirty = false;
 
     for (const spec of SETTINGS_FIELDS) {
       if (spec.path === 'volume.defenderExclusion' && !defenderAvail) continue;
@@ -62,6 +63,7 @@ export function createSettingsController(state, dock, modals) {
         if (spec.path === 'volume.defenderExclusion') securityDirty = true;
         else if (spec.path === 'volume.label') labelDirty = true;
         else if (spec.path === 'volume.driveLetter') driveDirty = true;
+        else if (spec.path === 'build.rootSubfolder') subfolderDirty = true;
         else if (spec.path.startsWith('volume.')) geometryDirty = true;
       } else {
         ui.draftValues.delete(spec.path);
@@ -124,22 +126,23 @@ export function createSettingsController(state, dock, modals) {
       disarmConfirm();
     }
 
+    const elevReady = Boolean(snap.prerequisites?.elevatedExec?.ready);
     const hasBuildLocks = (snap.scan?.builds || []).some((b) => b.locked);
     const depsBaseDisabled = (snap.scan?.pioLibdepsBytes || 0) === 0 || hasBuildLocks;
     if ($('btn-clear-pooled-deps')) $('btn-clear-pooled-deps').disabled = maintenanceDisabled || depsBaseDisabled;
     const aimPrereq = snap.prerequisites?.aimToolkit || {};
     const updateNeedsConfirm = Boolean(aimPrereq.installed && aimPrereq.updateAvailable && !aimPrereq.updateTargetPinned);
     const updateConfirmed = !updateNeedsConfirm || Boolean($('set-update-confirm-unpinned')?.checked);
-    if ($('set-update-confirm-unpinned')) $('set-update-confirm-unpinned').disabled = maintenanceDisabled;
-    if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = maintenanceDisabled || !updateConfirmed;
-    if ($('btn-uninstall')) $('btn-uninstall').disabled = maintenanceDisabled;
+    if ($('set-update-confirm-unpinned')) $('set-update-confirm-unpinned').disabled = maintenanceDisabled || !elevReady;
+    if ($('btn-settings-update-aim')) $('btn-settings-update-aim').disabled = maintenanceDisabled || !elevReady || !updateConfirmed;
+    if ($('btn-uninstall')) $('btn-uninstall').disabled = maintenanceDisabled || (!isAdopted && !elevReady);
     if (ui.rebuildConfirmOpen) {
       refreshRebuildModalLocks(snap);
       syncRebuildConfirmButtonState();
     }
     const otherDisks = Number(snap.otherAimDisksCount || 0);
     if ($('chk-uninstall-driver')) {
-      $('chk-uninstall-driver').disabled = maintenanceDisabled || otherDisks > 0;
+      $('chk-uninstall-driver').disabled = maintenanceDisabled || otherDisks > 0 || (!isAdopted && !elevReady);
     }
 
     $('btn-settings-reset').disabled = !hasDirty || isSettingsLocked;
@@ -147,13 +150,14 @@ export function createSettingsController(state, dock, modals) {
     const applyLbl = $('btn-apply-label') || applyBtn;
     const applyShield = $('btn-apply-shield');
     const isProbingMigration = Boolean(ui.migrationProbeBusy);
-    applyBtn.disabled = !hasDirty || isSettingsLocked;
+    const requiresElevation = geometryDirty || driveDirty || labelDirty || securityDirty || subfolderDirty;
+    applyBtn.disabled = !hasDirty || isSettingsLocked || (requiresElevation && !elevReady);
     applyBtn.classList.remove('warn', 'primary');
     if (geometryDirty) {
       applyLbl.textContent = isProbingMigration ? 'Checking…' : isApplyingSettings ? 'Rebuilding…' : 'Apply & Rebuild…';
       applyBtn.classList.add('warn');
       if (applyShield) applyShield.classList.remove('hidden');
-    } else if (driveDirty || labelDirty || securityDirty) {
+    } else if (driveDirty || labelDirty || securityDirty || subfolderDirty) {
       applyLbl.textContent = isProbingMigration ? 'Checking…' : isApplyingSettings ? 'Applying…' : 'Apply';
       applyBtn.classList.add('primary');
       if (applyShield) applyShield.classList.remove('hidden');
@@ -183,7 +187,7 @@ export function createSettingsController(state, dock, modals) {
     for (const ltr of sortedLetters) {
       const opt = doc.createElement('option');
       opt.value = ltr;
-      opt.textContent = `${ltr}:\\`;
+      opt.textContent = `${ltr}:`;
       driveSelect.appendChild(opt);
     }
 
@@ -320,7 +324,7 @@ export function createSettingsController(state, dock, modals) {
         vmWarmupEnabled: $('set-warmup-enabled').checked,
         vmWarmupTriggerMB: parseOptionalIntInput($('set-warmup-trigger').value),
         vmWarmupTargetMB: parseOptionalIntInput($('set-warmup-target').value),
-        lowSpaceWarnMB: parseOptionalIntInput($('set-low-space').value),
+        lowSpaceWarnPct: parseOptionalIntInput($('set-low-space').value),
         generateManualReadme: $('set-manual-readme').checked,
       },
     };

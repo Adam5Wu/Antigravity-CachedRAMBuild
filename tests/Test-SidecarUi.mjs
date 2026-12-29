@@ -168,7 +168,7 @@ registerOrderedTests(test, [
   assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), true);
   await h.getEl('btn-settings-reset').dispatch('click');
 
-  // Dormant + lowSpaceWarnMB + blank numeric field check
+  // Dormant + lowSpaceWarnPct + blank numeric field check
   const hDorm = await createAppJsHarness({
     initialSnap: {
       seq: 1,
@@ -176,7 +176,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 0, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 5, generateManualReadme: true },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '1' }, ccache: { installed: true }, defenderAvailable: false },
       detectedAimDisks: [{ driveLetter: 'R', mounted: true, sizeGB: 4, dynamic: true, label: 'RAMBUILD', freeBytes: 500 * 1024 * 1024, suggestedRootSubfolder: '' }],
@@ -192,10 +192,25 @@ registerOrderedTests(test, [
   await hDorm.pushStream({
     ...hDorm.getSnap(),
     seq: 2,
-    config: { ...hDorm.getSnap().config, state: 'active', volume: { ...hDorm.getSnap().config.volume, driveLetter: 'R' }, build: { ...hDorm.getSnap().config.build, lowSpaceWarnMB: 1024 } },
-    scan: { mounted: true, totalBytes: 4e9, usedBytes: 3.5e9, freeBytes: 500 * 1024 * 1024, builds: [], plugins: [] },
+    config: { ...hDorm.getSnap().config, state: 'active', volume: { ...hDorm.getSnap().config.volume, driveLetter: 'R' }, build: { ...hDorm.getSnap().config.build, lowSpaceWarnPct: 10 } },
+    scan: { mounted: true, totalBytes: 4e9, usedBytes: 3.7e9, freeBytes: 300e6, builds: [], plugins: [] },
   });
   assert.equal(hDorm.getEl('low-space-warn').classList.contains('hidden'), false);
+  assert.match(hDorm.getEl('low-space-warn').textContent, /7\.5% free.*threshold 10%/);
+
+  await hDorm.pushStream({
+    ...hDorm.getSnap(),
+    seq: 3,
+    scan: { mounted: true, totalBytes: 4e9, usedBytes: 3e9, freeBytes: 1e9, builds: [], plugins: [] },
+  });
+  assert.equal(hDorm.getEl('low-space-warn').classList.contains('hidden'), true);
+
+  await hDorm.pushStream({
+    ...hDorm.getSnap(),
+    seq: 4,
+    scan: { mounted: true, totalBytes: 0, usedBytes: 0, freeBytes: 0, builds: [], plugins: [] },
+  });
+  assert.equal(hDorm.getEl('low-space-warn').classList.contains('hidden'), true, 'totalBytes=0 must keep #low-space-warn hidden');
 
   await hDorm.getEl('btn-settings').dispatch('click');
   hDorm.getEl('set-ccache-max').value = '';
@@ -370,7 +385,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -459,9 +474,9 @@ registerOrderedTests(test, [
   assert.equal(hDorm.getEl('dock-job-elev-badge').textContent, 'Action Required');
   assert.equal(hDorm.getEl('aim-trust-disks-warning').classList.contains('hidden'), false);
   assert.equal(
-    hDorm.getEl('aim-trust-disks-warning').children.some((c) => /On-disk staging is skipped for driver clean re-installs/i.test(c.textContent)),
+    hDorm.getEl('aim-trust-disks-warning').children.some((c) => /Data migration is not offered for AIM Toolkit driver clean re-installs/i.test(c.textContent) && /not survive the reboot/i.test(c.textContent)),
     true,
-    'clean_reinstall option must warn that On-disk staging is skipped'
+    'clean_reinstall option must warn plainly that data migration is not offered and contents will not survive the reboot'
   );
   assert.equal(hDorm.getEl('aim-trust-force-dismount-wrap').classList.contains('hidden'), false);
   assert.equal(hDorm.getEl('btn-confirm-aim-trust').disabled, false);
@@ -546,7 +561,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -705,7 +720,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -829,7 +844,7 @@ registerOrderedTests(test, [
         state: 'unmounted',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -916,7 +931,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1080,7 +1095,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1172,7 +1187,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1337,7 +1352,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
       freeDriveLetters: ['R'],
@@ -1419,7 +1434,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: true },
       freeDriveLetters: ['R', 'S', 'T'],
@@ -1494,7 +1509,11 @@ registerOrderedTests(test, [
   assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
   assert.equal(h.getEl('rebuild-preserve-data').checked, true);
   assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
-  assert.match(h.getEl('rebuild-preserve-data-label').textContent, /Z:\\/);
+  assert.equal(h.getEl('rebuild-preserve-data-label').textContent, 'Preserve RAMDisk contents during migration');
+  assert.equal(h.getEl('rebuild-migration-mode-wrap').classList.contains('hidden'), false);
+  assert.equal(h.getEl('rebuild-mode-inram').checked, true);
+  assert.equal(h.getEl('rebuild-mode-ondisk').checked, false);
+  assert.match(h.getEl('rebuild-preserve-data-note').textContent, /Z:\\/);
   await h.getEl('btn-confirm-rebuild').dispatch('click');
   assert.equal(h.postedActions.at(-1).migrationMode, 'in-ram');
   assert.equal(h.postedActions.at(-1).preserveData, true);
@@ -1506,6 +1525,7 @@ registerOrderedTests(test, [
   await h.getEl('btn-settings-apply').dispatch('click');
   assert.equal(h.getEl('rebuild-preserve-data').checked, false);
   assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
+  assert.equal(h.getEl('rebuild-migration-mode-wrap').classList.contains('hidden'), true);
   assert.match(h.getEl('rebuild-preserve-data-label').textContent, /Smart On-Disk Staging/);
   h.getEl('rebuild-preserve-data').checked = true;
   await h.getEl('rebuild-preserve-data').dispatch('change');
@@ -1543,7 +1563,10 @@ registerOrderedTests(test, [
   assert.match(h.getEl('rebuild-lock-blocker').textContent, /Blocked:\s*plugin 'serial-monitor'/);
   assert.equal(h.getEl('rebuild-preserve-data').disabled, false);
   assert.equal(h.getEl('rebuild-preserve-data').checked, true);
-  assert.match(h.getEl('rebuild-preserve-data-label').textContent, /Temp Dynamic RAMDisk Z:\\/);
+  assert.equal(h.getEl('rebuild-preserve-data-label').textContent, 'Preserve RAMDisk contents during migration');
+  assert.equal(h.getEl('rebuild-migration-mode-wrap').classList.contains('hidden'), false);
+  assert.equal(h.getEl('rebuild-mode-inram').checked, true);
+  assert.match(h.getEl('rebuild-preserve-data-note').textContent, /Z:\\/);
   assert.equal(h.getEl('rebuild-impact-text').textContent.includes('Active locks prevent direct drive-letter move.'), false);
   h.getEl('rebuild-force-dismount').checked = true;
   await h.getEl('rebuild-force-dismount').dispatch('change');
@@ -1585,7 +1608,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1614,15 +1637,15 @@ registerOrderedTests(test, [
 
   await h.getEl('btn-settings').dispatch('click');
 
-  // 0 other AIM disks: #rebuild-other-disks-wrap hidden, Q4 skips OnDisk staging (#rebuild-preserve-data disabled + reboot warning), confirm label 'Update AIM'
+  // 0 other AIM disks & rebootPending=false: #rebuild-other-disks-wrap hidden, data migration not offered, best-effort rebootless copy, confirm label 'Update AIM'
   await h.getEl('btn-settings-update-aim').dispatch('click');
   assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
   assert.equal(h.getEl('rebuild-other-disks-wrap').classList.contains('hidden'), true);
   assert.equal(h.getEl('rebuild-preserve-data').checked, false);
-  assert.equal(h.getEl('rebuild-preserve-data').disabled, true, 'Q4 driver upgrade must skip OnDisk staging and keep preserve checkbox disabled');
-  assert.match(h.getEl('rebuild-preserve-data-label').textContent, /skipped for driver upgrade/i);
-  assert.match(h.getEl('rebuild-preserve-data-note').textContent, /will not survive a reboot-required upgrade/i);
-  assert.match(h.getEl('rebuild-impact-text').textContent, /On-disk staging is skipped for driver upgrades/i);
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, true, 'Driver upgrade must not offer data migration and must keep preserve checkbox disabled');
+  assert.match(h.getEl('rebuild-preserve-data-label').textContent, /not offered for driver upgrade/i);
+  assert.match(h.getEl('rebuild-preserve-data-note').textContent, /Data migration is not offered across AIM Toolkit driver upgrades/i);
+  assert.match(h.getEl('rebuild-impact-text').textContent, /attempts to remount without a reboot \(best-effort\)/i);
   assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update AIM');
   await h.getEl('btn-confirm-rebuild').dispatch('click');
   assert.equal(h.postedActions.at(-1).action, 'update-aim');
@@ -1630,7 +1653,7 @@ registerOrderedTests(test, [
   assert.equal(h.postedActions.at(-1).preserveData, false);
   assert.equal(h.postedActions.at(-1).dismountOtherAimDisks, false);
 
-  // >0 other AIM disks: lists T:\, unchecked -> 'Update In-Place (Reboot Required)' with reboot warning, toggle dismount -> 'Update AIM' (staging still skipped)
+  // >0 other AIM disks: lists T:\, unchecked -> 'Update In-Place (Reboot Required)' with reboot warning, toggle dismount -> 'Update AIM' (migration still not offered)
   await h.pushStream({
     ...h.getSnap(),
     seq: 2,
@@ -1642,13 +1665,13 @@ registerOrderedTests(test, [
   assert.match(h.getEl('rebuild-dismount-other-disks-label').textContent, /T:\\/);
   assert.equal(h.getEl('rebuild-dismount-other-disks').checked, false);
   assert.equal(h.getEl('rebuild-preserve-data').disabled, true);
-  assert.match(h.getEl('rebuild-impact-text').textContent, /will not survive the reboot/i);
+  assert.match(h.getEl('rebuild-impact-text').textContent, /reboot will be required/i);
   assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update In-Place (Reboot Required)');
 
   h.getEl('rebuild-dismount-other-disks').checked = true;
   await h.getEl('rebuild-dismount-other-disks').dispatch('change');
   assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update AIM');
-  assert.equal(h.getEl('rebuild-preserve-data').disabled, true, 'Q4 driver upgrade skips OnDisk staging even when dismounting other disks');
+  assert.equal(h.getEl('rebuild-preserve-data').disabled, true, 'Driver upgrade never offers data migration even when dismounting other disks');
   assert.equal(h.getEl('rebuild-preserve-data').checked, false);
   await h.getEl('btn-confirm-rebuild').dispatch('click');
   assert.equal(h.postedActions.at(-1).dismountOtherAimDisks, true);
@@ -1694,7 +1717,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
       detectedAimDisks: [],
@@ -1764,8 +1787,9 @@ registerOrderedTests(test, [
   assert.ok(mainEl && dormantEl && bannerDom, 'index.html must define #main-scroll, #view-dormant, and #plugin-update-banner');
   assert.equal(bannerDom.isDescendantOf(mainEl), true, '#plugin-update-banner must live inside #main-scroll');
   assert.equal(bannerDom.classes.has('hidden'), true, '#plugin-update-banner must be hidden by default');
-  assert.equal(mainEl.children[0].id, 'plugin-update-banner', '#plugin-update-banner must appear right before #view-dormant inside #main-scroll');
-  assert.equal(mainEl.children[1].id, 'view-dormant', '#view-dormant must immediately follow #plugin-update-banner inside #main-scroll');
+  assert.equal(mainEl.children[0].id, 'elev-compat-banner', '#elev-compat-banner must be the first child inside #main-scroll');
+  assert.equal(mainEl.children[1].id, 'plugin-update-banner', '#plugin-update-banner must appear right before #view-dormant inside #main-scroll');
+  assert.equal(mainEl.children[2].id, 'view-dormant', '#view-dormant must immediately follow #plugin-update-banner inside #main-scroll');
 
   const aimSourceOpt0 = dom.getById('inst-aim-source').children.find((c) => c.tag === 'option' && c.attrs.value === 'pinned');
   assert.ok(aimSourceOpt0, '#inst-aim-source must define initial pinned option');
@@ -1787,7 +1811,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1821,7 +1845,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -2104,7 +2128,7 @@ registerOrderedTests(test, [
             state: 'active',
             ownershipMode: 'managed',
             volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnMB: 512, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
           },
           prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
           freeDriveLetters: ['R', 'S'],
@@ -2223,6 +2247,419 @@ registerOrderedTests(test, [
       });
       assert.equal(h.getEl('rebuild-lock-blocker').classList.contains('hidden'), true);
       assert.equal(h.getEl('btn-confirm-rebuild').disabled, false);
+    },
+  },
+
+  {
+    name: '16. Items 1, 3A, 4, 5, 8, 9: #panel-version, Cached Builds/Tests, delete-test-run, radio staging, rebootPending/3-branch #reboot-diag & M:-Z:',
+    fn: async () => {
+      // 16a. DOM structural checks (Items 1, 3A, 4, 5, 8, 10)
+      const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
+      const dom = parseHtmlDom(indexHtml);
+      const pv = dom.getById('panel-version');
+      assert.ok(pv && pv.classes.has('title-version'), 'index.html must define #panel-version.title-version');
+      assert.equal(pv.innerHtml().trim(), '<!--SIDECAR_VERSION-->');
+      assert.equal(indexHtml.includes('Active Builds'), false, 'Legacy "Active Builds" heading must be renamed to "Cached Builds"');
+      assert.equal(indexHtml.includes('Cached Builds'), true);
+      assert.ok(dom.getById('tests-section') && dom.getById('tests-count-badge') && dom.getById('tests-list'));
+      assert.equal(dom.getById('tests-section').classes.has('hidden'), true);
+      assert.ok(dom.getById('rebuild-migration-mode-wrap'));
+      assert.ok(dom.getById('rebuild-mode-inram') && dom.getById('rebuild-mode-ondisk'));
+      assert.ok(dom.getById('rebuild-mode-inram-label') && dom.getById('rebuild-mode-ondisk-label'));
+      assert.ok(dom.getById('elev-compat-banner'));
+      assert.equal(dom.getById('elev-compat-banner').classes.has('hidden'), true);
+      assert.equal(dom.getById('reboot-diag').innerHtml().includes('Recheck Now'), false, 'Static #reboot-diag must say Recheck, not Recheck Now');
+
+      // Live SSR injects v3.0.0 into #panel-version
+      const fxVer = await createIsolatedFixture({ mountSubst: false, driveLetter: 'Q' });
+      try {
+        const html = await fetch(`http://127.0.0.1:${fxVer.handle.webPort}/`, {
+          headers: { 'x-sidecar-token': fxVer.uiToken },
+        }).then((r) => r.text());
+        const liveDom = parseHtmlDom(html);
+        assert.equal(liveDom.getById('panel-version')?.innerHtml().trim(), 'v3.0.0');
+      } finally {
+        await fxVer.cleanup();
+      }
+
+      // 16b. Item 4 legend ("Cached Builds:"), Item 5 (#tests-section + delete-test-run), Item 9 (alphabetical M:-Z: without \)
+      let currentPlan = {
+        userDataBytes: 4096,
+        hasUserData: true,
+        neededMB: 513,
+        directMoveNeededMB: 513,
+        estimatedWriteMB: 1,
+        freeCommitMB: 8192,
+        totalPhysMB: 8192,
+        vmDynamicMemoryEnabled: false,
+        maxMemoryMB: 0,
+        potentialHeadroomMB: 8192,
+        tempRamDriveLetter: 'Z',
+        fitsInNewSize: true,
+        inRamEligible: true,
+        inRamReason: '',
+        needsVmWarmup: false,
+        directMoveEligible: true,
+        onDisk: { eligible: true, stagingBase: 'C:\\staging', stagingDrive: 'C:\\', freeBytes: 1e11, estimatedWriteMB: 1, reason: '' },
+      };
+      let nextUpdateAimRebootRequired = false;
+
+      const h = await createAppJsHarness({
+        initialSnap: {
+          seq: 1,
+          config: {
+            state: 'active',
+            ownershipMode: 'managed',
+            volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+          },
+          prerequisites: {
+            elevatedExec: { ready: true, status: 'ready', requiredProtocolVersion: 2, detectedProtocolVersion: 2 },
+            aimToolkit: { installed: true, installedVersion: '20250101', pinnedVersion: '20260420', updateTargetVersion: '20260420', updateTargetPinned: true, updateAvailable: true, rebootPending: true },
+            ccache: { installed: true },
+            defenderAvailable: false,
+          },
+          detectedAimDisks: [{ driveLetter: 'R', mounted: true }],
+          otherAimDisksCount: 0,
+          freeDriveLetters: ['Z', 'M', 'R'],
+          recommendedDriveLetter: 'R',
+          scan: {
+            mounted: true,
+            totalBytes: 4e9,
+            usedBytes: 2e6,
+            freeBytes: 3.998e9,
+            buildsBytes: 1048576,
+            cachesBytes: 0,
+            compilerCacheBytes: 0,
+            pioLibdepsBytes: 0,
+            tempBytes: 0,
+            testsBytes: 512000,
+            unlockedTestsBytes: 256000,
+            hasUnresolvedTestLocks: false,
+            testLocks: [{ pid: 4242, project: 'esp', userKey: 'u1', runDir: 'esp-run', unverified: false }],
+            pluginsBytes: 0,
+            otherBytes: 0,
+            orphanCount: 0,
+            builds: [],
+            plugins: [],
+            tests: [
+              { runDir: 'esp-run', project: 'esp', path: 'R:\\tests\\u1\\esp-run', bytes: 256000, locked: true, currentUser: true, unverified: false, locks: [{ pid: 4242, unverified: false }] },
+              { runDir: 'other-run', project: 'zw', path: null, bytes: null, locked: true, currentUser: false, unverified: true, locks: [{ pid: 5555, unverified: true }] },
+              { runDir: 'cached-run', project: 'crb', path: 'R:\\tests\\u1\\cached-run', bytes: 256000, locked: false, currentUser: true, unverified: false, locks: [] },
+            ],
+          },
+        },
+        migrationPlanHandler: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, plan: currentPlan }) }),
+        actionHandler: async (payload) => {
+          if (payload.action === 'update-aim') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                rebootRequired: nextUpdateAimRebootRequired,
+                state: { ...h.getSnap(), seq: h.getSnap().seq + 1, activeJob: null },
+              }),
+            };
+          }
+          return null;
+        },
+      });
+
+      assert.equal(h.getEl('usage-legend').children.some((item) => item.children?.[1]?.textContent?.startsWith('Cached Builds: ')), true);
+      assert.equal(h.getEl('tests-section').classList.contains('hidden'), false);
+      assert.equal(h.getEl('tests-count-badge').textContent, '3');
+      const testRows = h.getEl('tests-list').children;
+      assert.equal(testRows.length, 3);
+      assert.equal(testRows[0].children[1].children[0].disabled, true, 'Locked test run delete button must be disabled');
+      assert.equal(testRows[1].children[1].children[0].disabled, true, 'Cross-user/unverified test run delete button must be disabled');
+      const collectText = (el) => {
+        const parts = [];
+        if (el?.textContent) parts.push(el.textContent);
+        for (const c of el?.children || []) parts.push(collectText(c));
+        return parts.join(' ');
+      };
+      assert.match(collectText(testRows[1]), /Other user|Unverified/i);
+      const cachedDelBtn = testRows[2].children[1].children[0];
+      assert.equal(cachedDelBtn.disabled, false);
+
+      // Two-click delete-test-run
+      await cachedDelBtn.dispatch('click');
+      assert.equal(cachedDelBtn.classList.contains('armed'), true);
+      await new Promise((r) => setTimeout(r, 270));
+      await cachedDelBtn.dispatch('click');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(h.postedActions.at(-1), { action: 'delete-test-run', runDir: 'cached-run' });
+
+      // hasUnresolvedTestLocks disables cached delete button; empty scan.tests hides #tests-section
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 2,
+        scan: { ...h.getSnap().scan, hasUnresolvedTestLocks: true },
+      });
+      assert.equal(h.getEl('tests-list').children[2].children[1].children[0].disabled, true, 'hasUnresolvedTestLocks must disable cached test Delete');
+
+      // Item 9: #set-drive & #inst-drive format M:-Z: alphabetically without trailing \
+      await h.getEl('btn-settings').dispatch('click');
+      const setDriveLabels = h.getEl('set-drive').children.map((o) => o.textContent);
+      const setDriveVals = h.getEl('set-drive').children.map((o) => o.value);
+      assert.deepEqual(setDriveLabels, ['M:', 'R:', 'Z:']);
+      assert.deepEqual(setDriveVals, ['M', 'R', 'Z']);
+      assert.equal(h.getEl('set-drive').value, 'R');
+
+      // Item 3A: In-RAM vs On-Disk radio toggle switches note & emitted migrationMode
+      h.getEl('set-size').value = '8';
+      await h.getEl('set-size').dispatch('input');
+      await h.getEl('btn-settings-apply').dispatch('click');
+      assert.equal(h.getEl('rebuild-migration-mode-wrap').classList.contains('hidden'), false);
+      assert.equal(h.getEl('rebuild-mode-inram').checked, true);
+      assert.equal(h.getEl('rebuild-mode-ondisk').checked, false);
+
+      h.getEl('rebuild-mode-inram').checked = false;
+      h.getEl('rebuild-mode-ondisk').checked = true;
+      await h.getEl('rebuild-mode-ondisk').dispatch('change');
+      assert.match(h.getEl('rebuild-preserve-data-note').textContent, /On-Disk|C:/);
+      assert.match(h.getEl('rebuild-impact-text').textContent, /C:/);
+      await h.getEl('btn-confirm-rebuild').dispatch('click');
+      assert.equal(h.postedActions.at(-1).migrationMode, 'on-disk');
+      assert.equal(h.postedActions.at(-1).preserveData, true);
+
+      // Single-eligible mode hides #rebuild-migration-mode-wrap; fitsInNewSize=false shows unified note
+      currentPlan = { ...currentPlan, fitsInNewSize: false, inRamEligible: false, inRamReason: 'Insufficient headroom', onDisk: { ...currentPlan.onDisk, eligible: false, reason: 'Insufficient headroom' } };
+      h.getEl('set-size').value = '8';
+      await h.getEl('set-size').dispatch('input');
+      await h.getEl('btn-settings-apply').dispatch('click');
+      assert.equal(h.getEl('rebuild-migration-mode-wrap').classList.contains('hidden'), true);
+      assert.equal(h.getEl('rebuild-preserve-data-note').textContent.includes('In-RAM:'), false, 'Unified fitsInNewSize=false note must not repeat In-RAM/On-Disk prefix');
+      await h.getEl('btn-cancel-rebuild').dispatch('click');
+      await h.getEl('btn-settings-reset').dispatch('click');
+
+      // Item 8: rebootPending=true -> up-front reboot warning + (Reboot Required) label + post-op messages
+      await h.getEl('btn-settings-update-aim').dispatch('click');
+      assert.match(h.getEl('rebuild-impact-text').textContent, /reboot will be required/i);
+      assert.match(h.getEl('btn-confirm-rebuild-label').textContent, /\(Reboot Required\)/);
+      nextUpdateAimRebootRequired = true;
+      await h.getEl('btn-confirm-rebuild').dispatch('click');
+      assert.match(h.getEl('dock-job-log-output').textContent, /Windows reboot required/i);
+
+      // rebootPending=false -> post-op rebootRequired=false shows no reboot required
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 3,
+        prerequisites: { ...h.getSnap().prerequisites, aimToolkit: { ...h.getSnap().prerequisites.aimToolkit, rebootPending: false } },
+      });
+      await h.getEl('btn-settings-update-aim').dispatch('click');
+      assert.equal(h.getEl('btn-confirm-rebuild-label').textContent, 'Update AIM');
+      nextUpdateAimRebootRequired = false;
+      await h.getEl('btn-confirm-rebuild').dispatch('click');
+      assert.match(h.getEl('dock-job-log-output').textContent, /no reboot required/i);
+
+      // Empty scan.tests hides #tests-section, then Item 8: 3-branch #reboot-diag
+      await h.getEl('btn-settings-back').dispatch('click');
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 4,
+        scan: { ...h.getSnap().scan, mounted: true, tests: [] },
+      });
+      assert.equal(h.getEl('tests-section').classList.contains('hidden'), true);
+
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 5,
+        config: {
+          ...h.getSnap().config,
+          state: 'reboot_required',
+          pendingPostRebootMount: { driveLetter: 'R', sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+        },
+        scan: { ...h.getSnap().scan, mounted: false, tests: [] },
+      });
+      assert.match(h.getEl('reboot-diag').textContent, /Finish Mount After Reboot/);
+
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 6,
+        config: { ...h.getSnap().config, state: 'reboot_required', pendingPostRebootMount: null },
+        scan: { ...h.getSnap().scan, mounted: true },
+      });
+      assert.match(h.getEl('reboot-diag').textContent, /remains mounted until reboot/i);
+
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 7,
+        config: { ...h.getSnap().config, state: 'reboot_required', pendingPostRebootMount: null },
+        scan: { ...h.getSnap().scan, mounted: false },
+      });
+      assert.match(h.getEl('reboot-diag').textContent, /Recheck/);
+    },
+  },
+
+  {
+    name: '17. Item 10 UI harness: protocol_unsupported Dormant Update Required, #elev-compat-banner & selective button gating',
+    fn: async () => {
+      const h = await createAppJsHarness({
+        initialSnap: {
+          seq: 1,
+          config: {
+            state: 'dormant',
+            ownershipMode: 'managed',
+            volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+          },
+          prerequisites: {
+            elevatedExec: {
+              ready: false,
+              status: 'protocol_unsupported',
+              detectedProtocolVersion: 1,
+              requiredProtocolVersion: 2,
+              detectedBrokerVersion: '1.0.0',
+              remediation: 'Elevated Execution broker is running an older IPC protocol (v1; v2 required). Update the Elevated Execution plugin to v2.0.0+.',
+            },
+            aimToolkit: { installed: true, installedVersion: '20250101', pinnedVersion: '20260420', updateTargetVersion: '20260420', updateTargetPinned: true, updateAvailable: true },
+            ccache: { installed: true },
+            defenderAvailable: false,
+          },
+          detectedAimDisks: [{ driveLetter: 'R', mounted: true, sizeGB: 4, dynamic: true, label: 'RAMBUILD', freeBytes: 1e9, suggestedRootSubfolder: '' }],
+          freeDriveLetters: ['Z', 'M', 'Q'],
+          recommendedDriveLetter: 'Q',
+          scan: { mounted: false, builds: [], plugins: [], tests: [] },
+        },
+      });
+
+      const collectMockText = (node) => {
+        if (typeof node === 'string') return node;
+        if (!node) return '';
+        const parts = [];
+        if (node.textContent) parts.push(node.textContent);
+        for (const c of node.children || []) parts.push(collectMockText(c));
+        return parts.join('');
+      };
+      const hasUpdateElevLink = (remEl) =>
+        (remEl.children || []).some((line) =>
+          (line.children || []).some((c) => typeof c === 'object' && c?.tagName === 'A' && /Update Elevated Execution/.test(c.textContent || ''))
+        );
+
+      // Dormant: Update Required badge, Zero-UAC adoption works without it prefix, #btn-install & #dormant-update-aim disabled, adopt enabled, M:-Z: formatted
+      assert.match(h.getEl('prereq-elev-row').children[1]?.textContent || '', /Update Required/);
+      assert.match(collectMockText(h.getEl('prereq-remediation')), /Zero-UAC adoption works without it/);
+      assert.equal(hasUpdateElevLink(h.getEl('prereq-remediation')), true);
+      assert.equal(h.getEl('prereq-remediation').classList.contains('hidden'), false);
+      assert.equal(h.getEl('btn-install').disabled, true);
+      assert.equal(h.getEl('dormant-update-aim').disabled, true);
+      assert.equal(h.getEl('dormant-update-aim').checked, false);
+      assert.equal(h.getEl('btn-adopt-disk').disabled, false);
+      assert.equal(h.getEl('btn-toggle-create-new').disabled, false);
+      assert.equal(h.getEl('btn-refresh').disabled, false);
+      assert.deepEqual(h.getEl('inst-drive').children.map((o) => o.textContent), ['M:', 'Q:', 'Z:']);
+
+      // Dormant with protocolVersion 3 (newer EE): shows newer-EE remediation without 'Update Elevated Execution' link
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 2,
+        prerequisites: {
+          ...h.getSnap().prerequisites,
+          elevatedExec: {
+            ready: false,
+            status: 'protocol_unsupported',
+            detectedProtocolVersion: 3,
+            requiredProtocolVersion: 2,
+            detectedBrokerVersion: '3.0.0',
+            remediation: 'Elevated Execution broker uses a newer IPC protocol (v3; v2 supported). Update the Cached RAM Build plugin.',
+          },
+        },
+      });
+      assert.match(h.getEl('prereq-elev-row').children[1]?.textContent || '', /Update Required/);
+      assert.match(collectMockText(h.getEl('prereq-remediation')), /newer IPC protocol \(v3; v2 supported\)/);
+      assert.equal(hasUpdateElevLink(h.getEl('prereq-remediation')), false, 'Newer EE protocol v3 must not render Update Elevated Execution link');
+
+      // Unmounted: #elev-compat-banner visible, #btn-remount disabled, non-elevated buttons enabled
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 3,
+        config: { ...h.getSnap().config, state: 'unmounted', ownershipMode: 'managed', volume: { ...h.getSnap().config.volume, driveLetter: 'R' } },
+      });
+      assert.equal(h.getEl('elev-compat-banner').classList.contains('hidden'), false);
+      assert.equal(h.getEl('btn-remount').disabled, true);
+      assert.equal(h.getEl('btn-unmounted-settings').disabled, false);
+      assert.equal(h.getEl('btn-unmounted-dormant').disabled, false);
+
+      // Reboot required: #btn-finish-post-reboot-mount disabled, #btn-recheck-reboot & #btn-reboot-dormant enabled
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 4,
+        config: { ...h.getSnap().config, state: 'reboot_required', pendingPostRebootMount: { driveLetter: 'R', sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' } },
+      });
+      assert.equal(h.getEl('elev-compat-banner').classList.contains('hidden'), false);
+      assert.equal(h.getEl('btn-finish-post-reboot-mount').disabled, true);
+      assert.equal(h.getEl('btn-recheck-reboot').disabled, false);
+      assert.equal(h.getEl('btn-reboot-dormant').disabled, false);
+
+      // Active managed + Settings: elevated actions disabled, non-elevated actions & non-elevated settings edits enabled, subfolderDirty/sizeDirty disables #btn-settings-apply
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 5,
+        config: { ...h.getSnap().config, state: 'active', ownershipMode: 'managed', pendingPostRebootMount: null },
+        scan: {
+          mounted: true,
+          totalBytes: 4e9,
+          usedBytes: 1e6,
+          freeBytes: 3.999e9,
+          buildsBytes: 1e5,
+          cachesBytes: 2e5,
+          compilerCacheBytes: 1e5,
+          pioLibdepsBytes: 1e5,
+          tempBytes: 0,
+          testsBytes: 1e5,
+          unlockedTestsBytes: 1e5,
+          hasUnresolvedTestLocks: false,
+          testLocks: [],
+          pluginsBytes: 1e5,
+          otherBytes: 0,
+          orphanCount: 1,
+          builds: [{ projectKey: 'Demo/wt', name: 'Demo', worktreeId: 'wt', bytes: 1e5, locked: false, isOrphan: false, locks: [] }],
+          plugins: [{ pluginName: 'esp', bytes: 1e5, locked: false, locks: [] }],
+          tests: [{ runDir: 'crb-run', project: 'crb', bytes: 1e5, locked: false, currentUser: true, locks: [] }],
+        },
+      });
+      assert.equal(h.getEl('btn-clear-caches').disabled, false);
+      assert.equal(h.getEl('btn-prune-orphans').disabled, false);
+      assert.equal(h.getEl('builds-list').children[0].children[1].children[0].disabled, false);
+      assert.equal(h.getEl('plugins-list').children[0].children[1].children[0].disabled, false);
+      assert.equal(h.getEl('tests-list').children[0].children[1].children[0].disabled, false);
+
+      await h.getEl('btn-settings').dispatch('click');
+      assert.equal(h.getEl('btn-settings-update-aim').disabled, true);
+      assert.equal(h.getEl('set-update-confirm-unpinned').disabled, true);
+      assert.equal(h.getEl('btn-uninstall').disabled, true);
+      assert.equal(h.getEl('chk-uninstall-driver').disabled, true);
+      assert.equal(h.getEl('btn-clear-pooled-deps').disabled, false);
+
+      // Non-elevated edit keeps #btn-settings-apply enabled
+      h.getEl('set-low-space').value = '15';
+      await h.getEl('set-low-space').dispatch('input');
+      assert.equal(h.getEl('btn-settings-apply').disabled, false);
+
+      // Elevated edit (subfolderDirty or geometryDirty) disables #btn-settings-apply
+      h.getEl('set-subfolder').value = 'sub1';
+      await h.getEl('set-subfolder').dispatch('input');
+      assert.equal(h.getEl('btn-settings-apply').disabled, true);
+
+      h.getEl('set-subfolder').value = '';
+      await h.getEl('set-subfolder').dispatch('input');
+      assert.equal(h.getEl('btn-settings-apply').disabled, false);
+
+      h.getEl('set-size').value = '8';
+      await h.getEl('set-size').dispatch('input');
+      assert.equal(h.getEl('btn-settings-apply').disabled, true);
+
+      // Adopted mode: #btn-uninstall (Disconnect) & #btn-take-over remain enabled once clean
+      await h.getEl('btn-settings-reset').dispatch('click');
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 6,
+        config: { ...h.getSnap().config, ownershipMode: 'adopted' },
+      });
+      assert.equal(h.getEl('btn-uninstall').disabled, false);
+      assert.equal(h.getEl('btn-take-over').disabled, false);
     },
   },
 ], { salt: 'crb-sidecar-ui' });

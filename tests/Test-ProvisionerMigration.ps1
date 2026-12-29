@@ -1020,6 +1020,73 @@ Write-Output 'R5_UPGRADE_OK'
         }
     }
 
+    Assert-Test "6. probe-migration.ps1 unified minFreePct, fitsInNewSize (In-RAM & On-Disk) & Item 8 driver-upgrade reason" {
+        $substDrive = $script:substDrive
+        Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        try {
+            $probeScript = Join-Path $repoRoot "sidecars\manager\ps\probe-migration.ps1"
+            $buildsDir = "${substDrive}:\builds"
+            [System.IO.Directory]::CreateDirectory($buildsDir) | Out-Null
+            [System.IO.File]::WriteAllBytes((Join-Path $buildsDir "sample.bin"), (New-Object byte[] 4096))
+
+            $savedArgsB64 = $env:CRB_PS_ARGS_B64
+            try {
+                $runProbe = {
+                    param([hashtable]$ArgsMap)
+                    $env:CRB_PS_ARGS_B64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes(($ArgsMap | ConvertTo-Json -Compress)))
+                    return ((& $probeScript) | ConvertFrom-Json)
+                }
+
+                $pCustomPct = & $runProbe @{
+                    currentDriveLetter = $substDrive
+                    targetDriveLetter  = $substDrive
+                    sizeGB             = 4
+                    dynamic            = $true
+                    minFreePct         = 15
+                    isDriverUpgrade    = $false
+                    maxStaticSizeGB    = 8
+                }
+                Assert-Equal $pCustomPct.minFreePct 15 "probe-migration must echo minFreePct=15"
+                Assert-Equal $pCustomPct.fitsStaticCap $true "Dynamic target must satisfy fitsStaticCap"
+                Assert-Equal $pCustomPct.fitsTargetHeadroom $true "4 KB userData must satisfy fitsTargetHeadroom"
+                Assert-Equal $pCustomPct.fitsInNewSize $true "Expected fitsInNewSize=true"
+
+                $pStaticTooBig = & $runProbe @{
+                    currentDriveLetter = $substDrive
+                    targetDriveLetter  = $substDrive
+                    sizeGB             = 4
+                    dynamic            = $false
+                    minFreePct         = 10
+                    isDriverUpgrade    = $false
+                    maxStaticSizeGB    = 2
+                }
+                Assert-Equal $pStaticTooBig.fitsStaticCap $false "Static sizeGB=4 > maxStaticSizeGB=2 must set fitsStaticCap=false"
+                Assert-Equal $pStaticTooBig.fitsInNewSize $false "fitsInNewSize must be false when fitsStaticCap is false"
+                Assert-Equal $pStaticTooBig.inRamEligible $false "Unified fitsInNewSize=false must block In-RAM migration"
+                Assert-Equal $pStaticTooBig.onDisk.eligible $false "Unified fitsInNewSize=false must block On-Disk migration"
+
+                $pUpgrade = & $runProbe @{
+                    currentDriveLetter = $substDrive
+                    targetDriveLetter  = $substDrive
+                    sizeGB             = 4
+                    dynamic            = $true
+                    minFreePct         = 10
+                    isDriverUpgrade    = $true
+                    maxStaticSizeGB    = 8
+                }
+                Assert-Equal $pUpgrade.inRamEligible $false "isDriverUpgrade must set inRamEligible=false"
+                Assert-Equal $pUpgrade.onDisk.eligible $false "isDriverUpgrade must set onDisk.eligible=false"
+                Assert-Equal $pUpgrade.inRamReason 'Data migration is not offered for AIM Toolkit driver upgrades.' "Item 8 driver-upgrade inRamReason mismatch"
+            }
+            finally {
+                if ($null -eq $savedArgsB64) { Remove-Item Env:\CRB_PS_ARGS_B64 -ErrorAction SilentlyContinue } else { $env:CRB_PS_ARGS_B64 = $savedArgsB64 }
+            }
+        }
+        finally {
+            Reset-TestSubstBackingDir -BackingPath $script:substBacking
+        }
+    }
+
     Invoke-RegisteredCrbTests -Salt 'ProvisionerMigration'
 }
 finally {

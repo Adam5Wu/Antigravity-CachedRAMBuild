@@ -33,7 +33,7 @@ function Get-DefaultCrbConfig {
             vmWarmupEnabled       = $true
             vmWarmupTriggerMB     = 1024
             vmWarmupTargetMB      = 2048
-            lowSpaceWarnMB        = 1024
+            lowSpaceWarnPct       = 10
             generateManualReadme  = $true
             extraDefaultBuildDirs = [string[]]@()
         }
@@ -150,6 +150,25 @@ function ConvertTo-NormalizedCrbConfig {
                 }
             )
             $bld[$k] = [string[]]$arr
+        }
+        elseif ($k -eq "lowSpaceWarnPct") {
+            $rawPct = Get-CrbJsonPropertyValue $rawBuild $k $null
+            $normPct = $defaults.build[$k]
+            if ($null -ne $rawPct -and -not ($rawPct -is [bool]) -and -not ($rawPct -is [char])) {
+                $rawStr = [string]$rawPct
+                if (-not [string]::IsNullOrWhiteSpace($rawStr)) {
+                    $parsedDbl = 0.0
+                    if ([double]::TryParse($rawStr, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedDbl)) {
+                        if (-not [double]::IsNaN($parsedDbl) -and -not [double]::IsInfinity($parsedDbl) -and $parsedDbl -ge 5 -and $parsedDbl -le 20) {
+                            $parsedInt = [int]$parsedDbl
+                            if ([double]$parsedInt -eq $parsedDbl) {
+                                $normPct = $parsedInt
+                            }
+                        }
+                    }
+                }
+            }
+            $bld[$k] = $normPct
         }
         else {
             $v = Get-CrbJsonPropertyValue $rawBuild $k $defaults.build[$k]
@@ -505,7 +524,7 @@ function Resolve-ActiveRamConfig {
             CcacheEnabled         = [bool]$bld.ccacheEnabled
             CcacheMaxSizeMB       = [int]$bld.ccacheMaxSizeMB
             CcachePath            = [string]$bld.ccachePath
-            LowSpaceWarnMB        = [int]$bld.lowSpaceWarnMB
+            LowSpaceWarnPct       = [int]$bld.lowSpaceWarnPct
             VmWarmupEnabled       = [bool]$bld.vmWarmupEnabled
             VmWarmupTriggerMB     = [int]$bld.vmWarmupTriggerMB
             VmWarmupTargetMB      = [int]$bld.vmWarmupTargetMB
@@ -585,7 +604,7 @@ function Resolve-ActiveRamConfig {
         CcacheEnabled         = [bool]$bld.ccacheEnabled
         CcacheMaxSizeMB       = [int]$bld.ccacheMaxSizeMB
         CcachePath            = [string]$bld.ccachePath
-        LowSpaceWarnMB        = [int]$bld.lowSpaceWarnMB
+        LowSpaceWarnPct       = [int]$bld.lowSpaceWarnPct
         VmWarmupEnabled       = [bool]$bld.vmWarmupEnabled
         VmWarmupTriggerMB     = [int]$bld.vmWarmupTriggerMB
         VmWarmupTargetMB      = [int]$bld.vmWarmupTargetMB

@@ -133,10 +133,15 @@ export function createEventsController({ state, dock, modals, settings, render }
       title: 'Updating AIM Toolkit',
       initialMessage: 'Checking prerequisites…',
       completionMessage: (okRes) =>
-        okRes?.rebootRequired ? 'AIM Toolkit updated — reboot required.' : 'AIM Toolkit updated.',
+        okRes?.rebootRequired
+          ? 'AIM Toolkit updated — Windows reboot required to activate the updated driver.'
+          : 'AIM Toolkit updated — no reboot required.',
       errorTitle: 'Failed to Update AIM Toolkit',
       persistentError: false,
-      successToast: 'AIM Toolkit updated.',
+      successToast: (okRes) =>
+        okRes?.rebootRequired
+          ? 'AIM Toolkit updated — Windows reboot required to activate the updated driver.'
+          : 'AIM Toolkit updated — no reboot required.',
       onSuccessBeforeApply: (okRes) => {
         if (okRes?.rebootRequired) {
           ui.settingsOpen = false;
@@ -489,6 +494,20 @@ export function createEventsController({ state, dock, modals, settings, render }
       }
     });
 
+    $('rebuild-mode-inram')?.addEventListener('change', () => {
+      if (ui.rebuildModal) {
+        ui.rebuildModal.selectedMigrationMode = 'in-ram';
+        syncRebuildModalUi({ initDefaults: false });
+      }
+    });
+
+    $('rebuild-mode-ondisk')?.addEventListener('change', () => {
+      if (ui.rebuildModal) {
+        ui.rebuildModal.selectedMigrationMode = 'on-disk';
+        syncRebuildModalUi({ initDefaults: false });
+      }
+    });
+
     $('rebuild-dismount-other-disks')?.addEventListener('change', () => {
       if (ui.rebuildModal?.mode === 'update-aim') {
         syncRebuildModalUi({ initDefaults: false });
@@ -515,6 +534,7 @@ export function createEventsController({ state, dock, modals, settings, render }
             sizeGB: next.volume.sizeGB,
             dynamic: next.volume.dynamic,
             blockSizeExp: next.volume.blockSizeExp,
+            minFreePct: next.build.lowSpaceWarnPct,
             isDriverUpgrade: false,
           },
           { fallbackErrorMessage: 'Unable to evaluate migration options.' }
@@ -532,6 +552,7 @@ export function createEventsController({ state, dock, modals, settings, render }
               sizeGB: next.volume.sizeGB,
               dynamic: next.volume.dynamic,
               blockSizeExp: next.volume.blockSizeExp,
+              minFreePct: next.build.lowSpaceWarnPct,
               isDriverUpgrade: false,
             },
             { fallbackErrorMessage: 'Unable to evaluate drive move options.' }
@@ -638,8 +659,13 @@ export function createEventsController({ state, dock, modals, settings, render }
       );
       let migrationMode = 'none';
       if (preserveChecked) {
-        if (plan.inRamEligible) migrationMode = 'in-ram';
-        else if (plan.onDisk?.eligible) migrationMode = 'on-disk';
+        if (plan.inRamEligible && plan.onDisk?.eligible) {
+          migrationMode = modal.selectedMigrationMode === 'on-disk' ? 'on-disk' : 'in-ram';
+        } else if (plan.inRamEligible) {
+          migrationMode = 'in-ram';
+        } else if (plan.onDisk?.eligible) {
+          migrationMode = 'on-disk';
+        }
       }
       const payload = {
         ...collectSettingsPayload(),

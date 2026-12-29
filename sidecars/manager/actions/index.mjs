@@ -10,7 +10,7 @@ import { createSettingsActions } from './settings.mjs';
 import { createCleanupActions } from './cleanup.mjs';
 import { createUninstallActions } from './uninstall.mjs';
 
-const VALID_LOCK_SCOPES = new Set(['volume', 'builds', 'orphans', 'project', 'plugin']);
+const VALID_LOCK_SCOPES = new Set(['volume', 'builds', 'orphans', 'project', 'plugin', 'test-run']);
 
 export function createActionDispatcher(deps) {
   const {
@@ -244,6 +244,7 @@ export function createActionDispatcher(deps) {
     ['applysettings', settingsActions.applySettings],
     ['deletebuild', cleanupActions.deleteBuild],
     ['deleteplugindata', cleanupActions.deletePluginData],
+    ['deletetestrun', cleanupActions.deleteTestRun],
     ['clearcaches', cleanupActions.clearCaches],
     ['clearpooleddeps', cleanupActions.clearPooledDeps],
     ['pruneorphans', cleanupActions.pruneOrphans],

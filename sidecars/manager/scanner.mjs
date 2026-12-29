@@ -37,6 +37,7 @@ function createEmptyScan() {
     otherBytes: 0,
     builds: [],
     plugins: [],
+    tests: [],
     testLocks: [],
     hasUnresolvedTestLocks: false,
     orphanCount: 0,
@@ -442,6 +443,95 @@ export function createScanner({
       unverified: Boolean(l.unverified),
     }));
 
+    const currentUserLocksByRunDir = new Map();
+    const matchedLockIndices = new Set();
+    formattedTestLocks.forEach((tl, idx) => {
+      if (tl.runDir && (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)) {
+        const key = String(tl.runDir).toLowerCase();
+        if (!currentUserLocksByRunDir.has(key)) currentUserLocksByRunDir.set(key, []);
+        currentUserLocksByRunDir.get(key).push({ lock: tl, idx });
+      }
+    });
+
+    const tests = [];
+    if (testsSafe) {
+      let testEntries = [];
+      try {
+        testEntries = fs.readdirSync(userTestsDir, { withFileTypes: true });
+      } catch {}
+      for (const ent of testEntries) {
+        if (ent.isSymbolicLink()) continue;
+        const full = path.join(userTestsDir, ent.name);
+        let st = null;
+        try {
+          st = fs.lstatSync(full);
+        } catch {
+          continue;
+        }
+        if (st.isSymbolicLink()) continue;
+        if (ent.isDirectory()) {
+          if (!isSafeNonSymlinkDir(full)) continue;
+          const bytes = getDirBytesNoFollow(full);
+          const matchedEntries = currentUserLocksByRunDir.get(ent.name.toLowerCase()) || [];
+          const locks = matchedEntries.map((m) => {
+            matchedLockIndices.add(m.idx);
+            return m.lock;
+          });
+          const prefixMatch = ent.name.match(/^(.*)-\d{8}-\d{6}-[0-9a-f]{6}$/i);
+          const parsedProject = (locks[0]?.project) || (prefixMatch && prefixMatch[1] ? prefixMatch[1] : ent.name);
+          tests.push({
+            runDir: ent.name,
+            project: parsedProject,
+            path: full,
+            bytes,
+            locked: locks.length > 0,
+            currentUser: true,
+            unverified: locks.some((l) => Boolean(l.unverified)),
+            locks,
+            mtimeAt: Number.isFinite(st.mtimeMs) ? new Date(st.mtimeMs).toISOString() : (locks[0]?.startedAt || null),
+          });
+        } else if (ent.isFile() && st.isFile()) {
+          const prefixMatch = ent.name.match(/^(.*)-\d{8}-\d{6}-[0-9a-f]{6}$/i);
+          const parsedProject = prefixMatch && prefixMatch[1] ? prefixMatch[1] : ent.name;
+          tests.push({
+            runDir: ent.name,
+            project: parsedProject,
+            path: full,
+            bytes: st.size,
+            locked: false,
+            currentUser: true,
+            unverified: false,
+            locks: [],
+            mtimeAt: Number.isFinite(st.mtimeMs) ? new Date(st.mtimeMs).toISOString() : null,
+          });
+        }
+      }
+    }
+
+    formattedTestLocks.forEach((tl, idx) => {
+      if (matchedLockIndices.has(idx)) return;
+      tests.push({
+        runDir: tl.runDir || null,
+        project: tl.project || 'test',
+        path: null,
+        bytes: null,
+        locked: true,
+        currentUser: false,
+        unverified: Boolean(tl.unverified),
+        locks: [tl],
+        mtimeAt: tl.startedAt || null,
+      });
+    });
+
+    tests.sort((a, b) => {
+      const lockDiff = Number(Boolean(b.locked)) - Number(Boolean(a.locked));
+      if (lockDiff !== 0) return lockDiff;
+      const aBytes = a.bytes ?? -1;
+      const bBytes = b.bytes ?? -1;
+      if (bBytes !== aBytes) return bBytes - aBytes;
+      return String(b.mtimeAt || '').localeCompare(String(a.mtimeAt || ''));
+    });
+
     const pluginsDir = path.join(ramRoot, 'plugins');
     const plugins = [];
     let pluginsBytes = 0;
@@ -498,6 +588,7 @@ export function createScanner({
       otherBytes,
       builds,
       plugins,
+      tests,
       testLocks: formattedTestLocks,
       hasUnresolvedTestLocks,
       orphanCount,

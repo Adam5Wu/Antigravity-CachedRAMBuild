@@ -231,7 +231,7 @@ exit 0
 
             $dataDir = Get-CrbDataDir
             $cfgPath = Join-Path $dataDir "config.json"
-            Write-TestConfig -ConfigPath $cfgPath -State "active" -DriveLetter $ramDrive
+            Write-TestConfig -ConfigPath $cfgPath -State "active" -DriveLetter $ramDrive -LowSpaceWarnPct 5
             $locksDir = "${ramDrive}:\tests\.locks"
             [System.IO.Directory]::CreateDirectory($locksDir) | Out-Null
 
@@ -240,6 +240,11 @@ exit 0
 & '$invokeTestScript' -ProjectName 'CtNoRam' -NoRamTemp -- '$pyExe' '$probePy' 'ok'
 `$ec1 = `$LASTEXITCODE
 [Console]::Out.WriteLine("T14B1_EXIT=`$ec1"); [Console]::Out.WriteLine('---CRB_T14B1_END---')
+
+[Console]::Out.WriteLine('---CRB_T14B3_BEGIN---'); [Console]::Out.Flush()
+& '$invokeTestScript' -ProjectName 'CtPctDefault' -- '$pyExe' '$probePy' 'pct'
+`$ec3 = `$LASTEXITCODE
+[Console]::Out.WriteLine("T14B3_EXIT=`$ec3"); [Console]::Out.WriteLine('---CRB_T14B3_END---')
 
 `$env:AGY_TEST_RAM_SCRATCH_ACTIVE = '1'
 `$env:AGY_TEST_FIXED_TEMP_DIR = 'C:\pre_fixed'
@@ -252,6 +257,7 @@ exit 0
 [Console]::Out.Flush()
 
 if (`$ec1 -ne 0) { exit `$ec1 }
+if (`$ec3 -ne 0) { exit `$ec3 }
 if (`$ec2 -ne 0) { exit `$ec2 }
 exit 0
 "@
@@ -286,6 +292,19 @@ exit 0
             $b1 = $Matches[1]
             $noRamJson = ($b1 -split "`r?`n" | Where-Object { $_.Trim() -match '^\{.*\}$' } | Select-Object -Last 1) | ConvertFrom-Json
             Assert-Equal $noRamJson.TEMP $fakeOrigTemp "-NoRamTemp must keep original TEMP"
+
+            Assert-True ($resOut -match '(?s)---CRB_T14B3_BEGIN---\r?\n(.*?)\r?\n---CRB_T14B3_END---') "Missing T14B3 block: $resOut"
+            $b3 = $Matches[1]
+            Assert-True ($b3 -match '(?m)^T14B3_EXIT=0\r?$') "Omitted -MinFreeMB Invoke-CachedTest failed: $b3"
+            $pctJson = ($b3 -split "`r?`n" | Where-Object { $_.Trim() -match '^\{.*\}$' } | Select-Object -Last 1) | ConvertFrom-Json
+            $diPct = New-Object System.IO.DriveInfo("${ramDrive}:\")
+            $freePct = if ($diPct.TotalSize -gt 0) { (100.0 * [double]$diPct.AvailableFreeSpace) / [double]$diPct.TotalSize } else { 0.0 }
+            $userTestsDirPct = Join-Path "${ramDrive}:\tests" (Get-SanitizedCrbUserKey)
+            if ($freePct -ge 5.0) {
+                Assert-True ($pctJson.TEMP.StartsWith("${userTestsDirPct}\CtPctDefault-", [System.StringComparison]::OrdinalIgnoreCase)) "Omitted -MinFreeMB must activate RAM scratch when freePct ($freePct) >= 5%: $($pctJson.TEMP)"
+            } else {
+                Assert-Equal $pctJson.TEMP $fakeOrigTemp "Omitted -MinFreeMB must fall back to orig TEMP when freePct ($freePct) < 5%"
+            }
 
             Assert-True ($resOut -match '(?s)---CRB_T14B2_BEGIN---\r?\n(.*?)\r?\n---CRB_T14B2_END---') "Missing T14B2 block: $resOut"
             $b2 = $Matches[1]
