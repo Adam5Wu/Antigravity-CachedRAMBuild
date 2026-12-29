@@ -814,5 +814,86 @@ export function createSettingsActions({
     return applyTier1InstantSettings(phaseCtx);
   }
 
-  return { applySettings };
+  async function repairVolumeAcl() {
+    const cfg = configStore.readConfigSync();
+    if (cfg.pendingJob) {
+      throw conflictError(`Cannot repair permissions while '${cfg.pendingJob.action || 'job'}' is in progress.`);
+    }
+    if (cfg.state !== 'active') {
+      throw conflictError('RAMDisk must be active to repair permissions.');
+    }
+    if (cfg.ownershipMode !== 'managed') {
+      throw conflictError('Adopted RAMDisk permissions are not managed by Cached RAM Build.');
+    }
+    const driveLetter = cfg.volume.driveLetter;
+    const driveRoot = driveLetter ? `${driveLetter}:\\` : null;
+    if (!driveLetter || !fs.existsSync(driveRoot)) {
+      throw conflictError(`RAMDisk '${driveRoot || ''}' is not mounted.`);
+    }
+    const elev = elevatedClient.getPublicElevatedExecPrereq();
+    if (!elev?.ready) {
+      throw conflictError(elev?.remediation || 'Elevated Execution is not ready.');
+    }
+
+    const userSid = await resolveCurrentUserSidOrThrow(elevatedClient);
+    const rootSub = cfg.build.rootSubfolder || '';
+    const tempRelPath = rootSub ? `${rootSub}\\temp` : 'temp';
+    const ramRoot = computeRamRoot(driveLetter, rootSub);
+
+    setJobProgress({
+      action: 'InitVolumeAcl',
+      phase: 'repairing',
+      message: `Repairing RAMDisk permissions on ${driveLetter}:\\ (High IL)…`,
+    });
+
+    const reason = buildElevatedReason(
+      `Repair RAMDisk steady-state ACLs and boot auto-initialization on ${driveLetter}:\\`,
+      {}
+    );
+    const psArgs = [
+      '-Action',
+      'InitVolumeAcl',
+      '-DriveLetter',
+      driveLetter,
+      '-UserSid',
+      userSid,
+      '-TempRelPath',
+      tempRelPath,
+      '-RegisterBootHook',
+    ];
+    const elevRes = await elevatedClient.invokeElevatedProvisioner(reason, psArgs, {
+      actionName: 'repair-volume-acl',
+      uninstallDriver: false,
+      requiresCatalogSync: false,
+    });
+    assertElevatedOk(elevRes, { onError: setLastErrorBanner });
+
+    const bootHookSkippedCimOnly =
+      Array.isArray(elevRes?.stdoutLines) &&
+      elevRes.stdoutLines.some((l) => String(l).includes('BOOT_HOOK_SKIPPED=CIM_ONLY'));
+
+    ensureRamRootLayout(ramRoot, cfg.build.ccacheMaxSizeMB);
+
+    setJobProgress({
+      action: 'InitVolumeAcl',
+      phase: 'finalizing',
+      elevatedState: null,
+      message: 'Refreshing environment state…',
+    });
+    const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+    finalizeUiJobSnapshot(snap);
+
+    return {
+      ok: true,
+      state: snap,
+      ...(bootHookSkippedCimOnly
+        ? {
+            warning:
+              'Live permissions were repaired, but AIM registry persistence is missing. Run Remount or Rebuild to enable boot auto-initialization.',
+          }
+        : {}),
+    };
+  }
+
+  return { applySettings, repairVolumeAcl };
 }

@@ -628,11 +628,15 @@ registerOrderedTests(test, [
         });
         fx.setElevHandler(makeRelocateElevHandler(fx.ramDrive));
 
-        // 18a. Pre-upgrade volume without tests\<userKey>: clearCaches() must never create missing tests\<userKey>
+        // 18a. Volume missing tests\<userKey>: clear-caches succeeds and buildStateSnapshot scanner auto-layout recreates missing layout dirs
         const userTestsDir = getCrbUserTestsDir(ramRoot);
+        const userTempDir = getCrbUserTempDir(ramRoot);
         assert.equal(fs.existsSync(userTestsDir), false);
+        assert.equal(fs.existsSync(userTempDir), false);
         assert.equal((await fx.apiPost('/api/action', { action: 'clear-caches' })).status, 200);
-        assert.equal(fs.existsSync(userTestsDir), false, 'clearCaches() must not create missing tests/<userKey> on pre-upgrade volumes');
+        assert.equal(fs.existsSync(userTestsDir), true, 'scanner auto-layout during clear-caches snapshot refresh must recreate missing tests/<userKey>');
+        assert.equal(fs.existsSync(userTempDir), true, 'scanner auto-layout during clear-caches snapshot refresh must recreate missing temp/<userKey>');
+        assert.equal(fs.existsSync(path.join(ramRoot, 'tests', '.locks')), true, 'scanner auto-layout must recreate tests/.locks');
 
         // 18b. Selective pruning under tests\<userKey>\: preserves live-locked runDir and other users, prunes aged dead runs & dead locks
         const userKey = getCurrentCrbUserKey();

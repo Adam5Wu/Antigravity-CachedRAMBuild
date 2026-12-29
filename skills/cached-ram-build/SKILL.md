@@ -14,7 +14,7 @@ Dynamic NTFS RAMDisk manager (AIM Toolkit via Elevated Execution), policy-agnost
 Use clickable sidecar links when directing the user to manage the RAMDisk or approve UAC:
 
 - **Cached RAM Build**: `[Cached RAM Build](sidecar://cached-ram-build/manager/)`
-- **Elevated Execution** (required for Install, Mount, Rebuild, FinishPostRebootMount, ApplyInPlaceSettings, SetVolumeLabel, MoveDriveLetter, SetDefenderExclusion, Unmount, UninstallAll, or AIM updates): `[Elevated Execution](sidecar://elevated-exec/broker/)`
+- **Elevated Execution** (required for Install, Mount, Rebuild, FinishPostRebootMount, ApplyInPlaceSettings, SetVolumeLabel, MoveDriveLetter, SetDefenderExclusion, InitVolumeAcl, Unmount, UninstallAll, or AIM updates): `[Elevated Execution](sidecar://elevated-exec/broker/)`
 
 ---
 
@@ -54,7 +54,7 @@ Dormant mode passes through to SSD builds; compile-free commands (clean, erase, 
 2. **Common Failures**:
    - **Unmounted or Reboot Required**: Direct the user to the side panel for Remount or Finish Mount After Reboot, or ask before `-AllowSsdFallback`.
    - **Active Lock / 409 Conflict**: Wait for running builds or tests, run `Exit-BuildEnv` in open shells, or stop holding plugin consumers; never remove lock files manually.
-   - **ACL Drift Banner & Subfolder Relocation**: Modifying `rootSubfolder` (alongside label or Defender changes) runs through High-IL `ApplyInPlaceSettings` (`Invoke-CrbRelocateSubfolder`), which moves all five managed directories atomically and reapplies steady-state ACLs in one UAC prompt. If steady-state multi-user ACL verification flags drift on the volume, run Rebuild or Remount from the side panel.
+   - **Boot Auto-Init, ACL Drift & Subfolder Relocation**: Managed volumes register `C:\ProgramData\CachedRamBuild\boot\boot-<Drive>.cmd` via AIM `RunObject` / `<Drive>_RunObject` so `InitVolumeAcl` reapplies the 4-role/3-boundary steady-state ACLs automatically on post-reboot mount (with sidecar startup auto-layout recreating missing `builds`, `cache`, `plugins`, `temp`, `tests`, and per-user directories once the boot mutex settles). When `aclDrift` is detected, a warning dot appears on the Settings gear; open Settings and click **Repair Permissions** (`repair-volume-acl` -> `InitVolumeAcl -RegisterBootHook`, non-blocking on volume locks) to fix live ACLs and boot hooks in one UAC prompt. If AIM registry persistence is missing (`cimOnly`), live permissions are repaired and Remount or Rebuild is needed to restore boot auto-initialization. Check the Windows `Application` Event Log (source `CachedRamBuild`) if post-reboot initialization fails. Modifying `rootSubfolder` (alongside label or Defender changes) runs through High-IL `ApplyInPlaceSettings` (`Invoke-CrbRelocateSubfolder`).
    - **Trust / Signature Errors**: Direct the user to the side panel trust dialog (Clean Reinstall, Clean Uninstall, or Trust where offered).
    - **Bootstrap / Air-Gapped Install**: If Program Files provisioner verification fails, the next elevated action bootstraps over locked-down HTTPS, or an Administrator can install `CRB-Provisioner.zip` manually with `-Action InstallSelf`. Dev testing uses `Register-Plugin.ps1 -LinkSource -TestOnlyTrustSource` targeting `%LOCALAPPDATA%\CachedRamBuild-Test\`.
    - **Elevated Execution Exit Codes**: `1223` = UAC denied; `1201` = request cancelled; `1207` = process terminated; `1202` through `1206` or `1460` = broker, runner, validation, or timeout failure in `[Elevated Execution](sidecar://elevated-exec/broker/)`.

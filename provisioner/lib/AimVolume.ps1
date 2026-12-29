@@ -285,6 +285,62 @@ function Assert-SafeOnDiskStagingDir {
     }
 }
 
+function Set-CrbProgramDataRootAcl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    Assert-PathNotReparsePoint -Path $Path -ExpectDirectory -Context 'ProgramData CachedRamBuild root'
+    $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    $inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $inhNone = [System.Security.AccessControl.InheritanceFlags]::None
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+    if ($isAdmin) {
+        $sec.SetOwner($adminSid)
+    }
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+    $traverseReadAttr = ([System.Security.AccessControl.FileSystemRights]::Traverse -bor [System.Security.AccessControl.FileSystemRights]::ReadAttributes)
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, $traverseReadAttr, $inhNone, $propNone, $allow)))
+    [System.IO.Directory]::SetAccessControl($Path, $sec)
+}
+
+function Set-CrbBootDirAcl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    Assert-PathNotReparsePoint -Path $Path -ExpectDirectory -Context 'ProgramData CachedRamBuild boot'
+    $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    $inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+    if ($isAdmin) {
+        $sec.SetOwner($adminSid)
+    }
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhOiCi, $propNone, $allow)))
+    [System.IO.Directory]::SetAccessControl($Path, $sec)
+}
+
 function Set-CrbDirectoryAdminOnlyAcl {
     [CmdletBinding()]
     param(
@@ -316,14 +372,14 @@ function Set-CrbDirectorySteadyStateAcl {
         [string]$Path,
 
         [Parameter(Mandatory = $false)]
-        [ValidateSet('Standard', 'PrivateUserParent', 'SharedLocksDir')]
-        [string]$DirectoryRole = 'Standard',
+        [ValidateSet('Root', 'SharedContainer', 'PrivateUserParent', 'SharedLocksDir', 'Standard')]
+        [string]$DirectoryRole = 'Root',
 
         [Parameter(Mandatory = $false)]
         [switch]$IsTempDir
     )
 
-    $effectiveRole = $DirectoryRole
+    $effectiveRole = if ($DirectoryRole -eq 'Standard') { 'SharedContainer' } else { $DirectoryRole }
     if ($IsTempDir) {
         if ($PSBoundParameters.ContainsKey('DirectoryRole') -and $DirectoryRole -ne 'PrivateUserParent') {
             throw "Conflicting parameters: -IsTempDir cannot be combined with -DirectoryRole '${DirectoryRole}'."
@@ -332,17 +388,41 @@ function Set-CrbDirectorySteadyStateAcl {
     }
 
     $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    $sec = New-Object System.Security.AccessControl.DirectorySecurity
     $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
     $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
     $creatorSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-3-0')
+    $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
     $authSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-11')
     $inhOiCi = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
     $inhNone = [System.Security.AccessControl.InheritanceFlags]::None
     $propNone = [System.Security.AccessControl.PropagationFlags]::None
     $propIo = [System.Security.AccessControl.PropagationFlags]::InheritOnly
     $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $createBothRights = ([System.Security.AccessControl.FileSystemRights]::CreateFiles -bor [System.Security.AccessControl.FileSystemRights]::CreateDirectories)
 
+    if ($effectiveRole -in @('SharedContainer', 'SharedLocksDir')) {
+        # Two-step SetOwner before unprotecting so Windows evaluates CREATOR OWNER inheritance
+        # against BUILTIN\Administrators even on directories previously created at Medium IL.
+        if ($isAdmin) {
+            $ownerSec = New-Object System.Security.AccessControl.DirectorySecurity
+            $ownerSec.SetOwner($adminSid)
+            [System.IO.Directory]::SetAccessControl($Path, $ownerSec)
+        }
+
+        $daclSec = New-Object System.Security.AccessControl.DirectorySecurity
+        $daclSec.SetAccessRuleProtection($false, $false)
+        if ($effectiveRole -eq 'SharedLocksDir') {
+            $daclSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhOiCi, $propNone, $allow)))
+            $daclSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::CreateFiles, $inhNone, $propNone, $allow)))
+        }
+        else {
+            $daclSec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, $createBothRights, $inhNone, $propNone, $allow)))
+        }
+        [System.IO.Directory]::SetAccessControl($Path, $daclSec)
+        return
+    }
+
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
     if ($isAdmin) {
         $sec.SetOwner($adminSid)
     }
@@ -351,22 +431,12 @@ function Set-CrbDirectorySteadyStateAcl {
     $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propNone, $allow)))
     $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($creatorSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inhOiCi, $propIo, $allow)))
     if ($effectiveRole -eq 'PrivateUserParent') {
-        $privateUserRights = (
-            [System.Security.AccessControl.FileSystemRights]::CreateDirectories -bor
-            [System.Security.AccessControl.FileSystemRights]::Traverse -bor
-            [System.Security.AccessControl.FileSystemRights]::ReadAttributes -bor
-            [System.Security.AccessControl.FileSystemRights]::ReadPermissions
-        )
-        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, $privateUserRights, $inhNone, $propNone, $allow)))
-    }
-    elseif ($effectiveRole -eq 'SharedLocksDir') {
-        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhOiCi, $propNone, $allow)))
-        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::CreateFiles, $inhNone, $propNone, $allow)))
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhNone, $propNone, $allow)))
     }
     else {
-        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhOiCi, $propNone, $allow)))
-        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, [System.Security.AccessControl.FileSystemRights]::CreateDirectories, $inhNone, $propNone, $allow)))
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inhOiCi, $propNone, $allow)))
     }
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($authSid, $createBothRights, $inhNone, $propNone, $allow)))
     [System.IO.Directory]::SetAccessControl($Path, $sec)
 }
 
@@ -385,18 +455,39 @@ function Set-RamDiskSteadyStateAcl {
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
     $rootPath = "${upper}:\"
     Assert-PathNotReparsePoint -Path $rootPath -ExpectDirectory -Context 'RAMDisk root'
-    Set-CrbDirectorySteadyStateAcl -Path $rootPath
 
     $layout = Get-CrbRamLayoutDescriptor -RootPath $rootPath -TempRelPath $TempRelPath
     $baseLayoutRoot = $layout.RamRoot
     $tempTarget = $layout.TempDir
+    $testsTarget = [System.IO.Path]::Combine($baseLayoutRoot, 'tests')
 
+    # Ensure subfolder ancestors exist (non-reparse) before creating/hardening temp\ and tests\.
     foreach ($ancDir in $layout.AncestorDirs) {
         if (-not [System.IO.Directory]::Exists($ancDir)) {
             [void][System.IO.Directory]::CreateDirectory($ancDir)
         }
         Assert-PathNotReparsePoint -Path $ancDir -ExpectDirectory -Context 'RAMDisk subfolder root'
-        Set-CrbDirectorySteadyStateAcl -Path $ancDir
+    }
+
+    if (-not [System.IO.Directory]::Exists($tempTarget)) {
+        [void][System.IO.Directory]::CreateDirectory($tempTarget)
+    }
+    Assert-PathNotReparsePoint -Path $tempTarget -ExpectDirectory -Context 'RAMDisk temp directory'
+
+    if (-not [System.IO.Directory]::Exists($testsTarget)) {
+        [void][System.IO.Directory]::CreateDirectory($testsTarget)
+    }
+    Assert-PathNotReparsePoint -Path $testsTarget -ExpectDirectory -Context 'RAMDisk tests directory'
+
+    # Harden private user boundaries FIRST so updating R:\ never transiently propagates
+    # BUILTIN\Users:(OI)(CI)RX into existing per-user private subtrees.
+    Set-CrbDirectorySteadyStateAcl -Path $tempTarget -DirectoryRole 'PrivateUserParent'
+    Set-CrbDirectorySteadyStateAcl -Path $testsTarget -DirectoryRole 'PrivateUserParent'
+
+    Set-CrbDirectorySteadyStateAcl -Path $rootPath -DirectoryRole 'Root'
+
+    foreach ($ancDir in $layout.AncestorDirs) {
+        Set-CrbDirectorySteadyStateAcl -Path $ancDir -DirectoryRole 'SharedContainer'
     }
 
     foreach ($sub in @('builds', 'cache', 'plugins')) {
@@ -405,21 +496,8 @@ function Set-RamDiskSteadyStateAcl {
             [void][System.IO.Directory]::CreateDirectory($subPath)
         }
         Assert-PathNotReparsePoint -Path $subPath -ExpectDirectory -Context "RAMDisk '${sub}' directory"
-        Set-CrbDirectorySteadyStateAcl -Path $subPath
+        Set-CrbDirectorySteadyStateAcl -Path $subPath -DirectoryRole 'SharedContainer'
     }
-
-    if (-not [System.IO.Directory]::Exists($tempTarget)) {
-        [void][System.IO.Directory]::CreateDirectory($tempTarget)
-    }
-    Assert-PathNotReparsePoint -Path $tempTarget -ExpectDirectory -Context 'RAMDisk temp directory'
-    Set-CrbDirectorySteadyStateAcl -Path $tempTarget -DirectoryRole 'PrivateUserParent'
-
-    $testsTarget = [System.IO.Path]::Combine($baseLayoutRoot, 'tests')
-    if (-not [System.IO.Directory]::Exists($testsTarget)) {
-        [void][System.IO.Directory]::CreateDirectory($testsTarget)
-    }
-    Assert-PathNotReparsePoint -Path $testsTarget -ExpectDirectory -Context 'RAMDisk tests directory'
-    Set-CrbDirectorySteadyStateAcl -Path $testsTarget -DirectoryRole 'PrivateUserParent'
 
     $testsLocksTarget = [System.IO.Path]::Combine($testsTarget, '.locks')
     if (-not [System.IO.Directory]::Exists($testsLocksTarget)) {
@@ -513,18 +591,17 @@ function New-OnDiskStagingRunDir {
     Assert-PathNotReparsePoint -Path $StagingBase -ExpectDirectory -Context 'On-disk staging base'
 
     $baseFull = [System.IO.Path]::GetFullPath($StagingBase).TrimEnd('\')
-    $progDataCrb = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
-        [System.IO.Path]::Combine($env:ProgramData, 'CachedRamBuild')
-    }
-    else {
-        [System.IO.Path]::Combine([System.Environment]::GetFolderPath('CommonApplicationData'), 'CachedRamBuild')
-    }
-    if ($baseFull.StartsWith($progDataCrb.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
-        if ([System.IO.Directory]::Exists($progDataCrb)) {
-            Assert-PathNotReparsePoint -Path $progDataCrb -ExpectDirectory -Context 'ProgramData CachedRamBuild root'
-            Set-CrbDirectoryAdminOnlyAcl -Path $progDataCrb
+    $progDataCrbClean = (Get-CrbProgramDataRootPath).TrimEnd('\')
+    if ($baseFull.Equals($progDataCrbClean, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $baseFull.StartsWith($progDataCrbClean + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not [System.IO.Directory]::Exists($progDataCrbClean)) {
+            [void][System.IO.Directory]::CreateDirectory($progDataCrbClean)
         }
-        Set-CrbDirectoryAdminOnlyAcl -Path $baseFull
+        Assert-PathNotReparsePoint -Path $progDataCrbClean -ExpectDirectory -Context 'ProgramData CachedRamBuild root'
+        Set-CrbProgramDataRootAcl -Path $progDataCrbClean
+        if (-not $baseFull.Equals($progDataCrbClean, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Set-CrbDirectoryAdminOnlyAcl -Path $baseFull
+        }
     }
 
     $runName = 'crb-stage-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -1309,6 +1386,461 @@ function Restore-ShellHWDetectionOriginalStart {
 }
 
 # ==============================================================================
+# Boot-Hook Lifecycle & Event Log Diagnostics
+# ==============================================================================
+
+function Test-CrbProgramFilesProvisionerPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$Candidate = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return $false }
+    try { $full = [System.IO.Path]::GetFullPath($Candidate).TrimEnd('\') } catch { return $false }
+    foreach ($pf in @(
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramW6432,
+        [System.Environment]::GetFolderPath('ProgramFiles'),
+        [System.Environment]::GetFolderPath('ProgramFilesX86')
+    )) {
+        if ([string]::IsNullOrWhiteSpace($pf)) { continue }
+        try {
+            $pfFull = [System.IO.Path]::GetFullPath($pf).TrimEnd('\')
+            if ($full.Equals($pfFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $full.StartsWith($pfFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+        catch {}
+    }
+    return $false
+}
+
+function Write-CrbBootInitEventLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Message,
+
+        [Parameter(Mandatory = $false)]
+        [System.Diagnostics.EventLogEntryType]$EntryType = [System.Diagnostics.EventLogEntryType]::Error
+    )
+
+    try {
+        $sourceName = 'CachedRamBuild'
+        $logName = 'Application'
+        try {
+            if (-not [System.Diagnostics.EventLog]::SourceExists($sourceName)) {
+                [System.Diagnostics.EventLog]::CreateEventSource($sourceName, $logName)
+            }
+        }
+        catch {
+            $sourceName = 'Application'
+        }
+        [System.Diagnostics.EventLog]::WriteEntry($sourceName, $Message, $EntryType, 1001)
+    }
+    catch {}
+}
+
+function Set-CrbVolumeBootHook {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
+    )
+
+    $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+    $effectiveProvDir = if (-not [string]::IsNullOrWhiteSpace($ProvisionerInstallDir)) {
+        [System.IO.Path]::GetFullPath($ProvisionerInstallDir).TrimEnd('\')
+    }
+    else {
+        $script:DefaultProvisionerInstallDir
+    }
+
+    if ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
+        if ($TestOnlyTrustSource) {
+            throw "Refusing to register -TestOnlyTrustSource boot hook into production HKLM:\${RegistrySubKey}."
+        }
+        if (-not (Test-CrbProgramFilesProvisionerPath -Candidate $effectiveProvDir)) {
+            throw "Refusing to register non-Program-Files provisioner directory '${effectiveProvDir}' into production HKLM boot hook."
+        }
+        if (-not (Test-AdminOnlyDirectoryAcl -Path $effectiveProvDir -RequireDirectProtection)) {
+            throw "Refusing to register untrusted provisioner directory '${effectiveProvDir}' into production HKLM boot hook."
+        }
+    }
+
+    $snapshot = Read-AimRegistrySnapshot -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey
+    $schema = ''
+    $regValueName = ''
+    if ($snapshot.ContainsKey("${upper}_DriveSize")) {
+        $schema = 'prefixed'
+        $regValueName = "${upper}_RunObject"
+    }
+    else {
+        $wantedCode = 0
+        $mountCur = 0
+        $hasWanted = $snapshot.ContainsKey('WantedDrive') -and $null -ne $snapshot['WantedDrive'] -and [int]::TryParse([string]$snapshot['WantedDrive'], [ref]$wantedCode)
+        $hasMountCur = $snapshot.ContainsKey('RDMountCurrent') -and $null -ne $snapshot['RDMountCurrent'] -and [int]::TryParse([string]$snapshot['RDMountCurrent'], [ref]$mountCur)
+        if ($hasWanted -and $hasMountCur -and ($wantedCode -eq [int][char]$upper) -and ($mountCur -ne 0)) {
+            $schema = 'unprefixed'
+            $regValueName = 'RunObject'
+        }
+        else {
+            return [pscustomobject]@{
+                Registered  = $false
+                Reason      = 'CIM_ONLY'
+                Schema      = 'cim-only'
+                BootCmdPath = ''
+                ValueName   = ''
+            }
+        }
+    }
+
+    $spec = Get-CrbExpectedBootHookSpec `
+        -DriveLetter $upper `
+        -TempRelPath $TempRelPath `
+        -BootDir $BootDir `
+        -ProvisionerInstallDir $effectiveProvDir
+
+    $progDataCrbClean = [System.IO.Path]::GetFullPath((Get-CrbProgramDataRootPath)).TrimEnd('\')
+    if ([string]::IsNullOrWhiteSpace($BootDir) -or
+        $spec.BootDir.Equals($progDataCrbClean + '\boot', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $spec.BootDir.StartsWith($progDataCrbClean + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $progDataParent = [System.IO.Path]::GetDirectoryName($progDataCrbClean)
+        if (-not [string]::IsNullOrWhiteSpace($progDataParent) -and [System.IO.Directory]::Exists($progDataParent)) {
+            if (-not (Test-PathHierarchyNoReparsePoint -Path $progDataParent)) {
+                throw "Unsafe ProgramData ancestor '${progDataParent}': ReparsePoint detected."
+            }
+        }
+        if ([System.IO.File]::Exists($progDataCrbClean)) {
+            throw "Unsafe ProgramData root '${progDataCrbClean}': regular file exists at path."
+        }
+        if (-not [System.IO.Directory]::Exists($progDataCrbClean)) {
+            [void][System.IO.Directory]::CreateDirectory($progDataCrbClean)
+        }
+        Set-CrbProgramDataRootAcl -Path $progDataCrbClean
+    }
+
+    $bootParent = [System.IO.Path]::GetDirectoryName($spec.BootDir)
+    if (-not [string]::IsNullOrWhiteSpace($bootParent) -and [System.IO.Directory]::Exists($bootParent)) {
+        if (-not (Test-PathHierarchyNoReparsePoint -Path $bootParent)) {
+            throw "Unsafe boot hook parent directory '${bootParent}': ReparsePoint detected."
+        }
+    }
+    if ([System.IO.File]::Exists($spec.BootDir)) {
+        throw "Unsafe boot hook directory '$($spec.BootDir)': regular file exists at path."
+    }
+    if (-not [System.IO.Directory]::Exists($spec.BootDir)) {
+        [void][System.IO.Directory]::CreateDirectory($spec.BootDir)
+    }
+    Set-CrbBootDirAcl -Path $spec.BootDir
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdmin -and (-not (Test-AdminOnlyDirectoryAcl -Path $spec.BootDir -RequireDirectProtection))) {
+        throw "Boot hook directory '$($spec.BootDir)' failed admin-only ACL verification."
+    }
+
+    if ([System.IO.Directory]::Exists($spec.BootCmdPath)) {
+        $dirAttrs = [System.IO.File]::GetAttributes($spec.BootCmdPath)
+        if (($dirAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            [System.IO.Directory]::Delete($spec.BootCmdPath, $false)
+        }
+        else {
+            throw "Cannot write boot hook launcher '$($spec.BootCmdPath)': directory exists at path."
+        }
+    }
+    if ([System.IO.File]::Exists($spec.BootCmdPath)) {
+        [System.IO.File]::Delete($spec.BootCmdPath)
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($spec.BootCmdPath, $spec.Content, $utf8NoBom)
+
+    $fileSec = New-Object System.Security.AccessControl.FileSecurity
+    if ($isAdmin) {
+        $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+        $fileSec.SetOwner($adminSid)
+    }
+    $fileSec.SetAccessRuleProtection($false, $false)
+    [System.IO.File]::SetAccessControl($spec.BootCmdPath, $fileSec)
+
+    try {
+        foreach ($st in @(Get-Item -LiteralPath $spec.BootCmdPath -Stream * -ErrorAction Stop)) {
+            if ($st.Stream -ne ':$DATA') {
+                Remove-Item -LiteralPath $spec.BootCmdPath -Stream $st.Stream -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    catch {}
+
+    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Writable -Callback {
+        param($baseKey, $aimKey)
+        if ($null -eq $aimKey) {
+            throw "AIM registry key '${RegistryHive}:\${RegistrySubKey}' not found."
+        }
+        $aimKey.SetValue($regValueName, [string]$spec.BootCmdPath, [Microsoft.Win32.RegistryValueKind]::String)
+    } | Out-Null
+
+    return [pscustomobject]@{
+        Registered  = $true
+        Reason      = ''
+        Schema      = $schema
+        BootCmdPath = $spec.BootCmdPath
+        ValueName   = $regValueName
+    }
+}
+
+function Remove-CrbVolumeBootHook {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = ''
+    )
+
+    $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+    $spec = Get-CrbExpectedBootHookSpec -DriveLetter $upper -BootDir $BootDir
+
+    if ([System.IO.File]::Exists($spec.BootCmdPath)) {
+        try {
+            [System.IO.File]::Delete($spec.BootCmdPath)
+        }
+        catch {
+            Write-Warning "Failed removing boot hook launcher '$($spec.BootCmdPath)': $($_.Exception.Message)"
+        }
+    }
+    elseif ([System.IO.Directory]::Exists($spec.BootCmdPath)) {
+        try {
+            $dirAttrs = [System.IO.File]::GetAttributes($spec.BootCmdPath)
+            if (($dirAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                [System.IO.Directory]::Delete($spec.BootCmdPath, $false)
+            }
+        }
+        catch {}
+    }
+
+    Invoke-WithRegistry64Key -RegistryHive $RegistryHive -SubKey $RegistrySubKey -Writable -Callback {
+        param($baseKey, $aimKey)
+        if ($null -eq $aimKey) { return }
+        $aimKey.DeleteValue("${upper}_RunObject", $false)
+        $unprefWanted = $aimKey.GetValue('WantedDrive', $null)
+        $wantedCode = -1
+        if ($null -ne $unprefWanted -and [int]::TryParse([string]$unprefWanted, [ref]$wantedCode) -and ($wantedCode -eq [int][char]$upper)) {
+            $aimKey.DeleteValue('RunObject', $false)
+        }
+    } | Out-Null
+}
+
+function Invoke-AimActionInitVolumeAcl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPathOverride = $null,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$RegisterBootHookOverride,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
+    )
+
+    $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+    $rawUserSid = if (Test-Path -LiteralPath 'Variable:\UserSid') { [string]$UserSid } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($rawUserSid)) {
+        $null = Assert-ValidUserSid -Sid $rawUserSid
+    }
+
+    $relTemp = ''
+    if ($PSBoundParameters.ContainsKey('TempRelPathOverride')) {
+        $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPathOverride
+    }
+    else {
+        $rawB64 = if (Test-Path -LiteralPath 'Variable:\TempRelPathB64') { [string]$TempRelPathB64 } else { '' }
+        $rawTmp = if (Test-Path -LiteralPath 'Variable:\TempRelPath') { [string]$TempRelPath } else { '' }
+        if ((-not [string]::IsNullOrWhiteSpace($rawB64)) -and (-not [string]::IsNullOrWhiteSpace($rawTmp))) {
+            throw '-TempRelPath and -TempRelPathB64 are mutually exclusive.'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($rawB64)) {
+            if ($rawB64.Length -gt 512) {
+                throw '-TempRelPathB64 exceeds maximum length (512 characters).'
+            }
+            try {
+                $decodedBytes = [System.Convert]::FromBase64String($rawB64)
+                $decodedStr = ([System.Text.UTF8Encoding]::new($false, $true)).GetString($decodedBytes)
+            }
+            catch {
+                throw "Invalid -TempRelPathB64: $($_.Exception.Message)"
+            }
+            $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $decodedStr
+        }
+        else {
+            $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $rawTmp
+        }
+    }
+
+    $regHook = if ($PSBoundParameters.ContainsKey('RegisterBootHookOverride')) {
+        [bool]$RegisterBootHookOverride
+    }
+    elseif (Test-Path -LiteralPath 'Variable:\RegisterBootHook') {
+        [bool]$RegisterBootHook
+    }
+    else {
+        $false
+    }
+
+    $isBootMode = (-not $regHook)
+    $rootPath = "${driveUpper}:\"
+    $isCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+    $applyAndVerify = {
+        Set-RamDiskSteadyStateAcl -DriveLetter $driveUpper -TempRelPath $relTemp
+        $aclVerify = Test-RamDiskSteadyStateAcl -RootPath $rootPath -TempRelPath $relTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
+        if (-not $aclVerify.compliant) {
+            throw "Steady-state ACL verification failed on '${rootPath}': $($aclVerify.reasons -join '; ')"
+        }
+    }
+
+    if ($isBootMode) {
+        try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $ready = $false
+            $lastErr = 'volume not ready'
+            while ($true) {
+                try {
+                    if ([System.IO.Directory]::Exists($rootPath)) {
+                        $di = New-Object System.IO.DriveInfo($rootPath)
+                        if ($di.IsReady -and $di.DriveFormat -eq 'NTFS') {
+                            Test-AimLlSigned
+                            if (Test-ActiveAimVolume -DriveLetter $driveUpper) {
+                                $ready = $true
+                                break
+                            }
+                            $lastErr = "drive ${rootPath} is not an active AIM virtual volume"
+                        }
+                        else {
+                            $lastErr = "drive ${rootPath} is not ready as NTFS"
+                        }
+                    }
+                    else {
+                        $lastErr = "root directory ${rootPath} does not exist yet"
+                    }
+                }
+                catch {
+                    $lastErr = $_.Exception.Message
+                }
+
+                if ($sw.ElapsedMilliseconds -ge 25000) {
+                    break
+                }
+                Start-Sleep -Milliseconds 500
+            }
+            $sw.Stop()
+
+            if (-not $ready) {
+                throw "Boot-time volume auto-initialization timed out after 25000ms for '${rootPath}': ${lastErr}"
+            }
+
+            & $applyAndVerify
+        }
+        catch {
+            Write-CrbBootInitEventLog -Message "CachedRamBuild InitVolumeAcl failed for ${rootPath}: $($_.Exception.Message)" -EntryType ([System.Diagnostics.EventLogEntryType]::Error)
+            throw
+        }
+    }
+    else {
+        $isReadyNtfs = $false
+        if ([System.IO.Directory]::Exists($rootPath)) {
+            try {
+                $di = New-Object System.IO.DriveInfo($rootPath)
+                $isReadyNtfs = ($di.IsReady -and $di.DriveFormat -eq 'NTFS')
+            }
+            catch {}
+        }
+        if (-not $isReadyNtfs) {
+            throw "Refusing InitVolumeAcl for '${rootPath}': drive is not ready as NTFS."
+        }
+        Test-AimLlSigned
+        if (-not (Test-ActiveAimVolume -DriveLetter $driveUpper)) {
+            throw "Refusing InitVolumeAcl for '${rootPath}': drive is not an active AIM virtual volume."
+        }
+
+        & $applyAndVerify
+
+        $hookRes = Set-CrbVolumeBootHook `
+            -DriveLetter $driveUpper `
+            -TempRelPath $relTemp `
+            -RegistryHive $RegistryHive `
+            -RegistrySubKey $RegistrySubKey `
+            -BootDir $BootDir `
+            -ProvisionerInstallDir $ProvisionerInstallDir `
+            -TestOnlyTrustSource:$TestOnlyTrustSource
+
+        if ((-not $hookRes.Registered) -and ($hookRes.Reason -eq 'CIM_ONLY')) {
+            [Console]::Out.WriteLine('[cached-ram-build] BOOT_HOOK_SKIPPED=CIM_ONLY')
+        }
+    }
+
+    [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${driveUpper}:")
+    return 0
+}
+
+# ==============================================================================
 # Core Actions: Mount, Dismount, Cleanup, Action Handlers
 # ==============================================================================
 
@@ -1319,7 +1851,18 @@ function Invoke-DismountAimVolume {
         [string]$DriveLetter,
 
         [Parameter(Mandatory = $false)]
-        [switch]$Force
+        [switch]$Force,
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = ''
     )
 
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
@@ -1334,7 +1877,7 @@ function Invoke-DismountAimVolume {
         Test-AimLlSigned
     }
 
-    $wasManagedAimDrive = (Test-ActiveAimVolume -DriveLetter $upper) -or (Test-ManagedAimDriveRegistry -DriveLetter $upper)
+    $wasManagedAimDrive = (Test-ActiveAimVolume -DriveLetter $upper) -or (Test-ManagedAimDriveRegistry -DriveLetter $upper -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey)
 
     $aimListed = $false
     if ($aimLlExists) {
@@ -1383,11 +1926,12 @@ function Invoke-DismountAimVolume {
         }
     }
 
-    if ($wasManagedAimDrive -or (Test-ManagedAimDriveRegistry -DriveLetter $upper)) {
+    if ($wasManagedAimDrive -or (Test-ManagedAimDriveRegistry -DriveLetter $upper -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey)) {
         Set-DefenderPathExclusion -DriveLetter $upper -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
     }
 
-    Remove-AimDriveRegistryKeys -DriveLetter $upper | Out-Null
+    Remove-CrbVolumeBootHook -DriveLetter $upper -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey -BootDir $BootDir
+    Remove-AimDriveRegistryKeys -DriveLetter $upper -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey | Out-Null
 }
 
 function Invoke-MountAimVolume {
@@ -1437,7 +1981,26 @@ function Invoke-MountAimVolume {
         [Parameter(Mandatory = $false)]
         [AllowEmptyString()]
         [AllowNull()]
-        [string]$TempRelPath = ''
+        [string]$TempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
     )
 
     $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
@@ -1459,7 +2022,9 @@ function Invoke-MountAimVolume {
         -SizeGB $SizeGB `
         -Dynamic $Dynamic `
         -BlockSizeExp $BlockSizeExp `
-        -Label $validLabel | Out-Null
+        -Label $validLabel `
+        -RegistryHive $RegistryHive `
+        -RegistrySubKey $RegistrySubKey | Out-Null
 
     $scExe = Get-System32ToolPath -ToolName 'sc.exe'
     $shwSvc = Get-Service -Name 'ShellHWDetection' -ErrorAction SilentlyContinue
@@ -1547,6 +2112,14 @@ function Invoke-MountAimVolume {
         if (-not $aclCheck.compliant) {
             throw "Steady-state ACL verification failed after mounting '${rootPath}': $($aclCheck.reasons -join '; ')"
         }
+        Set-CrbVolumeBootHook `
+            -DriveLetter $upper `
+            -TempRelPath $TempRelPath `
+            -RegistryHive $RegistryHive `
+            -RegistrySubKey $RegistrySubKey `
+            -BootDir $BootDir `
+            -ProvisionerInstallDir $ProvisionerInstallDir `
+            -TestOnlyTrustSource:$TestOnlyTrustSource | Out-Null
     }
 
     Test-TrimEnabledWarning
@@ -2190,7 +2763,26 @@ function Invoke-RebuildRestoreAndHarden {
 
         [Parameter(Mandatory = $false)]
         [AllowNull()]
-        [pscustomobject]$StagingValidation = $null
+        [pscustomobject]$StagingValidation = $null,
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
     )
 
     if ($StagedDataWritten) {
@@ -2213,6 +2805,15 @@ function Invoke-RebuildRestoreAndHarden {
         throw "Steady-state ACL verification failed after rebuilding '${DriveUpper}:\': $($aclVerify.reasons -join '; ')"
     }
 
+    Set-CrbVolumeBootHook `
+        -DriveLetter $DriveUpper `
+        -TempRelPath $NewRelTemp `
+        -RegistryHive $RegistryHive `
+        -RegistrySubKey $RegistrySubKey `
+        -BootDir $BootDir `
+        -ProvisionerInstallDir $ProvisionerInstallDir `
+        -TestOnlyTrustSource:$TestOnlyTrustSource | Out-Null
+
     if ($StagedDataWritten) {
         if ($MigrationMode -eq 'TempRamDisk' -and (-not [string]::IsNullOrWhiteSpace($TempLetter))) {
             Invoke-DismountAimVolume -DriveLetter $TempLetter -Force
@@ -2232,7 +2833,26 @@ function Invoke-AimActionRebuild {
         [Parameter(Mandatory = $false)]
         [AllowEmptyString()]
         [AllowNull()]
-        [string]$TargetNewTempRelPath = $null
+        [string]$TargetNewTempRelPath = $null,
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
     )
 
     if ([string]::IsNullOrWhiteSpace($ScExe)) {
@@ -2359,6 +2979,13 @@ function Invoke-AimActionRebuild {
                 return 0
             }
 
+            $restoreHookParams = @{}
+            if ($PSBoundParameters.ContainsKey('RegistryHive')) { $restoreHookParams['RegistryHive'] = $RegistryHive }
+            if ($PSBoundParameters.ContainsKey('RegistrySubKey')) { $restoreHookParams['RegistrySubKey'] = $RegistrySubKey }
+            if (-not [string]::IsNullOrWhiteSpace($BootDir)) { $restoreHookParams['BootDir'] = $BootDir }
+            if (-not [string]::IsNullOrWhiteSpace($ProvisionerInstallDir)) { $restoreHookParams['ProvisionerInstallDir'] = $ProvisionerInstallDir }
+            if ($TestOnlyTrustSource) { $restoreHookParams['TestOnlyTrustSource'] = $true }
+
             Invoke-RebuildRestoreAndHarden `
                 -DriveUpper $driveUpper `
                 -OldRelTemp $oldRelTemp `
@@ -2367,7 +2994,8 @@ function Invoke-AimActionRebuild {
                 -StagedDataWritten $stagedDataWritten `
                 -TempLetter $tempLetter `
                 -RunStagingDir $runStagingDir `
-                -StagingValidation $stagingValidation
+                -StagingValidation $stagingValidation `
+                @restoreHookParams
             if ($MigrationMode -eq 'OnDisk') { $runStagingDir = '' }
 
             [Console]::Out.WriteLine("[cached-ram-build] STATUS=OK DRIVE=${driveUpper}:")
@@ -2446,7 +3074,20 @@ function Invoke-AimActionApplyInPlaceSettings {
         [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
 
         [Parameter(Mandatory = $false)]
-        [string]$RegistrySubKey = $script:AimRegSubKey
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
     )
 
     $driveUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
@@ -2490,6 +3131,14 @@ function Invoke-AimActionApplyInPlaceSettings {
         if (-not $aclVerify.compliant) {
             throw "Steady-state ACL verification failed after relocating '${driveUpper}:\': $($aclVerify.reasons -join '; ')"
         }
+        Set-CrbVolumeBootHook `
+            -DriveLetter $driveUpper `
+            -TempRelPath $newRelTemp `
+            -RegistryHive $RegistryHive `
+            -RegistrySubKey $RegistrySubKey `
+            -BootDir $BootDir `
+            -ProvisionerInstallDir $ProvisionerInstallDir `
+            -TestOnlyTrustSource:$TestOnlyTrustSource | Out-Null
     }
 
     if ($doLabel) {
@@ -2513,7 +3162,26 @@ function Invoke-AimActionMoveDriveLetter {
         [Parameter(Mandatory = $false)]
         [AllowEmptyString()]
         [AllowNull()]
-        [string]$TargetNewTempRelPath = $null
+        [string]$TargetNewTempRelPath = $null,
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$TestOnlyTrustSource
     )
 
     $newUpper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
@@ -2531,6 +3199,11 @@ function Invoke-AimActionMoveDriveLetter {
     Assert-StaticCommitHeadroom -SizeGB $SizeGB -Dynamic $Dynamic
     Assert-InstalledAimTrusted -RefreshTrustedAimHashes:$RefreshTrustedAimHashes -ExpectedInstalledDigest $ExpectedInstalledDigest
     Assert-DriveUnoccupied -DriveLetter $newUpper -MessagePrefix 'Target new drive'
+
+    $dismountExtra = @{}
+    if ($PSBoundParameters.ContainsKey('RegistryHive')) { $dismountExtra['RegistryHive'] = $RegistryHive }
+    if ($PSBoundParameters.ContainsKey('RegistrySubKey')) { $dismountExtra['RegistrySubKey'] = $RegistrySubKey }
+    if (-not [string]::IsNullOrWhiteSpace($BootDir)) { $dismountExtra['BootDir'] = $BootDir }
 
     Invoke-MountAimVolume `
         -DriveLetter $newUpper `
@@ -2567,7 +3240,7 @@ function Invoke-AimActionMoveDriveLetter {
             }
         }
         catch {
-            try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force | Out-Null } catch {}
+            try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force @dismountExtra | Out-Null } catch {}
             throw
         }
     }
@@ -2576,15 +3249,26 @@ function Invoke-AimActionMoveDriveLetter {
     Set-RamDiskSteadyStateAcl -DriveLetter $newUpper -TempRelPath $newRelTemp
     $aclVerify = Test-RamDiskSteadyStateAcl -RootPath "${newUpper}:\" -TempRelPath $newRelTemp -RequireLayoutDirs -SkipOwnerCheck:(-not $isCurrentAdmin)
     if (-not $aclVerify.compliant) {
-        try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force | Out-Null } catch {}
+        try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force @dismountExtra | Out-Null } catch {}
         throw "Steady-state ACL verification failed on new drive '${newUpper}:\': $($aclVerify.reasons -join '; ')"
     }
 
+    # Register boot-<New>.cmd + <New>_RunObject BEFORE dismounting OldDriveLetter so rollback cleans up boot-<New>.cmd
+    Set-CrbVolumeBootHook `
+        -DriveLetter $newUpper `
+        -TempRelPath $newRelTemp `
+        -RegistryHive $RegistryHive `
+        -RegistrySubKey $RegistrySubKey `
+        -BootDir $BootDir `
+        -ProvisionerInstallDir $ProvisionerInstallDir `
+        -TestOnlyTrustSource:$TestOnlyTrustSource | Out-Null
+
     try {
-        Invoke-DismountAimVolume -DriveLetter $oldUpper -Force:$ForceDismount
+        Invoke-DismountAimVolume -DriveLetter $oldUpper -Force:$ForceDismount @dismountExtra
     }
     catch {
-        try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force | Out-Null } catch {}
+        try { Remove-CrbVolumeBootHook -DriveLetter $newUpper -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey -BootDir $BootDir } catch {}
+        try { Invoke-DismountAimVolume -DriveLetter $newUpper -Force @dismountExtra | Out-Null } catch {}
         throw
     }
 

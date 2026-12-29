@@ -1795,13 +1795,25 @@ registerOrderedTests(test, [
   assert.ok(aimSourceOpt0, '#inst-aim-source must define initial pinned option');
   assert.equal(aimSourceOpt0.innerHtml().includes('20260420'), false, 'Initial #inst-aim-source pinned option must not hardcode 20260420');
 
+  const activeView = dom.getById('view-active');
   const settingsView = dom.getById('view-settings');
   const settingsButtons = dom.findAll((n) => n.tag === 'button' && n.isDescendantOf(settingsView)).map((b) => b.id);
   assert.deepEqual(
     settingsButtons,
-    ['btn-settings-back', 'btn-take-over', 'btn-clear-pooled-deps', 'btn-settings-update-aim', 'btn-uninstall'],
-    '#view-settings must not add any extra catalog or provisioner update button'
+    ['btn-settings-back', 'btn-repair-acl', 'btn-take-over', 'btn-clear-pooled-deps', 'btn-settings-update-aim', 'btn-uninstall'],
+    '#view-settings must only contain expected buttons (including #btn-repair-acl)'
   );
+  const aclWarnDom = dom.getById('acl-drift-warn');
+  const aclWarnTextDom = dom.getById('acl-drift-warn-text');
+  const repairBtnDom = dom.getById('btn-repair-acl');
+  const settingsDriftDotDom = dom.getById('settings-drift-dot');
+  assert.ok(aclWarnDom && aclWarnTextDom && repairBtnDom && settingsDriftDotDom);
+  assert.equal(aclWarnDom.isDescendantOf(activeView), false, '#acl-drift-warn must not live inside #view-active');
+  assert.equal(aclWarnDom.isDescendantOf(settingsView), true, '#acl-drift-warn must live inside #view-settings');
+  assert.equal(aclWarnTextDom.isDescendantOf(aclWarnDom), true);
+  assert.equal(repairBtnDom.isDescendantOf(aclWarnDom), true);
+  assert.equal(settingsDriftDotDom.isDescendantOf(dom.getById('btn-settings')), true);
+  assert.equal(settingsDriftDotDom.classes.has('hidden'), true);
 
   // 14b. Empty pinnedVersion guard in Dormant & Settings
   const hEmpty = await createAppJsHarness({
@@ -1947,42 +1959,149 @@ registerOrderedTests(test, [
   });
   assert.equal(bannerEl.classList.contains('hidden'), true, '#plugin-update-banner must hide when pluginUpdateAdvisory.available becomes false');
 
-  // 14e. #acl-drift-warn banner shows when active disk has aclDrift.drifted === true and hides when false
-  await hAdv.getEl('btn-settings').dispatch('click');
-  const activeBaseSnap = {
-    ...hAdv.getSnap(),
-    seq: 6,
-    config: {
-      ...hAdv.getSnap().config,
-      state: 'active',
-      volume: { ...hAdv.getSnap().config.volume, driveLetter: 'R' },
+  // 14e. #settings-drift-dot, Settings #acl-drift-warn + #btn-repair-acl gating & CIM-only warning surfacing
+  let nextRepairWarning = '';
+  let nextRepairCimOnly = false;
+  const hAcl = await createAppJsHarness({
+    initialSnap: {
+      seq: 1,
+      config: {
+        state: 'active',
+        ownershipMode: 'managed',
+        volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+      },
+      prerequisites: {
+        elevatedExec: { ready: true, status: 'ready' },
+        aimToolkit: { installed: true, installedVersion: '20260420' },
+        ccache: { installed: true },
+        defenderAvailable: false,
+      },
+      freeDriveLetters: ['R'],
+      scan: { mounted: true, totalBytes: 1000, usedBytes: 100, freeBytes: 900, buildsBytes: 0, cachesBytes: 100, compilerCacheBytes: 100, pioLibdepsBytes: 0, tempBytes: 0, pluginsBytes: 0, otherBytes: 0, builds: [], plugins: [], tests: [], orphanCount: 0 },
+      aclDrift: { drifted: false, driveLetter: 'R', issues: [], cimOnly: false },
     },
-    scan: { ...hAdv.getSnap().scan, mounted: true },
-    aclDrift: { drifted: false, driveLetter: 'R', issues: [] },
-  };
-  await hAdv.pushStream(activeBaseSnap);
-  const aclEl = hAdv.getEl('acl-drift-warn');
-  assert.equal(aclEl.classList.contains('hidden'), true, '#acl-drift-warn must stay hidden without ACL drift');
+    actionHandler: async (payload, snap) => {
+      if (payload.action === 'repair-volume-acl') {
+        const clearedSnap = {
+          ...snap,
+          seq: snap.seq + 1,
+          activeJob: null,
+          aclDrift: nextRepairCimOnly
+            ? { drifted: true, driveLetter: 'R', issues: ['AIM registry persistence missing'], cimOnly: true }
+            : { drifted: false, driveLetter: 'R', issues: [], cimOnly: false },
+        };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            state: clearedSnap,
+            ...(nextRepairWarning ? { warning: nextRepairWarning } : {}),
+          }),
+        };
+      }
+      return null;
+    },
+  });
 
-  await hAdv.pushStream({
-    ...activeBaseSnap,
-    seq: 7,
+  const driftDotEl = hAcl.getEl('settings-drift-dot');
+  const settingsBtnEl = hAcl.getEl('btn-settings');
+  const aclEl = hAcl.getEl('acl-drift-warn');
+  const aclTextEl = hAcl.getEl('acl-drift-warn-text');
+  const repairBtnEl = hAcl.getEl('btn-repair-acl');
+
+  // Front dashboard without drift: dot hidden, normal title, Settings view (hosting #acl-drift-warn) hidden
+  assert.equal(hAcl.getEl('view-active').classList.contains('hidden'), false);
+  assert.equal(hAcl.getEl('view-settings').classList.contains('hidden'), true);
+  assert.equal(driftDotEl.classList.contains('hidden'), true, '#settings-drift-dot must stay hidden without ACL drift');
+  assert.equal(settingsBtnEl.title, 'Settings');
+
+  // Open Settings without drift -> #acl-drift-warn must stay hidden, then return to front dashboard
+  await settingsBtnEl.dispatch('click');
+  assert.equal(hAcl.getEl('view-settings').classList.contains('hidden'), false);
+  assert.equal(aclEl.classList.contains('hidden'), true, '#acl-drift-warn must stay hidden without ACL drift');
+  await hAcl.getEl('btn-settings-back').dispatch('click');
+  assert.equal(hAcl.getEl('view-active').classList.contains('hidden'), false);
+  assert.equal(hAcl.getEl('view-settings').classList.contains('hidden'), true);
+
+  // Drift on active dashboard: gear dot + tooltip appear while front dashboard stays clean
+  await hAcl.pushStream({
+    ...hAcl.getSnap(),
+    seq: 2,
     aclDrift: {
       drifted: true,
       driveLetter: 'R',
       issues: ['Missing Authenticated Users (AD) ACE on R:\\temp'],
+      cimOnly: false,
     },
   });
-  assert.equal(aclEl.classList.contains('hidden'), false, '#acl-drift-warn must show when aclDrift.drifted is true');
-  assert.match(aclEl.textContent, /ACL drift/i);
-  assert.match(aclEl.textContent, /R:\\/);
+  assert.equal(hAcl.getEl('view-active').classList.contains('hidden'), false);
+  assert.equal(hAcl.getEl('view-settings').classList.contains('hidden'), true);
+  assert.equal(driftDotEl.classList.contains('hidden'), false, '#settings-drift-dot must show when aclDrift.drifted is true');
+  assert.equal(settingsBtnEl.title, 'Settings \u2014 RAMDisk permissions need repair');
 
-  await hAdv.pushStream({
-    ...activeBaseSnap,
-    seq: 8,
-    aclDrift: { drifted: false, driveLetter: 'R', issues: [] },
+  // Open Settings: reveals #acl-drift-warn + #btn-repair-acl (enabled when clean & elev ready)
+  await settingsBtnEl.dispatch('click');
+  assert.equal(hAcl.getEl('view-settings').classList.contains('hidden'), false);
+  assert.equal(aclEl.classList.contains('hidden'), false, '#acl-drift-warn must show in Settings when aclDrift.drifted is true');
+  assert.match(aclTextEl.textContent, /permissions or boot auto-initialization drift.*R:\\/i);
+  assert.match(aclTextEl.textContent, /Missing Authenticated Users \(AD\) ACE on R:\\temp/);
+  assert.equal(repairBtnEl.disabled, false);
+
+  // Dirty settings disables #btn-repair-acl with explanatory tooltip; Reset re-enables
+  hAcl.getEl('set-low-space').value = '15';
+  await hAcl.getEl('set-low-space').dispatch('input');
+  assert.equal(repairBtnEl.disabled, true);
+  assert.match(repairBtnEl.title, /Apply or Reset unsaved settings/i);
+  await hAcl.getEl('btn-settings-reset').dispatch('click');
+  assert.equal(repairBtnEl.disabled, false);
+
+  // Unavailable Elevated Execution disables #btn-repair-acl with explanatory tooltip
+  await hAcl.pushStream({
+    ...hAcl.getSnap(),
+    seq: 3,
+    prerequisites: {
+      ...hAcl.getSnap().prerequisites,
+      elevatedExec: { ready: false, status: 'not_installed' },
+    },
   });
+  assert.equal(repairBtnEl.disabled, true);
+  assert.match(repairBtnEl.title, /Elevated Execution is not ready/i);
+
+  await hAcl.pushStream({
+    ...hAcl.getSnap(),
+    seq: 4,
+    prerequisites: {
+      ...hAcl.getSnap().prerequisites,
+      elevatedExec: { ready: true, status: 'ready' },
+    },
+  });
+  assert.equal(repairBtnEl.disabled, false);
+
+  // Clicking Repair clears both #settings-drift-dot and #acl-drift-warn
+  await repairBtnEl.dispatch('click');
+  assert.deepEqual(hAcl.postedActions.at(-1), { action: 'repair-volume-acl' });
+  assert.equal(driftDotEl.classList.contains('hidden'), true, '#settings-drift-dot must hide once ACL drift clears');
   assert.equal(aclEl.classList.contains('hidden'), true, '#acl-drift-warn must hide once ACL drift clears');
+  assert.equal(settingsBtnEl.title, 'Settings');
+
+  // Repair returning CIM-only warning surfaces warning in #dock-job-log-output
+  await hAcl.pushStream({
+    ...hAcl.getSnap(),
+    seq: 6,
+    aclDrift: {
+      drifted: true,
+      driveLetter: 'R',
+      issues: ['AIM registry persistence missing'],
+      cimOnly: true,
+    },
+  });
+  nextRepairCimOnly = true;
+  nextRepairWarning =
+    'Live permissions were repaired, but AIM registry persistence is missing. Run Remount or Rebuild to enable boot auto-initialization.';
+  await repairBtnEl.dispatch('click');
+  assert.match(hAcl.getEl('dock-job-log-output').textContent, /AIM registry persistence is missing.*Remount or Rebuild/i);
     },
   },
 

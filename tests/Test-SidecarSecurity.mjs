@@ -38,8 +38,10 @@ import {
 } from '../shared/js/dataDir.mjs';
 import {
   ELEVATED_EXIT_CODES,
+  KNOWN_PROVISIONER_SWITCHES,
   TEST_ONLY_TRUST_SOURCE_BANNER,
   assertElevatedOk,
+  encodeProvisionerWireArgs,
   toPublicElevatedExecPrereq,
   buildSyncBannerLines,
   buildRoutineTrampoline,
@@ -963,6 +965,11 @@ registerOrderedTests(test, [
   });
   assert.ok(prodBootScript.split('\n').length <= 160, 'Production bootstrap trampoline must remain compact & human-auditable');
   assert.match(prodBootScript, /-ReleaseTag \$tag/);
+  assert.equal(KNOWN_PROVISIONER_SWITCHES.has('RegisterBootHook'), true, 'KNOWN_PROVISIONER_SWITCHES must include RegisterBootHook');
+  assert.deepEqual(
+    encodeProvisionerWireArgs(['-Action', 'InitVolumeAcl', '-DriveLetter', 'R', '-RegisterBootHook']),
+    ['-Action', 'InitVolumeAcl', '-DriveLetter', 'R', '-RegisterBootHook=true']
+  );
   const routineScript = buildRoutineTrampoline({
     installDir: 'C:\\Program Files\\CachedRamBuild',
     syncPlan: { mode: 'self_update_optional', bestEffort: true, targetTag: null },
@@ -1161,6 +1168,63 @@ registerOrderedTests(test, [
     assert.equal(aclOut.grSignedNeg, true, 'icacls (GR) must produce 0x80000000 sign-bit ACE');
     assert.equal(aclOut.grIsWriteBlocked, false, 'GenericRead (0x80000000) must NOT match write ACE mask');
     assert.equal(aclOut.gwIsWriteBlocked, true, 'GenericWrite (0x40000000) MUST match write ACE mask');
+
+    // 8f. buildBootstrapTrampoline $pd (Traverse,ReadAttributes for Users) vs $stageBase (SYSTEM + Administrators only)
+    const pdStart = prodBootScript.indexOf('$pd = Join-Path');
+    const stageAclStart = prodBootScript.indexOf('if (-not [System.IO.Directory]::Exists($stageBase))');
+    const stageDirStart = prodBootScript.indexOf('$stageDir = Join-Path $stageBase');
+    assert.ok(pdStart >= 0 && stageAclStart > pdStart && stageDirStart > stageAclStart, 'Expected $pd and $stageBase ACL blocks in buildBootstrapTrampoline');
+    const pdBlock = prodBootScript.slice(pdStart, stageAclStart);
+    const stageBlock = prodBootScript.slice(stageAclStart, stageDirStart);
+    assert.match(pdBlock, /S-1-5-32-545.*Traverse,ReadAttributes.*'None'.*'None'.*'Allow'/);
+    assert.equal(stageBlock.includes('S-1-5-32-545'), false, '$stageBase must strictly exclude S-1-5-32-545 (SYSTEM + Administrators only)');
+
+    const pdCheckDir = path.join(tmpSec, 'pd_acl_check');
+    const stageCheckDir = path.join(pdCheckDir, 'stage');
+    fs.mkdirSync(stageCheckDir, { recursive: true });
+    const pdBlockSafe = pdBlock
+      .replace(/\$pd\s*=\s*[^\r\n]+/, `$pd = '${pdCheckDir.replace(/'/g, "''")}'`)
+      .replace(/\$stageBase\s*=\s*[^\r\n]+/, `$stageBase = '${stageCheckDir.replace(/'/g, "''")}'`)
+      .replace(/\$pdSec\.SetOwner\([^)]+\);\s*/g, '')
+      .replace(/\[System\.IO\.Directory\]::SetAccessControl\(\$pd,\s*\$pdSec\)/g, '');
+    const stageBlockSafe = stageBlock
+      .replace(/\$s\.SetOwner\([^)]+\);\s*/g, '')
+      .replace(/\[System\.IO\.Directory\]::SetAccessControl\(\$stageBase,\s*\$s\)/g, '')
+      .replace(/^\}\s*$/m, '');
+    const pdStageInspectScript = `
+      $ErrorActionPreference = 'Stop'
+      $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+      ${pdBlockSafe}
+      ${stageBlockSafe}
+      $pdRules = @($pdSec.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Sort-Object { $_.IdentityReference.Value })
+      $stageRules = @($s.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Sort-Object { $_.IdentityReference.Value })
+      [ordered]@{
+        pdProtected = [bool]$pdSec.AreAccessRulesProtected
+        pdRules = @($pdRules | ForEach-Object { [ordered]@{ sid = $_.IdentityReference.Value; rights = [string]$_.FileSystemRights; rightsInt = [int64][int]$_.FileSystemRights; inh = [string]$_.InheritanceFlags } })
+        stageProtected = [bool]$s.AreAccessRulesProtected
+        stageSids = @($stageRules | ForEach-Object { $_.IdentityReference.Value })
+        stageRights = @($stageRules | ForEach-Object { [string]$_.FileSystemRights })
+      } | ConvertTo-Json -Depth 4 -Compress
+    `;
+    const pdStageOut = JSON.parse(
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', pdStageInspectScript], {
+        encoding: 'utf8',
+        windowsHide: true,
+      }).trim()
+    );
+    assert.equal(pdStageOut.pdProtected, true, '$pd ACL must be protected');
+    assert.deepEqual(
+      pdStageOut.pdRules.map((r) => r.sid),
+      ['S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545']
+    );
+    const usersRule = pdStageOut.pdRules.find((r) => r.sid === 'S-1-5-32-545');
+    assert.equal(usersRule.inh, 'None', '$pd Users ACE must be non-inheritable');
+    assert.equal((BigInt(usersRule.rightsInt) & 0x1n) === 0n, true, '$pd Users ACE must NOT grant ListDirectory (0x1)');
+    assert.equal((BigInt(usersRule.rightsInt) & 0x20000n) === 0n, true, '$pd Users ACE must NOT grant ReadPermissions (0x20000)');
+    assert.equal((BigInt(usersRule.rightsInt) & 0xA0n) === 0xA0n, true, '$pd Users ACE must grant Traverse (0x20) + ReadAttributes (0x80)');
+    assert.equal(pdStageOut.stageProtected, true, '$stageBase ACL must be protected');
+    assert.deepEqual(pdStageOut.stageSids, ['S-1-5-18', 'S-1-5-32-544']);
+    assert.deepEqual(pdStageOut.stageRights, ['FullControl', 'FullControl']);
   } finally {
     if (savedEnvTrust === undefined) delete process.env.CRB_TEST_TRUST_SOURCE_DIR;
     else process.env.CRB_TEST_TRUST_SOURCE_DIR = savedEnvTrust;

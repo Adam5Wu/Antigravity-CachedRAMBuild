@@ -127,6 +127,19 @@ export function createSettingsController(state, dock, modals) {
     }
 
     const elevReady = Boolean(snap.prerequisites?.elevatedExec?.ready);
+    const repairBtn = $('btn-repair-acl');
+    if (repairBtn) {
+      repairBtn.disabled = isSettingsLocked || !elevReady || hasDirty;
+      if (isSettingsLocked) {
+        repairBtn.title = 'Wait for the current operation to finish.';
+      } else if (!elevReady) {
+        repairBtn.title = 'Elevated Execution is not ready.';
+      } else if (hasDirty) {
+        repairBtn.title = 'Apply or Reset unsaved settings changes first.';
+      } else {
+        repairBtn.title = 'Repair RAMDisk permissions and boot auto-initialization.';
+      }
+    }
     const hasBuildLocks = (snap.scan?.builds || []).some((b) => b.locked);
     const depsBaseDisabled = (snap.scan?.pioLibdepsBytes || 0) === 0 || hasBuildLocks;
     if ($('btn-clear-pooled-deps')) $('btn-clear-pooled-deps').disabled = maintenanceDisabled || depsBaseDisabled;
@@ -219,6 +232,24 @@ export function createSettingsController(state, dock, modals) {
     }
 
     $('adopted-lock-banner').classList.toggle('hidden', !isAdopted);
+    const aclDrift = snap?.aclDrift;
+    const aclWarnEl = $('acl-drift-warn');
+    const aclWarnTextEl = $('acl-drift-warn-text');
+    if (aclWarnEl) {
+      if (aclDrift?.drifted) {
+        const dl = aclDrift.driveLetter || cfg?.volume?.driveLetter || '?';
+        const issueSummary =
+          Array.isArray(aclDrift.issues) && aclDrift.issues.length > 0
+            ? ` (${aclDrift.issues[0]}${aclDrift.issues.length > 1 ? `; +${aclDrift.issues.length - 1} more` : ''})`
+            : '';
+        const warnText = `RAMDisk permissions or boot auto-initialization drift detected on ${dl}:\\${issueSummary}.`;
+        if (aclWarnTextEl) aclWarnTextEl.textContent = warnText;
+        aclWarnEl.classList.remove('hidden');
+      } else {
+        if (aclWarnTextEl) aclWarnTextEl.textContent = '';
+        aclWarnEl.classList.add('hidden');
+      }
+    }
     $('set-defender-wrap').classList.toggle('hidden', !defenderAvail);
     $('set-defender-absent').classList.toggle('hidden', defenderAvail);
     if (!defenderAvail) {

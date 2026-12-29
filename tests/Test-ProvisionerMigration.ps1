@@ -375,19 +375,21 @@ function Invoke-NativeProcess {
     return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
 }
 
+`$r2BootDir = Join-Path '$testRoot' 'r2_boot'
+[System.IO.Directory]::CreateDirectory(`$r2BootDir) | Out-Null
 `$w = @()
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$false -AimInstallDir `$aimDirDelete -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0 -WarningVariable w 3>`$null
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$false -AimInstallDir `$aimDirDelete -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -BootDir `$r2BootDir -DriverUnloadRetryDelayMs 0 -WarningVariable w 3>`$null
 if (`$script:pnpDeletes -notcontains '/delete-driver oem77.inf /uninstall /force') { throw "Missing pnputil /delete-driver fallback: `$(`$script:pnpDeletes -join '; ')" }
 if (`$script:scDeletes -notcontains 'phdskmnt') { throw "Missing sc.exe delete phdskmnt: `$(`$script:scDeletes -join '; ')" }
 if ([System.IO.Directory]::Exists(`$aimDirDelete)) { throw 'Empty AimInstallDir must be deleted when -PreserveExternalAimConfig:false' }
 
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$true -AimInstallDir `$aimDirPreserve -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0 -WarningVariable w 3>`$null
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$true -AimInstallDir `$aimDirPreserve -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -BootDir `$r2BootDir -DriverUnloadRetryDelayMs 0 -WarningVariable w 3>`$null
 if (-not [System.IO.Directory]::Exists(`$aimDirPreserve)) { throw 'AimInstallDir directory must remain when -PreserveExternalAimConfig:true' }
 if (([System.IO.Directory]::GetFileSystemEntries(`$aimDirPreserve)).Count -ne 0) { throw 'AimInstallDir contents must be cleared' }
 
 `$script:pnpDeletes.Clear()
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$false -AimInstallDir `$aimDirPreserve -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig:`$false -AimInstallDir `$aimDirPreserve -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -BootDir `$r2BootDir -DriverUnloadRetryDelayMs 0
 if (`$script:pnpDeletes -notcontains '/delete-driver oem77.inf /uninstall /force') { throw 'pnputil cleanup must run unconditionally even when phdskmnt service is missing' }
 Write-Output 'R2_CLEAN_UNINSTALL_OK'
 "@
@@ -465,6 +467,12 @@ function Test-ActiveAimVolume { param([string]`$DriveLetter) return (`$DriveLett
 `$rcLbl2 = Invoke-AimActionSetVolumeLabel -RegistryHive `$hive -RegistrySubKey `$aimTkSub
 if (-not `$script:setVolCalled) { throw 'SetVolumeLabel did not call Set-Volume for mounted drive' }
 
+`$r3BootDir = Join-Path '$testRoot' 'r3_boot'
+[System.IO.Directory]::CreateDirectory(`$r3BootDir) | Out-Null
+`$isAdminR3 = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not `$isAdminR3) {
+    function Set-CrbBootDirAcl { param([string]`$Path) }
+}
 `$script:ensureSvcCalls = 0
 function Assert-StaticCommitHeadroom { param([int]`$SizeGB, [int]`$Dynamic) throw 'MUST_SKIP_HEADROOM' }
 function Assert-InstalledAimTrusted { param([switch]`$RefreshTrustedAimHashes, [string]`$ExpectedInstalledDigest='') throw 'MUST_SKIP_TRUST' }
@@ -473,16 +481,41 @@ function Initialize-AimTkRdService { `$script:ensureSvcCalls++ }
 function Set-CrbDirectoryAdminOnlyAcl { param([string]`$Path) }
 function Set-RamDiskSteadyStateAcl { param([string]`$DriveLetter, [string]`$TempRelPath='') }
 function Test-RamDiskSteadyStateAcl { param([string]`$RootPath, [string]`$TempRelPath='', [switch]`$RequireLayoutDirs, [switch]`$SkipOwnerCheck) return [ordered]@{ compliant = `$true; reasons = @(); checkedPaths = @() } }
-function Write-AimDriveRegistryKeys { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label) return @() }
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') if (`$Name -eq 'AIMtkRD') { return [pscustomobject]@{ Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped } }; return `$null }
 function Start-Service { param([string]`$Name, [string]`$ErrorAction='') }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
 [Console]::Out.WriteLine('---REAL_SKIP_CHECKS_BEGIN---')
-`$rcRealSkip = Invoke-MountAimVolume -DriveLetter '$r3SecondDrive' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'MOVED' -UserSid 'S-1-5-21-1-2-3' -WaitTimeoutSec 5 -DefenderExclusionFlag 0 -SkipPreMountChecks -SuppressStatusLine
+`$rcRealSkip = Invoke-MountAimVolume -DriveLetter '$r3SecondDrive' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'MOVED' -UserSid 'S-1-5-21-1-2-3' -WaitTimeoutSec 5 -DefenderExclusionFlag 0 -SkipPreMountChecks -SuppressStatusLine -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource
 [Console]::Out.WriteLine('---REAL_SKIP_CHECKS_END---')
 if (`$rcRealSkip -ne 0 -or `$script:ensureSvcCalls -ne 1) {
     throw "Real Invoke-MountAimVolume -SkipPreMountChecks failed (rc=`$rcRealSkip, ensureSvc=`$script:ensureSvcCalls)"
 }
+
+function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
+function Test-TrimEnabledWarning {}
+`$rcAdminOnlyMount = Invoke-MountAimVolume -DriveLetter '$r3SecondDrive' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'CRB_STAGE' -UserSid 'S-1-5-21-1-2-3' -WaitTimeoutSec 5 -DefenderExclusionFlag 0 -SkipPreMountChecks -SuppressStatusLine -AdminOnly -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource
+if (`$rcAdminOnlyMount -ne 0) { throw "AdminOnly mount failed: `$rcAdminOnlyMount" }
+`$akAdmOnly = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
+if (`$akAdmOnly.GetValue("${r3SecondDrive}_RunObject", '<missing>') -ne '') {
+    `$akAdmOnly.Close(); throw '-AdminOnly staging mount must leave <Drive>_RunObject = empty string'
+}
+`$akAdmOnly.Close()
+if ([System.IO.File]::Exists((Join-Path `$r3BootDir "boot-${r3SecondDrive}.cmd"))) {
+    throw '-AdminOnly staging mount must NOT create boot-<Drive>.cmd'
+}
+
+`$rcNonAdminMount = Invoke-MountAimVolume -DriveLetter '$r3SecondDrive' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'MOVED' -UserSid 'S-1-5-21-1-2-3' -WaitTimeoutSec 5 -DefenderExclusionFlag 0 -SkipPreMountChecks -SuppressStatusLine -TempRelPath 'sub\temp' -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource
+if (`$rcNonAdminMount -ne 0) { throw "Non-AdminOnly mount failed: `$rcNonAdminMount" }
+`$expectedBootR3 = Join-Path `$r3BootDir "boot-${r3SecondDrive}.cmd"
+if (-not [System.IO.File]::Exists(`$expectedBootR3)) {
+    throw 'Non-AdminOnly mount must create boot-<Drive>.cmd'
+}
+`$akNonAdm = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
+if (`$akNonAdm.GetValue("${r3SecondDrive}_RunObject", '') -ne `$expectedBootR3) {
+    `$akNonAdm.Close(); throw 'Non-AdminOnly mount must register <Drive>_RunObject'
+}
+`$akNonAdm.Close()
+Remove-CrbVolumeBootHook -DriveLetter '$r3SecondDrive' -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir
 
 `$script:robocopyCalls = New-Object System.Collections.Generic.List[string]
 `$script:dismountCalls = New-Object System.Collections.Generic.List[string]
@@ -499,7 +532,14 @@ function Invoke-MountAimVolume {
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
 function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$true }
 function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@(), [switch]`$CopySecurity) `$script:robocopyCalls.Add("`$SourceDir->`$DestDir") }
-function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force) `$script:dismountCalls.Add(`$DriveLetter) }
+function Invoke-DismountAimVolume {
+    param([string]`$DriveLetter, [switch]`$Force, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='')
+    `$script:dismountCalls.Add(`$DriveLetter)
+    if (`$null -ne `$RegistryHive -and -not [string]::IsNullOrWhiteSpace(`$RegistrySubKey)) {
+        Remove-CrbVolumeBootHook -DriveLetter `$DriveLetter -RegistryHive `$RegistryHive -RegistrySubKey `$RegistrySubKey -BootDir `$BootDir
+        Remove-AimDriveRegistryKeys -DriveLetter `$DriveLetter -RegistryHive `$RegistryHive -RegistrySubKey `$RegistrySubKey | Out-Null
+    }
+}
 
 `$Action = 'MoveDriveLetter'
 `$OldDriveLetter = '$($script:substDrive)'
@@ -511,7 +551,7 @@ function Invoke-DismountAimVolume { param([string]`$DriveLetter, [switch]`$Force
 `$UserSid = 'S-1-5-21-1-2-3'
 `$TempRelPath = 'sub\temp'
 `$SetDefenderExclusion = 0
-`$rcMoveReb = Invoke-AimActionMoveDriveLetter
+`$rcMoveReb = Invoke-AimActionMoveDriveLetter -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource
 if (`$rcMoveReb -ne 0 -or `$script:robocopyCalls.Count -ne 0 -or `$script:dismountCalls.Count -ne 0) {
     throw 'MoveDriveLetter REBOOT_REQUIRED guard failed: must NOT robocopy or dismount OldDriveLetter'
 }
@@ -521,12 +561,15 @@ if (`$script:trustCalls -ne 1) {
 
 `$oldSubstDrive = '$($script:substDrive)'
 `$newTargetDrive = '$r3SecondDrive'
+Write-AimDriveRegistryKeys -DriveLetter `$oldSubstDrive -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'OLDM' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+Set-CrbVolumeBootHook -DriveLetter `$oldSubstDrive -TempRelPath 'sub\temp' -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource | Out-Null
+Write-AimDriveRegistryKeys -DriveLetter `$newTargetDrive -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'MOVED' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
 `$script:trustCalls = 0
 `$script:robocopyCalls.Clear()
 `$script:dismountCalls.Clear()
 [Console]::Out.WriteLine('---MOVE_OK_BEGIN---')
-`$rcMoveOk = Invoke-AimActionMoveDriveLetter
+`$rcMoveOk = Invoke-AimActionMoveDriveLetter -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource
 [Console]::Out.WriteLine('---MOVE_OK_END---')
 if (`$rcMoveOk -ne 0 -or `$script:robocopyCalls.Count -ne 1 -or `$script:dismountCalls.Count -ne 1 -or `$script:dismountCalls[0] -ne `$oldSubstDrive) {
     throw "MoveDriveLetter success path mismatch (rc=`$rcMoveOk, rcCalls=`$(`$script:robocopyCalls.Count), dismounts=`$(`$script:dismountCalls -join ','))"
@@ -534,6 +577,15 @@ if (`$rcMoveOk -ne 0 -or `$script:robocopyCalls.Count -ne 1 -or `$script:dismoun
 if (`$script:trustCalls -ne 1) {
     throw "MoveDriveLetter success must call Assert-InstalledAimTrusted exactly once (got `$script:trustCalls)"
 }
+`$oldBootFile = Join-Path `$r3BootDir "boot-`${oldSubstDrive}.cmd"
+`$newBootFile = Join-Path `$r3BootDir "boot-`${newTargetDrive}.cmd"
+if ([System.IO.File]::Exists(`$oldBootFile)) { throw 'MoveDriveLetter success must remove old boot hook file' }
+if (-not [System.IO.File]::Exists(`$newBootFile)) { throw 'MoveDriveLetter success must create new boot hook file' }
+`$akMoveOk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
+if (`$akMoveOk.GetValue("`${newTargetDrive}_RunObject", '') -ne `$newBootFile -or `$null -ne `$akMoveOk.GetValue("`${oldSubstDrive}_RunObject", `$null)) {
+    `$akMoveOk.Close(); throw 'MoveDriveLetter success RunObject registry mismatch'
+}
+`$akMoveOk.Close()
 
 function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@(), [switch]`$CopySecurity) throw 'ROBOCOPY_FAIL' }
 `$DriveLetter = `$newTargetDrive
@@ -541,24 +593,38 @@ function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [
 `$script:dismountCalls.Clear()
 `$threwRc = `$false
 [Console]::Out.WriteLine('---MOVE_FAIL_BEGIN---')
-try { Invoke-AimActionMoveDriveLetter | Out-Null } catch { `$threwRc = `$_.Exception.Message -match 'ROBOCOPY_FAIL' }
+try { Invoke-AimActionMoveDriveLetter -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource | Out-Null } catch { `$threwRc = `$_.Exception.Message -match 'ROBOCOPY_FAIL' }
 if (-not `$threwRc -or (`$script:dismountCalls -notcontains `$newTargetDrive) -or (`$script:dismountCalls -contains `$oldSubstDrive)) {
     throw "MoveDriveLetter robocopy failure must rollback `$newTargetDrive and preserve `$oldSubstDrive (dismounts: `$(`$script:dismountCalls -join ','))"
 }
 
+Write-AimDriveRegistryKeys -DriveLetter `$oldSubstDrive -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'OLDM' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+Set-CrbVolumeBootHook -DriveLetter `$oldSubstDrive -TempRelPath 'sub\temp' -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource | Out-Null
+Write-AimDriveRegistryKeys -DriveLetter `$newTargetDrive -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'MOVED' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
 function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$false }
 function Invoke-DismountAimVolume {
-    param([string]`$DriveLetter, [switch]`$Force)
+    param([string]`$DriveLetter, [switch]`$Force, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='')
     `$script:dismountCalls.Add(`$DriveLetter)
     if (`$DriveLetter -eq `$oldSubstDrive) { throw 'OLD_DISMOUNT_LOCKED' }
+    if (`$null -ne `$RegistryHive -and -not [string]::IsNullOrWhiteSpace(`$RegistrySubKey)) {
+        Remove-CrbVolumeBootHook -DriveLetter `$DriveLetter -RegistryHive `$RegistryHive -RegistrySubKey `$RegistrySubKey -BootDir `$BootDir
+        Remove-AimDriveRegistryKeys -DriveLetter `$DriveLetter -RegistryHive `$RegistryHive -RegistrySubKey `$RegistrySubKey | Out-Null
+    }
 }
 `$script:dismountCalls.Clear()
 `$threwOld = `$false
-try { Invoke-AimActionMoveDriveLetter | Out-Null } catch { `$threwOld = `$_.Exception.Message -match 'OLD_DISMOUNT_LOCKED' }
+try { Invoke-AimActionMoveDriveLetter -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource | Out-Null } catch { `$threwOld = `$_.Exception.Message -match 'OLD_DISMOUNT_LOCKED' }
 [Console]::Out.WriteLine('---MOVE_FAIL_END---')
 if (-not `$threwOld -or (`$script:dismountCalls -notcontains `$oldSubstDrive) -or (`$script:dismountCalls -notcontains `$newTargetDrive)) {
     throw "MoveDriveLetter dismount failure must rollback `$newTargetDrive (dismounts: `$(`$script:dismountCalls -join ','))"
 }
+if ([System.IO.File]::Exists(`$newBootFile)) { throw 'MoveDriveLetter rollback must remove new boot hook file' }
+if (-not [System.IO.File]::Exists(`$oldBootFile)) { throw 'MoveDriveLetter rollback must preserve old boot hook file' }
+`$akMoveRb = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
+if (`$akMoveRb.GetValue("`${oldSubstDrive}_RunObject", '') -ne `$oldBootFile -or `$null -ne `$akMoveRb.GetValue("`${newTargetDrive}_RunObject", `$null)) {
+    `$akMoveRb.Close(); throw 'MoveDriveLetter rollback RunObject registry mismatch'
+}
+`$akMoveRb.Close()
 
 Write-Output 'R3_PROVISIONER_OK'
 "@
@@ -784,6 +850,8 @@ function Invoke-RobocopyMirror {
 }
 function Set-RamDiskSteadyStateAcl { param([string]`$DriveLetter, [string]`$TempRelPath='') }
 function Test-RamDiskSteadyStateAcl { param([string]`$RootPath, [string]`$TempRelPath='', [switch]`$RequireLayoutDirs, [switch]`$SkipOwnerCheck) return [ordered]@{ compliant = `$true; reasons = @(); checkedPaths = @() } }
+function Set-CrbVolumeBootHook { param([string]`$DriveLetter, [string]`$TempRelPath='', `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource) return [pscustomobject]@{ Registered = `$true; Reason = '' } }
+function Remove-CrbVolumeBootHook { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='') }
 function Grant-OnDiskStagingRecoveryAccess { param([string]`$RunStagingDir, [string]`$UserSid) }
 function Invoke-DismountAimVolume {
     param([string]`$DriveLetter, [switch]`$Force)
@@ -988,6 +1056,8 @@ function Test-AimDriverBinaryChanged { param([pscustomobject]`$StagedPackage, [s
 function Invoke-StagedCleanAimTeardown { param([pscustomobject]`$StagedPackage, [string]`$ScExe, [switch]`$Force, [switch]`$PreserveExternalAimConfig, [string]`$CleanupDriveLetter='', [switch]`$SkipDismount) `$script:teardownCalls++ }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
 function Invoke-MountAimVolume { param(`$DriveLetter, `$SizeGB, `$Dynamic, `$BlockSizeExp, `$Label, `$UserSid, `$WaitTimeoutSec, `$DefenderExclusionFlag, [switch]`$SkipPreMountChecks, [switch]`$SuppressStatusLine, [switch]`$AdminOnly, [string]`$TempRelPath='') return 0 }
+function Set-CrbVolumeBootHook { param([string]`$DriveLetter, [string]`$TempRelPath='', `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='', [string]`$ProvisionerInstallDir='', [switch]`$TestOnlyTrustSource) return [pscustomobject]@{ Registered = `$true; Reason = '' } }
+function Remove-CrbVolumeBootHook { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='') }
 
 `$rcUserMode = Invoke-AimActionRebuild -ScExe 'sc.exe'
 if (`$rcUserMode -ne 0 -or (`$script:zombieDismounts -notcontains '000002') -or `$script:teardownCalls -ne 0 -or (-not `$script:installerRan)) {

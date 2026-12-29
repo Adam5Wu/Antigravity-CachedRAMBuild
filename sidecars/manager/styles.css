@@ -185,6 +185,22 @@ code, pre, .mono {
   color: var(--crb-fg);
 }
 
+#btn-settings {
+  position: relative;
+}
+
+.settings-drift-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--crb-warning);
+  box-shadow: 0 0 0 1.5px var(--crb-surface);
+  pointer-events: none;
+}
+
 /* ---------- Badges ---------- */
 .summary-badge {
   display: inline-flex;
@@ -983,6 +999,11 @@ code, pre, .mono {
 }
 
 .main-scroll.is-view-locked .settings-top-bar {
+  opacity: 0.48;
+  pointer-events: none;
+}
+
+.main-scroll.is-view-locked #acl-drift-warn {
   opacity: 0.48;
   pointer-events: none;
 }

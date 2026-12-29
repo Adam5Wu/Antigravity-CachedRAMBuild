@@ -24,6 +24,8 @@ export function formatJobTitle(action, fallback = 'Running Operation') {
     setvolumelabel: 'Updating Volume Label',
     movedriveletter: 'Moving RAMDisk Drive Letter',
     moverootsubfolder: 'Moving Root Subfolder',
+    initvolumeacl: 'Repairing RAMDisk Permissions',
+    repairvolumeacl: 'Repairing RAMDisk Permissions',
     deletebuild: 'Deleting Build',
     deleteplugindata: 'Deleting Plugin Data',
     deletetestrun: 'Deleting Test Run',

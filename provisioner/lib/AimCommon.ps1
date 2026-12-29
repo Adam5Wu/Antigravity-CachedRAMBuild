@@ -322,6 +322,10 @@ function Enter-ProvisionerActiveMutex {
         [string]$UserSid = '',
 
         [Parameter(Mandatory = $false)]
+        [ValidateRange(0, 120000)]
+        [int]$WaitTimeoutMs = 0,
+
+        [Parameter(Mandatory = $false)]
         [switch]$TestOnlyTrustSource
     )
 
@@ -332,7 +336,7 @@ function Enter-ProvisionerActiveMutex {
         try {
             $acquiredTest = $false
             try {
-                $acquiredTest = $testMutex.WaitOne(0)
+                $acquiredTest = $testMutex.WaitOne($WaitTimeoutMs)
             }
             catch [System.Threading.AbandonedMutexException] {
                 $acquiredTest = $true
@@ -392,7 +396,7 @@ function Enter-ProvisionerActiveMutex {
 
             $acquired = $false
             try {
-                $acquired = $mutex.WaitOne(0)
+                $acquired = $mutex.WaitOne($WaitTimeoutMs)
             }
             catch [System.Threading.AbandonedMutexException] {
                 $acquired = $true

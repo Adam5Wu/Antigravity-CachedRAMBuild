@@ -1040,7 +1040,10 @@ registerOrderedTests(test, [
               await page.waitForSelector('#plugin-update-banner', { visible: true });
               assert.equal(await page.hasClass('#plugin-update-banner', 'is-compatible'), true);
               assert.equal(await page.isVisible('#low-space-warn'), true);
-              assert.equal(await page.isVisible('#acl-drift-warn'), true);
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('#view-active #acl-drift-warn'))), false);
+              assert.equal(await page.isVisible('#acl-drift-warn'), false);
+              assert.equal(await page.isVisible('#settings-drift-dot'), true);
+              assert.equal(await page.getAttr('#btn-settings', 'title'), 'Settings \u2014 RAMDisk permissions need repair');
               assert.equal(await page.isDisabled('#btn-clear-caches'), true);
               assert.equal(await page.isDisabled('#builds-list .item-row[data-project-key="locked-repo/wt1"] button'), true);
 
@@ -1058,6 +1061,42 @@ registerOrderedTests(test, [
 
               await page.click('#btn-settings');
               await page.waitForSelector('#view-settings', { visible: true });
+              assert.equal(await page.isVisible('#acl-drift-warn'), true);
+              assert.equal(await page.isVisible('#btn-repair-acl'), true);
+              assert.equal(await page.isDisabled('#btn-repair-acl'), false);
+              await page.fill('#set-low-space', '15');
+              assert.equal(await page.isDisabled('#btn-repair-acl'), true);
+              assert.match(await page.getAttr('#btn-repair-acl', 'title'), /Apply or Reset unsaved settings/i);
+              await page.click('#btn-settings-reset');
+              await page.waitForHidden('#settings-sticky-footer');
+              assert.equal(await page.isDisabled('#btn-repair-acl'), false);
+              await page.evaluate(async () => {
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
+                G.applySnapshot({
+                  ...G.ui.snapshot,
+                  seq: (G.ui.seq || 0) + 1,
+                  prerequisites: {
+                    ...G.ui.snapshot.prerequisites,
+                    elevatedExec: { ...G.ui.snapshot.prerequisites.elevatedExec, ready: false, status: 'sidecar_stopped' },
+                  },
+                });
+              });
+              assert.equal(await page.isDisabled('#btn-repair-acl'), true);
+              assert.match(await page.getAttr('#btn-repair-acl', 'title'), /Elevated Execution is not ready/i);
+              await page.evaluate(async () => {
+                const G = window.__CRB_UI__?.crbUi;
+                if (!G) throw new Error('window.__CRB_UI__.crbUi not initialized');
+                G.applySnapshot({
+                  ...G.ui.snapshot,
+                  seq: (G.ui.seq || 0) + 1,
+                  prerequisites: {
+                    ...G.ui.snapshot.prerequisites,
+                    elevatedExec: { ...G.ui.snapshot.prerequisites.elevatedExec, ready: true, status: 'ready' },
+                  },
+                });
+              });
+              assert.equal(await page.isDisabled('#btn-repair-acl'), false);
               await page.waitForSelector('#settings-aim-update-row', { visible: true });
               await page.waitForSelector('#set-update-unpinned-wrap', { visible: true });
               assert.equal(await page.isDisabled('#btn-settings-update-aim'), true);
@@ -1250,6 +1289,80 @@ registerOrderedTests(test, [
               await page.assertClean();
             },
           );
+        },
+      },
+      {
+        name: 'ACL drift gear dot, Settings repair clears dot & banner, and CIM-only warning',
+        fn: async () => {
+          const fxAcl = await createIsolatedFixture({ mountSubst: true, driveLetter: testDriveLetter });
+          try {
+            writeTestConfig(fxAcl.handle.dataDir, { state: 'active', ownershipMode: 'managed' }, testDriveLetter);
+            let driftedState = true;
+            let emitCimOnly = false;
+            fxAcl.setProbeState(() => ({
+              ...makeBaseProbe([{
+                driveLetter: testDriveLetter,
+                mounted: true,
+                label: 'RAMBUILD',
+                sizeGB: 4,
+                dynamic: true,
+                blockSizeExp: 17,
+                steadyStateAcl: driftedState ? { compliant: false, issues: ['Missing AD ACE on temp'] } : { compliant: true, issues: [] },
+                bootHook: emitCimOnly
+                  ? { compliant: false, cimOnly: true, reasons: ['AIM registry persistence missing'] }
+                  : { compliant: true, cimOnly: false, reasons: [] },
+              }], { status: 'trusted', installedVersion: PINNED_AIM_RELEASE.version, manifestSha256: DIGEST_A }, PINNED_AIM_RELEASE.version),
+              freeDriveLetters: [altDriveLetter],
+              recommendedDriveLetter: testDriveLetter,
+            }));
+            fxAcl.setElevHandler(async () => {
+              driftedState = emitCimOnly;
+              return {
+                httpStatus: 200,
+                events: [
+                  ...(emitCimOnly ? [{ event: 'stdout', data: { text: '[cached-ram-build] BOOT_HOOK_SKIPPED=CIM_ONLY\n' } }] : []),
+                  { event: 'stdout', data: { text: `[cached-ram-build] STATUS=OK DRIVE=${testDriveLetter}:\n` } },
+                  { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+                ],
+              };
+            });
+
+            const fxAclUrl = `http://127.0.0.1:${fxAcl.handle.webPort}/?token=${encodeURIComponent(fxAcl.uiToken)}`;
+            await withPage(browser, 'crb-browser-ui-repair-acl', async (page) => {
+              await page.goto(fxAclUrl);
+              await page.waitForSelector('#view-active', { visible: true });
+              assert.equal(await page.evaluate(() => Boolean(document.querySelector('#view-active #acl-drift-warn'))), false);
+              assert.equal(await page.isVisible('#acl-drift-warn'), false);
+              await page.waitForSelector('#settings-drift-dot', { visible: true });
+              assert.equal(await page.getAttr('#btn-settings', 'title'), 'Settings \u2014 RAMDisk permissions need repair');
+
+              await page.click('#btn-settings');
+              await page.waitForSelector('#view-settings', { visible: true });
+              await page.waitForSelector('#acl-drift-warn', { visible: true });
+              assert.equal(await page.isVisible('#btn-repair-acl'), true);
+              assert.equal(await page.isDisabled('#btn-repair-acl'), false);
+
+              await page.click('#btn-repair-acl');
+              await page.waitForHidden('#acl-drift-warn');
+              await page.waitForHidden('#settings-drift-dot');
+              assert.equal(await page.getAttr('#btn-settings', 'title'), 'Settings');
+
+              // Re-introduce CIM-only drift and verify warning surfaces in dock job log
+              emitCimOnly = true;
+              driftedState = true;
+              await page.click('#btn-refresh');
+              await page.waitForSelector('#acl-drift-warn', { visible: true });
+              await page.waitForSelector('#settings-drift-dot', { visible: true });
+
+              await page.click('#btn-repair-acl');
+              await page.waitForSelector('#dock-job-popover.is-complete', { visible: true });
+              assert.match(await page.getText('#dock-job-log-output'), /AIM registry persistence is missing.*Remount or Rebuild/i);
+              await page.assertNoHorizontalOverflow();
+              await page.assertClean();
+            });
+          } finally {
+            await fxAcl.cleanup();
+          }
         },
       },
     ], { salt: 'crb-browser-ui' });

@@ -852,7 +852,10 @@ export async function createIsolatedFixture(opts = {}) {
       return fetchImpl(url, init);
     },
     resolveProcessStartTimes: opts.resolveProcessStartTimes,
-    probeProvisionerMutex: opts.probeProvisionerMutex,
+    probeProvisionerMutex:
+      opts.probeProvisionerMutex !== undefined
+        ? opts.probeProvisionerMutex
+        : async () => ({ held: false, abandoned: false, unverified: false }),
     inspectAimCab: opts.inspectAimCab,
     probeMigration:
       opts.probeMigration !== undefined

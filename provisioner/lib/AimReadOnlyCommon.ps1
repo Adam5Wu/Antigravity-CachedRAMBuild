@@ -450,6 +450,87 @@ function Get-CrbRamLayoutDescriptor {
     }
 }
 
+function Get-CrbProgramDataRootPath {
+    [CmdletBinding()]
+    param()
+
+    $progData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+        $env:ProgramData
+    }
+    else {
+        [System.Environment]::GetFolderPath('CommonApplicationData')
+    }
+    return [System.IO.Path]::Combine($progData, 'CachedRamBuild')
+}
+
+function Get-CrbExpectedBootHookSpec {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$ProvisionerInstallDir = ''
+    )
+
+    $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+
+    $canonicalTempRel = if ([string]::IsNullOrWhiteSpace($TempRelPath)) {
+        'temp'
+    }
+    else {
+        $trimmed = $TempRelPath.Trim().Replace('/', '\').Trim('\')
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { 'temp' } else { $trimmed }
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $tempRelB64 = [System.Convert]::ToBase64String($utf8NoBom.GetBytes($canonicalTempRel))
+
+    $resolvedBootDir = if (-not [string]::IsNullOrWhiteSpace($BootDir)) {
+        [System.IO.Path]::GetFullPath($BootDir).TrimEnd('\')
+    }
+    else {
+        [System.IO.Path]::Combine((Get-CrbProgramDataRootPath), 'boot')
+    }
+
+    $resolvedProvDir = if (-not [string]::IsNullOrWhiteSpace($ProvisionerInstallDir)) {
+        [System.IO.Path]::GetFullPath($ProvisionerInstallDir).TrimEnd('\')
+    }
+    else {
+        $script:DefaultProvisionerInstallDir
+    }
+
+    $bootCmdPath = [System.IO.Path]::Combine($resolvedBootDir, "boot-${upper}.cmd")
+    $provScriptPath = [System.IO.Path]::Combine($resolvedProvDir, 'Elevated-AimProvisioner.ps1')
+
+    $line1 = '@echo off'
+    $line2 = 'setlocal DisableDelayedExpansion'
+    $line3 = "`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"${provScriptPath}`" -Action InitVolumeAcl -DriveLetter ${upper} -TempRelPathB64 `"${tempRelB64}`""
+    $content = $line1 + "`r`n" + $line2 + "`r`n" + $line3 + "`r`n"
+
+    return [pscustomobject]@{
+        DriveLetter           = $upper
+        CanonicalTempRelPath  = $canonicalTempRel
+        TempRelPathB64        = $tempRelB64
+        BootDir               = $resolvedBootDir
+        BootCmdPath           = $bootCmdPath
+        ProvisionerScriptPath = $provScriptPath
+        Content               = $content
+    }
+}
+
 function Resolve-AimDriverPath {
     [CmdletBinding()]
     param(

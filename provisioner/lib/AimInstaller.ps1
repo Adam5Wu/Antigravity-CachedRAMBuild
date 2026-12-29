@@ -90,32 +90,16 @@ function Assert-AdminOnlyStagingBase {
         [void][System.IO.Directory]::CreateDirectory($fbFull)
     }
 
-    $buildAdminOnlyAcl = {
-        $sec = New-Object System.Security.AccessControl.DirectorySecurity
-        $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
-        $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
-        $sec.SetOwner($adminSid)
-        $sec.SetAccessRuleProtection($true, $false)
-
-        $inheritFlags = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
-        $propFlags = [System.Security.AccessControl.PropagationFlags]::None
-        $allowType = [System.Security.AccessControl.AccessControlType]::Allow
-        $fullRights = [System.Security.AccessControl.FileSystemRights]::FullControl
-
-        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, $fullRights, $inheritFlags, $propFlags, $allowType)))
-        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, $fullRights, $inheritFlags, $propFlags, $allowType)))
-        return $sec
-    }
-
-    # Harden BOTH parent (e.g., C:\ProgramData\CachedRamBuild) and child (stage\)
+    # Harden parent (e.g., C:\ProgramData\CachedRamBuild with Traverse/ReadAttributes boundary)
+    # and child (stage\ strictly admin-only).
     if (-not [string]::IsNullOrWhiteSpace($fbParent)) {
-        [System.IO.Directory]::SetAccessControl($fbParent, (& $buildAdminOnlyAcl))
+        Set-CrbProgramDataRootAcl -Path $fbParent
         if (-not (Test-AdminOnlyDirectoryAcl -Path $fbParent -RequireDirectProtection)) {
             throw "Fallback staging parent directory '${fbParent}' failed admin-only ACL verification."
         }
     }
 
-    [System.IO.Directory]::SetAccessControl($fbFull, (& $buildAdminOnlyAcl))
+    Set-CrbDirectoryAdminOnlyAcl -Path $fbFull
     if (-not (Test-AdminOnlyDirectoryAcl -Path $fbFull -RequireDirectProtection)) {
         throw "Fallback staging directory '${fbFull}' failed admin-only ACL verification."
     }
@@ -615,7 +599,18 @@ function Invoke-DismountAllAimUnits {
         [string]$PrimaryOldDriveLetter = '',
 
         [Parameter(Mandatory = $false)]
-        [switch]$VerifyZeroUnitsAfter
+        [switch]$VerifyZeroUnitsAfter,
+
+        [Parameter(Mandatory = $false)]
+        [Microsoft.Win32.RegistryHive]$RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RegistrySubKey = $script:AimRegSubKey,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = ''
     )
 
     $mountedLetters = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -662,9 +657,12 @@ function Invoke-DismountAllAimUnits {
                 throw "Failed to dismount ${ltr}: cleanly (exit $($dismRes.ExitCode)); open handles may be locking the volume. $($dismRes.StdErr)"
             }
         }
-        if ($CleanManagedDriveRegistry -and (Test-ManagedAimDriveRegistry -DriveLetter $ltr)) {
-            Set-DefenderPathExclusion -DriveLetter $ltr -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
-            Remove-AimDriveRegistryKeys -DriveLetter $ltr | Out-Null
+        if ($CleanManagedDriveRegistry -and (Test-ManagedAimDriveRegistry -DriveLetter $ltr -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey)) {
+            if ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
+                Set-DefenderPathExclusion -DriveLetter $ltr -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
+            }
+            Remove-CrbVolumeBootHook -DriveLetter $ltr -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey -BootDir $BootDir
+            Remove-AimDriveRegistryKeys -DriveLetter $ltr -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey | Out-Null
         }
     }
 
@@ -686,9 +684,12 @@ function Invoke-DismountAllAimUnits {
 
     if ($CleanManagedDriveRegistry -and (-not [string]::IsNullOrWhiteSpace($PrimaryOldDriveLetter))) {
         $oldClean = Assert-ValidDriveLetter -Letter $PrimaryOldDriveLetter -ParameterName 'OldDriveLetter'
-        if (Test-ManagedAimDriveRegistry -DriveLetter $oldClean) {
-            Set-DefenderPathExclusion -DriveLetter $oldClean -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
-            Remove-AimDriveRegistryKeys -DriveLetter $oldClean | Out-Null
+        if (Test-ManagedAimDriveRegistry -DriveLetter $oldClean -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey) {
+            if ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
+                Set-DefenderPathExclusion -DriveLetter $oldClean -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
+            }
+            Remove-CrbVolumeBootHook -DriveLetter $oldClean -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey -BootDir $BootDir
+            Remove-AimDriveRegistryKeys -DriveLetter $oldClean -RegistryHive $RegistryHive -RegistrySubKey $RegistrySubKey | Out-Null
         }
     }
 
@@ -798,8 +799,15 @@ function Invoke-StagedCleanAimTeardown {
         [int]$DriverUnloadRetryDelayMs = 1000,
 
         [Parameter(Mandatory = $false)]
-        [switch]$SkipDismount
+        [switch]$SkipDismount,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$BootDir = ''
     )
+
+    $shouldTouchBootHook = ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) -or (-not [string]::IsNullOrWhiteSpace($BootDir))
 
     # SECURITY INVARIANT: Never execute any binary from $AimInstallDir.
     # Use ONLY the verified staged aim_ll.exe extracted from $StagedPackage.
@@ -810,7 +818,14 @@ function Invoke-StagedCleanAimTeardown {
 
     # Step 1: Dismount all active AIM virtual disks via verified staged aim_ll.exe
     if (-not $SkipDismount) {
-        Invoke-DismountAllAimUnits -AimLlPath $stagedAimLl -Force:$Force
+        $dismountAllParams = @{
+            AimLlPath = $stagedAimLl
+            Force     = $Force
+        }
+        if (-not [string]::IsNullOrWhiteSpace($BootDir)) { $dismountAllParams['BootDir'] = $BootDir }
+        if ($PSBoundParameters.ContainsKey('RegistryHive')) { $dismountAllParams['RegistryHive'] = $RegistryHive }
+        if ($PSBoundParameters.ContainsKey('AimRegistrySubKey')) { $dismountAllParams['RegistrySubKey'] = $AimRegistrySubKey }
+        Invoke-DismountAllAimUnits @dismountAllParams
     }
 
     # Step 2: Stop AIM services & terminate residual helper processes after dismount succeeded
@@ -883,6 +898,9 @@ function Invoke-StagedCleanAimTeardown {
                 if ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
                     Set-DefenderPathExclusion -DriveLetter $cleanupUpper -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null
                 }
+                if ($shouldTouchBootHook) {
+                    Remove-CrbVolumeBootHook -DriveLetter $cleanupUpper -RegistryHive $RegistryHive -RegistrySubKey $AimRegistrySubKey -BootDir $BootDir
+                }
                 Remove-AimDriveRegistryKeys -DriveLetter $cleanupUpper -RegistryHive $RegistryHive -RegistrySubKey $AimRegistrySubKey | Out-Null
             }
         }
@@ -902,6 +920,23 @@ function Invoke-StagedCleanAimTeardown {
         } | Out-Null
     }
     else {
+        if ($shouldTouchBootHook) {
+            $lettersToCleanHooks = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            if (-not [string]::IsNullOrEmpty($cleanupUpper)) {
+                [void]$lettersToCleanHooks.Add($cleanupUpper)
+            }
+            try {
+                foreach ($regDisk in @(Get-AimRegistryDisks -RegistrySnapshot (Read-AimRegistrySnapshot -RegistryHive $RegistryHive -RegistrySubKey $AimRegistrySubKey))) {
+                    if (-not [string]::IsNullOrWhiteSpace($regDisk.DriveLetter)) {
+                        [void]$lettersToCleanHooks.Add($regDisk.DriveLetter)
+                    }
+                }
+            }
+            catch {}
+            foreach ($hookLtr in @($lettersToCleanHooks)) {
+                Remove-CrbVolumeBootHook -DriveLetter $hookLtr -RegistryHive $RegistryHive -RegistrySubKey $AimRegistrySubKey -BootDir $BootDir
+            }
+        }
         if (-not [string]::IsNullOrEmpty($cleanupUpper) -and $RegistryHive -eq [Microsoft.Win32.RegistryHive]::LocalMachine) {
             if (Test-ManagedAimDriveRegistry -DriveLetter $cleanupUpper -RegistryHive $RegistryHive -RegistrySubKey $AimRegistrySubKey) {
                 Set-DefenderPathExclusion -DriveLetter $cleanupUpper -Enable:$false -NonFatal -AllowRegisteredAim | Out-Null

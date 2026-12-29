@@ -13,7 +13,7 @@ param(
     [Parameter(Mandatory = $false)]
     [ValidateSet(
         'Install', 'Mount', 'Rebuild', 'SetDefenderExclusion', 'SetVolumeLabel',
-        'ApplyInPlaceSettings', 'MoveDriveLetter', 'Unmount', 'UninstallAll',
+        'ApplyInPlaceSettings', 'MoveDriveLetter', 'InitVolumeAcl', 'Unmount', 'UninstallAll',
         'SelfUpdate', 'InstallSelf', 'InspectAimTrust', 'InspectAimCab'
     )]
     [string]$Action = '',
@@ -105,6 +105,14 @@ param(
     [AllowEmptyString()]
     [AllowNull()]
     [string]$TempRelPath = '',
+
+    [Parameter(Mandatory = $false)]
+    [AllowEmptyString()]
+    [AllowNull()]
+    [string]$TempRelPathB64 = '',
+
+    [Parameter(Mandatory = $false)]
+    [switch]$RegisterBootHook,
 
     [Parameter(Mandatory = $false)]
     [AllowEmptyString()]
@@ -517,7 +525,7 @@ function Invoke-ProvisionerMain {
     )
 
     if ([string]::IsNullOrWhiteSpace($Action)) {
-        throw 'Missing required parameter -Action (expected: Install, Mount, Rebuild, SetDefenderExclusion, SetVolumeLabel, ApplyInPlaceSettings, MoveDriveLetter, Unmount, UninstallAll, SelfUpdate, InstallSelf, InspectAimTrust, InspectAimCab).'
+        throw 'Missing required parameter -Action (expected: Install, Mount, Rebuild, SetDefenderExclusion, SetVolumeLabel, ApplyInPlaceSettings, MoveDriveLetter, InitVolumeAcl, Unmount, UninstallAll, SelfUpdate, InstallSelf, InspectAimTrust, InspectAimCab).'
     }
 
     if ($Action -eq 'InspectAimTrust') {
@@ -591,7 +599,7 @@ function Invoke-ProvisionerMain {
         throw '-RefreshTrustedAimHashes cannot be used together with -InstallerPath.'
     }
     if ($RefreshTrustedAimHashes) {
-        if (($Action -in @('Unmount', 'SetDefenderExclusion', 'SetVolumeLabel', 'ApplyInPlaceSettings')) -or $isUninstallDriverFalse) {
+        if (($Action -in @('Unmount', 'SetDefenderExclusion', 'SetVolumeLabel', 'ApplyInPlaceSettings', 'InitVolumeAcl')) -or $isUninstallDriverFalse) {
             throw "-RefreshTrustedAimHashes cannot be used with action '${Action}' without driver uninstall."
         }
         if ([string]::IsNullOrWhiteSpace($ExpectedInstalledDigest) -or (-not [regex]::IsMatch($ExpectedInstalledDigest, '\A[0-9a-fA-F]{64}\z'))) {
@@ -610,13 +618,46 @@ function Invoke-ProvisionerMain {
     else {
         Assert-ValidRebuildTempRamDiskArgs -MigrationModeValue $MigrationMode -InstallerPathValue $InstallerPath -IsCleanReinstall:$CleanReinstall
     }
-    $tempRelActions = @('Install', 'Mount', 'Rebuild', 'MoveDriveLetter', 'ApplyInPlaceSettings')
+    $tempRelActions = @('Install', 'Mount', 'Rebuild', 'MoveDriveLetter', 'ApplyInPlaceSettings', 'InitVolumeAcl')
     if ((-not [string]::IsNullOrWhiteSpace($TempRelPath)) -and ($Action -notin $tempRelActions)) {
         throw "-TempRelPath can only be used with -Action $($tempRelActions -join ', ') (got '${Action}')."
+    }
+    $decodedInitTempRel = $null
+    if (-not [string]::IsNullOrWhiteSpace($TempRelPathB64)) {
+        if ($Action -ne 'InitVolumeAcl') {
+            throw "-TempRelPathB64 can only be used with -Action InitVolumeAcl (got '${Action}')."
+        }
+        if (-not [string]::IsNullOrWhiteSpace($TempRelPath)) {
+            throw '-TempRelPath and -TempRelPathB64 are mutually exclusive.'
+        }
+        if ($TempRelPathB64.Length -gt 512) {
+            throw '-TempRelPathB64 exceeds maximum length (512 characters).'
+        }
+        try {
+            $b64Bytes = [System.Convert]::FromBase64String($TempRelPathB64)
+            $b64Str = ([System.Text.UTF8Encoding]::new($false, $true)).GetString($b64Bytes)
+        }
+        catch {
+            throw "Invalid -TempRelPathB64: $($_.Exception.Message)"
+        }
+        $decodedInitTempRel = Assert-SafeOptionalTempRelPath -TempRelPath $b64Str
+    }
+    if ($RegisterBootHook -and ($Action -ne 'InitVolumeAcl')) {
+        throw "-RegisterBootHook can only be used with -Action InitVolumeAcl (got '${Action}')."
     }
     $newTempRelActions = @('Rebuild', 'MoveDriveLetter', 'ApplyInPlaceSettings')
     if ($BoundParams.ContainsKey('NewTempRelPath') -and ($Action -notin $newTempRelActions)) {
         throw "-NewTempRelPath can only be used with -Action $($newTempRelActions -join ', ') (got '${Action}')."
+    }
+
+    $provInstallDirForInit = if (-not $TestOnlyTrustSource) {
+        $script:DefaultProvisionerInstallDir
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
+        $InstallDir
+    }
+    else {
+        $PSScriptRoot
     }
 
     $provInstallDirForTeardown = if (-not $TestOnlyTrustSource) {
@@ -633,7 +674,8 @@ function Invoke-ProvisionerMain {
     }
 
     $scExe = Get-System32ToolPath -ToolName 'sc.exe'
-    $provMutex = Enter-ProvisionerActiveMutex -UserSid $UserSid -TestOnlyTrustSource:([bool]$TestOnlyTrustSource)
+    $mutexWaitMs = if ($Action -eq 'InitVolumeAcl') { 25000 } else { 0 }
+    $provMutex = Enter-ProvisionerActiveMutex -UserSid $UserSid -WaitTimeoutMs $mutexWaitMs -TestOnlyTrustSource:([bool]$TestOnlyTrustSource)
     $hasExplicitNewTemp = $BoundParams.ContainsKey('NewTempRelPath')
     try {
         switch ($Action) {
@@ -658,6 +700,17 @@ function Invoke-ProvisionerMain {
                     return (Invoke-AimActionMoveDriveLetter -TargetNewTempRelPath $NewTempRelPath)
                 }
                 return (Invoke-AimActionMoveDriveLetter)
+            }
+            'InitVolumeAcl'        {
+                if ($null -ne $decodedInitTempRel) {
+                    return (Invoke-AimActionInitVolumeAcl `
+                        -ProvisionerInstallDir $provInstallDirForInit `
+                        -TempRelPathOverride $decodedInitTempRel `
+                        -TestOnlyTrustSource:([bool]$TestOnlyTrustSource))
+                }
+                return (Invoke-AimActionInitVolumeAcl `
+                    -ProvisionerInstallDir $provInstallDirForInit `
+                    -TestOnlyTrustSource:([bool]$TestOnlyTrustSource))
             }
             'Unmount'              { return (Invoke-AimActionUnmount -ScExe $scExe) }
             'UninstallAll'         {

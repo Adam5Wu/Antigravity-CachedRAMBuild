@@ -14,7 +14,14 @@ import {
   splitSubPathSegments,
   stripBom,
 } from './fsSafe.mjs';
-import { computeRamRoot, getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey, PLUGIN_NAME_RE } from './config.mjs';
+import {
+  computeRamRoot,
+  ensureRamRootLayout,
+  getCrbUserTempDir,
+  getCrbUserTestsDir,
+  getCurrentCrbUserKey,
+  PLUGIN_NAME_RE,
+} from './config.mjs';
 import { scanLocks } from './locks.mjs';
 
 function createEmptyScan() {
@@ -72,12 +79,107 @@ export function createScanner({
   detectCcacheInfo: detectCcacheInfoOverride = null,
   resolveProcessStartTimes = null,
   provisionerCatalog = null,
+  probeProvisionerMutex = null,
+  onBootMutexSettled = null,
 }) {
+  const BOOT_MUTEX_POLL_INTERVAL_MS = 500;
+  const BOOT_MUTEX_WATCH_TIMEOUT_MS = 15000;
   let cachedSystemProbe = null;
   let cachedCcacheInfo = null;
   let cachedCcachePathKey = null;
   let cachedScan = createEmptyScan();
   let rebootRequiredWhileMounted = false;
+  let bootMutexHeld = false;
+  let bootMutexTimer = null;
+  let bootMutexWatcherGen = 0;
+  let watcherRunning = false;
+  let activeWatchScanGen = 0;
+  let scanGen = 0;
+
+  function stopBootMutexWatcher() {
+    bootMutexWatcherGen += 1;
+    watcherRunning = false;
+    if (bootMutexTimer) {
+      clearTimeout(bootMutexTimer);
+      bootMutexTimer = null;
+    }
+  }
+
+  async function probeProvisionerMutexState() {
+    if (typeof probeProvisionerMutex === 'function') {
+      try {
+        const res = await probeProvisionerMutex();
+        return { held: Boolean(res && typeof res === 'object' ? res.held : res), error: false };
+      } catch (err) {
+        console.warn('[scanner] provisioner mutex mock probe failed:', err?.message || err);
+        return { held: false, error: true };
+      }
+    }
+    try {
+      const res = await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
+      return { held: Boolean(res?.held), error: false };
+    } catch (err) {
+      console.warn('[scanner] provisioner mutex probe failed:', err?.message || err);
+      return { held: false, error: true };
+    }
+  }
+
+  function ensureBootMutexWatcher(watchScanGen) {
+    activeWatchScanGen = watchScanGen;
+    if (watcherRunning) return;
+    watcherRunning = true;
+    const myWatcherGen = bootMutexWatcherGen;
+    const deadline = Date.now() + BOOT_MUTEX_WATCH_TIMEOUT_MS;
+
+    const scheduleTick = () => {
+      if (!watcherRunning || myWatcherGen !== bootMutexWatcherGen) return;
+      bootMutexTimer = setTimeout(async () => {
+        bootMutexTimer = null;
+        if (!watcherRunning || myWatcherGen !== bootMutexWatcherGen) return;
+        let held = false;
+        if (Date.now() < deadline) {
+          const probe = await probeProvisionerMutexState();
+          if (!watcherRunning || myWatcherGen !== bootMutexWatcherGen) return;
+          held = Boolean(probe?.held);
+        }
+        if (held && Date.now() < deadline) {
+          scheduleTick();
+          return;
+        }
+        bootMutexHeld = false;
+        const settledGen = activeWatchScanGen;
+        stopBootMutexWatcher();
+        if (settledGen === scanGen && typeof onBootMutexSettled === 'function') {
+          Promise.resolve(onBootMutexSettled()).catch(() => {});
+        }
+      }, BOOT_MUTEX_POLL_INTERVAL_MS);
+      if (typeof bootMutexTimer.unref === 'function') {
+        bootMutexTimer.unref();
+      }
+    };
+
+    scheduleTick();
+  }
+
+  function hasMissingLayoutDirs(ramRoot) {
+    if (!ramRoot) return false;
+    const requiredDirs = [
+      ramRoot,
+      path.join(ramRoot, 'builds'),
+      path.join(ramRoot, 'cache'),
+      path.join(ramRoot, 'cache', 'ccache'),
+      path.join(ramRoot, 'plugins'),
+      path.join(ramRoot, 'temp'),
+      path.join(ramRoot, 'tests'),
+      path.join(ramRoot, 'tests', '.locks'),
+      getCrbUserTempDir(ramRoot),
+      getCrbUserTestsDir(ramRoot),
+    ];
+    for (const dir of requiredDirs) {
+      if (!fs.existsSync(dir)) return true;
+    }
+    return false;
+  }
 
   async function detectSystemEnvironment() {
     let res;
@@ -233,6 +335,8 @@ export function createScanner({
   }
 
   async function discoverAndScanRamDisk(initialConfig, ccacheInfo, { skipProbe = false } = {}) {
+    const currentScanGen = ++scanGen;
+
     if (!skipProbe || !cachedSystemProbe) {
       try {
         cachedSystemProbe = await detectSystemEnvironment();
@@ -240,32 +344,33 @@ export function createScanner({
     }
 
     let config = initialConfig;
-    const driveLetter = config.volume.driveLetter;
+    const initialDriveLetter = config.volume.driveLetter;
     let ramRoot = null;
     let driveRoot = null;
-    if (driveLetter) {
-      driveRoot = `${driveLetter}:\\`;
+    if (initialDriveLetter) {
+      driveRoot = `${initialDriveLetter}:\\`;
       try {
-        ramRoot = computeRamRoot(driveLetter, config.build.rootSubfolder);
+        ramRoot = computeRamRoot(initialDriveLetter, config.build.rootSubfolder);
       } catch {
         ramRoot = driveRoot;
       }
     }
 
-    const mounted = Boolean(driveRoot && fs.existsSync(driveRoot));
-    if (!mounted) {
+    const initialMounted = Boolean(driveRoot && fs.existsSync(driveRoot));
+    if (!initialMounted) {
       rebootRequiredWhileMounted = false;
     }
-    const writable = mounted && (fs.existsSync(ramRoot) ? isVolumeWritable(ramRoot) : isVolumeWritable(driveRoot));
+    const initialWritable =
+      initialMounted && (fs.existsSync(ramRoot) ? isVolumeWritable(ramRoot) : isVolumeWritable(driveRoot));
     const rebootPending = Boolean(cachedSystemProbe?.aimToolkit?.rebootPending);
 
     // Reconcile active vs unmounted / reboot_required transitions atomically using latest disk state
     if (
-      (config.state === 'active' && !mounted) ||
+      (config.state === 'active' && !initialMounted) ||
       ((config.state === 'unmounted' ||
         (config.state === 'reboot_required' && !rebootPending && !rebootRequiredWhileMounted)) &&
-        mounted &&
-        writable &&
+        initialMounted &&
+        initialWritable &&
         !config.pendingJob)
     ) {
       config = await configStore.updateConfigAtomic((fresh) => {
@@ -296,6 +401,52 @@ export function createScanner({
         }
         return null;
       });
+    }
+
+    const driveLetter = config.volume.driveLetter;
+    driveRoot = driveLetter ? `${driveLetter}:\\` : null;
+    ramRoot = null;
+    if (driveLetter) {
+      try {
+        ramRoot = computeRamRoot(driveLetter, config.build.rootSubfolder);
+      } catch {
+        ramRoot = driveRoot;
+      }
+    }
+
+    const mounted = Boolean(driveRoot && fs.existsSync(driveRoot));
+    if (!mounted) {
+      rebootRequiredWhileMounted = false;
+    }
+    const writable =
+      mounted && (ramRoot && fs.existsSync(ramRoot) ? isVolumeWritable(ramRoot) : isVolumeWritable(driveRoot));
+
+    const canAutoLayout = Boolean(config.state === 'active' && !config.pendingJob && mounted && writable);
+    const needsAutoLayout = canAutoLayout && hasMissingLayoutDirs(ramRoot);
+
+    if (!canAutoLayout) {
+      if (currentScanGen === scanGen) {
+        bootMutexHeld = false;
+        stopBootMutexWatcher();
+      }
+    } else if (!skipProbe || needsAutoLayout) {
+      const probe = await probeProvisionerMutexState();
+      if (currentScanGen === scanGen) {
+        if (probe?.held === true) {
+          bootMutexHeld = true;
+          ensureBootMutexWatcher(currentScanGen);
+        } else {
+          bootMutexHeld = false;
+          stopBootMutexWatcher();
+          if (needsAutoLayout && ramRoot) {
+            try {
+              ensureRamRootLayout(ramRoot, config.build.ccacheMaxSizeMB);
+            } catch {}
+          }
+        }
+      }
+    } else if (watcherRunning && currentScanGen === scanGen) {
+      activeWatchScanGen = currentScanGen;
     }
 
     if (!mounted || !ramRoot || !fs.existsSync(ramRoot)) {
@@ -700,5 +851,7 @@ export function createScanner({
     setRebootRequiredWhileMounted: (v) => {
       rebootRequiredWhileMounted = Boolean(v);
     },
+    isBootMutexHeld: () => bootMutexHeld,
+    stopBootMutexWatcher,
   };
 }

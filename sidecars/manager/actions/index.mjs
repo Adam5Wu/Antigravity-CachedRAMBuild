@@ -242,6 +242,7 @@ export function createActionDispatcher(deps) {
     ['mount', installActions.mount],
     ['finishpostrebootmount', installActions.finishPostRebootMount],
     ['applysettings', settingsActions.applySettings],
+    ['repairvolumeacl', settingsActions.repairVolumeAcl],
     ['deletebuild', cleanupActions.deleteBuild],
     ['deleteplugindata', cleanupActions.deletePluginData],
     ['deletetestrun', cleanupActions.deleteTestRun],

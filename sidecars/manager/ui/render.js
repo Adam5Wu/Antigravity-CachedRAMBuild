@@ -422,22 +422,6 @@ export function createRenderController(state, dock, modals, settings) {
       lowWarnEl.classList.add('hidden');
     }
 
-    const aclWarnEl = $('acl-drift-warn');
-    if (aclWarnEl) {
-      const aclDrift = snap?.aclDrift;
-      if (scan.mounted && aclDrift?.drifted) {
-        const dl = aclDrift.driveLetter || snap?.config?.volume?.driveLetter || '?';
-        const issueSummary = Array.isArray(aclDrift.issues) && aclDrift.issues.length > 0
-          ? ` (${aclDrift.issues[0]})`
-          : '';
-        aclWarnEl.textContent = `RAMDisk ACL drift detected on ${dl}:\\${issueSummary}. Remount or Rebuild the RAMDisk to restore strict multi-user permissions.`;
-        aclWarnEl.classList.remove('hidden');
-      } else {
-        aclWarnEl.textContent = '';
-        aclWarnEl.classList.add('hidden');
-      }
-    }
-
     const cs = scan.ccacheStats;
     const hitStr = cs && cs.hitRate != null ? `${cs.hitRate}%` : '—';
     const maxMb = snap.config?.build?.ccacheMaxSizeMB || 2048;
@@ -783,8 +767,14 @@ export function createRenderController(state, dock, modals, settings) {
       clearPersistentDockError({ sync: false });
     }
 
-    $('btn-settings').classList.toggle('hidden', cfg.state === 'dormant');
-    $('btn-settings').setAttribute('aria-expanded', String(ui.settingsOpen));
+    const showDriftDot = Boolean(snap?.aclDrift?.drifted);
+    const settingsBtn = $('btn-settings');
+    if (settingsBtn) {
+      settingsBtn.classList.toggle('hidden', cfg.state === 'dormant');
+      settingsBtn.setAttribute('aria-expanded', String(ui.settingsOpen));
+      settingsBtn.title = showDriftDot ? 'Settings \u2014 RAMDisk permissions need repair' : 'Settings';
+    }
+    $('settings-drift-dot')?.classList.toggle('hidden', !showDriftDot);
 
     const isTransient = cfg.state === 'provisioning' || cfg.state === 'rebuilding';
     const showTransientFallback = isTransient && !snap.activeJob;

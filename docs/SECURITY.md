@@ -43,15 +43,16 @@ AIM Toolkit distributions pair Arsenal Authenticode-signed components (`aim_ll.e
 4. **Staged Clean Teardown**: Clean reinstall never executes untrusted binaries from AIM's install folder; it uses only verified staged tools, removes stale DriverStore OEM packages via `pnputil.exe`, cleans empty service keys, and purges folders reparse-safely.
 5. **Action-Scoped Enforcement**:
 
-| Action | Case / Flags | Trust & Signature Enforcement |
-|---|---|---|
-| SelfUpdate | Protocol & optional Tag / BestEffort | Locked GitHub HTTPS + checksum verification, downgrade refusal, dual mutex handoff. |
-| InstallSelf | Local zip or dir + optional alignment | Admin role check (unless test-only), non-UNC input, ZipSlip + exact 11-file + ADS checks, protected ACL + data-only copy. |
-| InspectAimTrust / Cab | Read-only Medium IL | Non-throwing Authenticode, snapshot, HKLM digest, and authoritative catalog checks (zero HKLM writes). |
-| Install / Mount / Move | Active or installer paths | Verified package extraction or `Assert-InstalledAimTrusted` before any registry, service, or mount mutations. |
-| Rebuild | With or without installer | Verified staging, dismount + zero-unit / zero-process verification, driver-change teardown, and trusted mount. |
-| Unmount / Label / Defender | Signed-only escape hatch | `Test-AimLlSigned` Authenticode only so unsigned tool drift never blocks teardown, label edits, or Defender toggles. |
-| UninstallAll | With or without driver uninstall | Verified driver uninstall removes HKLM trust store, Program Files provisioner, and ProgramData staging; dismount-only stays signed-only. |
+| Action / Case | Trust & Signature Enforcement |
+|---|---|
+| SelfUpdate | Locked GitHub HTTPS + checksum verification, downgrade refusal, dual mutex handoff. |
+| InstallSelf | Admin role check (unless test-only), non-UNC input, ZipSlip + exact 11-file + ADS checks, protected ACL + data-only copy. |
+| InspectAimTrust / Cab | Non-throwing Authenticode, snapshot, HKLM digest, and authoritative catalog checks (zero HKLM writes). |
+| Install / Mount / Move | Verified package extraction or `Assert-InstalledAimTrusted` before any registry, service, or mount mutations. |
+| Rebuild | Verified staging, dismount + zero-unit / zero-process verification, driver-change teardown, and trusted mount. |
+| InitVolumeAcl | Boot mode runs 25 s mutex wait, 25 s settle loop, and `Test-AimLlSigned` + volume check; interactive `-RegisterBootHook` enforces Program Files / admin-ACL HKLM guard. |
+| Unmount / Label / Defender | Signed-only escape hatch (`Test-AimLlSigned` Authenticode only) so unsigned tool drift never blocks teardown, label edits, or Defender toggles. |
+| UninstallAll | Verified driver uninstall removes HKLM trust store, Program Files provisioner, ProgramData (`boot\` and staging), and boot hooks; dismount-only stays signed-only. |
 
 ### Accepted Residual & Test-Only Boundaries
 
@@ -61,23 +62,26 @@ AIM Toolkit distributions pair Arsenal Authenticode-signed components (`aim_ll.e
 
 ---
 
-## 3. Staging ACLs, Copy-to-Hash TOCTOU & Archive Guards
+## 3. Staging ACLs, ProgramData Boundary, TOCTOU & Archive Guards
 
-- **Admin-Only Staging Base (`Assert-AdminOnlyStagingBase`)**: Verifies the staging root and ancestors have zero reparse points, admin ownership, zero non-admin write ACEs, and protected inheritance, falling back to hardened parent-and-child `C:\ProgramData\CachedRamBuild\stage\` with cleanup.
+- **ProgramData Boundary (`C:\ProgramData\CachedRamBuild\`)**: All four writers (`Set-CrbProgramDataRootAcl` in `AimVolume.ps1`, `Assert-AdminOnlyStagingBase` in `AimInstaller.ps1`, `New-OnDiskStagingRunDir` in `AimVolume.ps1`, and `buildBootstrapTrampoline` in `elevatedClient.mjs`) enforce a protected Administrators-owned root granting SYSTEM and Administrators FullControl and `BUILTIN\Users` solely non-inheritable `Traverse, ReadAttributes` (zero `ListDirectory`, `ReadPermissions`, or write/delete rights). This lets Medium-IL discovery inspect the boot hook path without exposing staging trees.
+- **Admin-Only Staging (`stage\` and `staging\`)**: `Assert-AdminOnlyStagingBase` verifies the staging root and ancestors have zero reparse points, admin ownership, zero non-admin write ACEs, and protected inheritance, falling back to hardened `C:\ProgramData\CachedRamBuild\stage\` (`SYSTEM` and `Administrators` only). `New-OnDiskStagingRunDir` restricts OnDisk migration staging solely to `C:\ProgramData\CachedRamBuild\staging\`, granting the invoking user SID access only inside `STAGED_DATA_PRESERVED` recovery exits after elevated operations stop.
 - **Copy-to-Hash TOCTOU Closure**: Installer packages are validated via `Assert-SafeLocalPathChain`, opened once with read lock, streamed into admin-only staging, stripped of `:Zone.Identifier`, and SHA-256 verified exclusively on the staged copy.
-- **Exclusive ProgramData OnDisk Migration Staging**: `probe-migration.ps1` and `New-OnDiskStagingRunDir` permit OnDisk migration staging solely under `C:\ProgramData\CachedRamBuild\staging`. Run directories strip inheritance and grant FullControl only to SYSTEM and Administrators during active migration; the invoking user SID receives access solely inside `STAGED_DATA_PRESERVED` recovery exits after elevated operations stop.
 - **Download, Zip & Picker Guards**: Rejects UNC paths, HTML interstitials, size/hash mismatches, ZipSlip traversals, and post-extract reparse points or unexpected streams.
 
 ---
 
-## 4. Multi-User Volume ACLs, Defender & Reparse-Safe Controls
+## 4. Multi-User Volume ACLs, Boot Auto-Initialization & Reparse-Safe Controls
 
-- **Admin-Only Mount-to-Restore**: Newly mounted `R:\` and `CRB_STAGE` volumes strip defaults and stay strictly SYSTEM/Administrators-only throughout robocopy restore.
-- **Steady-State Multi-User ACLs**: After restore finishes, `Set-RamDiskSteadyStateAcl` applies three protected ACL roles with SYSTEM, Administrators, and CREATOR OWNER FullControl:
-  - **Standard** (root, builds, cache, plugins): Authenticated Users receive ReadAndExecute plus non-inheritable CreateDirectories (no CreateFiles).
-  - **PrivateUserParent** (`temp` and `tests`): Authenticated Users receive non-inheritable CreateDirectories, Traverse, ReadAttributes, and ReadPermissions (`This folder only`), omitting directory listing and extended attributes so non-elevated discovery can read ACLs while `temp\<userKey>` and `tests\<userKey>` stay private per user.
-  - **SharedLocksDir** (`tests\.locks`): Authenticated Users receive inherited ReadAndExecute plus non-inheritable CreateFiles (`This folder only`), forbidding inheritable CreateFiles and omitting CreateDirectories so users can read all lock files and manage only their own locks without overwriting or deleting another user's locks.
-- **Pre-Upgrade Drift, Defender & Reparse Safety**: Mount, Rebuild, and `detect-env.ps1` audit steady-state compliance across active volumes (`-RequireLayoutDirs` flags missing `tests` or `tests\.locks` as `aclDrift`). Defender exclusions refuse `C:` and apply only to verified AIM volumes. All PowerShell and Node.js deletions inspect reparse points before descending, test scratch initialization verifies `tests`, `tests\.locks`, `tests\<userKey>`, and run directories are non-reparse, and `hasUnresolvedTestLocks` fails closed on unparseable or incomplete test locks before pruning.
+- **Admin-Only Mount-to-Restore**: Newly mounted `R:\` and `CRB_STAGE` volumes strip defaults and stay strictly SYSTEM/Administrators-only throughout robocopy restore (and `-AdminOnly` staging mounts skip boot-hook registration).
+- **Simplified 4-Role / 3-Boundary Steady-State ACLs**: After restore finishes, `Set-RamDiskSteadyStateAcl` protects `temp\` and `tests\` first (so `Users:(OI)(CI)RX` never transiently propagates into existing per-user trees), then protects volume root `R:\`, leaving only three protected boundaries (`AreAccessRulesProtected = $true`: root, `temp\`, and `tests\`). All inheriting roles perform a two-step `SetOwner` to Administrators before unprotecting so no prior non-admin owner retains `WRITE_DAC` or `WRITE_OWNER`:
+  - **Root** (`R:\`, protected): SYSTEM FullControl, Administrators FullControl, CREATOR OWNER `(OI)(CI)(IO)F`, `BUILTIN\Users:(OI)(CI)RX`, and `Authenticated Users:(None) CreateFiles, CreateDirectories`.
+  - **SharedContainer** (`<rootSubfolder>\`, `builds\`, `cache\`, `plugins\`, unprotected): Inherits SYSTEM, Administrators, CREATOR OWNER, and `BUILTIN\Users:(OI)(CI)RX` from root, adding explicit `Authenticated Users:(None) CreateFiles, CreateDirectories`. User-created child folders do not grant cross-user create rights.
+  - **PrivateUserParent** (`temp\` and `tests\`, protected): Breaks `Users:(OI)(CI)RX` inheritance and grants `BUILTIN\Users:(None) RX` plus `Authenticated Users:(None) CreateFiles, CreateDirectories`, keeping `temp\<userKey>` and `tests\<userKey>` private per user.
+  - **SharedLocksDir** (`tests\.locks\`, unprotected): Inherits SYSTEM, Administrators, and CREATOR OWNER FullControl, adding explicit `BUILTIN\Users:(OI)(CI)RX` and `Authenticated Users:(None) CreateFiles` (omitting `CreateDirectories`) so users can read all lock files while deleting only their own.
+- **Fail-Closed ACL Auditing**: `Test-CrbSingleSteadyStateAclTarget` rejects any Deny ACE, any inheritable `Authenticated Users` ACE across all four roles, and any `0x50000000L` generic write masks (`0x500D0156L` for Users, `0x500D0150L` for Authenticated Users), while unconditionally allowing kernel-materialized inherited `Owner:(None)F` ACEs on inheriting roles (`SharedContainer`, `SharedLocksDir`).
+- **Boot-Time Auto-Initialization & Boot-Hook Guards**: Managed mounts register `AIMtkRD` `RunObject` / `<Drive>_RunObject` pointing to `C:\ProgramData\CachedRamBuild\boot\boot-<Drive>.cmd` (inside a protected `boot\` directory granting `BUILTIN\Users:(OI)(CI)RX`). Before writing, `Set-CrbVolumeBootHook` refuses `-TestOnlyTrustSource` or non-Program-Files provisioner paths on production `HKLM`, reparse-safely deletes and recreates pre-existing `.cmd` files under a fresh non-protected `FileSecurity`, and strips unexpected alternate data streams. At boot, `InitVolumeAcl` (with `-TempRelPathB64`) waits up to 25 s on the active provisioner mutex and up to 25 s for NTFS volume readiness, verifies `Test-AimLlSigned` and active AIM disk identity, applies steady-state ACLs, and logs boot failures to the Windows `Application` Event Log (source `CachedRamBuild`, Event ID 1001). `Test-CrbVolumeBootHook` verifies registry persistence, non-reparse paths, `boot\` ACLs, file owner/ACLs/ADS, and exact script contents at Medium IL (`cimOnly` flags missing AIM registry persistence).
+- **Defender & Reparse Safety**: Active discovery audits both steady-state ACLs and boot hooks (`aclDrift` is suppressed while `InitVolumeAcl` holds the provisioner mutex). Defender exclusions refuse `C:` and apply only to verified AIM volumes. All PowerShell and Node.js deletions inspect reparse points before descending, test scratch initialization verifies `tests`, `tests\.locks`, `tests\<userKey>`, and run directories are non-reparse, and `hasUnresolvedTestLocks` fails closed on unparseable or incomplete test locks before pruning.
 
 ---
 

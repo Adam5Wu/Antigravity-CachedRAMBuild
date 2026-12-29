@@ -67,6 +67,7 @@ try {
         $metaJson = ([System.IO.File]::ReadAllText($metaPath, $utf8Strict)) | ConvertFrom-Json
 
         Assert-True (-not [string]::IsNullOrWhiteSpace([string]$pluginJson.version)) "plugin.json.version must be non-empty"
+        Assert-Equal ([string]$pluginJson.version) "3.0.0" "Canonical version must remain 3.0.0"
         Assert-Equal ([string]$pkgJson.version) ([string]$pluginJson.version) "package.json.version must match plugin.json.version"
         Assert-Equal ([string]$metaJson.version) ([string]$pluginJson.version) "manifest-meta.json.version must match plugin.json.version"
         Assert-Equal ([string]$metaJson.releaseTag) ("v" + [string]$metaJson.version) "manifest-meta.json.releaseTag must match v<version>"

@@ -192,6 +192,7 @@ export async function startManager(options = {}) {
   let stateSeq = 1;
   const streamWaiters = new Set();
   let backgroundRefreshPromise = null;
+  let backgroundRefreshPending = false;
   let closed = false;
   let activeUiJob = null;
   let lastJobLogReplaceable = false;
@@ -298,6 +299,8 @@ export async function startManager(options = {}) {
     detectCcacheInfo: options.detectCcacheInfo,
     resolveProcessStartTimes: options.resolveProcessStartTimes,
     provisionerCatalog,
+    probeProvisionerMutex: options.probeProvisionerMutex,
+    onBootMutexSettled: () => scheduleBackgroundRefresh(),
   });
 
   const installer = createInstaller({
@@ -384,23 +387,38 @@ export async function startManager(options = {}) {
     const activeDisk = activeDriveUpper
       ? detectedAimDisks.find((d) => String(d.driveLetter).toUpperCase() === activeDriveUpper) || null
       : null;
+    const canReportAclDrift =
+      config.state === 'active' &&
+      config.ownershipMode === 'managed' &&
+      Boolean(activeDisk?.mounted) &&
+      !scanner.isBootMutexHeld();
     const activeAcl = activeDisk?.steadyStateAcl || null;
-    const aclDrift =
-      activeDisk?.mounted && activeAcl && activeAcl.compliant === false
-        ? {
-            drifted: true,
-            driveLetter: activeDisk.driveLetter,
-            issues: Array.isArray(activeAcl.issues)
-              ? activeAcl.issues
-              : Array.isArray(activeAcl.reasons)
-                ? activeAcl.reasons
-                : [],
-          }
-        : {
-            drifted: false,
-            driveLetter: activeDisk?.driveLetter || activeDriveUpper || null,
-            issues: [],
-          };
+    const activeBootHook = activeDisk?.bootHook || null;
+    const aclDrifted = Boolean(
+      canReportAclDrift &&
+        (activeAcl?.compliant === false || activeBootHook?.compliant === false)
+    );
+    const aclIssues = [];
+    if (aclDrifted) {
+      const steadyIssues = Array.isArray(activeAcl?.issues)
+        ? activeAcl.issues
+        : Array.isArray(activeAcl?.reasons)
+          ? activeAcl.reasons
+          : [];
+      const bootIssues = Array.isArray(activeBootHook?.reasons) ? activeBootHook.reasons : [];
+      for (const item of [...steadyIssues, ...bootIssues]) {
+        const msg = typeof item === 'string' ? item.trim() : String(item ?? '').trim();
+        if (msg && !aclIssues.includes(msg)) {
+          aclIssues.push(msg);
+        }
+      }
+    }
+    const aclDrift = {
+      drifted: aclDrifted,
+      driveLetter: activeDisk?.driveLetter || activeDriveUpper || null,
+      issues: aclIssues,
+      cimOnly: Boolean(canReportAclDrift && activeBootHook?.cimOnly),
+    };
     const otherAimDisks = detectedAimDisks.filter(
       (d) => !activeDriveUpper || String(d.driveLetter).toUpperCase() !== activeDriveUpper
     );
@@ -492,7 +510,11 @@ export async function startManager(options = {}) {
   }
 
   function scheduleBackgroundRefresh() {
-    if (closed || backgroundRefreshPromise) return backgroundRefreshPromise;
+    if (closed) return backgroundRefreshPromise;
+    if (backgroundRefreshPromise) {
+      backgroundRefreshPending = true;
+      return backgroundRefreshPromise;
+    }
     backgroundRefreshPromise = buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false })
       .then((snap) => {
         if (!closed) bumpSeq();
@@ -501,6 +523,10 @@ export async function startManager(options = {}) {
       .catch(() => null)
       .finally(() => {
         backgroundRefreshPromise = null;
+        if (backgroundRefreshPending && !closed) {
+          backgroundRefreshPending = false;
+          scheduleBackgroundRefresh();
+        }
       });
     return backgroundRefreshPromise;
   }
@@ -625,7 +651,9 @@ export async function startManager(options = {}) {
   async function closeResources() {
     if (closed) return;
     closed = true;
+    backgroundRefreshPending = false;
     elevatedClient.stopReconcilePoll();
+    scanner.stopBootMutexWatcher();
     for (const w of streamWaiters) {
       clearTimeout(w.timer);
       w.resolve(false);

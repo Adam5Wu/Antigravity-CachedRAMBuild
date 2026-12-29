@@ -244,6 +244,24 @@ export function createEventsController({ state, dock, modals, settings, render }
       else syncFloatingDock();
     });
 
+    $('btn-repair-acl')?.addEventListener('click', () => {
+      if (isViewLocked()) return;
+      return runOperation(
+        'repair-volume-acl',
+        {},
+        {
+          lockView: true,
+          progressDelayMs: 0,
+          title: 'Repairing RAMDisk Permissions',
+          initialMessage: 'Repairing RAMDisk permissions and boot auto-initialization\u2026',
+          completionMessage: (okRes) => okRes?.warning || 'RAMDisk permissions and boot auto-initialization repaired.',
+          errorTitle: 'Failed to Repair RAMDisk Permissions',
+          persistentError: false,
+          successToast: (okRes) => okRes?.warning || 'RAMDisk permissions repaired.',
+        }
+      );
+    });
+
     $('adopt-disk-select')?.addEventListener('change', () => {
       if (ui.snapshot) renderDormant(ui.snapshot);
     });

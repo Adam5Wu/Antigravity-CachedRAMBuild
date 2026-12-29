@@ -223,10 +223,25 @@ Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
             Assert-Equal (Assert-AdminOnlyStagingBase -CandidatePath $admChild -NoFallback) $admChild "Assert-AdminOnlyStagingBase must accept inheriting child under protected admin-only parent"
 
             $fbCustom = Join-Path $testRoot "adm_fb_parent\stage"
+            $fbParent = Split-Path -Parent $fbCustom
             $fbRes = Assert-AdminOnlyStagingBase -CandidatePath $userTempDir -FallbackPath $fbCustom
             Assert-Equal $fbRes $fbCustom "Hardened parent+child fallback returned unexpected path"
-            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path (Split-Path -Parent $fbCustom) -RequireDirectProtection) $true "Fallback parent must have direct protection"
+            Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $fbParent -RequireDirectProtection) $true "Fallback parent must have direct protection"
             Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $fbCustom -RequireDirectProtection) $true "Fallback child must have direct protection"
+
+            $fbParentSec = [System.IO.Directory]::GetAccessControl($fbParent, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
+            Assert-True $fbParentSec.AreAccessRulesProtected "Fallback parent must protect ACL inheritance"
+            $fbParentUsers = @($fbParentSec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' })
+            Assert-Equal $fbParentUsers.Count 1 "Fallback parent must grant exactly 1 BUILTIN\Users Traverse|ReadAttributes ACE"
+            $fbParentBits = ([int64][int]$fbParentUsers[0].FileSystemRights) -band 0xFFFFFFFFL
+            Assert-Equal $fbParentUsers[0].InheritanceFlags ([System.Security.AccessControl.InheritanceFlags]::None) "Fallback parent Users ACE must be InheritanceFlags::None"
+            Assert-True (($fbParentBits -band [int64]0xA0L) -eq [int64]0xA0L) "Fallback parent Users ACE must include Traverse|ReadAttributes (0xA0)"
+            Assert-Equal ($fbParentBits -band [int64]0x500F015FL) ([int64]0) "Fallback parent Users ACE must not grant ListDirectory, ReadPermissions, or write/delete rights"
+
+            $fbChildSec = [System.IO.Directory]::GetAccessControl($fbCustom, ([System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access))
+            Assert-True $fbChildSec.AreAccessRulesProtected "Fallback stage child must protect ACL inheritance"
+            $fbChildNonAdmin = @($fbChildSec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -notin @('S-1-5-18', 'S-1-5-32-544') })
+            Assert-Equal $fbChildNonAdmin.Count 0 "Fallback stage child must remain strictly SYSTEM + Administrators only"
         }
 
         $extractCheckDir = Join-Path $testRoot "extract_tree_check"
@@ -591,8 +606,10 @@ function Set-DefenderPathExclusion { param([string]`$DriveLetter, [switch]`$Enab
 function Get-OtherAimDisks { param([string]`$ExcludeDriveLetter) return @() }
 function Invoke-CleanupEmptyAimServices { param([string]`$ScExe) }
 function Get-TargetRamDynProcessIds { param([string]`$DriveLetter) return @() }
-function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter) return `$false }
-function Remove-AimDriveRegistryKeys { param([string]`$DriveLetter) return @() }
+function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='') return `$false }
+`$script:removedBootHooks = New-Object System.Collections.Generic.List[string]
+function Remove-CrbVolumeBootHook { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='') `$script:removedBootHooks.Add(`$DriveLetter) }
+function Remove-AimDriveRegistryKeys { param([string]`$DriveLetter, `$RegistryHive=`$null, [string]`$RegistrySubKey='') return @() }
 
 `$Action = 'SetDefenderExclusion'
 `$DriveLetter = '$testEscDrive'
@@ -609,6 +626,7 @@ if ((Invoke-ProvisionerMain -BoundParams @{}) -ne 0) { throw 'Unmount failed und
 `$UninstallDriver = `$false
 if ((Invoke-ProvisionerMain -BoundParams @{ UninstallDriver = `$false }) -ne 0) { throw 'UninstallAll -UninstallDriver:false failed under unsigned drift' }
 if (`$script:signedCalls -lt 3) { throw "Expected Test-AimLlSigned to run on all 3 signed-only actions (got `$script:signedCalls)" }
+if (`$script:removedBootHooks -notcontains '$testEscDrive') { throw 'Unmount/UninstallAll must invoke Remove-CrbVolumeBootHook' }
 
 Set-Item -Path Function:\Test-AimLlSigned -Value `$origTestAimLlSigned
 `$script:failSigFor = 'aim_ll.exe'
@@ -769,13 +787,21 @@ try {
 if (-not `$threwBad) { throw 'Mismatched unrecorded install must throw AIM_TRUST_UNRECORDED' }
 
 `$stageExt = Join-Path '$testRoot' 'staged_teardown_ext'
+`$seedBootDir = Join-Path '$testRoot' 'staged_teardown_boot'
 [System.IO.Directory]::CreateDirectory(`$stageExt) | Out-Null
+[System.IO.Directory]::CreateDirectory(`$seedBootDir) | Out-Null
 [System.IO.File]::WriteAllText((Join-Path `$stageExt 'aim_ll.exe'), 'MZ-staged')
 `$aimTkSub = '$hkcuSeed\AIM-tk'
 Write-AimDriveRegistryKeys -DriveLetter 'R' -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'CRB' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
 Write-AimDriveRegistryKeys -DriveLetter 'S' -SizeGB 2 -Dynamic 1 -BlockSizeExp 17 -Label 'EXT' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
+`$bootR = Join-Path `$seedBootDir 'boot-R.cmd'
+`$bootS = Join-Path `$seedBootDir 'boot-S.cmd'
+[System.IO.File]::WriteAllText(`$bootR, '@echo off')
+[System.IO.File]::WriteAllText(`$bootS, '@echo off')
 `$akSeed = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$true)
 `$akSeed.SetValue('DriverVersion', '20251022', [Microsoft.Win32.RegistryValueKind]::String)
+`$akSeed.SetValue('R_RunObject', `$bootR, [Microsoft.Win32.RegistryValueKind]::String)
+`$akSeed.SetValue('S_RunObject', `$bootS, [Microsoft.Win32.RegistryValueKind]::String)
 `$akSeed.Close()
 `$fakePkg = [pscustomobject]@{ StageDir = `$stageExt; ExtractDir = `$stageExt }
 if (-not (Get-Command Get-CimAimDisks).Parameters.ContainsKey('ExcludeDriveUpper')) { throw 'Get-CimAimDisks must declare -ExcludeDriveUpper' }
@@ -790,16 +816,22 @@ function Get-CimAimDisks { param([string]`$ExcludeDriveUpper='') return @() }
 function Get-RamDynProcessDisks { param([string]`$ExcludeDriveUpper='') return @() }
 function Get-Service { param([string]`$Name, [string]`$ErrorAction='') return `$null }
 
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -CleanupDriveLetter 'R' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -CleanupDriveLetter 'R' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -BootDir `$seedBootDir -DriverUnloadRetryDelayMs 0
 foreach (`$cp in `$script:nativeCalls) {
     if (`$cp.StartsWith(`$aimDir, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Invoke-StagedCleanAimTeardown executed on-disk binary: `$cp"
     }
 }
 if (([System.IO.Directory]::GetFileSystemEntries(`$aimDir)).Count -ne 0) { throw 'AimInstallDir was not purged by staged teardown' }
+if ([System.IO.File]::Exists(`$bootR)) { throw 'PreserveExternalAimConfig must remove boot-R.cmd for CleanupDriveLetter=R' }
+if (-not [System.IO.File]::Exists(`$bootS)) { throw 'PreserveExternalAimConfig must preserve boot-S.cmd for external drive S' }
 `$ak = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
 if (`$null -eq `$ak -or `$null -ne `$ak.GetValue('R_DriveSize', `$null) -or `$null -eq `$ak.GetValue('S_DriveSize', `$null)) {
     throw 'PreserveExternalAimConfig did not preserve S_* while removing R_*'
+}
+if (`$ak.GetValue('S_RunObject', '') -ne `$bootS) {
+    `$ak.Close()
+    throw 'PreserveExternalAimConfig must preserve S_RunObject'
 }
 if (`$null -ne `$ak.GetValue('DriverVersion', `$null)) {
     `$ak.Close()
@@ -812,9 +844,10 @@ if (`$null -ne `$ukCheck) {
     throw 'PreserveExternalAimConfig must delete Uninstall\AIM-tk so config.exe performs a clean reinstall'
 }
 
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -BootDir `$seedBootDir -DriverUnloadRetryDelayMs 0
 `$ak2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(`$aimTkSub, `$false)
 if (`$null -ne `$ak2) { `$ak2.Close(); throw 'Full clean teardown must remove AIM-tk key' }
+if ([System.IO.File]::Exists(`$bootS)) { throw 'Full clean teardown must remove remaining boot-S.cmd' }
 
 `$testFreeLtr = '$testFreeLtr'
 function Get-CimInstance { param([string]`$ClassName='', [string]`$Filter='', [string]`$ErrorAction='') return @() }
@@ -837,7 +870,7 @@ function Invoke-NativeProcess {
     }
     return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
 }
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -BootDir `$seedBootDir
 if (`$script:dismountArgs -notcontains "-d -m `${testFreeLtr}:") {
     throw ("Expected -d -m `${testFreeLtr}: in staged teardown dismount args, got: " + (`$script:dismountArgs -join ', '))
 }
@@ -918,8 +951,10 @@ function Invoke-NativeProcess {
     }
     return [pscustomobject]@{ ExitCode = 0; StdOut = ''; StdErr = '' }
 }
+`$retryBootDir = Join-Path '$testRoot' 'staged_retry_boot'
+[System.IO.Directory]::CreateDirectory(`$retryBootDir) | Out-Null
 `$retryWarns = @()
-Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -DriverUnloadRetryDelayMs 0 -WarningVariable retryWarns 3>`$null
+Invoke-StagedCleanAimTeardown -StagedPackage `$fakePkg -ScExe 'sc.exe' -PreserveExternalAimConfig -AimInstallDir `$aimDir -RegistryHive `$hive -TrustedRegistrySubKey `$trustSub -AimRegistrySubKey `$aimTkSub -UninstallSubKey `$uninstSub -BootDir `$retryBootDir -DriverUnloadRetryDelayMs 0 -WarningVariable retryWarns 3>`$null
 if (`$script:uninstCalls -ne 2) { throw "Expected 2 --uninstall calls on exit-3 retry, got `$script:uninstCalls" }
 if (`$retryWarns.Count -ne 0) { throw "Expected zero warnings when --uninstall retry succeeds, got: `$(`$retryWarns -join '; ')" }
 
