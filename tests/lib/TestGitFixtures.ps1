@@ -137,3 +137,28 @@ function Invoke-GitStrict {
     }
     return $out.Trim()
 }
+
+if (-not (Get-Command 'Test-IsSubPath' -ErrorAction SilentlyContinue)) {
+    function Test-IsSubPath {
+        [CmdletBinding()]
+        param(
+            [Parameter(Mandatory = $true)]
+            [string]$ParentPath,
+
+            [Parameter(Mandatory = $true)]
+            [string]$ChildPath
+        )
+
+        $normParent = [System.IO.Path]::GetFullPath($ParentPath)
+        if ($normParent.Length -gt 3) { $normParent = $normParent.TrimEnd('\', '/') }
+        $normChild = [System.IO.Path]::GetFullPath($ChildPath)
+        if ($normChild.Length -gt 3) { $normChild = $normChild.TrimEnd('\', '/') }
+
+        if ($normChild.Equals($normParent, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+
+        $prefix = $normParent.TrimEnd('\') + '\'
+        return $normChild.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+}

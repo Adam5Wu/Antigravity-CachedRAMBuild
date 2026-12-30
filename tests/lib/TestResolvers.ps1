@@ -13,17 +13,6 @@ if (-not [System.IO.File]::Exists($_crbTestCliResolversPath)) {
 . $_crbTestCliResolversPath
 Remove-Variable -Name _crbTestCliResolversPath -ErrorAction SilentlyContinue
 
-function Resolve-AnyPython {
-    return (Resolve-PythonToolCommand)
-}
-
-function Resolve-SidecarLoaderUri {
-    param(
-        [switch]$Optional
-    )
-    return (Resolve-SidecarSdkLoaderUri -Optional:$Optional)
-}
-
 function Resolve-EspRemoteSerialRoot {
     [CmdletBinding()]
     param(
@@ -65,44 +54,7 @@ function Resolve-PyserialPython {
     [CmdletBinding()]
     param()
 
-    if (-not [string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON) -and [System.IO.File]::Exists($env:SERIAL_MONITOR_PYTHON)) {
-        return $env:SERIAL_MONITOR_PYTHON
-    }
-
-    $candidates = @(
-        (Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe'),
-        (Join-Path $env:APPDATA 'uv\tools\platformio\Scripts\python.exe'),
-        (Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\versions\platformio\Scripts\python.exe'),
-        (Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\platformio\Scripts\python.exe'),
-        (Join-Path $env:USERPROFILE 'pipx\venvs\platformio\Scripts\python.exe'),
-        'python',
-        'py'
-    )
-    foreach ($c in $candidates) {
-        if ([string]::IsNullOrWhiteSpace($c)) { continue }
-        try {
-            $exePath = $c
-            if ($c -notin @('python', 'py')) {
-                if (-not [System.IO.File]::Exists($c)) { continue }
-            }
-            else {
-                $cmd = Get-Command $c -ErrorAction SilentlyContinue
-                if ($null -eq $cmd) { continue }
-                $exePath = $cmd.Source
-            }
-            $prevEap = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                & $exePath -B -c 'import serial' 2>$null
-                if ($LASTEXITCODE -eq 0) { return $exePath }
-            }
-            finally {
-                $ErrorActionPreference = $prevEap
-            }
-        }
-        catch {}
-    }
-    return $null
+    return (Resolve-PythonToolCommand -RequireModule 'serial' -Optional)
 }
 
 $script:CrbArgProbeSource = @'

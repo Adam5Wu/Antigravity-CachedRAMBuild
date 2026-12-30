@@ -17,125 +17,8 @@ $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
 . (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
 Initialize-CrbTestCounters
-
-function Invoke-TestProvisionerCliInProcess {
-    param(
-        [string[]]$CliArgs,
-        [string]$TargetPath = $provPath
-    )
-    $effectiveArgs = New-Object System.Collections.Generic.List[string]
-    foreach ($a in @($CliArgs)) { $effectiveArgs.Add([string]$a) }
-    $effectiveArgs.Add('-TestOnlyTrustSource')
-    if ($null -eq $script:cliRunspaceSess) {
-        return Invoke-ProvisionerCliInProcess -ProvisionerPath $TargetPath -CliArgs @($effectiveArgs.ToArray())
-    }
-    $paramMap = @{}
-    $rawArgs = @($effectiveArgs.ToArray())
-    for ($i = 0; $i -lt $rawArgs.Count; $i++) {
-        $tok = [string]$rawArgs[$i]
-        if ($tok -notmatch '^-([A-Za-z][A-Za-z0-9_]*)(?::(.*))?$') {
-            throw "Unsupported CLI argument token '$tok' (expected -Name or -Name:Value)."
-        }
-        $name = $Matches[1]
-        if ($Matches.ContainsKey(2)) {
-            $rawVal = [string]$Matches[2]
-            if ($rawVal -ieq 'true' -or $rawVal -ieq '$true') {
-                $paramMap[$name] = $true
-            }
-            elseif ($rawVal -ieq 'false' -or $rawVal -ieq '$false') {
-                $paramMap[$name] = $false
-            }
-            else {
-                $paramMap[$name] = $rawVal
-            }
-        }
-        elseif (($i + 1 -ge $rawArgs.Count) -or ([string]$rawArgs[$i + 1] -match '^-[A-Za-z]')) {
-            $paramMap[$name] = $true
-        }
-        else {
-            $paramMap[$name] = [string]$rawArgs[$i + 1]
-            $i++
-        }
-    }
-    $escapedPath = $TargetPath.Replace("'", "''")
-    $cliScript = "& '$escapedPath' @CRB_CliParams`nif (-not `$?) { if (`$null -ne `$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; exit 1 }"
-    return Invoke-InRunspaceSession -Session $script:cliRunspaceSess -CaptureConsoleStreams -Variables @{ CRB_CliParams = $paramMap } -ScriptText $cliScript
-}
-
-function Invoke-ProvisionerDotSourcedChild {
-    param([string]$BodyScript)
-    $fullScript = @"
-`$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-Add-Type -AssemblyName System.ServiceProcess
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-$BodyScript
-"@
-    return Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText $fullScript
-}
-
-function Reset-TestDirectoryAclTree {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$RootPath
-    )
-    if (-not [System.IO.Directory]::Exists($RootPath)) {
-        return
-    }
-    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $inh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
-    $meRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $me,
-        [System.Security.AccessControl.FileSystemRights]::FullControl,
-        $inh,
-        [System.Security.AccessControl.PropagationFlags]::None,
-        [System.Security.AccessControl.AccessControlType]::Allow
-    )
-    $stack = New-Object System.Collections.Generic.Stack[string]
-    $stack.Push($RootPath)
-    while ($stack.Count -gt 0) {
-        $cur = $stack.Pop()
-        try {
-            $attrs = [System.IO.File]::GetAttributes($cur)
-            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                continue
-            }
-            $sec = [System.IO.Directory]::GetAccessControl($cur, [System.Security.AccessControl.AccessControlSections]::Access)
-            $sec.SetAccessRuleProtection($false, $false)
-            foreach ($r in @($sec.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-                [void]$sec.RemoveAccessRule($r)
-            }
-            $sec.AddAccessRule($meRule)
-            [System.IO.Directory]::SetAccessControl($cur, $sec)
-            foreach ($sub in [System.IO.Directory]::GetDirectories($cur)) {
-                $stack.Push($sub)
-            }
-        }
-        catch {}
-    }
-}
-
-function Reset-TestSubstBackingDir {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$BackingPath
-    )
-    if ([System.IO.Directory]::Exists($BackingPath)) {
-        $entries = [System.IO.Directory]::GetFileSystemEntries($BackingPath)
-        $isProt = ([System.IO.Directory]::GetAccessControl($BackingPath, [System.Security.AccessControl.AccessControlSections]::Access)).AreAccessRulesProtected
-        if ($entries.Count -eq 0 -and (-not $isProt)) {
-            return
-        }
-        Reset-TestDirectoryAclTree -RootPath $BackingPath
-        Get-ChildItem -LiteralPath $BackingPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-    else {
-        [void][System.IO.Directory]::CreateDirectory($BackingPath)
-    }
-}
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_mig_" + [Guid]::NewGuid().ToString("N"))
 $testStageBase = Join-Path $testRoot "test_stage_base"
@@ -176,11 +59,11 @@ try {
             [System.IO.File]::WriteAllText($dummyZip, "not-a-real-aim-zip")
 
             Invoke-WithProvisionerMutexTestLock {
-                $rNonInstall = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", $substDrive, "-UpdateOnly")
+                $rNonInstall = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", $substDrive, "-UpdateOnly")
                 Assert-Equal $rNonInstall.ExitCode 1 "-UpdateOnly with -Action Mount must fail"
                 Assert-True ($rNonInstall.Output -match '-UpdateOnly can only be used with -Action Install') "Unexpected -UpdateOnly non-Install msg: $($rNonInstall.Output)"
 
-                $rNoInstaller = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UpdateOnly")
+                $rNoInstaller = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UpdateOnly")
                 Assert-Equal $rNoInstaller.ExitCode 1 "-UpdateOnly without -InstallerPath must fail"
                 Assert-True ($rNoInstaller.Output -match '-InstallerPath and -ExpectedSha256 are required when -UpdateOnly') "Unexpected -UpdateOnly missing installer msg: $($rNoInstaller.Output)"
 
@@ -202,7 +85,7 @@ Write-Output 'UPDATE_NO_DRIVE_OK'
                 Assert-Equal $rUpdateNoDrive.ExitCode 0 "UpdateOnly without -DriveLetter failed: $($rUpdateNoDrive.Output)"
                 Assert-True ($rUpdateNoDrive.Output -match 'UPDATE_NO_DRIVE_OK') "Expected UPDATE_NO_DRIVE_OK"
 
-                $rFreshOcc = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
+                $rFreshOcc = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Install", "-DriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
                 Assert-Equal $rFreshOcc.ExitCode 1 "Fresh Install on occupied drive must fail"
                 Assert-True ($rFreshOcc.Output -match 'already occupied') "Fresh Install must report already occupied: $($rFreshOcc.Output)"
 
@@ -224,7 +107,7 @@ Write-Output 'UPDATE_OCC_OK'
                 Assert-Equal $rUpdateOcc.ExitCode 0 "Install -UpdateOnly on occupied drive failed: $($rUpdateOcc.Output)"
                 Assert-True ($rUpdateOcc.Output -match 'UPDATE_OCC_OK') "Expected UPDATE_OCC_OK"
 
-                $rRebuildCli = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Rebuild", "-DriveLetter", $substDrive, "-OldDriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
+                $rRebuildCli = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Rebuild", "-DriveLetter", $substDrive, "-OldDriveLetter", $substDrive, "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyZip, "-ExpectedSha256", ("0" * 64))
                 Assert-Equal $rRebuildCli.ExitCode 1 "Rebuild non-elevated CLI must exit 1"
                 Assert-True ($rRebuildCli.Output -notmatch 'STATUS=UNMOUNTED') "Rebuild must abort BEFORE dismounting old drive"
 
@@ -254,7 +137,7 @@ Write-Output 'REBUILD_ORDER_OK'
                 Assert-Equal $rbRes.ExitCode 0 "Rebuild order child failed: $($rbRes.Output)"
                 Assert-True ($rbRes.Output -match 'REBUILD_ORDER_OK') "Expected REBUILD_ORDER_OK"
 
-                $rUninstMismatch = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "UninstallAll", "-DriveLetter", "W", "-OldDriveLetter", "Z")
+                $rUninstMismatch = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "UninstallAll", "-DriveLetter", "W", "-OldDriveLetter", "Z")
                 Assert-Equal $rUninstMismatch.ExitCode 1 "UninstallAll mismatch must fail"
                 Assert-True ($rUninstMismatch.Output -match 'Ambiguous UninstallAll target') "Expected Ambiguous UninstallAll target: $($rUninstMismatch.Output)"
 
@@ -404,9 +287,9 @@ Write-Output 'R2_CLEAN_UNINSTALL_OK'
     Assert-Test "3. R3 Provisioner MoveDriveLetter (REBOOT_REQUIRED guard, robocopy, dismount rollback)" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
-            $rMoveSame = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
+            $rMoveSame = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
             Assert-Equal $rMoveSame.ExitCode 1 "MoveDriveLetter with same Old/New drive letter must fail"
-            $rMoveBadTmp = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "Y", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "..\escape")
+            $rMoveBadTmp = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "Y", "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "..\escape")
             Assert-Equal $rMoveBadTmp.ExitCode 1 "MoveDriveLetter must reject unsafe -TempRelPath"
 
             $r3SecondBacking = Join-Path $testRoot "r3_second_subst"
@@ -657,21 +540,21 @@ Write-Output 'R3_PROVISIONER_OK'
             $dummyPkg = Join-Path $testRoot "r4_dummy.zip"
             [System.IO.File]::WriteAllText($dummyPkg, "zip")
             $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
-            $rTmpWithInst = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Rebuild", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "TempRamDisk", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+            $rTmpWithInst = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Rebuild", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "TempRamDisk", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
             Assert-Equal $rTmpWithInst.ExitCode 1 "TempRamDisk with -InstallerPath must fail"
             Assert-True ($rTmpWithInst.Output -match 'TempRamDisk cannot be used when -InstallerPath') "Unexpected TempRamDisk error: $($rTmpWithInst.Output)"
 
-            $rNonRebMode = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "OnDisk")
+            $rNonRebMode = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "OnDisk")
             Assert-Equal $rNonRebMode.ExitCode 1 "-MigrationMode on Mount must fail"
 
             # Verify -TempRelPath is rejected on non-tempRel actions, and ACCEPTED on Mount, Install, and Mount -CleanReinstall
             foreach ($badTmpAct in @('Unmount', 'UninstallAll')) {
-                $rBadTmpAct = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", $badTmpAct, "-DriveLetter", "W", "-Label", "LBL", "-TempRelPath", "rambuild\temp")
+                $rBadTmpAct = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", $badTmpAct, "-DriveLetter", "W", "-Label", "LBL", "-TempRelPath", "rambuild\temp")
                 Assert-Equal $rBadTmpAct.ExitCode 1 "-TempRelPath on $badTmpAct must fail"
                 Assert-True ($rBadTmpAct.Output -match '-TempRelPath can only be used with -Action') "Expected -TempRelPath action restriction error for $badTmpAct`: $($rBadTmpAct.Output)"
             }
 
-            $rTmpAcceptedCli = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", $script:substDrive, "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "rambuild\temp")
+            $rTmpAcceptedCli = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", $script:substDrive, "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "rambuild\temp")
             Assert-True ($rTmpAcceptedCli.Output -notmatch '-TempRelPath can only be used with -Action') "-TempRelPath must be accepted on Mount (not rejected by action gate): $($rTmpAcceptedCli.Output)"
 
             $rTmpFwdChild = Invoke-WithProvisionerMutexTestLock {

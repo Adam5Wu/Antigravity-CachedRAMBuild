@@ -9,6 +9,7 @@ import { startManager, deleteDirectorySafe } from '../../sidecars/manager/main.m
 import { readJsonSafe, writeAtomicUtf8 } from '../../sidecars/manager/fsSafe.mjs';
 import { EXPECTED_PROVISIONER_FILES } from '../../sidecars/manager/provisionerCatalog.mjs';
 import { bootCrbUi } from '../../sidecars/manager/app.js';
+import { createEnvGuard } from '../../shared/test/headlessBrowser.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -201,18 +202,6 @@ export function buildStoredZip(files) {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-export function getProcessStartFileTimeUtc(pid) {
-  return execFileSync(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-Command',
-      `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)`,
-    ],
-    { encoding: 'utf8', windowsHide: true }
-  ).trim();
-}
-
 export async function withTestFileLock(lockName, fn, { timeoutMs = 30000, staleMs = 60000 } = {}) {
   const lockDir =
     (process.env.AGY_TEST_FIXED_TEMP_DIR || '').trim() ||
@@ -265,8 +254,58 @@ export async function withProvisionerMutexTestLock(fn, opts = {}) {
   return withTestFileLock('crb_test_prov_mutex', fn, { timeoutMs: 60000, staleMs: 90000, ...opts });
 }
 
-export function createSubst(driveLetter, backingDir) {
+function createSubst(driveLetter, backingDir) {
   execFileSync('subst', [`${driveLetter}:`, backingDir], { windowsHide: true });
+}
+
+export function makeRelocateElevHandler(ramDrive, { onRelocate = null, mounted = false } = {}) {
+  const ramRoot = `${ramDrive}:\\`;
+  const MANAGED = ['builds', 'cache', 'plugins'];
+  return async (body) => {
+    const args = Array.isArray(body?.args) ? body.args : [];
+    const actionIdx = args.indexOf('-Action');
+    const action = actionIdx >= 0 ? args[actionIdx + 1] : '';
+    if (action === 'ApplyInPlaceSettings' || action === 'MoveDriveLetter' || action === 'Rebuild') {
+      const oldTempIdx = args.indexOf('-TempRelPath');
+      const newTempIdx = args.indexOf('-NewTempRelPath');
+      const oldTemp = oldTempIdx >= 0 ? args[oldTempIdx + 1] : '';
+      const newTemp = newTempIdx >= 0 ? args[newTempIdx + 1] : oldTemp;
+      if (oldTempIdx >= 0 && newTempIdx >= 0 && oldTemp !== newTemp) {
+        const toSub = (t) => String(t || '').replace(/^temp$/i, '').replace(/\\temp$/i, '');
+        const oldSub = toSub(oldTemp);
+        const newSub = toSub(newTemp);
+        const oldRoot = oldSub ? path.join(ramRoot, ...oldSub.split(/[\\/]+/).filter(Boolean)) : ramRoot;
+        const newRoot = newSub ? path.join(ramRoot, ...newSub.split(/[\\/]+/).filter(Boolean)) : ramRoot;
+        if (typeof onRelocate === 'function') {
+          onRelocate({ action, oldRoot, newRoot, oldSub, newSub, args });
+        }
+        if (newSub && !fs.existsSync(newRoot)) {
+          fs.mkdirSync(newRoot, { recursive: true });
+        }
+        for (const dirName of MANAGED) {
+          const src = path.join(oldRoot, dirName);
+          const dst = path.join(newRoot, dirName);
+          if (fs.existsSync(src) && src.toLowerCase() !== dst.toLowerCase()) {
+            const parentDir = path.dirname(dst);
+            if (!fs.existsSync(parentDir)) {
+              fs.mkdirSync(parentDir, { recursive: true });
+            }
+            fs.renameSync(src, dst);
+          }
+        }
+      }
+    }
+    const statusLine = mounted
+      ? `[cached-ram-build] STATUS=OK MOUNTED=${ramDrive}:\n`
+      : '[cached-ram-build] STATUS=OK\n';
+    return {
+      httpStatus: 200,
+      events: [
+        { event: 'stdout', data: { text: statusLine } },
+        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
+      ],
+    };
+  };
 }
 
 export function removeSubst(driveLetter) {
@@ -753,7 +792,7 @@ export async function createIsolatedFixture(opts = {}) {
 
   const runnerPath = path.join(root, 'Invoke-ElevatedRunner.ps1');
   fs.writeFileSync(runnerPath, '# dummy runner\n');
-  const savedRunnerEnv = process.env.ELEVATED_EXEC_RUNNER_PATH;
+  const runnerEnvGuard = createEnvGuard(['ELEVATED_EXEC_RUNNER_PATH']);
   process.env.ELEVATED_EXEC_RUNNER_PATH = runnerPath;
 
   const elevRequests = [];
@@ -956,8 +995,7 @@ export async function createIsolatedFixture(opts = {}) {
       removeSubst(ramDrive);
       substActive = false;
     }
-    if (savedRunnerEnv === undefined) delete process.env.ELEVATED_EXEC_RUNNER_PATH;
-    else process.env.ELEVATED_EXEC_RUNNER_PATH = savedRunnerEnv;
+    runnerEnvGuard.restore();
     deleteDirectorySafe(root);
   };
 
@@ -1326,6 +1364,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     console,
     setTimeout: timerSetTimeout,
     clearTimeout: timerClearTimeout,
+    now: fakeTimers ? () => fakeNow : () => Date.now(),
     Date,
     Headers,
     AbortController,
@@ -1348,6 +1387,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     getEl,
     postedActions,
     advanceTimers,
+    advanceClock: advanceTimers,
     getSnap: () => snapObj,
     setSnap: (next) => { snapObj = next; },
     pushStream: async (nextSnap) => {

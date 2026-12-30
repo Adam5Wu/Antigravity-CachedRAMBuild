@@ -129,6 +129,7 @@ export function createStateContext(env = globalThis) {
   const confirmArm = new TwoClickArmController({
     ttlMs: CONFIRM_TIMEOUT_MS,
     guardMs: CONFIRM_GUARD_MS,
+    now: typeof env?.now === 'function' ? env.now : () => (env?.Date ?? Date).now(),
     onArm(slotKey, ctx) {
       const p = ctx?.payload || {};
       const btn = p.btn;

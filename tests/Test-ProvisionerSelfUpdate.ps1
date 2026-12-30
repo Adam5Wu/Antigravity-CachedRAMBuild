@@ -21,18 +21,6 @@ $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 . (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
 Initialize-CrbTestCounters
 
-function Invoke-ProvisionerDotSourcedChild {
-    param([string]$BodyScript)
-    $fullScript = @"
-`$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-Add-Type -AssemblyName System.ServiceProcess
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-$BodyScript
-"@
-    return Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText $fullScript
-}
-
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_su_" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
 $origPsLoc = (Get-Location).ProviderPath

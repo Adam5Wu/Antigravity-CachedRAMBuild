@@ -17,65 +17,10 @@ $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
 . (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
 Initialize-CrbTestCounters
 
 $script:IsCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-
-function Invoke-TestProvisionerCliInProcess {
-    param(
-        [string[]]$CliArgs,
-        [string]$TargetPath = $provPath
-    )
-    $effectiveArgs = New-Object System.Collections.Generic.List[string]
-    foreach ($a in @($CliArgs)) { $effectiveArgs.Add([string]$a) }
-    $effectiveArgs.Add('-TestOnlyTrustSource')
-    if ($null -eq $script:cliRunspaceSess) {
-        return Invoke-ProvisionerCliInProcess -ProvisionerPath $TargetPath -CliArgs @($effectiveArgs.ToArray())
-    }
-    $paramMap = @{}
-    $rawArgs = @($effectiveArgs.ToArray())
-    for ($i = 0; $i -lt $rawArgs.Count; $i++) {
-        $tok = [string]$rawArgs[$i]
-        if ($tok -notmatch '^-([A-Za-z][A-Za-z0-9_]*)(?::(.*))?$') {
-            throw "Unsupported CLI argument token '$tok' (expected -Name or -Name:Value)."
-        }
-        $name = $Matches[1]
-        if ($Matches.ContainsKey(2)) {
-            $rawVal = [string]$Matches[2]
-            if ($rawVal -ieq 'true' -or $rawVal -ieq '$true') {
-                $paramMap[$name] = $true
-            }
-            elseif ($rawVal -ieq 'false' -or $rawVal -ieq '$false') {
-                $paramMap[$name] = $false
-            }
-            else {
-                $paramMap[$name] = $rawVal
-            }
-        }
-        elseif (($i + 1 -ge $rawArgs.Count) -or ([string]$rawArgs[$i + 1] -match '^-[A-Za-z]')) {
-            $paramMap[$name] = $true
-        }
-        else {
-            $paramMap[$name] = [string]$rawArgs[$i + 1]
-            $i++
-        }
-    }
-    $escapedPath = $TargetPath.Replace("'", "''")
-    $cliScript = "& '$escapedPath' @CRB_CliParams`nif (-not `$?) { if (`$null -ne `$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; exit 1 }"
-    return Invoke-InRunspaceSession -Session $script:cliRunspaceSess -CaptureConsoleStreams -Variables @{ CRB_CliParams = $paramMap } -ScriptText $cliScript
-}
-
-function Invoke-ProvisionerDotSourcedChild {
-    param([string]$BodyScript)
-    $fullScript = @"
-`$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-Add-Type -AssemblyName System.ServiceProcess
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-$BodyScript
-"@
-    return Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText $fullScript
-}
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_tc_" + [Guid]::NewGuid().ToString("N"))
 $testStageBase = Join-Path $testRoot "test_stage_base"
@@ -110,23 +55,23 @@ try {
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
         $otherDigest = ("a" * 64)
 
-        $rUnpinNoPath = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-AllowUnpinnedInstaller")
+        $rUnpinNoPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-AllowUnpinnedInstaller")
         Assert-Equal $rUnpinNoPath.ExitCode 1 "-AllowUnpinnedInstaller without -InstallerPath must fail"
         Assert-True ($rUnpinNoPath.Output -match '-AllowUnpinnedInstaller can only be used when -InstallerPath is provided') "Unexpected error: $($rUnpinNoPath.Output)"
 
-        $rRefWithPath = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
+        $rRefWithPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Install", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
         Assert-Equal $rRefWithPath.ExitCode 1 "-RefreshTrustedAimHashes with -InstallerPath must fail"
         Assert-True ($rRefWithPath.Output -match '-RefreshTrustedAimHashes cannot be used together with -InstallerPath') "Unexpected error: $($rRefWithPath.Output)"
 
-        $rRefNoDig = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes")
+        $rRefNoDig = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes")
         Assert-Equal $rRefNoDig.ExitCode 1 "-RefreshTrustedAimHashes without -ExpectedInstalledDigest must fail"
         Assert-True ($rRefNoDig.Output -match '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest') "Unexpected error: $($rRefNoDig.Output)"
 
-        $rRefBadDig = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", "not-64-hex")
+        $rRefBadDig = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", "not-64-hex")
         Assert-Equal $rRefBadDig.ExitCode 1 "-RefreshTrustedAimHashes with malformed -ExpectedInstalledDigest must fail"
         Assert-True ($rRefBadDig.Output -match '-RefreshTrustedAimHashes requires a 64-character hexadecimal -ExpectedInstalledDigest') "Unexpected error: $($rRefBadDig.Output)"
 
-        $rDigOnly = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-ExpectedInstalledDigest", $otherDigest)
+        $rDigOnly = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-ExpectedInstalledDigest", $otherDigest)
         Assert-Equal $rDigOnly.ExitCode 1 "-ExpectedInstalledDigest without -RefreshTrustedAimHashes must fail"
         Assert-True ($rDigOnly.Output -match '-ExpectedInstalledDigest was provided without -RefreshTrustedAimHashes') "Unexpected error: $($rDigOnly.Output)"
 
@@ -134,7 +79,7 @@ try {
             @("-Action", "Unmount", "-DriveLetter", "W", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest),
             @("-Action", "ApplyInPlaceSettings", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-SetDefenderExclusion", "1", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", $otherDigest)
         )) {
-            $rSignedOnly = Invoke-TestProvisionerCliInProcess -CliArgs $badActArgs
+            $rSignedOnly = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs $badActArgs
             Assert-Equal $rSignedOnly.ExitCode 1 "Signed-only action with -RefreshTrustedAimHashes must fail ($($badActArgs -join ' '))"
             Assert-True ($rSignedOnly.Output -match '-RefreshTrustedAimHashes cannot be used with action') "Unexpected signed-only error: $($rSignedOnly.Output)"
         }
@@ -685,22 +630,22 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
         [System.IO.File]::WriteAllText($dummyPkg, "dummy-clean-pkg")
         $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
 
-        $rCrNoPath = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-CleanReinstall")
+        $rCrNoPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-CleanReinstall")
         Assert-Equal $rCrNoPath.ExitCode 1 "-CleanReinstall without -InstallerPath must fail"
         Assert-True ($rCrNoPath.Output -match '-InstallerPath and -ExpectedSha256 are required when -CleanReinstall') "Unexpected msg: $($rCrNoPath.Output)"
 
-        $rCrUnmount = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Unmount", "-DriveLetter", "W", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        $rCrUnmount = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Unmount", "-DriveLetter", "W", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
         Assert-Equal $rCrUnmount.ExitCode 1 "-CleanReinstall on Unmount must fail"
         Assert-True ($rCrUnmount.Output -match '-CleanReinstall cannot be used with action') "Unexpected msg: $($rCrUnmount.Output)"
 
-        $rCrDef = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "ApplyInPlaceSettings", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
+        $rCrDef = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "ApplyInPlaceSettings", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-SetDefenderExclusion", "1", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall")
         Assert-Equal $rCrDef.ExitCode 1 "-CleanReinstall on ApplyInPlaceSettings must fail"
 
-        $rMountInstNoClean = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
+        $rMountInstNoClean = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
         Assert-Equal $rMountInstNoClean.ExitCode 1 "-InstallerPath on Mount without -CleanReinstall must fail"
         Assert-True ($rMountInstNoClean.Output -match 'Mount/UninstallAll with -CleanReinstall') "Unexpected msg: $($rMountInstNoClean.Output)"
 
-        $rCrWithRef = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", ("a" * 64))
+        $rCrWithRef = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha, "-CleanReinstall", "-RefreshTrustedAimHashes", "-ExpectedInstalledDigest", ("a" * 64))
         Assert-Equal $rCrWithRef.ExitCode 1 "-CleanReinstall combined with -RefreshTrustedAimHashes must fail"
 
         $purgeRoot = Join-Path $testRoot "purge_root"

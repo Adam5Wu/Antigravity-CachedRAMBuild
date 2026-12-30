@@ -473,43 +473,60 @@ function Invoke-ProvisionerCliInProcess {
         [string]$ProvisionerPath,
 
         [Parameter(Mandatory = $false)]
-        [string[]]$CliArgs = @()
+        [string[]]$CliArgs = @(),
+
+        [Parameter(Mandatory = $false)]
+        $Session = $null,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$NoTestOnlyTrustSource
     )
 
+    $effectiveArgs = New-Object System.Collections.Generic.List[string]
+    foreach ($a in @($CliArgs)) {
+        $effectiveArgs.Add([string]$a)
+    }
+    if (-not $NoTestOnlyTrustSource -and ($effectiveArgs -notcontains '-TestOnlyTrustSource')) {
+        $effectiveArgs.Add('-TestOnlyTrustSource')
+    }
+
     $paramMap = @{}
-    if ($null -ne $CliArgs) {
-        for ($i = 0; $i -lt $CliArgs.Count; $i++) {
-            $tok = [string]$CliArgs[$i]
-            if ($tok -notmatch '^-([A-Za-z][A-Za-z0-9_]*)(?::(.*))?$') {
-                throw "Unsupported CLI argument token '$tok' (expected -Name or -Name:Value)."
-            }
-            $name = $Matches[1]
-            if ($Matches.ContainsKey(2)) {
-                $rawVal = [string]$Matches[2]
-                if ($rawVal -ieq 'true' -or $rawVal -ieq '$true') {
-                    $paramMap[$name] = $true
-                }
-                elseif ($rawVal -ieq 'false' -or $rawVal -ieq '$false') {
-                    $paramMap[$name] = $false
-                }
-                else {
-                    $paramMap[$name] = $rawVal
-                }
-            }
-            elseif (($i + 1 -ge $CliArgs.Count) -or ([string]$CliArgs[$i + 1] -match '^-[A-Za-z]')) {
+    $rawArgs = @($effectiveArgs.ToArray())
+    for ($i = 0; $i -lt $rawArgs.Count; $i++) {
+        $tok = [string]$rawArgs[$i]
+        if ($tok -notmatch '^-([A-Za-z][A-Za-z0-9_]*)(?::(.*))?$') {
+            throw "Unsupported CLI argument token '$tok' (expected -Name or -Name:Value)."
+        }
+        $name = $Matches[1]
+        if ($Matches.ContainsKey(2)) {
+            $rawVal = [string]$Matches[2]
+            if ($rawVal -ieq 'true' -or $rawVal -ieq '$true') {
                 $paramMap[$name] = $true
             }
-            else {
-                $paramMap[$name] = [string]$CliArgs[$i + 1]
-                $i++
+            elseif ($rawVal -ieq 'false' -or $rawVal -ieq '$false') {
+                $paramMap[$name] = $false
             }
+            else {
+                $paramMap[$name] = $rawVal
+            }
+        }
+        elseif (($i + 1 -ge $rawArgs.Count) -or ([string]$rawArgs[$i + 1] -match '^-[A-Za-z]')) {
+            $paramMap[$name] = $true
+        }
+        else {
+            $paramMap[$name] = [string]$rawArgs[$i + 1]
+            $i++
         }
     }
 
-    if ($null -eq $script:CrbDefaultCliRunspaceSession) {
-        $script:CrbDefaultCliRunspaceSession = New-TestRunspaceSession
+    $targetSession = $Session
+    if ($null -eq $targetSession) {
+        if ($null -eq $script:CrbDefaultCliRunspaceSession) {
+            $script:CrbDefaultCliRunspaceSession = New-TestRunspaceSession
+        }
+        $targetSession = $script:CrbDefaultCliRunspaceSession
     }
     $escapedPath = $ProvisionerPath.Replace("'", "''")
     $cliScript = "& '$escapedPath' @CRB_CliParams`nif (-not `$?) { if (`$null -ne `$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; exit 1 }"
-    return Invoke-InRunspaceSession -Session $script:CrbDefaultCliRunspaceSession -CaptureConsoleStreams -Variables @{ CRB_CliParams = $paramMap } -ScriptText $cliScript
+    return Invoke-InRunspaceSession -Session $targetSession -CaptureConsoleStreams -Variables @{ CRB_CliParams = $paramMap } -ScriptText $cliScript
 }

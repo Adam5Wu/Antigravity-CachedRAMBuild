@@ -13,11 +13,12 @@ param(
     [switch]$SkipCrossPlugin,
 
     [Parameter(Mandatory = $false)]
-    [int]$MaxParallel = 0,
+    [Alias('MaxParallel')]
+    [int]$MaxWorkers = 0,
 
     [Parameter(Mandatory = $false)]
-    [Alias('Sequential')]
-    [switch]$Serial,
+    [Alias('Serial')]
+    [switch]$Sequential,
 
     [Parameter(Mandatory = $false)]
     [string]$JsonReport = "",
@@ -48,10 +49,6 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $testsDir = $PSScriptRoot
 
-. (Join-Path $repoRoot 'shared\ps\TestRamScratch.ps1')
-. (Join-Path $repoRoot 'shared\test\TestCliResolvers.ps1')
-. (Join-Path $repoRoot 'shared\test\TestOrder.ps1')
-. (Join-Path $repoRoot 'shared\test\TestPerfBudget.ps1')
 . (Join-Path $repoRoot 'shared\test\TestRunnerCore.ps1')
 . (Join-Path $testsDir 'lib\TestRunspace.ps1')
 . (Join-Path $testsDir 'lib\TestResolvers.ps1')
@@ -74,7 +71,8 @@ function New-CrbSuiteSpec {
         [Parameter(Mandatory = $false)][double]$Weight = 20,
         [Parameter(Mandatory = $false)][int]$DriveQuota = 0,
         [Parameter(Mandatory = $false)][bool]$CiSafe = $true,
-        [Parameter(Mandatory = $false)][bool]$RequiresBrowser = $false
+        [Parameter(Mandatory = $false)][bool]$RequiresBrowser = $false,
+        [Parameter(Mandatory = $false)][bool]$UsesNode = $false
     )
 
     $isMjs = $File.EndsWith('.mjs', [System.StringComparison]::OrdinalIgnoreCase)
@@ -89,12 +87,14 @@ function New-CrbSuiteSpec {
         UseSidecarLoader = $isMjs
         OmitNodeTestFlag = $false
         RequiresBrowser  = $RequiresBrowser
+        UsesNode         = $UsesNode
     }
 }
 
 $allUnits = @(
-    # ManagerSidecar (8 .mjs suites, all CiSafe = $true)
-    (New-CrbSuiteSpec -Name 'SidecarStateAndLocks' -File 'Test-SidecarStateAndLocks.mjs' -Group 'ManagerSidecar' -Weight 38 -DriveQuota 2 -CiSafe $true),
+    # ManagerSidecar (9 .mjs suites, all CiSafe = $true)
+    (New-CrbSuiteSpec -Name 'SidecarStateAndLocks' -File 'Test-SidecarStateAndLocks.mjs' -Group 'ManagerSidecar' -Weight 22 -DriveQuota 2 -CiSafe $true),
+    (New-CrbSuiteSpec -Name 'SidecarBootAndAclDrift' -File 'Test-SidecarBootAndAclDrift.mjs' -Group 'ManagerSidecar' -Weight 24 -DriveQuota 2 -CiSafe $true),
     (New-CrbSuiteSpec -Name 'SidecarActionsCore' -File 'Test-SidecarActionsCore.mjs' -Group 'ManagerSidecar' -Weight 30 -DriveQuota 2 -CiSafe $true),
     (New-CrbSuiteSpec -Name 'SidecarMigrationAndTrust' -File 'Test-SidecarMigrationAndTrust.mjs' -Group 'ManagerSidecar' -Weight 30 -DriveQuota 2 -CiSafe $true),
     (New-CrbSuiteSpec -Name 'SidecarActionsCleanup' -File 'Test-SidecarActionsCleanup.mjs' -Group 'ManagerSidecar' -Weight 25 -DriveQuota 1 -CiSafe $true),
@@ -104,8 +104,8 @@ $allUnits = @(
     (New-CrbSuiteSpec -Name 'SidecarUi' -File 'Test-SidecarUi.mjs' -Group 'ManagerSidecar' -Weight 11 -DriveQuota 0 -CiSafe $true),
 
     # Registration / Release / Encoding (3 .ps1 suites, CiSafe = $true)
-    (New-CrbSuiteSpec -Name 'Registration' -File 'Test-Registration.ps1' -Weight 19 -DriveQuota 0 -CiSafe $true),
-    (New-CrbSuiteSpec -Name 'EncodingAndSyntax' -File 'Test-EncodingAndSyntax.ps1' -Weight 10 -DriveQuota 0 -CiSafe $true),
+    (New-CrbSuiteSpec -Name 'Registration' -File 'Test-Registration.ps1' -Weight 19 -DriveQuota 0 -CiSafe $true -UsesNode $true),
+    (New-CrbSuiteSpec -Name 'EncodingAndSyntax' -File 'Test-EncodingAndSyntax.ps1' -Weight 10 -DriveQuota 0 -CiSafe $true -UsesNode $true),
     (New-CrbSuiteSpec -Name 'BuildProvisionerRelease' -File 'Test-BuildProvisionerRelease.ps1' -Weight 9 -DriveQuota 0 -CiSafe $true),
 
     # ProvisionerContract (7 .ps1 suites, CiSafe = $true)
@@ -137,9 +137,9 @@ $allUnits = @(
     (New-CrbSuiteSpec -Name 'AgentToolingBranchReuse' -File 'Test-AgentToolingBranchReuse.ps1' -Group 'AgentToolingWorkflow' -Weight 21 -DriveQuota 0 -CiSafe $false),
 
     # CrossPluginSynergy (3 .ps1 suites, CiSafe = $false)
-    (New-CrbSuiteSpec -Name 'CrossPluginHardLocks' -File 'Test-CrossPluginHardLocks.ps1' -Group 'CrossPluginSynergy' -Weight 37 -DriveQuota 2 -CiSafe $false),
-    (New-CrbSuiteSpec -Name 'CrossPluginBuildsAndUpload' -File 'Test-CrossPluginBuildsAndUpload.ps1' -Group 'CrossPluginSynergy' -Weight 34 -DriveQuota 1 -CiSafe $false),
-    (New-CrbSuiteSpec -Name 'CrossPluginLogsAndIpc' -File 'Test-CrossPluginLogsAndIpc.ps1' -Group 'CrossPluginSynergy' -Weight 28 -DriveQuota 1 -CiSafe $false)
+    (New-CrbSuiteSpec -Name 'CrossPluginHardLocks' -File 'Test-CrossPluginHardLocks.ps1' -Group 'CrossPluginSynergy' -Weight 37 -DriveQuota 2 -CiSafe $false -UsesNode $true),
+    (New-CrbSuiteSpec -Name 'CrossPluginBuildsAndUpload' -File 'Test-CrossPluginBuildsAndUpload.ps1' -Group 'CrossPluginSynergy' -Weight 34 -DriveQuota 1 -CiSafe $false -UsesNode $true),
+    (New-CrbSuiteSpec -Name 'CrossPluginLogsAndIpc' -File 'Test-CrossPluginLogsAndIpc.ps1' -Group 'CrossPluginSynergy' -Weight 28 -DriveQuota 1 -CiSafe $false -UsesNode $true)
 )
 
 $aliasMap = @{
@@ -149,12 +149,9 @@ $aliasMap = @{
     'SidecarActionsSettings'              = @('SidecarActionsCore')
     'Test-SidecarActionsSettings'         = @('SidecarActionsCore')
     'Test-SidecarActionsSettings.mjs'     = @('SidecarActionsCore')
-    'SidecarLocksAndDrift'                = @('SidecarStateAndLocks')
-    'Test-SidecarLocksAndDrift'           = @('SidecarStateAndLocks')
-    'Test-SidecarLocksAndDrift.mjs'       = @('SidecarStateAndLocks')
-    'SidecarMigrationAndTrust'            = @('SidecarMigrationAndTrust')
-    'Test-SidecarMigrationAndTrust'       = @('SidecarMigrationAndTrust')
-    'Test-SidecarMigrationAndTrust.mjs'   = @('SidecarMigrationAndTrust')
+    'SidecarLocksAndDrift'                = @('SidecarStateAndLocks', 'SidecarBootAndAclDrift')
+    'Test-SidecarLocksAndDrift'           = @('SidecarStateAndLocks', 'SidecarBootAndAclDrift')
+    'Test-SidecarLocksAndDrift.mjs'       = @('SidecarStateAndLocks', 'SidecarBootAndAclDrift')
     'SidecarTrustPreflight'               = @('SidecarMigrationAndTrust')
     'Test-SidecarTrustPreflight'          = @('SidecarMigrationAndTrust')
     'Test-SidecarTrustPreflight.mjs'      = @('SidecarMigrationAndTrust')
@@ -203,9 +200,6 @@ $aliasMap = @{
     'Test-ProvisionerSelfUpdateFloor'     = @('ProvisionerSelfUpdate')
     'ProvisionerSelfUpdateUpToDate'       = @('ProvisionerSelfUpdate')
     'Test-ProvisionerSelfUpdateUpToDate'  = @('ProvisionerSelfUpdate')
-    'AgentToolingEphemeralComplete'       = @('AgentToolingEphemeralComplete')
-    'Test-AgentToolingEphemeralComplete'  = @('AgentToolingEphemeralComplete')
-    'Test-AgentToolingEphemeralComplete.ps1' = @('AgentToolingEphemeralComplete')
     'AgentToolingEphemeralDetached'       = @('AgentToolingEphemeral')
     'Test-AgentToolingEphemeralDetached'  = @('AgentToolingEphemeral')
     'AgentToolingSyncConflict'            = @('AgentToolingSync')
@@ -253,9 +247,7 @@ foreach ($envName in @(
     'CRB_TEST_RUNSPACE_DLL',
     'CRB_TEST_ARG_PROBE_EXE',
     'ESP_REMOTE_SERIAL_ROOT',
-    'SERIAL_MONITOR_PYTHON',
-    'AGY_NODE_PATH',
-    'SIDECAR_SDK_LOADER'
+    'SERIAL_MONITOR_PYTHON'
 )) {
     $savedEnv[$envName] = [Environment]::GetEnvironmentVariable($envName, 'Process')
 }
@@ -315,14 +307,6 @@ try {
             }
         }
         catch {}
-        $agyNode = Resolve-AgyNodeCommand -Optional
-        if (-not [string]::IsNullOrWhiteSpace($agyNode)) {
-            $env:AGY_NODE_PATH = $agyNode
-        }
-        $sdkLoader = Resolve-SidecarSdkLoaderUri -Optional
-        if (-not [string]::IsNullOrWhiteSpace($sdkLoader)) {
-            $env:SIDECAR_SDK_LOADER = $sdkLoader
-        }
     }
 
     $matrix = Invoke-AgyTestSuiteMatrix `
@@ -332,7 +316,7 @@ try {
         -Only $Only `
         -AliasMap $aliasMap `
         -ExcludeNames $excludeNames `
-        -Sequential:$Serial `
+        -Sequential:$Sequential `
         -Order $Order `
         -OrderExplicit:($PSBoundParameters.ContainsKey('Order')) `
         -OrderSeed $OrderSeed `
@@ -341,7 +325,7 @@ try {
         -JsonReport $JsonReport `
         -QuietPass:$QuietPass `
         -CiOnly:$CiOnly `
-        -MaxWorkers $MaxParallel `
+        -MaxWorkers $MaxWorkers `
         -OrderSalt 'crb-outer' `
         -SuiteBudgetSeconds 60.0 `
         -TotalBudgetSeconds 180.0 `

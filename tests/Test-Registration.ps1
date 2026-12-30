@@ -13,7 +13,8 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $registerScript = Join-Path $repoRoot "Register-Plugin.ps1"
 
-. (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
+. (Join-Path $repoRoot "shared\ps\SafeDelete.ps1")
+. (Join-Path $repoRoot "shared\test\TestCliResolvers.ps1")
 . (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
 Initialize-CrbTestCounters
 
@@ -203,7 +204,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "sidecars\manager\app.js"))) "sidecars/manager/app.js must be copied"
     }
 
-    Assert-Test "6. Build-PluginRelease with -SharedInclude ps/TestRamScratch.ps1 unpacks & registers standalone" {
+    Assert-Test "5. Build-PluginRelease with -SharedInclude ps/TestRamScratch.ps1 unpacks & registers standalone" {
         . (Join-Path $repoRoot "shared\ps\Mirror-PluginFiles.ps1")
         $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
         $pluginJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "plugin.json"), $utf8Strict)) | ConvertFrom-Json
@@ -216,6 +217,20 @@ try {
         $sumsPath = Join-Path $distOut "SHA256SUMS.txt"
         Assert-True ([System.IO.File]::Exists($zipPath)) "Build-PluginRelease must produce $zipPath"
         Assert-True ([System.IO.File]::Exists($sumsPath)) "Build-PluginRelease must produce SHA256SUMS.txt"
+
+        $sumsText = [System.IO.File]::ReadAllText($sumsPath, $utf8Strict)
+        $sumsLines = @($sumsText.TrimEnd("`n") -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $expectedZipFile = [System.IO.Path]::GetFileName($zipPath)
+        $actualZipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $matchedZipSum = $false
+        foreach ($sumLine in $sumsLines) {
+            Assert-True ($sumLine -cmatch '^([0-9a-f]{64})  (.+)$') "Malformed SHA256SUMS.txt line: '$sumLine'"
+            if ($Matches[2] -eq $expectedZipFile) {
+                Assert-Equal $Matches[1] $actualZipHash "SHA256SUMS.txt digest mismatch for '$expectedZipFile'"
+                $matchedZipSum = $true
+            }
+        }
+        Assert-True $matchedZipSum "SHA256SUMS.txt must contain digest for '$expectedZipFile'"
 
         $unpackedDir = Join-Path $testRoot "release_unpacked"
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -243,6 +258,58 @@ try {
         }
         $zipPngs = @(Get-ChildItem -LiteralPath $unpackedDir -Filter "*.png" -Recurse -File)
         Assert-Equal $zipPngs.Count 0 "Release zip must exclude PNG screenshots"
+
+        $nodeCmd = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+        $launch = Resolve-NodeLaunchSpec -NodePath $nodeCmd
+        $smokeJsPath = Join-Path $testRoot "unpacked_smoke.mjs"
+        $smokeJs = @'
+import path from 'node:path';
+import vm from 'node:vm';
+import { pathToFileURL } from 'node:url';
+const root = process.argv[2];
+await import(pathToFileURL(path.join(root, 'sidecars', 'manager', 'main.mjs')).href);
+const { buildClassicUiBundle } = await import(pathToFileURL(path.join(root, 'shared', 'js', 'classicUiBundle.mjs')).href);
+const bundle = buildClassicUiBundle({
+  entryPath: path.join(root, 'sidecars', 'manager', 'app.js'),
+  allowedRoots: [path.join(root, 'sidecars', 'manager'), path.join(root, 'shared', 'ui')],
+});
+if (!bundle || typeof bundle.code !== 'string' || !bundle.code.length) {
+  throw new Error('classicUiBundle produced empty code');
+}
+new vm.Script(bundle.code, { filename: path.join(root, 'sidecars', 'manager', 'app.js') });
+console.log('UNPACKED_SMOKE_OK');
+'@
+        [System.IO.File]::WriteAllText($smokeJsPath, ($smokeJs + "`n"), $utf8NoBom)
+        $nodeArgs = @($smokeJsPath, $unpackedDir)
+        $psiSmoke = New-Object System.Diagnostics.ProcessStartInfo
+        $psiSmoke.UseShellExecute = $false
+        $psiSmoke.RedirectStandardOutput = $true
+        $psiSmoke.RedirectStandardError = $true
+        $psiSmoke.CreateNoWindow = $true
+        foreach ($lk in $launch.Env.Keys) {
+            $psiSmoke.EnvironmentVariables[$lk] = [string]$launch.Env[$lk]
+        }
+        if ($launch.UseCmd) {
+            $psiSmoke.FileName = 'cmd.exe'
+            $psiSmoke.Arguments = '/d /c "' + (Join-NativeCommandArgs -Arguments (@($launch.CmdPath) + $nodeArgs)) + '"'
+        }
+        else {
+            $psiSmoke.FileName = $launch.FilePath
+            $psiSmoke.Arguments = Join-NativeCommandArgs -Arguments $nodeArgs
+        }
+        $smokeProc = [System.Diagnostics.Process]::Start($psiSmoke)
+        try {
+            $smokeOutTask = $smokeProc.StandardOutput.ReadToEndAsync()
+            $smokeErrTask = $smokeProc.StandardError.ReadToEndAsync()
+            Assert-True ($smokeProc.WaitForExit(30000)) "Standalone unpacked Node smoke check timed out"
+            $smokeOut = $smokeOutTask.GetAwaiter().GetResult()
+            $smokeErr = $smokeErrTask.GetAwaiter().GetResult()
+            Assert-Equal $smokeProc.ExitCode 0 "Unpacked standalone main.mjs + classicUiBundle smoke check failed (exit=$($smokeProc.ExitCode)): $smokeOut`n$smokeErr"
+            Assert-True ($smokeOut -match 'UNPACKED_SMOKE_OK') "Expected UNPACKED_SMOKE_OK from unpacked Node smoke check: $smokeOut"
+        }
+        finally {
+            $smokeProc.Dispose()
+        }
 
         $isoRegDir = Join-Path $testRoot "release_iso_registered"
         & (Join-Path $unpackedDir "Register-Plugin.ps1") -PluginDir $isoRegDir | Out-Null
@@ -280,7 +347,7 @@ try {
             -ThrowOnFailure
     }
 
-    Assert-Test "5. -TestOnlyTrustSource guards, sidecar.json args wiring & cleanup on re-register" {
+    Assert-Test "6. -TestOnlyTrustSource guards, sidecar.json args wiring & cleanup on re-register" {
         # 5a. Fails without -LinkSource
         $noLinkDir = Join-Path $testRoot "test_only_nolink"
         $threwNoLink = $false
@@ -364,13 +431,7 @@ try {
 }
 finally {
     if (Test-Path -LiteralPath $testRoot) {
-        # Ensure any tools junction inside link_source_target is removed before recursive delete
-        Get-ChildItem -LiteralPath $testRoot -Recurse -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            if (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                try { [System.IO.Directory]::Delete($_.FullName, $false) } catch {}
-            }
-        }
-        Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-DirectoryReparseSafe -Path $testRoot
     }
 }
 

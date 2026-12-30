@@ -8,6 +8,7 @@ import {
   createIsolatedFixture,
   seedProjectJunctionFixture,
   nodeProjectJunctionHelper,
+  makeRelocateElevHandler,
 } from './lib/sidecarFixture.mjs';
 import { deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
@@ -15,49 +16,8 @@ import { getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey } from '../
 import { pruneDeadLocks } from '../sidecars/manager/locks.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { preflightInstalledAimTrust } from '../sidecars/manager/actions/trustPreflight.mjs';
+import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
-
-function makeRelocateElevHandler(ramDrive) {
-  const ramRoot = `${ramDrive}:\\`;
-  const MANAGED = ['builds', 'cache', 'plugins'];
-  return async (req) => {
-    const args = Array.isArray(req?.args) ? req.args : [];
-    const actionIdx = args.indexOf('-Action');
-    const action = actionIdx >= 0 ? args[actionIdx + 1] : '';
-    if (action === 'ApplyInPlaceSettings' || action === 'MoveDriveLetter' || action === 'Rebuild') {
-      const oldTempIdx = args.indexOf('-TempRelPath');
-      const newTempIdx = args.indexOf('-NewTempRelPath');
-      const oldTemp = oldTempIdx >= 0 ? args[oldTempIdx + 1] : '';
-      const newTemp = newTempIdx >= 0 ? args[newTempIdx + 1] : oldTemp;
-      if (oldTempIdx >= 0 && newTempIdx >= 0 && oldTemp !== newTemp) {
-        const toSub = (t) => String(t || '').replace(/^temp$/i, '').replace(/\\temp$/i, '');
-        const oldSub = toSub(oldTemp);
-        const newSub = toSub(newTemp);
-        const oldBase = oldSub ? path.join(ramRoot, ...oldSub.split(/[\\/]+/).filter(Boolean)) : ramRoot;
-        const newBase = newSub ? path.join(ramRoot, ...newSub.split(/[\\/]+/).filter(Boolean)) : ramRoot;
-        fs.mkdirSync(newBase, { recursive: true });
-        for (const sub of MANAGED) {
-          const src = path.join(oldBase, sub);
-          const dst = path.join(newBase, sub);
-          if (fs.existsSync(src) && src.toLowerCase() !== dst.toLowerCase()) {
-            const parentDir = path.dirname(dst);
-            if (!fs.existsSync(parentDir)) {
-              fs.mkdirSync(parentDir, { recursive: true });
-            }
-            fs.renameSync(src, dst);
-          }
-        }
-      }
-    }
-    return {
-      httpStatus: 200,
-      events: [
-        { event: 'stdout', data: { text: `[cached-ram-build] STATUS=OK MOUNTED=${ramDrive}:\n` } },
-        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
-      ],
-    };
-  };
-}
 
 registerOrderedTests(test, [
   {
@@ -67,8 +27,7 @@ registerOrderedTests(test, [
         runPsProjectJunctionHelper: (mode, argsObj, ctx) =>
           mode === 'clean-dangling-libdeps' ? ctx.defaultRun() : nodeProjectJunctionHelper(mode, argsObj, ctx),
       });
-      const savedUserProfile = process.env.USERPROFILE;
-      const savedPath = process.env.PATH;
+      const envGuard = createEnvGuard(['USERPROFILE', 'PATH']);
       try {
         const ramRoot = `${fx.ramDrive}:\\`;
         fs.writeFileSync(
@@ -156,13 +115,11 @@ registerOrderedTests(test, [
         assert.equal(fs.readFileSync(path.join(extTarget, 'sentinel.txt'), 'utf8'), 'ext-sentinel');
         assert.equal(fs.readFileSync(path.join(poolKeep, 'lib.h'), 'utf8'), '// keep me');
 
-        process.env.USERPROFILE = savedUserProfile;
-        process.env.PATH = savedPath;
+        envGuard.restore();
         assert.equal((await fx.apiPost('/api/action', { action: 'clear-pooled-deps' })).status, 200);
         assert.equal(fs.readdirSync(path.join(ramRoot, 'cache', 'deps', 'pio-libdeps')).length, 0);
       } finally {
-        process.env.USERPROFILE = savedUserProfile;
-        process.env.PATH = savedPath;
+        envGuard.restore();
         await fx.cleanup();
       }
     },
@@ -626,7 +583,7 @@ registerOrderedTests(test, [
           freeDriveLetters: [],
           recommendedDriveLetter: fx.ramDrive,
         });
-        fx.setElevHandler(makeRelocateElevHandler(fx.ramDrive));
+        fx.setElevHandler(makeRelocateElevHandler(fx.ramDrive, { mounted: true }));
 
         // 18a. Volume missing tests\<userKey>: clear-caches succeeds and buildStateSnapshot scanner auto-layout recreates missing layout dirs
         const userTestsDir = getCrbUserTestsDir(ramRoot);

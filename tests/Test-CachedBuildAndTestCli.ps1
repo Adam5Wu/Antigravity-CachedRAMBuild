@@ -53,7 +53,7 @@ try {
 
     . $buildEnvScript
 
-    $pyExe = Resolve-AnyPython
+    $pyExe = Resolve-PythonToolCommand
     $probeInfo = Resolve-CrbTestArgProbeExe -DestinationDir $testRoot
     $csProbeExe = $probeInfo.Path
 

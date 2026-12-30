@@ -61,6 +61,7 @@ import {
   writeAtomicUtf8,
   runPowerShellJson,
 } from '../sidecars/manager/fsSafe.mjs';
+import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 function getFixedTempRoot() {
@@ -988,8 +989,7 @@ registerOrderedTests(test, [
   assert.ok(routineScript.split('\n').length <= 15, 'Routine trampoline must remain compact');
 
   // 8b. parseCliArgs(argv) & test-trust-source.json fallback (never process.env)
-  const savedEnvTrust = process.env.CRB_TEST_TRUST_SOURCE_DIR;
-  const savedEnvInst = process.env.CRB_TEST_PROVISIONER_INSTALL_DIR;
+  const envGuard = createEnvGuard(['CRB_TEST_TRUST_SOURCE_DIR', 'CRB_TEST_PROVISIONER_INSTALL_DIR']);
   const tmpSec = fs.mkdtempSync(path.join(getFixedTempRoot(), 'crb-sec-v3-'));
   try {
     process.env.CRB_TEST_TRUST_SOURCE_DIR = 'C:\\Evil\\EnvTrust';
@@ -1236,10 +1236,7 @@ registerOrderedTests(test, [
     assert.deepEqual(pdStageOut.stageSids, ['S-1-5-18', 'S-1-5-32-544']);
     assert.deepEqual(pdStageOut.stageRights, ['FullControl', 'FullControl']);
   } finally {
-    if (savedEnvTrust === undefined) delete process.env.CRB_TEST_TRUST_SOURCE_DIR;
-    else process.env.CRB_TEST_TRUST_SOURCE_DIR = savedEnvTrust;
-    if (savedEnvInst === undefined) delete process.env.CRB_TEST_PROVISIONER_INSTALL_DIR;
-    else process.env.CRB_TEST_PROVISIONER_INSTALL_DIR = savedEnvInst;
+    envGuard.restore();
     deleteDirectorySafe(tmpSec);
   }
     },

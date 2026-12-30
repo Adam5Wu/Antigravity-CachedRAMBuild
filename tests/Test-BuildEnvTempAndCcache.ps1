@@ -588,7 +588,7 @@ Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
 
     Assert-Test "10ab. Invoke-CachedBuild omitted Command & -NoCache parity (incl. RUSTC_WRAPPER / SCCACHE_DIR)" {
         $invokeScript = Join-Path $toolsDir "Invoke-CachedBuild.ps1"
-        $pyExe = Resolve-AnyPython
+        $pyExe = Resolve-PythonToolCommand
         $dataDir = Get-CrbDataDir
         [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
         $cfgPath = Join-Path $dataDir "config.json"

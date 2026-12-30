@@ -382,3 +382,100 @@ function Set-MockReleaseRoutes {
     $Server.Routes["GET ${dlBase}/CRB-Provisioner.zip"] = [pscustomobject]@{ StatusCode = 200; Headers = @{ 'Content-Type' = 'application/zip' }; Body = $ZipBytes }
     $Server.Routes["GET ${dlBase}/trusted-aim-releases.json"] = [pscustomobject]@{ StatusCode = 200; Headers = @{ 'Content-Type' = 'application/json' }; Body = $CatalogBytes }
 }
+
+function Invoke-ProvisionerDotSourcedChild {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BodyScript,
+
+        [Parameter(Mandatory = $false)]
+        [string]$ProvisionerPath = ''
+    )
+
+    $effProvPath = if (-not [string]::IsNullOrWhiteSpace($ProvisionerPath)) {
+        $ProvisionerPath
+    }
+    else {
+        Join-Path (Resolve-CrbTestProvisionerDir) 'Elevated-AimProvisioner.ps1'
+    }
+    $fullScript = @"
+`$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+Add-Type -AssemblyName System.ServiceProcess
+. '$($effProvPath.Replace("'", "''"))' -TestOnlyTrustSource
+$BodyScript
+"@
+    return Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText $fullScript
+}
+
+function Reset-TestDirectoryAclTree {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootPath
+    )
+
+    if (-not [System.IO.Directory]::Exists($RootPath)) {
+        return
+    }
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $inh = ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $meRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $me,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        $inh,
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($RootPath)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        try {
+            $attrs = [System.IO.File]::GetAttributes($cur)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                continue
+            }
+            $sec = [System.IO.Directory]::GetAccessControl($cur, [System.Security.AccessControl.AccessControlSections]::Access)
+            $sec.SetAccessRuleProtection($false, $false)
+            foreach ($r in @($sec.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+                [void]$sec.RemoveAccessRule($r)
+            }
+            $sec.AddAccessRule($meRule)
+            [System.IO.Directory]::SetAccessControl($cur, $sec)
+            foreach ($sub in [System.IO.Directory]::GetDirectories($cur)) {
+                $stack.Push($sub)
+            }
+        }
+        catch {}
+    }
+}
+
+function Reset-TestSubstBackingDir {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackingPath
+    )
+
+    if ([System.IO.Directory]::Exists($BackingPath)) {
+        $entries = [System.IO.Directory]::GetFileSystemEntries($BackingPath)
+        $isProt = ([System.IO.Directory]::GetAccessControl($BackingPath, [System.Security.AccessControl.AccessControlSections]::Access)).AreAccessRulesProtected
+        if ($entries.Count -eq 0 -and (-not $isProt)) {
+            return
+        }
+        Reset-TestDirectoryAclTree -RootPath $BackingPath
+        Get-ChildItem -LiteralPath $BackingPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            if (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                try { [System.IO.Directory]::Delete($_.FullName, $false) } catch { try { [System.IO.File]::Delete($_.FullName) } catch {} }
+            }
+            else {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    else {
+        [void][System.IO.Directory]::CreateDirectory($BackingPath)
+    }
+}

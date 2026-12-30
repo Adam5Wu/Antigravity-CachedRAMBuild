@@ -249,7 +249,7 @@ Write-Output 'PRIORITY_OK'
         $fakeDir = Join-Path $testRoot 'fake$ccache'
         $harnessPath = Join-Path $testRoot "test_pio_adapter.py"
         try {
-            $py = Resolve-AnyPython
+            $py = Resolve-PythonToolCommand
             [System.IO.Directory]::CreateDirectory($fakeDir) | Out-Null
             $fakeCcache = Join-Path $fakeDir "ccache.exe"
             [System.IO.File]::WriteAllText($fakeCcache, "stub")

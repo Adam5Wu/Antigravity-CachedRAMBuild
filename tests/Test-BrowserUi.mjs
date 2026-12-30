@@ -10,7 +10,6 @@ import {
   createEnvGuard,
   launchBrowser,
   resolveChromiumExecutable,
-  runWithFailureArtifacts,
   shouldFailOnMissingBrowser,
   waitUntil,
 } from '../shared/test/headlessBrowser.mjs';
@@ -26,6 +25,8 @@ import {
 import { buildStoredZip, createIsolatedFixture, getFreeDriveLetter } from './lib/sidecarFixture.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
+const MANIFEST_VERSION = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8')).version;
+const EXPECTED_PANEL_VERSION = `v${MANIFEST_VERSION}`;
 const CANONICAL_CATALOG = normalizeCatalog(
   JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'provisioner', 'trusted-aim-releases.json'), 'utf8')),
 );
@@ -151,23 +152,22 @@ async function createAndBootManager(opts) {
   };
 }
 
-async function withPage(browser, artifactName, fn) {
-  const page = await browser.newPage();
-  try {
-    return await runWithFailureArtifacts(page, artifactName, () => fn(page));
-  } finally {
-    await page.close();
-  }
-}
-
 async function withManager(dataDir, elevDir, mgrOpts, browser, artifactName, fn) {
+  const guard = createEnvGuard([
+    'CACHED_RAM_BUILD_DATA_DIR',
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'ANTIGRAVITY_SIDECAR_WEB_PORT',
+    'ANTIGRAVITY_SIDECAR_UI_TOKEN',
+  ]);
   process.env.CACHED_RAM_BUILD_DATA_DIR = dataDir;
-  const boot = await createAndBootManager({ dataDir, elevatedDataDir: elevDir, ...mgrOpts });
+  let boot = null;
   try {
-    return await withPage(browser, artifactName, (page) => fn(page, boot));
+    boot = await createAndBootManager({ dataDir, elevatedDataDir: elevDir, ...mgrOpts });
+    return await browser.withPage(artifactName, (page) => fn(page, boot));
   } finally {
-    await boot.mgr.close();
-    delete process.env.CACHED_RAM_BUILD_DATA_DIR;
+    await boot?.mgr.close();
+    guard.restore();
   }
 }
 
@@ -265,7 +265,21 @@ registerOrderedTests(test, [
               await page.goto(boot.baseUrl);
               await page.waitForSelector('#view-dormant', { visible: true });
               await page.waitForSelector('#adopt-card', { visible: true });
-              assert.equal(await page.getText('#panel-version'), 'v3.0.0');
+              assert.equal(await page.isVisible('#panel-version'), true);
+              assert.equal(await page.getText('#panel-version'), EXPECTED_PANEL_VERSION);
+              await page.setViewport(280, 800);
+              await page.assertNoHorizontalOverflow();
+              const pvFit = await page.evaluate(() => {
+                const el = document.getElementById('panel-version');
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return { left: r.left, right: r.right, width: r.width, height: r.height, vw: window.innerWidth };
+              });
+              assert.ok(
+                pvFit && pvFit.width > 0 && pvFit.height > 0 && pvFit.left >= 0 && pvFit.right <= pvFit.vw,
+                `#panel-version must fit within 280px viewport, got ${JSON.stringify(pvFit)}`,
+              );
+              await page.setViewport(420, 800);
               await page.assertNoHorizontalOverflow();
               await page.assertThemeAndApiContract({
                 token: boot.token,
@@ -308,7 +322,7 @@ registerOrderedTests(test, [
             path.join(elevDir, 'runtime.json'),
             JSON.stringify({ port: 45000, token: 'test-tok', pid: process.pid, protocolVersion: 2 }),
           );
-          const prevRunnerEnv = process.env.ELEVATED_EXEC_RUNNER_PATH;
+          const runnerEnvGuard = createEnvGuard(['ELEVATED_EXEC_RUNNER_PATH']);
           process.env.ELEVATED_EXEC_RUNNER_PATH = runnerStub;
           writeTestConfig(dataDir, { state: 'unmounted', ownershipMode: 'managed' }, testDriveLetter);
           try {
@@ -407,8 +421,7 @@ registerOrderedTests(test, [
             },
           );
           } finally {
-            if (prevRunnerEnv === undefined) delete process.env.ELEVATED_EXEC_RUNNER_PATH;
-            else process.env.ELEVATED_EXEC_RUNNER_PATH = prevRunnerEnv;
+            runnerEnvGuard.restore();
           }
         },
       },
@@ -463,7 +476,7 @@ registerOrderedTests(test, [
             path.join(elevDir, 'runtime.json'),
             JSON.stringify({ port: 1, token: 'test-tok', pid: process.pid, protocolVersion: 2, version: '2.0.0' }),
           );
-          const prevRunnerEnv = process.env.ELEVATED_EXEC_RUNNER_PATH;
+          const runnerEnvGuard = createEnvGuard(['ELEVATED_EXEC_RUNNER_PATH']);
           process.env.ELEVATED_EXEC_RUNNER_PATH = runnerStub;
           writeTestConfig(dataDir, { state: 'unmounted', ownershipMode: 'adopted', pendingPostRebootMount: null }, testDriveLetter);
           try {
@@ -724,8 +737,7 @@ registerOrderedTests(test, [
             },
           );
           } finally {
-            if (prevRunnerEnv === undefined) delete process.env.ELEVATED_EXEC_RUNNER_PATH;
-            else process.env.ELEVATED_EXEC_RUNNER_PATH = prevRunnerEnv;
+            runnerEnvGuard.restore();
           }
         },
       },
@@ -736,7 +748,7 @@ registerOrderedTests(test, [
             DRIFTED_TRUST,
             [otherMountedDisk],
             { browseAimInstaller: async () => ({ cancelled: false, path: 'C:\\Temp\\AIM-local.zip' }) },
-            async (fx, fxBaseUrl) => withPage(browser, 'crb-browser-ui-aim-cases', async (page) => {
+            async (fx, fxBaseUrl) => browser.withPage('crb-browser-ui-aim-cases', async (page) => {
               await page.goto(fxBaseUrl);
               await page.waitForSelector('#view-dormant', { visible: true });
               await page.click('#btn-toggle-create-new');
@@ -847,7 +859,7 @@ registerOrderedTests(test, [
         name: 'AIM trust & pinned-unavailable resolution scenario matrix',
         fn: async () => {
           await withIsolatedFx(DRIFTED_TRUST, [otherMountedDisk], {}, async (_fx, fxBaseUrl) =>
-            withPage(browser, 'crb-browser-ui-aim-scenarios', async (page) => {
+            browser.withPage('crb-browser-ui-aim-scenarios', async (page) => {
               await page.goto(fxBaseUrl);
               await page.waitForSelector('#view-dormant', { visible: true });
 
@@ -977,7 +989,7 @@ registerOrderedTests(test, [
         name: 'banners, locked builds, settings update/driver guards & orphan vs two-click delete',
         fn: async () => {
           await withIsolatedFx(DRIFTED_TRUST, [otherMountedDisk], {}, async (_fx, fxBaseUrl) =>
-            withPage(browser, 'crb-browser-ui-banners-locks', async (page) => {
+            browser.withPage('crb-browser-ui-banners-locks', async (page) => {
               await page.goto(fxBaseUrl);
               await page.waitForSelector('#view-dormant', { visible: true });
 
@@ -1183,7 +1195,7 @@ registerOrderedTests(test, [
         name: 'unrecorded AIM trust -> trust_current retry dispatches -RefreshTrustedAimHashes',
         fn: async () => {
           await withIsolatedFx(UNRECORDED_TRUST, [], {}, async (fx2, fx2BaseUrl) =>
-            withPage(browser, 'crb-browser-ui-trust-current', async (page) => {
+            browser.withPage('crb-browser-ui-trust-current', async (page) => {
               page.allowHttpStatus('/api/action', 409);
               await page.goto(fx2BaseUrl);
               await page.waitForSelector('#view-dormant', { visible: true });
@@ -1214,9 +1226,11 @@ registerOrderedTests(test, [
             path.join(elevDir, 'runtime.json'),
             JSON.stringify({ port: 45000, token: 'test-tok', pid: process.pid, protocolVersion: 1, version: '1.0.0' }),
           );
+          const runnerEnvGuard = createEnvGuard(['ELEVATED_EXEC_RUNNER_PATH']);
           process.env.ELEVATED_EXEC_RUNNER_PATH = runnerStub;
 
-          await withManager(
+          try {
+            await withManager(
             dataDir,
             elevDir,
             {
@@ -1289,6 +1303,9 @@ registerOrderedTests(test, [
               await page.assertClean();
             },
           );
+          } finally {
+            runnerEnvGuard.restore();
+          }
         },
       },
       {
@@ -1328,7 +1345,7 @@ registerOrderedTests(test, [
             });
 
             const fxAclUrl = `http://127.0.0.1:${fxAcl.handle.webPort}/?token=${encodeURIComponent(fxAcl.uiToken)}`;
-            await withPage(browser, 'crb-browser-ui-repair-acl', async (page) => {
+            await browser.withPage('crb-browser-ui-repair-acl', async (page) => {
               await page.goto(fxAclUrl);
               await page.waitForSelector('#view-active', { visible: true });
               assert.equal(await page.evaluate(() => Boolean(document.querySelector('#view-active #acl-drift-warn'))), false);

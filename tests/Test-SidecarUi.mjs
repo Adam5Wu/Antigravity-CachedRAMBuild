@@ -22,6 +22,8 @@ const MANAGER_UI_SCRIPTS = [
   'ui/render.js',
   'ui/events.js',
 ];
+const MANIFEST_VERSION = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8')).version;
+const EXPECTED_PANEL_VERSION = `v${MANIFEST_VERSION}`;
 
 registerOrderedTests(test, [
   {
@@ -226,25 +228,36 @@ registerOrderedTests(test, [
   await hDorm.getEl('btn-settings-apply').dispatch('click');
   assert.equal(hDorm.postedActions.at(-1).build.ccacheMaxSizeMB, '', 'Blank numeric field must send empty string, not 0');
 
-  // 5c. Live sidecar SSR #crb-initial-state, classic /app.js?v= bundle, 404 on raw /ui/*.js & /shared/ui/*.js routes, & fast /api/state { cached: true }
+  // 5c. Live sidecar SSR #crb-initial-state, #panel-version, Cache-Control: no-store, classic /app.js?v= bundle, 404 on raw /ui/*.js & /shared/ui/*.js routes, & fast /api/state { cached: true }
   const fxFast = await createIsolatedFixture({ mountSubst: false, driveLetter: 'Q' });
   try {
     const sWarm = await fxFast.apiPost('/api/state');
     const seqBefore = sWarm.json.seq;
-    const pageHtml = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/`, {
+    const pageResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/`, {
       headers: { 'x-sidecar-token': fxFast.uiToken },
-    }).then((r) => r.text());
+    });
+    assert.equal(pageResp.status, 200, 'GET / must return HTTP 200');
+    assert.equal(pageResp.headers.get('cache-control'), 'no-store', 'GET / must set Cache-Control: no-store');
+    const pageHtml = await pageResp.text();
+    assert.equal(pageHtml.includes('<!--SIDECAR_VERSION-->'), false, 'GET / must replace <!--SIDECAR_VERSION--> placeholder');
     const ssrDom = parseHtmlDom(pageHtml);
+    assert.equal(ssrDom.getById('panel-version')?.innerHtml().trim(), EXPECTED_PANEL_VERSION, 'GET / must inject manifest version into #panel-version');
     const ssrNode = ssrDom.getById('crb-initial-state');
     assert.ok(ssrNode, 'GET / must inject #crb-initial-state');
     assert.equal(JSON.parse(ssrNode.innerHtml()).config.state, 'dormant');
 
     assert.match(pageHtml, /<script\b[^>]*\bsrc="\/app\.js\?v=[^"'>\s]+"/i, 'GET / must stamp ?v= cache-buster on /app.js');
     assert.equal(/\btype=["']?module\b/i.test(pageHtml), false, 'GET / must not emit type="module"');
+    const cssResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/styles.css`, {
+      headers: { 'x-sidecar-token': fxFast.uiToken },
+    });
+    assert.equal(cssResp.status, 200, 'GET /styles.css must return HTTP 200');
+    assert.equal(cssResp.headers.get('cache-control'), 'no-store', 'GET /styles.css must set Cache-Control: no-store');
     const appResp = await fetch(`http://127.0.0.1:${fxFast.handle.webPort}/app.js`, {
       headers: { 'x-sidecar-token': fxFast.uiToken },
     });
     assert.equal(appResp.status, 200, 'GET /app.js must return HTTP 200');
+    assert.equal(appResp.headers.get('cache-control'), 'no-store', 'GET /app.js must set Cache-Control: no-store');
     const appBody = await appResp.text();
     assert.doesNotThrow(() => new vm.Script(appBody), 'GET /app.js must compile as classic JS via vm.Script');
 
@@ -387,6 +400,7 @@ registerOrderedTests(test, [
 
   // 7a. Dormant #inst-aim-source selector & reactive 409 trust modal on reuse-install
   const hDorm = await createAppJsHarness({
+    fakeTimers: true,
     initialSnap: {
       seq: 1,
       config: {
@@ -511,7 +525,7 @@ registerOrderedTests(test, [
   assert.equal(hDorm.getEl('btn-confirm-aim-trust').classList.contains('armed'), true);
   await hDorm.pushStream({ ...hDorm.getSnap(), seq: 2 });
   assert.equal(hDorm.getEl('btn-confirm-aim-trust').classList.contains('armed'), true, 'Stream refresh must not disarm active #btn-confirm-aim-trust');
-  await new Promise((r) => setTimeout(r, 270));
+  await hDorm.advanceTimers(270);
   await hDorm.getEl('btn-confirm-aim-trust').dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(hDorm.postedActions.at(-1).action, 'install');
@@ -563,6 +577,7 @@ registerOrderedTests(test, [
   // 7b. Settings conditional Update AIM + unified reactive 409 on Rebuild & Uninstall
   let setMode = 'rebuild409';
   const hSet = await createAppJsHarness({
+    fakeTimers: true,
     initialSnap: {
       seq: 1,
       config: {
@@ -656,7 +671,7 @@ registerOrderedTests(test, [
   hSet.getEl('aim-trust-force-dismount').checked = true;
   await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
   assert.equal(hSet.getEl('btn-confirm-aim-trust').classList.contains('armed'), true);
-  await new Promise((r) => setTimeout(r, 270));
+  await hSet.advanceTimers(270);
   await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(hSet.postedActions.at(-1).action, 'apply-settings');
@@ -668,7 +683,7 @@ registerOrderedTests(test, [
   setMode = 'sig409';
   hSet.getEl('chk-uninstall-driver').checked = true;
   await hSet.getEl('btn-uninstall').dispatch('click');
-  await new Promise((r) => setTimeout(r, 270));
+  await hSet.advanceTimers(270);
   await hSet.getEl('btn-uninstall').dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(hSet.getEl('aim-trust-modal').classList.contains('hidden'), false);
@@ -686,7 +701,7 @@ registerOrderedTests(test, [
   assert.match(hSet.getEl('aim-trust-modal-title').textContent, /Verified AIM Toolkit Unavailable/);
   await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
   assert.equal(hSet.getEl('btn-confirm-aim-trust').classList.contains('armed'), true);
-  await new Promise((r) => setTimeout(r, 270));
+  await hSet.advanceTimers(270);
   await hSet.getEl('btn-confirm-aim-trust').dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(hSet.postedActions.at(-1).aimSource, 'latest');
@@ -1058,7 +1073,7 @@ registerOrderedTests(test, [
   await h1.getEl('btn-install').dispatch('click');
   assert.equal(card1.classList.contains('is-awaiting'), true);
   await h1.getEl('btn-confirm-aim-trust').dispatch('click');
-  await new Promise((r) => setTimeout(r, 270));
+  await h1.advanceTimers(270);
   const retryClickP = h1.getEl('btn-confirm-aim-trust').dispatch('click');
   await new Promise((r) => setTimeout(r, 10));
 
@@ -1329,7 +1344,7 @@ registerOrderedTests(test, [
     }
     if (opName !== 'prune-orphans') {
       await targetBtn.dispatch('click');
-      await new Promise((r) => setTimeout(r, 270));
+      await hAct.advanceTimers(270);
     }
     const opP = targetBtn.dispatch('click');
     await new Promise((r) => setTimeout(r, 10));
@@ -1354,6 +1369,7 @@ registerOrderedTests(test, [
     name: '10. R1 UI harness: single-click delete for orphaned builds vs two-click confirmation for non-orphan builds',
     fn: async () => {
   const h = await createAppJsHarness({
+    fakeTimers: true,
     initialSnap: {
       seq: 1,
       config: {
@@ -1403,7 +1419,7 @@ registerOrderedTests(test, [
   assert.equal(liveDelBtn.classList.contains('armed'), true, 'Non-orphan delete button must arm first');
   assert.equal(h.postedActions.length, 1);
 
-  await new Promise((r) => setTimeout(r, 270));
+  await h.advanceTimers(270);
   await liveDelBtn.dispatch('click');
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(h.postedActions.length, 2);
@@ -1773,7 +1789,7 @@ registerOrderedTests(test, [
   },
 
   {
-    name: '14. v3.0.0 UI contract: zero hardcoded 20260420, empty pinnedVer guard, advisory AIM row, zero extra Settings buttons & #plugin-update-banner',
+    name: `14. ${EXPECTED_PANEL_VERSION} UI contract: zero hardcoded 20260420, empty pinnedVer guard, advisory AIM row, zero extra Settings buttons & #plugin-update-banner`,
     fn: async () => {
   // 14a. Static HTML & UI script source checks (index.html, ui/render.js, ui/settings.js)
   const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
@@ -2397,18 +2413,6 @@ registerOrderedTests(test, [
       assert.equal(dom.getById('elev-compat-banner').classes.has('hidden'), true);
       assert.equal(dom.getById('reboot-diag').innerHtml().includes('Recheck Now'), false, 'Static #reboot-diag must say Recheck, not Recheck Now');
 
-      // Live SSR injects v3.0.0 into #panel-version
-      const fxVer = await createIsolatedFixture({ mountSubst: false, driveLetter: 'Q' });
-      try {
-        const html = await fetch(`http://127.0.0.1:${fxVer.handle.webPort}/`, {
-          headers: { 'x-sidecar-token': fxVer.uiToken },
-        }).then((r) => r.text());
-        const liveDom = parseHtmlDom(html);
-        assert.equal(liveDom.getById('panel-version')?.innerHtml().trim(), 'v3.0.0');
-      } finally {
-        await fxVer.cleanup();
-      }
-
       // 16b. Item 4 legend ("Cached Builds:"), Item 5 (#tests-section + delete-test-run), Item 9 (alphabetical M:-Z: without \)
       let currentPlan = {
         userDataBytes: 4096,
@@ -2432,6 +2436,7 @@ registerOrderedTests(test, [
       let nextUpdateAimRebootRequired = false;
 
       const h = await createAppJsHarness({
+        fakeTimers: true,
         initialSnap: {
           seq: 1,
           config: {
@@ -2513,7 +2518,7 @@ registerOrderedTests(test, [
       // Two-click delete-test-run
       await cachedDelBtn.dispatch('click');
       assert.equal(cachedDelBtn.classList.contains('armed'), true);
-      await new Promise((r) => setTimeout(r, 270));
+      await h.advanceTimers(270);
       await cachedDelBtn.dispatch('click');
       await new Promise((r) => setTimeout(r, 15));
       assert.deepEqual(h.postedActions.at(-1), { action: 'delete-test-run', runDir: 'cached-run' });

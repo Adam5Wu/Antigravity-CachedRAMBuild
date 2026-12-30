@@ -30,6 +30,7 @@ import {
   CLEAN_UNINSTALL_WARNING_BANNER,
   buildElevatedReason,
 } from '../sidecars/manager/elevatedClient.mjs';
+import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 const CANONICAL_CATALOG = normalizeCatalog(
@@ -53,12 +54,11 @@ registerOrderedTests(test, [
     name: '1. Install 400 guards, SourceForge/GitHub mock fetch (ZipSlip/HTML/SHA-256/pinned) & update-aim -UpdateOnly without driveLetter',
     fn: async () => {
   const fx = await createIsolatedFixture({ mountSubst: true });
-  const savedUserProfile = process.env.USERPROFILE;
-  const savedPath = process.env.PATH;
+  const envGuard = createEnvGuard(['USERPROFILE', 'PATH']);
   const fakeHome = path.join(fx.root, 'fakeHome');
   fs.mkdirSync(fakeHome, { recursive: true });
   process.env.USERPROFILE = fakeHome;
-  process.env.PATH = (savedPath || '').split(';').filter((seg) => seg && !fs.existsSync(path.join(seg, 'ccache.exe'))).join(';');
+  process.env.PATH = (process.env.PATH || '').split(';').filter((seg) => seg && !fs.existsSync(path.join(seg, 'ccache.exe'))).join(';');
 
   try {
     for (const badSub of ['bad space', 'builds', '../x', 'CON']) {
@@ -234,10 +234,7 @@ registerOrderedTests(test, [
     assert.equal(rUpdDormant.json.state.config.state, 'dormant');
     assert.equal(fx.elevRequests[0].args.includes('-DriveLetter'), false, 'update-aim without driveLetter must omit -DriveLetter');
   } finally {
-    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
-    else process.env.USERPROFILE = savedUserProfile;
-    if (savedPath === undefined) delete process.env.PATH;
-    else process.env.PATH = savedPath;
+    envGuard.restore();
     await fx.cleanup();
   }
     },

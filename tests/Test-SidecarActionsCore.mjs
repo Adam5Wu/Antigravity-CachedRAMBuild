@@ -13,54 +13,13 @@ import {
   readJunctionTarget,
   seedProjectJunctionFixture,
   nodeProjectJunctionHelper,
+  makeRelocateElevHandler,
 } from './lib/sidecarFixture.mjs';
 import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { createProvisionerCatalog } from '../sidecars/manager/provisionerCatalog.mjs';
 import { createElevatedClient } from '../sidecars/manager/elevatedClient.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
-
-function makeRelocateElevHandler(ramDrive, { onRelocate = null } = {}) {
-  return async (body) => {
-    const args = Array.isArray(body?.args) ? body.args : [];
-    const actionIdx = args.indexOf('-Action');
-    const action = actionIdx >= 0 ? args[actionIdx + 1] : '';
-    if (action === 'ApplyInPlaceSettings' || action === 'MoveDriveLetter' || action === 'Rebuild') {
-      const oldTempIdx = args.indexOf('-TempRelPath');
-      const newTempIdx = args.indexOf('-NewTempRelPath');
-      const oldTemp = oldTempIdx >= 0 ? args[oldTempIdx + 1] : '';
-      const newTemp = newTempIdx >= 0 ? args[newTempIdx + 1] : oldTemp;
-      if (oldTempIdx >= 0 && newTempIdx >= 0 && oldTemp !== newTemp) {
-        const toSub = (t) => String(t || '').replace(/^temp$/i, '').replace(/\\temp$/i, '');
-        const oldSub = toSub(oldTemp);
-        const newSub = toSub(newTemp);
-        const oldRoot = oldSub ? path.join(`${ramDrive}:\\`, oldSub) : `${ramDrive}:\\`;
-        const newRoot = newSub ? path.join(`${ramDrive}:\\`, newSub) : `${ramDrive}:\\`;
-        if (typeof onRelocate === 'function') {
-          onRelocate({ action, oldRoot, newRoot, oldSub, newSub, args });
-        }
-        for (const dirName of ['builds', 'cache', 'plugins']) {
-          const src = path.join(oldRoot, dirName);
-          const dst = path.join(newRoot, dirName);
-          if (fs.existsSync(src) && src.toLowerCase() !== dst.toLowerCase()) {
-            const parentDir = path.dirname(dst);
-            if (!fs.existsSync(parentDir)) {
-              fs.mkdirSync(parentDir, { recursive: true });
-            }
-            fs.renameSync(src, dst);
-          }
-        }
-      }
-    }
-    return {
-      httpStatus: 200,
-      events: [
-        { event: 'stdout', data: { text: '[cached-ram-build] STATUS=OK\n' } },
-        { event: 'done', data: { outcome: 'COMPLETED', exitCode: 0, message: 'OK' } },
-      ],
-    };
-  };
-}
 
 registerOrderedTests(test, [
   {

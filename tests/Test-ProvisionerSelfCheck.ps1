@@ -46,65 +46,6 @@ function Invoke-ProvisionerCli {
     return [pscustomobject]@{ ExitCode = $ec; Output = $out }
 }
 
-function Invoke-TestProvisionerCliInProcess {
-    param(
-        [string[]]$CliArgs,
-        [string]$TargetPath = $provPath,
-        [switch]$NoTestOnlyTrustSource
-    )
-    $effectiveArgs = New-Object System.Collections.Generic.List[string]
-    foreach ($a in @($CliArgs)) { $effectiveArgs.Add([string]$a) }
-    if (-not $NoTestOnlyTrustSource) {
-        $effectiveArgs.Add('-TestOnlyTrustSource')
-    }
-    if ($null -eq $script:cliRunspaceSess) {
-        return Invoke-ProvisionerCliInProcess -ProvisionerPath $TargetPath -CliArgs @($effectiveArgs.ToArray())
-    }
-    $paramMap = @{}
-    $rawArgs = @($effectiveArgs.ToArray())
-    for ($i = 0; $i -lt $rawArgs.Count; $i++) {
-        $tok = [string]$rawArgs[$i]
-        if ($tok -notmatch '^-([A-Za-z][A-Za-z0-9_]*)(?::(.*))?$') {
-            throw "Unsupported CLI argument token '$tok' (expected -Name or -Name:Value)."
-        }
-        $name = $Matches[1]
-        if ($Matches.ContainsKey(2)) {
-            $rawVal = [string]$Matches[2]
-            if ($rawVal -ieq 'true' -or $rawVal -ieq '$true') {
-                $paramMap[$name] = $true
-            }
-            elseif ($rawVal -ieq 'false' -or $rawVal -ieq '$false') {
-                $paramMap[$name] = $false
-            }
-            else {
-                $paramMap[$name] = $rawVal
-            }
-        }
-        elseif (($i + 1 -ge $rawArgs.Count) -or ([string]$rawArgs[$i + 1] -match '^-[A-Za-z]')) {
-            $paramMap[$name] = $true
-        }
-        else {
-            $paramMap[$name] = [string]$rawArgs[$i + 1]
-            $i++
-        }
-    }
-    $escapedPath = $TargetPath.Replace("'", "''")
-    $cliScript = "& '$escapedPath' @CRB_CliParams`nif (-not `$?) { if (`$null -ne `$LASTEXITCODE -and `$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; exit 1 }"
-    return Invoke-InRunspaceSession -Session $script:cliRunspaceSess -CaptureConsoleStreams -Variables @{ CRB_CliParams = $paramMap } -ScriptText $cliScript
-}
-
-function Invoke-ProvisionerDotSourcedChild {
-    param([string]$BodyScript)
-    $fullScript = @"
-`$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-Add-Type -AssemblyName System.ServiceProcess
-. '$($provPath.Replace("'", "''"))' -TestOnlyTrustSource
-$BodyScript
-"@
-    return Invoke-InProcessPowerShell -CaptureConsoleStreams -ScriptText $fullScript
-}
-
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_sc_" + [Guid]::NewGuid().ToString("N"))
 $testStageBase = Join-Path $testRoot "test_stage_base"
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
@@ -257,7 +198,7 @@ Write-Output '---TR2_END---'
         New-SyntheticProvisionerDir -DestinationDir $negDir -WriteProvisionerJson
         $negProv = Join-Path $negDir "Elevated-AimProvisioner.ps1"
 
-        $rUnprot = Invoke-TestProvisionerCliInProcess -TargetPath $negProv -NoTestOnlyTrustSource -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        $rUnprot = Invoke-ProvisionerCliInProcess -ProvisionerPath $negProv -Session $script:cliRunspaceSess -NoTestOnlyTrustSource -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
         Assert-Equal $rUnprot.ExitCode 1 "Unprotected root ACL must fail self-check"
         Assert-True ($rUnprot.Output -match 'AreAccessRulesProtected=true') "Expected protected ACL error: $($rUnprot.Output)"
 
@@ -269,16 +210,16 @@ Write-Output '---TR2_END---'
         $nonAdminAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curIdentity, [System.Security.AccessControl.FileSystemRights]::FullControl, ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit), [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)))
         [System.IO.Directory]::SetAccessControl($protUserDir, $nonAdminAcl)
         $protUserProv = Join-Path $protUserDir "Elevated-AimProvisioner.ps1"
-        $rNonAdm = Invoke-TestProvisionerCliInProcess -TargetPath $protUserProv -NoTestOnlyTrustSource -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        $rNonAdm = Invoke-ProvisionerCliInProcess -ProvisionerPath $protUserProv -Session $script:cliRunspaceSess -NoTestOnlyTrustSource -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
         Assert-Equal $rNonAdm.ExitCode 1 "Protected non-admin directory must fail self-check"
         Assert-True ($rNonAdm.Output -match 'not owned by Administrators or SYSTEM|disallowed write access') "Expected non-admin owner/ACE error: $($rNonAdm.Output)"
 
         $pfSub = Join-Path $env:ProgramFiles "CachedRamBuild"
-        $rPfSelfUp = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "SelfUpdate", "-MaxProtocol", "1", "-InstallDir", $pfSub)
+        $rPfSelfUp = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "SelfUpdate", "-MaxProtocol", "1", "-InstallDir", $pfSub)
         Assert-Equal $rPfSelfUp.ExitCode 1 "SelfUpdate targeting %ProgramFiles% under -TestOnlyTrustSource must fail"
         Assert-True ($rPfSelfUp.Output -match 'Refusing Program Files -InstallDir') "Unexpected ProgramFiles SelfUpdate msg: $($rPfSelfUp.Output)"
 
-        $rPfInstSelf = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "InstallSelf", "-InstallDir", $pfSub)
+        $rPfInstSelf = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "InstallSelf", "-InstallDir", $pfSub)
         Assert-Equal $rPfInstSelf.ExitCode 1 "InstallSelf targeting %ProgramFiles% under -TestOnlyTrustSource must fail"
         Assert-True ($rPfInstSelf.Output -match 'Refusing Program Files -InstallDir') "Unexpected ProgramFiles InstallSelf msg: $($rPfInstSelf.Output)"
 
@@ -313,27 +254,27 @@ Write-Output 'DOT_AND_PF_OK'
         New-SyntheticProvisionerDir -DestinationDir $modDir -WriteProvisionerJson
         $modLib = Join-Path $modDir "lib\AimReadOnlyCommon.ps1"
         [System.IO.File]::AppendAllText($modLib, "`n# tampered`n")
-        $rMod = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $modDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        $rMod = Invoke-ProvisionerCliInProcess -ProvisionerPath (Join-Path $modDir "Elevated-AimProvisioner.ps1") -Session $script:cliRunspaceSess -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
         Assert-Equal $rMod.ExitCode 1 "Modified lib/*.ps1 must fail provisioner.json integrity check"
         Assert-True ($rMod.Output -match "Integrity check failed for 'lib/AimReadOnlyCommon\.ps1'") "Unexpected modified lib msg: $($rMod.Output)"
 
         $tamperDir = Join-Path $testRoot "neg_tamper_pj"
         New-SyntheticProvisionerDir -DestinationDir $tamperDir -WriteProvisionerJson
         [System.IO.File]::WriteAllText((Join-Path $tamperDir "provisioner.json"), '{"protocol":1,"version":"3.0.0","releaseTag":"v3.0.0","catalogVersion":1,"files":{"Elevated-AimProvisioner.ps1":"AAAA"}}')
-        $rTamper = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $tamperDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        $rTamper = Invoke-ProvisionerCliInProcess -ProvisionerPath (Join-Path $tamperDir "Elevated-AimProvisioner.ps1") -Session $script:cliRunspaceSess -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
         Assert-Equal $rTamper.ExitCode 1 "Tampered provisioner.json must fail self-check"
         Assert-True ($rTamper.Output -match 'provisioner\.json files count mismatch') "Unexpected tampered provisioner.json msg: $($rTamper.Output)"
 
         $extraDir = Join-Path $testRoot "neg_extra_file"
         New-SyntheticProvisionerDir -DestinationDir $extraDir -WriteProvisionerJson
         [System.IO.File]::WriteAllText((Join-Path $extraDir "lib\rogue.ps1"), "# evil")
-        $rExtra = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $extraDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        $rExtra = Invoke-ProvisionerCliInProcess -ProvisionerPath (Join-Path $extraDir "Elevated-AimProvisioner.ps1") -Session $script:cliRunspaceSess -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
         Assert-Equal $rExtra.ExitCode 1 "Unexpected extra .ps1 file must fail self-check"
         Assert-True ($rExtra.Output -match "Unexpected script/JSON file.*lib/rogue\.ps1") "Unexpected extra file msg: $($rExtra.Output)"
         Remove-Item -LiteralPath (Join-Path $extraDir "lib\rogue.ps1") -Force
 
         [System.IO.File]::WriteAllText((Join-Path $extraDir "rogue.json"), "{}")
-        $rExtraJson = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $extraDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        $rExtraJson = Invoke-ProvisionerCliInProcess -ProvisionerPath (Join-Path $extraDir "Elevated-AimProvisioner.ps1") -Session $script:cliRunspaceSess -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
         Assert-Equal $rExtraJson.ExitCode 1 "Unexpected extra .json file must fail self-check"
         Assert-True ($rExtraJson.Output -match "Unexpected script/JSON file.*rogue\.json") "Unexpected extra json msg: $($rExtraJson.Output)"
 
@@ -346,7 +287,7 @@ Write-Output 'DOT_AND_PF_OK'
         Remove-Item -LiteralPath $adsTarget -Stream "Zone.Identifier" -Force
 
         Set-Content -LiteralPath $adsTarget -Stream "evilstream" -Value "payload"
-        $rAds = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $adsDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+        $rAds = Invoke-ProvisionerCliInProcess -ProvisionerPath (Join-Path $adsDir "Elevated-AimProvisioner.ps1") -Session $script:cliRunspaceSess -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
         Assert-Equal $rAds.ExitCode 1 "Non-Zone.Identifier ADS must fail self-check even under -TestOnlyTrustSource"
         Assert-True ($rAds.Output -match "Unexpected alternate data stream 'evilstream'") "Unexpected ADS msg: $($rAds.Output)"
 
@@ -357,7 +298,7 @@ Write-Output 'DOT_AND_PF_OK'
         $null = & cmd /c mklink /J "`"$(Join-Path $repDir 'lib')`"" "`"$repRealLib`""
         Assert-Equal $LASTEXITCODE 0 "mklink /J failed"
         try {
-            $rRepLib = Invoke-TestProvisionerCliInProcess -TargetPath (Join-Path $repDir "Elevated-AimProvisioner.ps1") -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
+            $rRepLib = Invoke-ProvisionerCliInProcess -ProvisionerPath (Join-Path $repDir "Elevated-AimProvisioner.ps1") -Session $script:cliRunspaceSess -CliArgs @("-Action", "InspectAimCab", "-CabPath", "C:\missing.cab", "-AsJson")
             Assert-Equal $rRepLib.ExitCode 1 "Junction lib\ must fail self-check"
             Assert-True ($rRepLib.Output -match 'ReparsePoint detected') "Expected ReparsePoint detected: $($rRepLib.Output)"
         }
@@ -367,7 +308,7 @@ Write-Output 'DOT_AND_PF_OK'
     }
 
     Assert-Test "3. PowerShell -File string argument binding & invalid arg rejection" {
-        $r1 = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", "C", "-UserSid", "S-1-5-21-1-2-3")
+        $r1 = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Install", "-DriveLetter", "C", "-UserSid", "S-1-5-21-1-2-3")
         Assert-Equal $r1.ExitCode 1 "Drive C must exit 1"
         Assert-True ($r1.Output -match 'system drive C: is strictly forbidden') "Unexpected C: error: $($r1.Output)"
 
@@ -375,11 +316,11 @@ Write-Output 'DOT_AND_PF_OK'
         Assert-Equal $r2.ExitCode 1 "Injection label must exit 1"
         Assert-True ($r2.Output -match 'Invalid -Label') "Unexpected label error: $($r2.Output)"
 
-        $r3 = Invoke-TestProvisionerCliInProcess -CliArgs @("-DriveLetter", "R", "-Dynamic", "1")
+        $r3 = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-DriveLetter", "R", "-Dynamic", "1")
         Assert-Equal $r3.ExitCode 1 "Missing -Action must exit 1"
         Assert-True ($r3.Output -match 'Missing required parameter -Action') "Unexpected missing Action output: $($r3.Output)"
 
-        $r4 = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", "R", "-Dynamic", "2")
+        $r4 = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Install", "-DriveLetter", "R", "-Dynamic", "2")
         Assert-True ($r4.ExitCode -ne 0) "Invalid -Dynamic 2 must fail"
     }
 
@@ -400,7 +341,7 @@ Write-Output 'DOT_AND_PF_OK'
         foreach ($badSid in @("", "   ", "S-1-5-18", "bad", "S-1-5-21-abc", "S-1-12-1-abc", "S-1-12-2-123")) {
             Assert-Throws { Assert-ValidUserSid -Sid $badSid } "" "SID '$badSid' must throw"
         }
-        $rEmptySid = Invoke-TestProvisionerCliInProcess -CliArgs @("-Action", "Install", "-DriveLetter", "W")
+        $rEmptySid = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Install", "-DriveLetter", "W")
         Assert-Equal $rEmptySid.ExitCode 1 "Empty -UserSid CLI must exit 1"
         Assert-True ($rEmptySid.Output -match 'Invalid -UserSid') "Empty -UserSid CLI must report Invalid -UserSid: $($rEmptySid.Output)"
 
