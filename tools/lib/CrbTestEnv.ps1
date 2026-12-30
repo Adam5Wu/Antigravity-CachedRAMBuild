@@ -10,7 +10,7 @@ $_crbTestScratchPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".
 if (-not [System.IO.File]::Exists($_crbTestScratchPath)) {
     throw "Required shared TestRamScratch helper not found: '$_crbTestScratchPath'."
 }
-if (-not (Get-Command 'Enter-TestRamScratch' -ErrorAction SilentlyContinue)) {
+if (-not (Test-Path -LiteralPath 'Function:\local:Enter-TestRamScratch')) {
     . $_crbTestScratchPath
 }
 Remove-Variable -Name _crbTestScratchPath -ErrorAction SilentlyContinue
@@ -74,7 +74,22 @@ function Enter-CrbTestRamScratch {
         [string]$RamDiskRoot = "",
 
         [Parameter(Mandatory = $false)]
-        [switch]$Quiet
+        [switch]$Quiet,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateRange(0, 65536)]
+        [int]$EstimatedRamDiskMB,
+
+        [Parameter(Mandatory = $false)]
+        [ValidateRange(0, 65536)]
+        [int]$AdditionalRamTargetMB = 128,
+
+        [Parameter(Mandatory = $false)]
+        [ValidateRange(0, 65536)]
+        [int]$AdditionalRamMinMB = 128,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$SkipMemWarmup
     )
 
     return (Enter-TestRamScratch `
@@ -83,7 +98,11 @@ function Enter-CrbTestRamScratch {
         -NoRamTemp:$NoRamTemp `
         -CiOnly:$CiOnly `
         -RamDiskRoot $RamDiskRoot `
-        -Quiet:$Quiet)
+        -Quiet:$Quiet `
+        -EstimatedRamDiskMB $EstimatedRamDiskMB `
+        -AdditionalRamTargetMB $AdditionalRamTargetMB `
+        -AdditionalRamMinMB $AdditionalRamMinMB `
+        -SkipMemWarmup:$SkipMemWarmup)
 }
 
 function Exit-CrbTestRamScratch {

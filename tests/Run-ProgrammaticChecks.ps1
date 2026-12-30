@@ -258,27 +258,23 @@ try {
     [Environment]::SetEnvironmentVariable('CRB_TEST_DRIVE_POOL', $null, 'Process')
     . $concurrencyLibPath
 
-    $selectedPreview = Resolve-SelectedTestSuites `
-        -Suites $allUnits `
-        -Only $Only `
-        -AliasMap $aliasMap `
-        -ExcludeNames $excludeNames `
-        -CiOnly:$CiOnly
-
-    $needsDrives = (@($selectedPreview | Where-Object { $_.DriveQuota -gt 0 })).Count -gt 0
-    $maxUnitDriveQuota = 0
-    foreach ($u in $selectedPreview) {
-        if ($u.DriveQuota -gt $maxUnitDriveQuota) {
-            $maxUnitDriveQuota = $u.DriveQuota
+    $resolveDrivePool = {
+        param($selectedSuites)
+        $needsDrives = (@($selectedSuites | Where-Object { $_.DriveQuota -gt 0 })).Count -gt 0
+        if (-not $needsDrives) {
+            return @()
         }
-    }
-
-    $freeDrivePool = @()
-    if ($needsDrives) {
-        $freeDrivePool = @(Get-FreeTestDriveLetters -All)
-        if ($freeDrivePool.Count -lt $maxUnitDriveQuota) {
-            throw ("Insufficient free drive letters ({0} available: {1}) for maximum required DriveQuota ({2})." -f $freeDrivePool.Count, ($freeDrivePool -join ', '), $maxUnitDriveQuota)
+        $maxUnitDriveQuota = 0
+        foreach ($u in $selectedSuites) {
+            if ($u.DriveQuota -gt $maxUnitDriveQuota) {
+                $maxUnitDriveQuota = $u.DriveQuota
+            }
         }
+        $pool = @(Get-FreeTestDriveLetters -All)
+        if ($pool.Count -lt $maxUnitDriveQuota) {
+            throw ("Insufficient free drive letters ({0} available: {1}) for maximum required DriveQuota ({2})." -f $pool.Count, ($pool -join ', '), $maxUnitDriveQuota)
+        }
+        return $pool
     }
 
     $onBeforeRun = {
@@ -330,7 +326,7 @@ try {
         -SuiteBudgetSeconds 60.0 `
         -TotalBudgetSeconds 180.0 `
         -FailFast:$FailFast `
-        -DrivePool $freeDrivePool `
+        -ResolveDrivePool $resolveDrivePool `
         -DrivePoolEnvVar 'CRB_TEST_DRIVE_POOL' `
         -OnBeforeRun $onBeforeRun
 

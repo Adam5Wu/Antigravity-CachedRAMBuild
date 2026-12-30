@@ -42,7 +42,7 @@ function Write-TestConfig {
         [bool]$VmWarmupEnabled = $false,
 
         [Parameter(Mandatory = $false)]
-        [int]$VmWarmupTriggerMB = 1024,
+        [int]$VmWarmupMinMB = 512,
 
         [Parameter(Mandatory = $false)]
         [int]$VmWarmupTargetMB = 2048,
@@ -73,7 +73,7 @@ function Write-TestConfig {
         ccacheMaxSizeMB       = $CcacheMaxSizeMB
         ccachePath            = $CcachePath
         vmWarmupEnabled       = $VmWarmupEnabled
-        vmWarmupTriggerMB     = $VmWarmupTriggerMB
+        vmWarmupMinMB         = $VmWarmupMinMB
         vmWarmupTargetMB      = $VmWarmupTargetMB
         lowSpaceWarnPct       = $LowSpaceWarnPct
         generateManualReadme  = $GenerateManualReadme

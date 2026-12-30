@@ -72,6 +72,7 @@ if (-not $sameLocation) {
     $requiredSourceRelPaths.Add('shared\ps\SafeDelete.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\ps\FileAtomic.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\ps\ProcessLiveness.ps1') | Out-Null
+    $requiredSourceRelPaths.Add('shared\ps\VmMemoryWarmup.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\ps\TestRamScratch.ps1') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\sidecarBootstrap.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\dataDir.mjs') | Out-Null
@@ -232,6 +233,7 @@ if (-not $sameLocation) {
                 'shared\ps\SafeDelete.ps1',
                 'shared\ps\FileAtomic.ps1',
                 'shared\ps\ProcessLiveness.ps1',
+                'shared\ps\VmMemoryWarmup.ps1',
                 'shared\ps\TestRamScratch.ps1'
             ) `
             -OptionalFiles @('shared\LICENSE') `
@@ -313,6 +315,7 @@ if (-not $sameLocation) {
         'shared\ps\SafeDelete.ps1',
         'shared\ps\FileAtomic.ps1',
         'shared\ps\ProcessLiveness.ps1',
+        'shared\ps\VmMemoryWarmup.ps1',
         'shared\ps\TestRamScratch.ps1',
         'shared\js\sidecarBootstrap.mjs',
         'shared\js\dataDir.mjs',

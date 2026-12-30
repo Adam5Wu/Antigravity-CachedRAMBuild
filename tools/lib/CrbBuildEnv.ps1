@@ -560,7 +560,7 @@ function Resolve-CrbNonActiveBuildEnv {
         [Parameter(Mandatory = $true)][bool]$AllowSsdFallback,
         [Parameter(Mandatory = $true)][bool]$EffectiveNoCache,
         [Parameter(Mandatory = $true)][bool]$WarmupVmMemory,
-        [Parameter(Mandatory = $true)][int]$TriggerMB,
+        [Parameter(Mandatory = $true)][int]$MinMB,
         [Parameter(Mandatory = $true)][int]$TargetMB,
         [Parameter(Mandatory = $true)][int]$CcacheMaxSizeMB
     )
@@ -585,7 +585,7 @@ function Resolve-CrbNonActiveBuildEnv {
         Write-Warning "Detected dangling RAMDisk junction(s) in '$($ProjectContext.ProjectRoot)' ($relList). Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ProjectContext.ProjectRoot)`"' to unlink them before building on SSD."
     }
     $warmupResFallback = if ($WarmupVmMemory -and $RamConfig.VmWarmupEnabled) {
-        Invoke-VmMemoryWarmup -TriggerMB $TriggerMB -TargetMB $TargetMB
+        Invoke-CrbBuildVmWarmup -MinMB $MinMB -TargetMB $TargetMB
     } else { $null }
     return (New-CrbBuildEnvResult -Context $ProjectContext -StackInfo $StackInfo -RamConfig $RamConfig -IsDormant $false -UsingRamDisk $false -RamDiskRoot $RamConfig.RamRoot -RamBuildRoot $null -EnvOverrides $envOverrides -CcacheMaxSizeMB $CcacheMaxSizeMB -MemWarmup $warmupResFallback)
 }
@@ -619,7 +619,8 @@ function Initialize-ProjectBuildEnv {
         [switch]$WarmupVmMemory,
 
         [Parameter(Mandatory = $false)]
-        [Nullable[int]]$MemWarmupTriggerMB = $null,
+        [Alias('MemWarmupTriggerMB')]
+        [Nullable[int]]$MemWarmupMinMB = $null,
 
         [Parameter(Mandatory = $false)]
         [Nullable[int]]$MemWarmupTargetMB = $null,
@@ -643,7 +644,7 @@ function Initialize-ProjectBuildEnv {
         $pioLib = Join-CrbPath $PSScriptRoot "CrbPioDeps.ps1"
         if ([System.IO.File]::Exists($pioLib)) { . $pioLib }
     }
-    if (-not (Test-Path -LiteralPath "Function:\Invoke-VmMemoryWarmup")) {
+    if (-not (Test-Path -LiteralPath "Function:\local:Invoke-CrbBuildVmWarmup")) {
         $vmLib = Join-CrbPath $PSScriptRoot "CrbVmWarmup.ps1"
         if ([System.IO.File]::Exists($vmLib)) { . $vmLib }
     }
@@ -652,7 +653,7 @@ function Initialize-ProjectBuildEnv {
     $stackObj = if ($null -ne $StackInfo) { $StackInfo } else { Get-ProjectPrimaryBuildStack -ProjectRoot $ctx.ProjectRoot }
     $ramCfg = if ($null -ne $RamConfig) { $RamConfig } else { Resolve-ActiveRamConfig -RamDiskRoot $RamDiskRoot }
 
-    $effectiveTriggerMB = if ($null -ne $MemWarmupTriggerMB) { [int]$MemWarmupTriggerMB } else { [int]$ramCfg.VmWarmupTriggerMB }
+    $effectiveMinMB = if ($null -ne $MemWarmupMinMB) { [int]$MemWarmupMinMB } else { [int]$ramCfg.VmWarmupMinMB }
     $effectiveTargetMB = if ($null -ne $MemWarmupTargetMB) { [int]$MemWarmupTargetMB } else { [int]$ramCfg.VmWarmupTargetMB }
     $effectiveCcacheMaxSizeMB = if ($ramCfg.CcacheMaxSizeMB -gt 0) { [int]$ramCfg.CcacheMaxSizeMB } else { 2048 }
     $rawWarnPct = if ($null -ne $ramCfg.PSObject.Properties['LowSpaceWarnPct']) { [int]$ramCfg.LowSpaceWarnPct } else { 10 }
@@ -667,13 +668,13 @@ function Initialize-ProjectBuildEnv {
         return (Resolve-CrbNonActiveBuildEnv `
             -ProjectContext $ctx -StackInfo $stackObj -RamConfig $ramCfg -CandidateDirs $candidateDirs `
             -AllowSsdFallback:([bool]$AllowSsdFallback) -EffectiveNoCache $effectiveNoCache `
-            -WarmupVmMemory:([bool]$WarmupVmMemory) -TriggerMB $effectiveTriggerMB -TargetMB $effectiveTargetMB `
+            -WarmupVmMemory:([bool]$WarmupVmMemory) -MinMB $effectiveMinMB -TargetMB $effectiveTargetMB `
             -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB)
     }
 
     $normRam = $ramCfg.RamRoot
     $warmupRes = if ($WarmupVmMemory -and $ramCfg.VmWarmupEnabled) {
-        Invoke-VmMemoryWarmup -TriggerMB $effectiveTriggerMB -TargetMB $effectiveTargetMB
+        Invoke-CrbBuildVmWarmup -MinMB $effectiveMinMB -TargetMB $effectiveTargetMB
     } else { $null }
 
     $freeBytes = Get-RamDiskFreeBytes -RamDiskRoot $normRam

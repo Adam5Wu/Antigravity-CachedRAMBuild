@@ -25,7 +25,7 @@ const SETTINGS_FIELD_DEFS = [
   { path: 'build.ccacheMaxSizeMB', id: 'set-ccache-max', type: 'int' },
   { path: 'build.ccachePath', id: 'set-ccache-path', type: 'string' },
   { path: 'build.vmWarmupEnabled', id: 'set-warmup-enabled', type: 'bool' },
-  { path: 'build.vmWarmupTriggerMB', id: 'set-warmup-trigger', type: 'int' },
+  { path: 'build.vmWarmupMinMB', id: 'set-warmup-min', type: 'int' },
   { path: 'build.vmWarmupTargetMB', id: 'set-warmup-target', type: 'int' },
   { path: 'build.lowSpaceWarnPct', id: 'set-low-space', type: 'int' },
   { path: 'build.generateManualReadme', id: 'set-manual-readme', type: 'bool' },

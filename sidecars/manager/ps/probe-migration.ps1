@@ -5,8 +5,14 @@ $ProgressPreference = 'SilentlyContinue'
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 . (Join-Path $PSScriptRoot '_ps-common.ps1')
+$sharedWarmupPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\VmMemoryWarmup.ps1'))
+if ((-not (Test-Path -LiteralPath 'Function:\local:Get-VmMemorySnapshot')) -and [System.IO.File]::Exists($sharedWarmupPs)) {
+    . $sharedWarmupPs
+}
 $warmupPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\tools\lib\CrbVmWarmup.ps1'))
-. $warmupPs
+if ([System.IO.File]::Exists($warmupPs)) {
+    . $warmupPs
+}
 
 $argsObj = Get-CrbPsArgs -Optional
 
@@ -168,10 +174,9 @@ $hasUserData = ($userFileCount -gt 0)
 [int64]$directMoveNeededMB = if (-not $dynamic) { [int64][math]::Max($neededMB, ([int64]$newSizeGB * 1024L) + 512L) } else { $neededMB }
 
 # 2. Memory & Hyper-V Dynamic Memory probing
-Initialize-CrbNativeMemType
-$ms = [CrbNativeMem]::GetMemStatus()
-[int64]$freeCommitMB = [int64][math]::Floor([double]$ms.ullAvailPageFile / 1MB)
-[int64]$totalPhysMB = [int64][math]::Floor([double]$ms.ullTotalPhys / 1MB)
+$snap = Get-VmMemorySnapshot
+[int64]$freeCommitMB = [int64]$snap.FreeCommitMB
+[int64]$totalPhysMB = [int64]$snap.TotalPhysMB
 
 $vmDynamicMemoryEnabled = Get-VmDynamicMemoryEnabled
 

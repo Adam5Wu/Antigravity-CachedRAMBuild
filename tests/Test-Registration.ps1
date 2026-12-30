@@ -107,6 +107,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\FileAtomic.ps1"))) "Copy mode must mirror shared/ps/FileAtomic.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\ProcessLiveness.ps1"))) "Copy mode must mirror shared/ps/ProcessLiveness.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\TestRamScratch.ps1"))) "Copy mode must mirror shared/ps/TestRamScratch.ps1"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\VmMemoryWarmup.ps1"))) "Copy mode must mirror shared/ps/VmMemoryWarmup.ps1"
         Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "shared\ps\Mirror-PluginFiles.ps1"))) "Copy mode must omit unused shared/ps/Mirror-PluginFiles.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\sidecarBootstrap.mjs"))) "Copy mode must mirror shared/js runtime"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\fsAtomic.mjs"))) "Copy mode must mirror shared/js/fsAtomic.mjs"
@@ -199,19 +200,20 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "LICENSE"))) "LICENSE must be copied"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\SafeDelete.ps1"))) "shared/ps/SafeDelete.ps1 must be copied via -PluginDir alias"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\TestRamScratch.ps1"))) "shared/ps/TestRamScratch.ps1 must be copied via -PluginDir alias"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\VmMemoryWarmup.ps1"))) "shared/ps/VmMemoryWarmup.ps1 must be copied via -PluginDir alias"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ui\sidecarClient.js"))) "shared/ui/sidecarClient.js must be copied"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ui\themeSync.js"))) "shared/ui/themeSync.js must be copied"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "sidecars\manager\app.js"))) "sidecars/manager/app.js must be copied"
     }
 
-    Assert-Test "5. Build-PluginRelease with -SharedInclude ps/TestRamScratch.ps1 unpacks & registers standalone" {
+    Assert-Test "5. Build-PluginRelease with -SharedInclude ps/TestRamScratch.ps1,ps/VmMemoryWarmup.ps1 unpacks & registers standalone" {
         . (Join-Path $repoRoot "shared\ps\Mirror-PluginFiles.ps1")
         $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
         $pluginJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "plugin.json"), $utf8Strict)) | ConvertFrom-Json
         $tagName = "v" + [string]$pluginJson.version
         $distOut = Join-Path $testRoot "release_dist"
         $buildReleaseScript = Join-Path $repoRoot "shared\ps\Build-PluginRelease.ps1"
-        $null = & $buildReleaseScript -RepoRoot $repoRoot -TagName $tagName -OutputDir $distOut -SharedInclude @("ps/TestRamScratch.ps1")
+        $null = & $buildReleaseScript -RepoRoot $repoRoot -TagName $tagName -OutputDir $distOut -SharedInclude @("ps/TestRamScratch.ps1", "ps/VmMemoryWarmup.ps1")
 
         $zipPath = Join-Path $distOut "cached-ram-build-$tagName.zip"
         $sumsPath = Join-Path $distOut "SHA256SUMS.txt"
@@ -245,6 +247,7 @@ try {
             "shared\ps\FileAtomic.ps1",
             "shared\ps\ProcessLiveness.ps1",
             "shared\ps\TestRamScratch.ps1",
+            "shared\ps\VmMemoryWarmup.ps1",
             "shared\ps\Mirror-PluginFiles.ps1",
             "shared\js\fsAtomic.mjs",
             "shared\ui\sidecarClient.js",
@@ -329,6 +332,7 @@ console.log('UNPACKED_SMOKE_OK');
                 "shared\ps\FileAtomic.ps1",
                 "shared\ps\ProcessLiveness.ps1",
                 "shared\ps\TestRamScratch.ps1",
+                "shared\ps\VmMemoryWarmup.ps1",
                 "shared\js\sidecarBootstrap.mjs",
                 "shared\js\fsAtomic.mjs",
                 "shared\js\classicUiBundle.mjs",

@@ -5,6 +5,11 @@ Set-StrictMode -Version Latest
 # Pre-Build Hyper-V Dynamic Memory Warm-Up & Data-Driven Command Classifier
 # ==============================================================================
 
+$script:CrbSharedWarmupPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\VmMemoryWarmup.ps1"))
+if ((-not (Test-Path -LiteralPath "Function:\local:Invoke-VmMemoryWarmup")) -and [System.IO.File]::Exists($script:CrbSharedWarmupPath)) {
+    . $script:CrbSharedWarmupPath
+}
+
 $script:CrbLightDirectExes = @("echo")
 $script:CrbNoDashVVersionExes = @("ctest")
 $script:CrbPioLightSubcommands = @(
@@ -381,300 +386,60 @@ function Test-LightweightBuildCommand {
     return $false
 }
 
-function Initialize-CrbNativeMemType {
-    if ($null -ne ([System.Management.Automation.PSTypeName]'CrbNativeMem').Type) {
-        return
-    }
-
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-
-public static class CrbNativeMem {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-    public struct MEMORYSTATUSEX {
-        public uint dwLength;
-        public uint dwMemoryLoad;
-        public ulong ullTotalPhys;
-        public ulong ullAvailPhys;
-        public ulong ullTotalPageFile;
-        public ulong ullAvailPageFile;
-        public ulong ullTotalVirtual;
-        public ulong ullAvailVirtual;
-        public ulong ullAvailExtendedVirtual;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool VirtualFree(IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
-
-    public static MEMORYSTATUSEX GetMemStatus() {
-        var ms = new MEMORYSTATUSEX();
-        ms.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
-        if (!GlobalMemoryStatusEx(ref ms)) {
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        }
-        return ms;
-    }
-}
-'@
-}
-
-function Get-VmDynamicMemoryEnabled {
+function Test-LightweightTestCommand {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $false)]
-        [Nullable[bool]]$OverrideDynamicMemoryEnabled = $null
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string[]]$CommandTokens
     )
 
-    if ($null -ne $OverrideDynamicMemoryEnabled) {
-        return [bool]$OverrideDynamicMemoryEnabled
+    if ($null -eq $CommandTokens -or $CommandTokens.Count -eq 0) {
+        return $true
     }
-    try {
-        $regVal = [Microsoft.Win32.Registry]::GetValue(
-            "HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters",
-            "VirtualMachineDynamicMemoryBalancingEnabled",
-            $null
-        )
-        return ($null -ne $regVal -and ([int]$regVal -eq 1))
-    }
-    catch {
+
+    $exeRaw = $CommandTokens[0]
+    if ([string]::IsNullOrWhiteSpace([string]$exeRaw)) {
         return $false
     }
-}
-
-function Get-VmMemorySnapshot {
-    [CmdletBinding()]
-    param()
-
-    $os = [wmi]"Win32_OperatingSystem=@"
-    [int64]$freeCommitMB = [math]::Floor([double]$os.FreeVirtualMemory / 1024.0)
-    [int64]$freePhysMB = [math]::Floor([double]$os.FreePhysicalMemory / 1024.0)
-    [int64]$totalPhysMB = [math]::Floor([double]$os.TotalVisibleMemorySize / 1024.0)
-    return [pscustomobject]@{
-        FreeCommitMB    = $freeCommitMB
-        FreePhysMB      = $freePhysMB
-        TotalPhysMB     = $totalPhysMB
-        EffectiveFreeMB = [math]::Min($freeCommitMB, $freePhysMB)
-    }
-}
-
-function Wait-VmSiblingMemorySurge {
-    [CmdletBinding()]
-    param(
-        [int]$TargetMB,
-        [int]$PollMs,
-        [object]$InitialStatus
-    )
-
-    $used1 = [int64]$InitialStatus.ullTotalPageFile - [int64]$InitialStatus.ullAvailPageFile
-    Start-Sleep -Milliseconds 200
-    $ms1 = [CrbNativeMem]::GetMemStatus()
-    $used2 = [int64]$ms1.ullTotalPageFile - [int64]$ms1.ullAvailPageFile
-    $finalFreeCommitMB = [int64][math]::Floor([double]$ms1.ullAvailPageFile / 1MB)
-    $finalTotalPhysMB = [int64][math]::Floor([double]$ms1.ullTotalPhys / 1MB)
-
-    if (($used2 - $used1) -lt (64L * 1MB)) {
-        return [pscustomobject]@{ Detected = $false; Status = $ms1 }
+    $exeBase = ([System.IO.Path]::GetFileNameWithoutExtension($exeRaw)).ToLowerInvariant()
+    [string[]]$cmdArgs = @()
+    if ($CommandTokens.Count -gt 1) {
+        $cmdArgs = [string[]]@($CommandTokens[1..($CommandTokens.Count - 1)])
     }
 
-    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($waitSw.Elapsed.TotalSeconds -lt 3.0) {
-        Start-Sleep -Milliseconds $PollMs
-        $msW = [CrbNativeMem]::GetMemStatus()
-        $finalFreeCommitMB = [int64][math]::Floor([double]$msW.ullAvailPageFile / 1MB)
-        $finalTotalPhysMB = [int64][math]::Floor([double]$msW.ullTotalPhys / 1MB)
-        if ($finalFreeCommitMB -ge $TargetMB) { break }
-    }
-    return [pscustomobject]@{
-        Detected          = $true
-        FinalFreeCommitMB = $finalFreeCommitMB
-        FinalTotalPhysMB  = $finalTotalPhysMB
-    }
-}
-
-function Invoke-VmMemoryRampLoop {
-    [CmdletBinding()]
-    param(
-        [int]$TriggerMB,
-        [int]$TargetMB,
-        [int]$AllocFloorMB,
-        [int]$EmergencyReleaseFloorMB,
-        [int]$StepMB,
-        [int]$MaxInFlightMB,
-        [int]$PollMs,
-        [double]$StallTimeoutSec,
-        [double]$MaxTotalSec,
-        [int64]$MaxMemMB,
-        [switch]$Quiet
-    )
-
-    Initialize-CrbNativeMemType
-    $ms0 = [CrbNativeMem]::GetMemStatus()
-    $reFreeCommitMB = [int64][math]::Floor([double]$ms0.ullAvailPageFile / 1MB)
-    $reFreePhysMB = [int64][math]::Floor([double]$ms0.ullAvailPhys / 1MB)
-    $finalTotalPhysMB = [int64][math]::Floor([double]$ms0.ullTotalPhys / 1MB)
-
-    if ([math]::Min($reFreeCommitMB, $reFreePhysMB) -ge $TriggerMB) {
-        return [pscustomobject]@{ Ramped = $false; SkipRampReason = $null; RampStopReason = $null; HotAddedMB = 0; ElapsedSec = 0.0; FinalFreeCommitMB = $reFreeCommitMB; FinalTotalPhysMB = $finalTotalPhysMB; EmergencyReleases = 0 }
+    if (Test-IsPrimaryInfoQuery -ExeBase $exeBase -CmdArgs $cmdArgs) {
+        return $true
     }
 
-    $surge = Wait-VmSiblingMemorySurge -TargetMB $TargetMB -PollMs $PollMs -InitialStatus $ms0
-    if ($surge.Detected) {
-        return [pscustomobject]@{ Ramped = $false; SkipRampReason = "SiblingSurgeDetected"; RampStopReason = $null; HotAddedMB = 0; ElapsedSec = 0.0; FinalFreeCommitMB = $surge.FinalFreeCommitMB; FinalTotalPhysMB = $surge.FinalTotalPhysMB; EmergencyReleases = 0 }
+    if ($script:CrbLightDirectExes -contains $exeBase) {
+        return $true
     }
 
-    $ms1 = $surge.Status
-    $initPhysBytes = [int64]$ms1.ullTotalPhys
-    $initFreeMB = [int64][math]::Floor([double]$ms1.ullAvailPageFile / 1MB)
-    $targetBytes = [int64]$TargetMB * 1MB
-    $allocFloorBytes = [int64]$AllocFloorMB * 1MB
-    $emergFloorBytes = [int64]$EmergencyReleaseFloorMB * 1MB
-    $stepBytes = [int64]$StepMB * 1MB
-    $maxInFlightBytes = [int64]$MaxInFlightMB * 1MB
-    $ceilingBytes = ([int64]$MaxMemMB - 256L) * 1MB
-
-    $chunks = New-Object 'System.Collections.Generic.List[object]'
-    [int64]$heldBytes = 0
-    $lastGrowthPhys = $initPhysBytes
-    $lastGrowthSec = 0.0
-    $rampStopReason = "Warmed"
-    $emergencyReleases = 0
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-
-    try {
-        while ($true) {
-            $ms = [CrbNativeMem]::GetMemStatus()
-            $freeCommit = [int64]$ms.ullAvailPageFile
-            $totalPhys = [int64]$ms.ullTotalPhys
-            $hotAdded = [math]::Max(0L, $totalPhys - $initPhysBytes)
-            if (($totalPhys - $lastGrowthPhys) -ge (32L * 1MB)) {
-                $lastGrowthPhys = $totalPhys
-                $lastGrowthSec = $sw.Elapsed.TotalSeconds
-            }
-
-            if (($freeCommit + $heldBytes) -ge $targetBytes) { $rampStopReason = "Warmed"; break }
-            if ($totalPhys -ge $ceilingBytes) { $rampStopReason = "AtVmCeiling"; break }
-            if ($sw.Elapsed.TotalSeconds -ge $MaxTotalSec) { $rampStopReason = "Timeout"; break }
-            if ((($heldBytes -gt $hotAdded) -or ($freeCommit -lt $allocFloorBytes)) -and (($sw.Elapsed.TotalSeconds - $lastGrowthSec) -ge $StallTimeoutSec)) {
-                $rampStopReason = "Stalled"
-                break
-            }
-
-            if (($freeCommit -lt $emergFloorBytes) -and ($chunks.Count -gt 0)) {
-                $lastChunk = $chunks[$chunks.Count - 1]
-                [void][CrbNativeMem]::VirtualFree($lastChunk.Ptr, [UIntPtr]::Zero, 0x8000)
-                $heldBytes -= $lastChunk.Size
-                $chunks.RemoveAt($chunks.Count - 1)
-                $emergencyReleases++
-                $msAfterEmerg = [CrbNativeMem]::GetMemStatus()
-                if (([int64]$msAfterEmerg.ullAvailPageFile -lt $emergFloorBytes) -and ($chunks.Count -eq 0)) {
-                    $rampStopReason = "EmergencyRelease"
-                    break
-                }
-                Start-Sleep -Milliseconds $PollMs
-                continue
-            }
-
-            if (($freeCommit -ge ($allocFloorBytes + 64L * 1MB)) -and (($heldBytes - $hotAdded) -lt $maxInFlightBytes)) {
-                $allocSz = [math]::Min($stepBytes, ($freeCommit - $allocFloorBytes))
-                if ($allocSz -ge (64L * 1MB)) {
-                    $ptr = [CrbNativeMem]::VirtualAlloc([IntPtr]::Zero, [UIntPtr]::new([uint64]$allocSz), 0x3000, 0x04)
-                    if ($ptr -eq [IntPtr]::Zero) {
-                        $rampStopReason = "AllocFailed"
-                        break
-                    }
-                    $chunks.Add([pscustomobject]@{ Ptr = $ptr; Size = $allocSz })
-                    $heldBytes += $allocSz
+    if ($exeBase -eq "cmd") {
+        for ($i = 0; $i -lt $cmdArgs.Count; $i++) {
+            if (($cmdArgs[$i] -ieq "/c" -or $cmdArgs[$i] -ieq "/k") -and (($i + 1) -lt $cmdArgs.Count)) {
+                $nextTok = $cmdArgs[$i + 1].Trim()
+                if ($nextTok -imatch '^(?:echo(?:\.|\s|$)|exit(?:\s|$)|ver(?:\s|$))') {
+                    return $true
                 }
             }
-
-            Start-Sleep -Milliseconds $PollMs
         }
     }
-    finally {
-        foreach ($c in $chunks) { [void][CrbNativeMem]::VirtualFree($c.Ptr, [UIntPtr]::Zero, 0x8000) }
-        $chunks.Clear()
-    }
 
-    $sw.Stop()
-    $msFinal = [CrbNativeMem]::GetMemStatus()
-    $hotAddedMB = [int64][math]::Max(0, [math]::Round(([int64]$msFinal.ullTotalPhys - $initPhysBytes) / 1MB, 0))
-    $finalFreeCommitMB = [int64][math]::Floor([double]$msFinal.ullAvailPageFile / 1MB)
-    $finalTotalPhysMB = [int64][math]::Floor([double]$msFinal.ullTotalPhys / 1MB)
-
-    if (-not $Quiet) {
-        Write-Host ("[mem-warmup] +{0:N0} MiB hot-added in {1:N1}s (free commit: {2:N0} -> {3:N0} MiB)" -f $hotAddedMB, $sw.Elapsed.TotalSeconds, $initFreeMB, $finalFreeCommitMB) -ForegroundColor DarkCyan
-    }
-
-    return [pscustomobject]@{
-        Ramped            = $true
-        SkipRampReason    = $null
-        RampStopReason    = $rampStopReason
-        HotAddedMB        = $hotAddedMB
-        ElapsedSec        = $sw.Elapsed.TotalSeconds
-        FinalFreeCommitMB = $finalFreeCommitMB
-        FinalTotalPhysMB  = $finalTotalPhysMB
-        EmergencyReleases = $emergencyReleases
-    }
+    return $false
 }
 
-function Resolve-VmMaxMemoryCeilingMB {
-    [CmdletBinding()]
-    param([Nullable[int64]]$OverrideMaxMemMB = $null)
-
-    if ($null -ne $OverrideMaxMemMB) {
-        return $OverrideMaxMemMB
-    }
-    try {
-        $hvCounter = Get-CimInstance -ClassName "Win32_PerfRawData_Counters_HyperVDynamicMemoryIntegrationService" -ErrorAction SilentlyContinue
-        if ($null -ne $hvCounter -and $null -ne $hvCounter.MaximumMemoryMbytes) {
-            return ([int64]$hvCounter.MaximumMemoryMbytes)
-        }
-    }
-    catch {}
-    return $null
-}
-
-function Invoke-VmMemoryWarmup {
+function Invoke-CrbBuildVmWarmup {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
-        [int]$TriggerMB = 1024,
+        [int]$MinMB = 512,
 
         [Parameter(Mandatory = $false)]
         [int]$TargetMB = 2048,
-
-        [Parameter(Mandatory = $false)]
-        [int]$CriticalFloorMB = 512,
-
-        [Parameter(Mandatory = $false)]
-        [int]$AllocFloorMB = 384,
-
-        [Parameter(Mandatory = $false)]
-        [int]$EmergencyReleaseFloorMB = 256,
-
-        [Parameter(Mandatory = $false)]
-        [int]$StepMB = 256,
-
-        [Parameter(Mandatory = $false)]
-        [int]$MaxInFlightMB = 768,
-
-        [Parameter(Mandatory = $false)]
-        [int]$PollMs = 150,
-
-        [Parameter(Mandatory = $false)]
-        [double]$StallTimeoutSec = 5.0,
-
-        [Parameter(Mandatory = $false)]
-        [double]$MaxTotalSec = 15.0,
 
         [Parameter(Mandatory = $false)]
         [switch]$Quiet,
@@ -686,70 +451,27 @@ function Invoke-VmMemoryWarmup {
         [Nullable[int64]]$OverrideMaxMemMB = $null
     )
 
-    if (-not [Environment]::Is64BitProcess) {
-        if (-not $Quiet) { Write-Warning "Skipping VM memory warm-up: current PowerShell process is 32-bit." }
-        return [pscustomobject]@{ Triggered = $false; Reason = "Not64Bit"; HotAddedMB = 0; InitialFreeMB = $null; FinalFreeCommitMB = $null; EmergencyReleases = 0 }
+    $res = Invoke-VmMemoryWarmup `
+        -TargetMB $TargetMB `
+        -Quiet:$Quiet `
+        -OverrideDynamicMemoryEnabled $OverrideDynamicMemoryEnabled `
+        -OverrideMaxMemMB $OverrideMaxMemMB
+
+    $maxDisplay = if ($null -ne $res.MaxMemMB -and $res.MaxMemMB -gt 0) {
+        "$($res.MaxMemMB) MiB"
+    }
+    else {
+        "unknown"
     }
 
-    if (-not (Get-VmDynamicMemoryEnabled -OverrideDynamicMemoryEnabled $OverrideDynamicMemoryEnabled)) {
-        return [pscustomobject]@{ Triggered = $false; Reason = "DynamicMemoryDisabled"; HotAddedMB = 0; InitialFreeMB = $null; FinalFreeCommitMB = $null; EmergencyReleases = 0 }
+    if ($res.Triggered -and ($res.FinalFreeCommitMB -lt $MinMB)) {
+        throw "Critically low VM free commit after memory warm-up: $($res.FinalFreeCommitMB) MiB free (< $MinMB MiB minimum floor; VM TotalPhys=$($res.FinalTotalPhysMB) MiB, MaxMem=$maxDisplay). Close memory-heavy processes or increase host RAM headroom, or pass -SkipMemWarmup to bypass explicitly."
     }
-
-    $snap = Get-VmMemorySnapshot
-    [int64]$freeCommitMB = $snap.FreeCommitMB
-    [int64]$totalPhysMB = $snap.TotalPhysMB
-    if ($snap.EffectiveFreeMB -ge $TriggerMB) {
-        return [pscustomobject]@{ Triggered = $false; Reason = "SufficientHeadroom"; HotAddedMB = 0; InitialFreeMB = $freeCommitMB; FinalFreeCommitMB = $freeCommitMB; EmergencyReleases = 0 }
-    }
-
-    $maxMemMB = Resolve-VmMaxMemoryCeilingMB -OverrideMaxMemMB $OverrideMaxMemMB
-    $skipRampReason = $null
-    if ($null -eq $maxMemMB -or $maxMemMB -le 0) {
-        if (-not $Quiet) { Write-Warning "Hyper-V Dynamic Memory MaximumMemoryMbytes counter unavailable; skipping VM memory warm-up ramp." }
-        $skipRampReason = "MaxMemUnavailable"
-    }
-    elseif ($totalPhysMB -ge ($maxMemMB - 256)) {
-        $skipRampReason = "AtVmCeiling"
-    }
-
-    $hotAddedMB = 0; $finalFreeCommitMB = $freeCommitMB; $finalTotalPhysMB = $totalPhysMB; $emergencyReleases = 0; $ramped = $false; $elapsedSec = 0.0; $rampStopReason = $null
-    if ($null -eq $skipRampReason) {
-        try {
-            $loopRes = Invoke-WithCrbMutex -MutexName $script:CrbVmWarmupMutexName -TimeoutMs 20000 -ScriptBlock {
-                return (Invoke-VmMemoryRampLoop `
-                    -TriggerMB $TriggerMB -TargetMB $TargetMB -AllocFloorMB $AllocFloorMB -EmergencyReleaseFloorMB $EmergencyReleaseFloorMB `
-                    -StepMB $StepMB -MaxInFlightMB $MaxInFlightMB -PollMs $PollMs -StallTimeoutSec $StallTimeoutSec -MaxTotalSec $MaxTotalSec `
-                    -MaxMemMB ([int64]$maxMemMB) -Quiet:$Quiet)
-            }
-            $ramped = [bool]$loopRes.Ramped; $skipRampReason = $loopRes.SkipRampReason; $rampStopReason = $loopRes.RampStopReason
-            $hotAddedMB = $loopRes.HotAddedMB; $elapsedSec = $loopRes.ElapsedSec
-            $finalFreeCommitMB = $loopRes.FinalFreeCommitMB; $finalTotalPhysMB = $loopRes.FinalTotalPhysMB; $emergencyReleases = $loopRes.EmergencyReleases
-        }
-        catch {
-            if ($_.Exception.Message -notlike 'Timed out after * waiting for mutex *') { throw }
-            if (-not $Quiet) { Write-Warning "Timed out waiting for VM memory warm-up mutex; checking current free commit." }
-            $reSnap = Get-VmMemorySnapshot
-            $finalFreeCommitMB = $reSnap.FreeCommitMB
-            $finalTotalPhysMB = $reSnap.TotalPhysMB
+    elseif ($res.Triggered -and ($res.FinalFreeCommitMB -lt $TargetMB) -and ($res.Ramped -or $res.Reason -in @('AtVmCeiling', 'WarmedBySibling', 'Stalled', 'Timeout'))) {
+        if (-not $Quiet) {
+            Write-Warning "VM memory warm-up achieved $($res.FinalFreeCommitMB) MiB / $TargetMB MiB free commit (TotalPhys=$($res.FinalTotalPhysMB) MiB, MaxMem=$maxDisplay); proceeding with build."
         }
     }
 
-    $maxDisplay = if ($null -ne $maxMemMB -and $maxMemMB -gt 0) { "$maxMemMB MiB" } else { "unknown" }
-    if ($finalFreeCommitMB -lt $CriticalFloorMB) {
-        throw "Critically low VM free commit after memory warm-up: $finalFreeCommitMB MiB free (< $CriticalFloorMB MiB critical floor; VM TotalPhys=$finalTotalPhysMB MiB, MaxMem=$maxDisplay). Close memory-heavy processes or increase host RAM headroom, or pass -SkipMemWarmup to bypass explicitly."
-    }
-    elseif ($finalFreeCommitMB -lt $TargetMB -and ($ramped -or $skipRampReason -in @("AtVmCeiling", "SiblingSurgeDetected"))) {
-        if (-not $Quiet) { Write-Warning "VM memory warm-up achieved $finalFreeCommitMB MiB / $TargetMB MiB free commit (TotalPhys=$finalTotalPhysMB MiB, MaxMem=$maxDisplay); proceeding with build." }
-    }
-
-    return [pscustomobject]@{
-        Triggered         = $true
-        Ramped            = $ramped
-        Reason            = if ($skipRampReason) { $skipRampReason } elseif ($rampStopReason) { $rampStopReason } else { "WarmedBySibling" }
-        HotAddedMB        = $hotAddedMB
-        ElapsedSec        = [math]::Round($elapsedSec, 2)
-        InitialFreeMB     = $freeCommitMB
-        FinalFreeCommitMB = $finalFreeCommitMB
-        EmergencyReleases = $emergencyReleases
-    }
+    return $res
 }

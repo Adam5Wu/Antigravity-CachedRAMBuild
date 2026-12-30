@@ -116,7 +116,7 @@ function writeTestConfig(dataDir, overrides = {}, defaultDriveLetter = getFreeDr
       ccacheMaxSizeMB: 2048,
       ccachePath: '',
       vmWarmupEnabled: true,
-      vmWarmupTriggerMB: 1024,
+      vmWarmupMinMB: 512,
       vmWarmupTargetMB: 2048,
       lowSpaceWarnPct: 10,
       generateManualReadme: true,
@@ -386,8 +386,12 @@ registerOrderedTests(test, [
               assert.match(lowSpaceMeta.labelText, /Min Free Headroom \(5–20%\)/);
               assert.equal(lowSpaceMeta.noteCount, 0, 'Min Free Headroom must not render an inline .muted-note');
               assert.match(lowSpaceMeta.title, /Warns on dashboard.*gates rebuild migration.*test-runner scratch headroom/i);
+              assert.equal(await page.getValue('#set-warmup-min'), '512');
+              assert.equal(await page.getValue('#set-warmup-target'), '2048');
               await page.fill('#set-low-space', '15');
               await page.setChecked('#set-warmup-enabled', false);
+              assert.equal(await page.isDisabled('#set-warmup-min'), true);
+              assert.equal(await page.isDisabled('#set-warmup-target'), true);
               await page.waitForSelector('#settings-dirty-count', { visible: true });
               assert.match(await page.getText('#settings-dirty-count'), /2 changed/);
               await page.waitForSelector('#settings-sticky-footer', { visible: true });

@@ -404,13 +404,13 @@
               </legend>
               <div class="setting-group-body">
                 <div class="field-pair">
-                  <div class="field-row" data-field="build.vmWarmupTriggerMB">
-                    <label for="set-warmup-trigger">Trigger (MB) <span class="mod-pill">Modified</span></label>
-                    <input type="number" id="set-warmup-trigger" min="0" max="65536" />
+                  <div class="field-row" data-field="build.vmWarmupMinMB">
+                    <label for="set-warmup-min">Minimum (MB) <span class="mod-pill">Modified</span></label>
+                    <input type="number" id="set-warmup-min" min="256" max="65536" />
                   </div>
                   <div class="field-row" data-field="build.vmWarmupTargetMB">
                     <label for="set-warmup-target">Target (MB) <span class="mod-pill">Modified</span></label>
-                    <input type="number" id="set-warmup-target" min="0" max="65536" />
+                    <input type="number" id="set-warmup-target" min="256" max="65536" />
                   </div>
                 </div>
               </div>

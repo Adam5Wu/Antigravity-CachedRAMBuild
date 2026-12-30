@@ -238,7 +238,7 @@ registerOrderedTests(test, [
           rootSubfolder: '',
           ccacheEnabled: true,
           ccacheMaxSizeMB: 2048,
-          vmWarmupTriggerMB: 1024,
+          vmWarmupMinMB: 512,
           vmWarmupTargetMB: 2048,
           lowSpaceWarnPct: 10,
         },
@@ -248,10 +248,10 @@ registerOrderedTests(test, [
       const r = await fx.apiPost('/api/action', { action: 'apply-settings', build: { ccacheMaxSizeMB: badMax } });
       assert.equal(r.status, 400);
     }
-    for (const field of ['vmWarmupTriggerMB', 'vmWarmupTargetMB']) {
-      for (const badNonNeg of ['', null, false, -1, 1.5, 'abc']) {
-        const r = await fx.apiPost('/api/action', { action: 'apply-settings', build: { [field]: badNonNeg } });
-        assert.equal(r.status, 400);
+    for (const field of ['vmWarmupMinMB', 'vmWarmupTargetMB']) {
+      for (const badWarmup of ['', null, false, -1, 0, 255, 65537, 1.5, 'abc']) {
+        const r = await fx.apiPost('/api/action', { action: 'apply-settings', build: { [field]: badWarmup } });
+        assert.equal(r.status, 400, `Expected 400 for invalid ${field}=${JSON.stringify(badWarmup)}`);
       }
     }
     for (const badPct of ['', null, false, 0, -1, 4, 21, 10.5, 'abc']) {
@@ -266,13 +266,20 @@ registerOrderedTests(test, [
       assert.equal(rBool.status, 400, `Expected 400 for non-boolean ccacheEnabled=${JSON.stringify(badBool)}`);
     }
 
-    // 0 is valid for non-negative warmup fields; 5..20 valid for lowSpaceWarnPct
-    const rSetZeroOk = await fx.apiPost('/api/action', {
+    // 256..65536 is valid for warmup fields (vmWarmupMinMB <= vmWarmupTargetMB); 5..20 valid for lowSpaceWarnPct
+    const rSetMinOk = await fx.apiPost('/api/action', {
       action: 'apply-settings',
-      build: { lowSpaceWarnPct: 5, vmWarmupTriggerMB: 0, vmWarmupTargetMB: 0 },
+      build: { lowSpaceWarnPct: 5, vmWarmupMinMB: 256, vmWarmupTargetMB: 256 },
     });
-    assert.equal(rSetZeroOk.status, 200);
-    assert.equal(rSetZeroOk.json.state.config.build.lowSpaceWarnPct, 5);
+    assert.equal(rSetMinOk.status, 200);
+    assert.equal(rSetMinOk.json.state.config.build.lowSpaceWarnPct, 5);
+    assert.equal(rSetMinOk.json.state.config.build.vmWarmupMinMB, 256);
+    assert.equal(rSetMinOk.json.state.config.build.vmWarmupTargetMB, 256);
+    const rMinGtTarget = await fx.apiPost('/api/action', {
+      action: 'apply-settings',
+      build: { vmWarmupMinMB: 1024, vmWarmupTargetMB: 512 },
+    });
+    assert.equal(rMinGtTarget.status, 400, 'Expected 400 when vmWarmupMinMB > vmWarmupTargetMB');
     const rSetMaxPctOk = await fx.apiPost('/api/action', {
       action: 'apply-settings',
       build: { lowSpaceWarnPct: 20 },
@@ -280,18 +287,24 @@ registerOrderedTests(test, [
     assert.equal(rSetMaxPctOk.status, 200);
     assert.equal(rSetMaxPctOk.json.state.config.build.lowSpaceWarnPct, 20);
 
-    // normalizeConfig fallbacks
+    // normalizeConfig fallbacks & legacy vmWarmupTriggerMB migration
     const norm = normalizeConfig({
       schemaVersion: 1,
       state: 'dormant',
       ownershipMode: 'managed',
       volume: { driveLetter: null },
-      build: { ccacheMaxSizeMB: -9, lowSpaceWarnPct: 4, vmWarmupTriggerMB: false, vmWarmupTargetMB: 1.5 },
+      build: { ccacheMaxSizeMB: -9, lowSpaceWarnPct: 4, vmWarmupMinMB: false, vmWarmupTargetMB: 1.5 },
     });
     assert.equal(norm.build.ccacheMaxSizeMB, 2048);
     assert.equal(norm.build.lowSpaceWarnPct, 10);
-    assert.equal(norm.build.vmWarmupTriggerMB, 1024);
+    assert.equal(norm.build.vmWarmupMinMB, 512);
     assert.equal(norm.build.vmWarmupTargetMB, 2048);
+    assert.equal('vmWarmupTriggerMB' in norm.build, false);
+    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 1024);
+    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 128, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 256);
+    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 0, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 256);
+    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 3072, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 2048);
+    assert.equal(normalizeConfig({ build: { vmWarmupMinMB: 768, vmWarmupTargetMB: 512 } }).build.vmWarmupMinMB, 512);
     assert.equal(normalizeConfig({ build: { lowSpaceWarnPct: 21 } }).build.lowSpaceWarnPct, 10);
     assert.equal(normalizeConfig({ build: { lowSpaceWarnMB: 512 } }).build.lowSpaceWarnPct, 10);
     assert.equal(normalizeConfig({ build: { lowSpaceWarnPct: 12 } }).build.lowSpaceWarnPct, 12);

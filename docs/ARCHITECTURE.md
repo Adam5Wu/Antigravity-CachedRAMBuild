@@ -21,11 +21,11 @@ To preserve backward compatibility for external callers while avoiding monolithi
 | lib/CrbLocks.ps1 | Win32 GetProcessTimes process identity, build lock CRUD with check-after-publish, per-project build mutex, and IPC client. |
 | lib/CrbCcache.ps1 | ccache executable lookup, non-fatal shared ccache config sync, and stats parsing. |
 | lib/CrbPioDeps.ps1 | PlatformIO dependency fingerprinting, atomic versioned libdeps generation pooling, and unreferenced pool GC. |
-| lib/CrbVmWarmup.ps1 | Hyper-V Dynamic Memory balloon warm-up and lightweight/upload command classification. |
+| lib/CrbVmWarmup.ps1 | CRB minimum-floor policy wrapper over shared/ps/VmMemoryWarmup.ps1 and lightweight build or test command classification. |
 | lib/CrbBuildEnv.ps1 | Environment preparation (Initialize-ProjectBuildEnv), per-user temp overrides, git exclude updates, and manual build readme. |
-| lib/CrbTestEnv.ps1 | Thin CRB wrapper over shared/ps/TestRamScratch.ps1 for ephemeral test scratch, publish-then-check test locks, and orphan cleanup. |
+| lib/CrbTestEnv.ps1 | Thin CRB wrapper over shared/ps/TestRamScratch.ps1 for ephemeral test scratch, proportional VM commit warm-up, publish-then-check test locks, and orphan cleanup. |
 | Invoke-CachedBuild.ps1 | Subprocess-scoped build runner enforcing project serialization, environment overrides, and MSVCRT quote forwarding. |
-| Invoke-CachedTest.ps1 | Generic test runner acquiring isolated RAMRoot tests scratch, preserving fixed-disk temp vars, and delegating to Invoke-CrbTargetCommand. |
+| Invoke-CachedTest.ps1 | Generic test runner acquiring isolated RAMRoot tests scratch with memory estimation and lightweight skip flags, preserving fixed-disk temp vars, and delegating to Invoke-CrbTargetCommand. |
 | Enter-BuildEnv.ps1 | Interactive dot-sourced shell wrapper using a module closure to avoid global StrictMode or helper leakage. |
 | Manage-BuildRamDisk.ps1 | Maintenance CLI supporting read-only status (including test usage and locks), attach, SSD-to-RAM migration, orphan pruning, and safe detach. |
 | lib-readonly/ | Installed-bundle-only folder holding strictly the 4 read-only fallback files (AimReadOnlyCommon.ps1, AimDiscovery.ps1, AimTrust.ps1, trusted-aim-releases.json). |
@@ -69,8 +69,8 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 ### Release Packaging & Plugin Distribution
 
 - `scripts/Build-ProvisionerRelease.ps1`: Verifies version parity across plugin, sidecar, and provisioner manifests, validates the AIM catalog, flattens `shared/ps/SafeDelete.ps1` into `lib/SafeDelete.ps1`, and builds standalone or composed 3-asset releases with unified `SHA256SUMS.txt`.
-- Reusable GitHub Actions workflows in `.github/workflows/ci.yml` and `.github/workflows/release.yml` invoke `Antigravity-PluginCommon` for PSScriptAnalyzer, ESLint, Ruff, docs hygiene, `-CiOnly` CI checks (reserved for GitHub Actions; routine shuffle, reverse, and canonical runs execute in parallel via `Run-ProgrammaticChecks.ps1`, reserving `-Serial` / `-Sequential` strictly for failure triage or reproduction, with a 60 s parallel per-suite budget, 45 s solo target, and 180 s soft total budget exempted above 85% parallel utilization), and release publishing (opting `ps/TestRamScratch.ps1` into standalone plugin archives via `shared_include`).
-- `Register-Plugin.ps1`: Mirrors the self-contained plugin bundle (including `LICENSE`, `shared/ps/TestRamScratch.ps1`, and `shared/ui/` runtime helpers while excluding PNG screenshots, `shared/test`, and High-IL scripts, syncing the 4 read-only files into `tools/lib-readonly/`) or configures source-linked development mode.
+- Reusable GitHub Actions workflows in `.github/workflows/ci.yml` and `.github/workflows/release.yml` invoke `Antigravity-PluginCommon` for PSScriptAnalyzer, ESLint, Ruff, docs hygiene, `-CiOnly` CI checks (reserved for GitHub Actions; routine shuffle, reverse, and canonical runs execute in parallel via `Run-ProgrammaticChecks.ps1`, reserving `-Serial` / `-Sequential` strictly for failure triage or reproduction, with a 60 s parallel per-suite budget, 45 s solo target, and 180 s soft total budget exempted above 85% parallel utilization), and release publishing (opting `ps/TestRamScratch.ps1` and `ps/VmMemoryWarmup.ps1` into standalone plugin archives via `shared_include`).
+- `Register-Plugin.ps1`: Mirrors the self-contained plugin bundle (including `LICENSE`, `shared/ps/VmMemoryWarmup.ps1`, `shared/ps/TestRamScratch.ps1`, and `shared/ui/` runtime helpers while excluding PNG screenshots, `shared/test`, and High-IL scripts, syncing the 4 read-only files into `tools/lib-readonly/`) or configures source-linked development mode.
 
 ---
 

@@ -425,33 +425,138 @@ print("PY_ADAPTER_OK")
         foreach ($cmd in $shouldNotSkip) {
             Assert-True (-not (Test-LightweightBuildCommand -CommandTokens $cmd)) "Expected skip=false for: $($cmd -join ' ')"
         }
+
+        $lightTests = @(
+            @(),
+            @("echo", "ok"),
+            @("cmd", "/c", "echo ok"),
+            @("cmd", "/c", "exit 0"),
+            @("cmd", "/c", "ver"),
+            @("pytest", "--version"),
+            @("node", "--help"),
+            @("python", "-h"),
+            @("git", "-C", "repo", "--help")
+        )
+        foreach ($cmd in $lightTests) {
+            Assert-True (Test-LightweightTestCommand -CommandTokens $cmd) "Expected test skip=true for: $($cmd -join ' ')"
+        }
+
+        $heavyTests = @(
+            @("python", "-m", "pytest"),
+            @("pytest", "-q"),
+            @("ctest", "-V"),
+            @("node", "--test", "tests/Test-SidecarUi.mjs"),
+            @("pio", "test"),
+            @("cargo", "test"),
+            @("cmd", "/c", "pytest")
+        )
+        foreach ($cmd in $heavyTests) {
+            Assert-True (-not (Test-LightweightTestCommand -CommandTokens $cmd)) "Expected test skip=false for: $($cmd -join ' ')"
+        }
     }
 
     Assert-Test "6. Hyper-V VM Dynamic Memory warm-up policy guards" {
         $rOff = Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$false -Quiet
         Assert-Equal $rOff.Triggered $false "DynamicMemoryDisabled Triggered"
         Assert-Equal $rOff.Reason "DynamicMemoryDisabled" "DynamicMemoryDisabled Reason"
+        Assert-True ($null -ne $rOff.FinalFreeCommitMB -and $rOff.FinalFreeCommitMB -ge 0) "DynamicMemoryDisabled must populate FinalFreeCommitMB"
 
-        $rHead = Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$true -TriggerMB 1 -Quiet
+        $rHead = Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$true -TargetMB 1 -Quiet
         Assert-Equal $rHead.Triggered $false "SufficientHeadroom Triggered"
         Assert-Equal $rHead.Reason "SufficientHeadroom" "SufficientHeadroom Reason"
+        Assert-Equal $rHead.TargetMet $true "SufficientHeadroom TargetMet"
 
-        $rUnavail = Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$true -TriggerMB 9999999 -OverrideMaxMemMB 0 -CriticalFloorMB 1 -Quiet
-        Assert-Equal $rUnavail.Triggered $true "MaxMemUnavailable Triggered"
-        Assert-Equal $rUnavail.Reason "MaxMemUnavailable" "MaxMemUnavailable Reason"
+        $snap = Get-VmMemorySnapshot
+        if ($snap.EffectiveFreeMB -lt 65536) {
+            $rUnavail = Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$true -TargetMB 65536 -OverrideMaxMemMB 0 -Quiet
+            Assert-Equal $rUnavail.Triggered $true "MaxMemUnavailable Triggered"
+            Assert-Equal $rUnavail.Reason "MaxMemUnavailable" "MaxMemUnavailable Reason"
+            Assert-Equal $rUnavail.TargetMet $false "Invoke-VmMemoryWarmup must not throw on MaxMemUnavailable"
 
-        $threwFloor = $false
+            $rCeil = Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$true -TargetMB 65536 -OverrideMaxMemMB 1024 -Quiet
+            Assert-Equal $rCeil.Triggered $true "AtVmCeiling Triggered"
+            Assert-Equal $rCeil.Reason "AtVmCeiling" "AtVmCeiling Reason"
+
+            $rBuildUnavail = Invoke-CrbBuildVmWarmup -MinMB 1 -TargetMB 65536 -OverrideDynamicMemoryEnabled:$true -OverrideMaxMemMB 0 -Quiet
+            Assert-Equal $rBuildUnavail.Triggered $true "Invoke-CrbBuildVmWarmup Triggered"
+            Assert-Equal $rBuildUnavail.Reason "MaxMemUnavailable" "Invoke-CrbBuildVmWarmup Reason"
+
+            if ($snap.FreeCommitMB -lt 65536) {
+                $threwFloor = $false
+                try {
+                    Invoke-CrbBuildVmWarmup -MinMB 65536 -TargetMB 65536 -OverrideDynamicMemoryEnabled:$true -OverrideMaxMemMB 0 -Quiet | Out-Null
+                }
+                catch {
+                    $threwFloor = $_.Exception.Message -match 'Critically low VM free commit'
+                }
+                Assert-True $threwFloor "Invoke-CrbBuildVmWarmup -MinMB breach must throw"
+            }
+        }
+    }
+
+    Assert-Test "16. CrbConfig vmWarmupMinMB defaults, clamping & legacy vmWarmupTriggerMB migration" {
         try {
-            Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$true -TriggerMB 9999999 -OverrideMaxMemMB 0 -CriticalFloorMB 9999999 -Quiet | Out-Null
-        }
-        catch {
-            $threwFloor = $_.Exception.Message -match 'Critically low VM free commit'
-        }
-        Assert-True $threwFloor "CriticalFloorMB breach must throw"
+            $defCfg = Get-DefaultCrbConfig
+            Assert-Equal $defCfg.build.vmWarmupMinMB 512 "Default vmWarmupMinMB must be 512"
+            Assert-Equal $defCfg.build.vmWarmupTargetMB 2048 "Default vmWarmupTargetMB must be 2048"
+            Assert-True (-not $defCfg.build.Contains('vmWarmupTriggerMB')) "Default config must not emit legacy vmWarmupTriggerMB"
 
-        $rCeil = Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$true -TriggerMB 9999999 -OverrideMaxMemMB 1024 -CriticalFloorMB 1 -Quiet
-        Assert-Equal $rCeil.Triggered $true "AtVmCeiling Triggered"
-        Assert-Equal $rCeil.Reason "AtVmCeiling" "AtVmCeiling Reason"
+            $normValid = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
+                schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
+                build = [ordered]@{ vmWarmupMinMB = 1024; vmWarmupTargetMB = 4096 }
+            })
+            Assert-Equal $normValid.build.vmWarmupMinMB 1024 "Valid vmWarmupMinMB must be preserved"
+            Assert-Equal $normValid.build.vmWarmupTargetMB 4096 "Valid vmWarmupTargetMB must be preserved"
+
+            $normClampTarget = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
+                schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
+                build = [ordered]@{ vmWarmupMinMB = 4096; vmWarmupTargetMB = 1024 }
+            })
+            Assert-Equal $normClampTarget.build.vmWarmupMinMB 1024 "vmWarmupMinMB must clamp <= vmWarmupTargetMB"
+
+            $normFallback = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
+                schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
+                build = [ordered]@{ vmWarmupMinMB = 100; vmWarmupTargetMB = 1.5 }
+            })
+            Assert-Equal $normFallback.build.vmWarmupMinMB 512 "Out-of-range vmWarmupMinMB must fall back to 512"
+            Assert-Equal $normFallback.build.vmWarmupTargetMB 2048 "Non-integer vmWarmupTargetMB must fall back to 2048"
+
+            $normMig = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
+                schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
+                build = [ordered]@{ vmWarmupTriggerMB = 1024; vmWarmupTargetMB = 2048 }
+            })
+            Assert-Equal $normMig.build.vmWarmupMinMB 1024 "Legacy vmWarmupTriggerMB=1024 must migrate to vmWarmupMinMB=1024"
+            Assert-True (-not $normMig.build.Contains('vmWarmupTriggerMB')) "Migrated config must omit legacy vmWarmupTriggerMB"
+
+            $normMigFloor = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
+                schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
+                build = [ordered]@{ vmWarmupTriggerMB = 0; vmWarmupTargetMB = 2048 }
+            })
+            Assert-Equal $normMigFloor.build.vmWarmupMinMB 256 "Legacy vmWarmupTriggerMB=0 must clamp up to 256"
+
+            $normMigCeil = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
+                schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
+                build = [ordered]@{ vmWarmupTriggerMB = 3072; vmWarmupTargetMB = 2048 }
+            })
+            Assert-Equal $normMigCeil.build.vmWarmupMinMB 2048 "Legacy vmWarmupTriggerMB > target must clamp <= vmWarmupTargetMB"
+
+            $dataDir = Get-CrbDataDir
+            [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
+            $cfgPath = Join-Path $dataDir "config.json"
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $legacyActive = [ordered]@{
+                schemaVersion = 1; state = 'active'; ownershipMode = 'managed'; pendingJob = $null
+                volume = [ordered]@{ driveLetter = $ramDrive }
+                build = [ordered]@{ rootSubfolder = ''; vmWarmupTriggerMB = 768; vmWarmupTargetMB = 2048 }
+            }
+            [System.IO.File]::WriteAllText($cfgPath, (($legacyActive | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+            $resolvedCfg = Resolve-ActiveRamConfig
+            Assert-Equal $resolvedCfg.VmWarmupMinMB 768 "Resolve-ActiveRamConfig must expose migrated VmWarmupMinMB=768"
+            Assert-Equal $resolvedCfg.VmWarmupTargetMB 2048 "Resolve-ActiveRamConfig must expose VmWarmupTargetMB=2048"
+        }
+        finally {
+            Reset-BewCaseState
+        }
     }
 
     Assert-Test "15. Manage-BuildRamDisk.ps1 -Status reports TestsMB & active test locks (read-only)" {

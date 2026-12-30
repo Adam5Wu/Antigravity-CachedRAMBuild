@@ -52,7 +52,8 @@ param(
     [switch]$SkipMemWarmup,
 
     [Parameter(Mandatory = $false)]
-    [Nullable[int]]$MemWarmupTriggerMB = $null,
+    [Alias('MemWarmupTriggerMB')]
+    [Nullable[int]]$MemWarmupMinMB = $null,
 
     [Parameter(Mandatory = $false)]
     [Nullable[int]]$MemWarmupTargetMB = $null,
@@ -146,7 +147,7 @@ if (-not $ramCfg.IsActive) {
         -AllowSsdFallback:$AllowSsdFallback `
         -NoCache:$NoCache `
         -WarmupVmMemory:($shouldWarmup -and $ramCfg.VmWarmupEnabled) `
-        -MemWarmupTriggerMB $MemWarmupTriggerMB `
+        -MemWarmupMinMB $MemWarmupMinMB `
         -MemWarmupTargetMB $MemWarmupTargetMB `
         -RamDiskRoot $RamDiskRoot `
         -ProjectContext $ctx `
@@ -196,7 +197,7 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
             -RefreshDeps:$RefreshDeps `
             -IsolatedDeps:$IsolatedDeps `
             -WarmupVmMemory:($shouldWarmup -and $ramCfg.VmWarmupEnabled) `
-            -MemWarmupTriggerMB $MemWarmupTriggerMB `
+            -MemWarmupMinMB $MemWarmupMinMB `
             -MemWarmupTargetMB $MemWarmupTargetMB `
             -RamDiskRoot $ramCfg.RamRoot `
             -ProjectContext $ctx `
@@ -205,9 +206,9 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
 
         # Fast re-check if a slow network lib_deps pool population (> 15s) allowed Hyper-V to reclaim headroom
         if ($shouldWarmup -and $ramCfg.VmWarmupEnabled -and $prep.SlowDepsFetch) {
-            $trig = if ($null -ne $MemWarmupTriggerMB) { [int]$MemWarmupTriggerMB } else { [int]$ramCfg.VmWarmupTriggerMB }
+            $minMB = if ($null -ne $MemWarmupMinMB) { [int]$MemWarmupMinMB } else { [int]$ramCfg.VmWarmupMinMB }
             $targ = if ($null -ne $MemWarmupTargetMB) { [int]$MemWarmupTargetMB } else { [int]$ramCfg.VmWarmupTargetMB }
-            Invoke-VmMemoryWarmup -TriggerMB $trig -TargetMB $targ | Out-Null
+            Invoke-CrbBuildVmWarmup -MinMB $minMB -TargetMB $targ | Out-Null
         }
 
         Write-ProjectRamMeta -ProjectContext $ctx -RamBuildRoot $ramBuildRoot -Stack $stackInfo.Stack | Out-Null

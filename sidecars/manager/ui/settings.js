@@ -29,7 +29,7 @@ export function createSettingsController(state, dock, modals) {
 
     const vmOn = Boolean($('set-warmup-enabled')?.checked);
     $('set-warmup-group')?.classList.toggle('is-group-disabled', !vmOn);
-    if ($('set-warmup-trigger')) $('set-warmup-trigger').disabled = !vmOn || locked;
+    if ($('set-warmup-min')) $('set-warmup-min').disabled = !vmOn || locked;
     if ($('set-warmup-target')) $('set-warmup-target').disabled = !vmOn || locked;
   }
 
@@ -338,6 +338,19 @@ export function createSettingsController(state, dock, modals) {
   }
 
   function collectSettingsPayload() {
+    let vmWarmupMinMB = parseOptionalIntInput($('set-warmup-min').value);
+    const vmWarmupTargetMB = parseOptionalIntInput($('set-warmup-target').value);
+    if (
+      Number.isInteger(vmWarmupMinMB) &&
+      Number.isInteger(vmWarmupTargetMB) &&
+      vmWarmupMinMB >= 256 &&
+      vmWarmupTargetMB >= 256 &&
+      vmWarmupMinMB > vmWarmupTargetMB
+    ) {
+      vmWarmupMinMB = vmWarmupTargetMB;
+      $('set-warmup-min').value = String(vmWarmupTargetMB);
+    }
+
     return {
       volume: {
         driveLetter: $('set-drive').value,
@@ -353,8 +366,8 @@ export function createSettingsController(state, dock, modals) {
         ccacheMaxSizeMB: parseOptionalIntInput($('set-ccache-max').value),
         ccachePath: $('set-ccache-path').value.trim(),
         vmWarmupEnabled: $('set-warmup-enabled').checked,
-        vmWarmupTriggerMB: parseOptionalIntInput($('set-warmup-trigger').value),
-        vmWarmupTargetMB: parseOptionalIntInput($('set-warmup-target').value),
+        vmWarmupMinMB,
+        vmWarmupTargetMB,
         lowSpaceWarnPct: parseOptionalIntInput($('set-low-space').value),
         generateManualReadme: $('set-manual-readme').checked,
       },

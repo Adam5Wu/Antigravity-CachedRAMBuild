@@ -17,8 +17,27 @@ $neededMB = 0
 [void][int]::TryParse([string](Get-CrbPsProp -Object $argsObj -Name 'neededMB' -Default 0), [ref]$neededMB)
 if ($neededMB -lt 0) { $neededMB = 0 }
 
+$configPs = Join-Path $toolsDir 'lib\CrbConfig.ps1'
+if ([System.IO.File]::Exists($configPs)) {
+    . $configPs
+}
+
 $warmupPs = Join-Path $toolsDir 'lib\CrbVmWarmup.ps1'
 . $warmupPs
+
+$minMB = 512
+try {
+    if (Get-Command 'Read-CrbConfig' -ErrorAction SilentlyContinue) {
+        $cfg = Read-CrbConfig
+        $buildCfg = Get-CrbPsProp -Object $cfg -Name 'build' -Default $null
+        $rawMin = Get-CrbPsProp -Object $buildCfg -Name 'vmWarmupMinMB' -Default $null
+        $parsedMin = 0
+        if ($null -ne $rawMin -and -not ($rawMin -is [bool]) -and [int]::TryParse([string]$rawMin, [ref]$parsedMin) -and $parsedMin -ge 256 -and $parsedMin -le 65536) {
+            $minMB = $parsedMin
+        }
+    }
+}
+catch {}
 
 try {
     if ($neededMB -le 0) {
@@ -32,10 +51,9 @@ try {
         exit 0
     }
 
-    $res = Invoke-VmMemoryWarmup `
-        -TriggerMB $neededMB `
+    $res = Invoke-CrbBuildVmWarmup `
+        -MinMB $minMB `
         -TargetMB $neededMB `
-        -CriticalFloorMB 512 `
         -Quiet
 
     $finalFree = $res.FinalFreeCommitMB

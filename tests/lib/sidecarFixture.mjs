@@ -1196,7 +1196,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
   for (const f of [
     'volume.driveLetter', 'volume.sizeGB', 'volume.blockSizeExp', 'volume.label', 'volume.dynamic', 'volume.defenderExclusion',
     'build.rootSubfolder', 'build.ccacheEnabled', 'build.ccacheMaxSizeMB', 'build.ccachePath',
-    'build.vmWarmupEnabled', 'build.vmWarmupTriggerMB', 'build.vmWarmupTargetMB', 'build.lowSpaceWarnPct', 'build.generateManualReadme',
+    'build.vmWarmupEnabled', 'build.vmWarmupMinMB', 'build.vmWarmupTargetMB', 'build.lowSpaceWarnPct', 'build.generateManualReadme',
   ]) {
     fieldRows.set(f, makeEl(`row-${f}`));
   }
@@ -1207,7 +1207,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
       state: 'active',
       ownershipMode: 'managed',
       volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-      build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+      build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
     },
     prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '1' }, ccache: { installed: true }, defenderAvailable: true },
     freeDriveLetters: ['R'],

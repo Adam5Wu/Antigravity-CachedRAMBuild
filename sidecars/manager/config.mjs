@@ -80,7 +80,7 @@ export function createDefaultConfig() {
       ccacheMaxSizeMB: 2048,
       ccachePath: '',
       vmWarmupEnabled: true,
-      vmWarmupTriggerMB: 1024,
+      vmWarmupMinMB: 512,
       vmWarmupTargetMB: 2048,
       lowSpaceWarnPct: 10,
       generateManualReadme: true,
@@ -166,6 +166,18 @@ export function normalizeConfig(raw) {
 
   const rawState = typeof raw.state === 'string' ? raw.state.trim() : '';
 
+  const vmWarmupTargetMB = sanitizeBoundedInt(bld.vmWarmupTargetMB, 256, 65536, def.build.vmWarmupTargetMB);
+  let vmWarmupMinMB;
+  if (bld.vmWarmupMinMB !== undefined) {
+    vmWarmupMinMB = sanitizeBoundedInt(bld.vmWarmupMinMB, 256, 65536, def.build.vmWarmupMinMB);
+  } else if (bld.vmWarmupTriggerMB !== undefined) {
+    const legacyWarmup = sanitizeBoundedInt(bld.vmWarmupTriggerMB, 0, 65536, null);
+    vmWarmupMinMB = legacyWarmup !== null ? Math.max(256, legacyWarmup) : def.build.vmWarmupMinMB;
+  } else {
+    vmWarmupMinMB = def.build.vmWarmupMinMB;
+  }
+  vmWarmupMinMB = Math.min(vmWarmupMinMB, vmWarmupTargetMB);
+
   return {
     schemaVersion: 1,
     state: VALID_STATES.has(rawState) ? rawState : def.state,
@@ -192,8 +204,8 @@ export function normalizeConfig(raw) {
       ccacheMaxSizeMB: sanitizeBoundedInt(bld.ccacheMaxSizeMB, 1, Number.MAX_SAFE_INTEGER, def.build.ccacheMaxSizeMB),
       ccachePath: typeof bld.ccachePath === 'string' ? bld.ccachePath : def.build.ccachePath,
       vmWarmupEnabled: bld.vmWarmupEnabled !== undefined ? Boolean(bld.vmWarmupEnabled) : def.build.vmWarmupEnabled,
-      vmWarmupTriggerMB: sanitizeBoundedInt(bld.vmWarmupTriggerMB, 0, Number.MAX_SAFE_INTEGER, def.build.vmWarmupTriggerMB),
-      vmWarmupTargetMB: sanitizeBoundedInt(bld.vmWarmupTargetMB, 0, Number.MAX_SAFE_INTEGER, def.build.vmWarmupTargetMB),
+      vmWarmupMinMB,
+      vmWarmupTargetMB,
       lowSpaceWarnPct: sanitizeBoundedInt(bld.lowSpaceWarnPct, 5, 20, def.build.lowSpaceWarnPct),
       generateManualReadme:
         bld.generateManualReadme !== undefined ? Boolean(bld.generateManualReadme) : def.build.generateManualReadme,
@@ -540,12 +552,14 @@ export function validateApplySettings(rawPayload, cfg, sys) {
       cfg.build.vmWarmupEnabled,
       'build.vmWarmupEnabled'
     ),
-    vmWarmupTriggerMB: validateIntRange(nextBuildRaw.vmWarmupTriggerMB, cfg.build.vmWarmupTriggerMB, {
-      min: 0,
-      name: 'vmWarmupTriggerMB',
+    vmWarmupMinMB: validateIntRange(nextBuildRaw.vmWarmupMinMB, cfg.build.vmWarmupMinMB, {
+      min: 256,
+      max: 65536,
+      name: 'vmWarmupMinMB',
     }),
     vmWarmupTargetMB: validateIntRange(nextBuildRaw.vmWarmupTargetMB, cfg.build.vmWarmupTargetMB, {
-      min: 0,
+      min: 256,
+      max: 65536,
       name: 'vmWarmupTargetMB',
     }),
     lowSpaceWarnPct: validateIntRange(nextBuildRaw.lowSpaceWarnPct, cfg.build.lowSpaceWarnPct, {
@@ -563,6 +577,10 @@ export function validateApplySettings(rawPayload, cfg, sys) {
       cfg.build.extraDefaultBuildDirs
     ),
   };
+
+  if (nextBuild.vmWarmupMinMB > nextBuild.vmWarmupTargetMB) {
+    throw badRequest('vmWarmupMinMB cannot exceed vmWarmupTargetMB.');
+  }
 
   return {
     nextDrive,

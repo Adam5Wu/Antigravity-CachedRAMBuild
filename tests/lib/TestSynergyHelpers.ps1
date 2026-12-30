@@ -91,7 +91,7 @@ function Write-SynergyConfig {
             ccacheMaxSizeMB       = 1024
             ccachePath            = ''
             vmWarmupEnabled       = $false
-            vmWarmupTriggerMB     = 1024
+            vmWarmupMinMB         = 512
             vmWarmupTargetMB      = 2048
             lowSpaceWarnPct       = 10
             generateManualReadme  = $false

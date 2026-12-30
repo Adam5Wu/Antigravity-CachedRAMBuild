@@ -285,7 +285,7 @@ exit /b 1
             $happyScript = @"
 `$ErrorActionPreference = 'Stop'
 . '$buildEnvScript'
-`$h = Enter-CrbTestRamScratch -ProjectName 'My Test/Proj' -MinFreeMB 1
+`$h = Enter-CrbTestRamScratch -ProjectName 'My Test/Proj' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup
 if (-not `$h.Active) { throw "Expected Active=true, got FallbackReason=`$(`$h.FallbackReason)" }
 if (`$h.Reentrant) { throw 'Expected Reentrant=false' }
 if (-not [System.IO.File]::Exists(`$h.LockPath)) { throw "LockPath missing: `$(`$h.LockPath)" }
@@ -299,7 +299,7 @@ if (`$env:TEMP -ne `$h.RunDir -or `$env:TMP -ne `$h.RunDir) { throw 'TEMP/TMP no
 if (`$env:CRB_TEST_FIXED_TEMP_DIR -ne '$fakeOrigTemp' -or `$env:AGY_TEST_FIXED_TEMP_DIR -ne '$fakeOrigTemp') { throw 'FIXED_TEMP_DIR not set to origTemp' }
 if (`$env:AGY_TEST_RAM_SCRATCH_ACTIVE -ne '1') { throw 'AGY_TEST_RAM_SCRATCH_ACTIVE not set to 1' }
 
-`$hRe = Enter-CrbTestRamScratch -ProjectName 'NestedProj' -MinFreeMB 1
+`$hRe = Enter-CrbTestRamScratch -ProjectName 'NestedProj' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup
 if (`$hRe.Active -or (-not `$hRe.Reentrant)) { throw 'Expected Active=false, Reentrant=true on nested Enter-CrbTestRamScratch' }
 if (`$hRe.TempDir -ne `$h.RunDir -or `$hRe.FixedTempDir -ne '$fakeOrigTemp') { throw 'Reentrant handle paths mismatch' }
 Exit-CrbTestRamScratch -Handle `$hRe
@@ -330,7 +330,7 @@ Write-Output 'CRB_TEST_ENV_HAPPY_OK'
             $preserveScript = @"
 `$ErrorActionPreference = 'Stop'
 . '$buildEnvScript'
-`$h = Enter-CrbTestRamScratch -ProjectName 'PreserveFixed' -MinFreeMB 1
+`$h = Enter-CrbTestRamScratch -ProjectName 'PreserveFixed' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup
 try {
     if (-not `$h.Active) { throw 'Expected Active=true' }
     if (`$env:AGY_TEST_FIXED_TEMP_DIR -ne '$preAgyFixed') { throw "AGY_TEST_FIXED_TEMP_DIR overwritten: `$env:AGY_TEST_FIXED_TEMP_DIR" }
@@ -357,7 +357,7 @@ Write-Output 'PRESERVE_FIXED_OK'
             $availMB = [int][math]::Floor((New-Object System.IO.DriveInfo("${ramDrive}:\")).AvailableFreeSpace / 1MB)
             if ($availMB -lt 1048000) {
                 $lowSpaceReq = [math]::Max(1, $availMB + 100)
-                $lowRes = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'LowSpace' -MinFreeMB $lowSpaceReq -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{
+                $lowRes = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'LowSpace' -MinFreeMB $lowSpaceReq -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{
                     TEMP                        = $fakeOrigTemp
                     TMP                         = $fakeOrigTemp
                     CI                          = $null
@@ -390,7 +390,7 @@ Write-Output 'PRESERVE_FIXED_OK'
                 $omittedScript = @"
 `$ErrorActionPreference = 'Stop'
 . '$buildEnvScript'
-`$h = Enter-CrbTestRamScratch -ProjectName 'OmitMinFree' -Quiet
+`$h = Enter-CrbTestRamScratch -ProjectName 'OmitMinFree' -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
 try {
     Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
 }
@@ -424,7 +424,7 @@ function Write-FileAtomicUtf8 {
     `$cfg = [ordered]@{ schemaVersion = 1; state = 'active'; ownershipMode = 'managed'; pendingJob = @{ requestId = 'r-race'; action = 'Rebuild' }; volume = [ordered]@{ driveLetter = '$ramDrive' }; build = [ordered]@{ rootSubfolder = '' } }
     [System.IO.File]::WriteAllText('$cfgPath', ((`$cfg | ConvertTo-Json -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding(`$false)))
 }
-`$h = Enter-CrbTestRamScratch -ProjectName 'RaceProj' -MinFreeMB 1 -Quiet
+`$h = Enter-CrbTestRamScratch -ProjectName 'RaceProj' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
 Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
 "@
             $raceRes = Invoke-InProcessPowerShell -ScriptText $raceScript -EnvOverrides @{
@@ -444,29 +444,79 @@ Write-Output ("ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)")
             [System.IO.Directory]::CreateDirectory($userTestsDir) | Out-Null
             Remove-DirectoryTreeSafe -Path $userTestsDir
             New-DirectoryJunction -Path $userTestsDir -Target $reparseTarget
-            $repUser = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepUser' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
+            $repUser = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepUser' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
             Assert-True ($repUser.Output -match 'ACTIVE=False\|REASON=user-tests-dir-reparse') "Expected user-tests-dir-reparse fallback: $($repUser.Output)"
             Remove-DirectoryJunction -Path $userTestsDir | Out-Null
 
             Remove-DirectoryTreeSafe -Path $locksDir
             New-DirectoryJunction -Path $locksDir -Target $reparseTarget
-            $repLocks = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepLocks' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
+            $repLocks = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepLocks' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
             Assert-True ($repLocks.Output -match 'ACTIVE=False\|REASON=locks-dir-missing-or-reparse') "Expected locks-dir-missing-or-reparse fallback: $($repLocks.Output)"
             Remove-DirectoryJunction -Path $locksDir | Out-Null
 
             Remove-DirectoryTreeSafe -Path $testsDir
             New-DirectoryJunction -Path $testsDir -Target $reparseTarget
-            $repTests = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepTests' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
+            $repTests = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'RepTests' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{ CI = $null; GITHUB_ACTIONS = $null; AGY_TEST_RAM_SCRATCH_ACTIVE = $null }
             Assert-True ($repTests.Output -match 'ACTIVE=False\|REASON=tests-dir-missing-or-reparse') "Expected tests-dir-missing-or-reparse fallback: $($repTests.Output)"
             Remove-DirectoryJunction -Path $testsDir | Out-Null
 
-            $ciSkipRes = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'CiSkip' -MinFreeMB 1 -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{
+            $ciSkipRes = Invoke-InProcessPowerShell -ScriptText ". '$buildEnvScript'; `$h = Enter-CrbTestRamScratch -ProjectName 'CiSkip' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet; Write-Output (`"ACTIVE=`$(`$h.Active)|REASON=`$(`$h.FallbackReason)`")" -EnvOverrides @{
                 CI                          = 'true'
                 GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
             }
             Assert-Equal $ciSkipRes.ExitCode 0 "CI=true Enter-CrbTestRamScratch probe failed: $($ciSkipRes.Output)"
             Assert-True ($ciSkipRes.Output -match 'ACTIVE=False\|REASON=opted-out-or-ci') "Expected opted-out-or-ci when CI=true: $($ciSkipRes.Output)"
+
+            # 12g. low-vm-commit fallback & WarmupShortfall (non-throwing)
+            [System.IO.Directory]::CreateDirectory($locksDir) | Out-Null
+            $vmCfg = [ordered]@{ schemaVersion = 1; state = 'active'; ownershipMode = 'managed'; pendingJob = $null; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ rootSubfolder = ''; vmWarmupEnabled = $true; vmWarmupMinMB = 512 } }
+            [System.IO.File]::WriteAllText($cfgPath, (($vmCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+            $lowVmScript = @"
+`$ErrorActionPreference = 'Stop'
+. '$buildEnvScript'
+`$script:stubCommit = 300
+function Invoke-VmMemoryWarmup {
+    param([int]`$TargetMB, [switch]`$Quiet)
+    return [pscustomobject]@{
+        Triggered         = `$true
+        Ramped            = `$false
+        TargetMet         = (`$script:stubCommit -ge `$TargetMB)
+        Reason            = 'AtVmCeiling'
+        HotAddedMB        = [int64]0
+        ElapsedSec        = 0.01
+        InitialFreeMB     = [int64]`$script:stubCommit
+        FinalFreeCommitMB = [int64]`$script:stubCommit
+        FinalTotalPhysMB  = [int64]1024
+        MaxMemMB          = [Nullable[int64]]1024
+        EmergencyReleases = 0
+    }
+}
+`$hLow = Enter-CrbTestRamScratch -ProjectName 'LowVmCommit' -MinFreeMB 1 -EstimatedRamDiskMB 64 -AdditionalRamTargetMB 256 -AdditionalRamMinMB 128 -Quiet
+if (`$hLow.Active -or `$hLow.FallbackReason -ne 'low-vm-commit') { throw "Expected low-vm-commit fallback, got Active=`$(`$hLow.Active) Reason=`$(`$hLow.FallbackReason)" }
+if (`$hLow.TempDir -ne '$fakeOrigTemp') { throw "low-vm-commit must preserve system TEMP, got `$(`$hLow.TempDir)" }
+if (`$hLow.MinAcceptMB -ne 512 -or `$hLow.TargetCommitMB -ne 576) { throw "Unexpected commit thresholds: Min=`$(`$hLow.MinAcceptMB) Target=`$(`$hLow.TargetCommitMB)" }
+
+`$script:stubCommit = 530
+`$hShort = Enter-CrbTestRamScratch -ProjectName 'ShortfallOk' -MinFreeMB 1 -EstimatedRamDiskMB 64 -AdditionalRamTargetMB 256 -AdditionalRamMinMB 128 -Quiet
+try {
+    if (-not `$hShort.Active -or (-not `$hShort.WarmupShortfall)) { throw "Expected Active=true and WarmupShortfall=true, got Active=`$(`$hShort.Active) Shortfall=`$(`$hShort.WarmupShortfall)" }
+}
+finally {
+    Exit-CrbTestRamScratch -Handle `$hShort -Quiet
+}
+Write-Output 'LOW_VM_COMMIT_OK'
+"@
+            $lowVmRes = Invoke-InProcessPowerShell -ScriptText $lowVmScript -EnvOverrides @{
+                TEMP                        = $fakeOrigTemp
+                TMP                         = $fakeOrigTemp
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
+                AGY_TEST_RAM_SCRATCH_ACTIVE = $null
+            }
+            Assert-Equal $lowVmRes.ExitCode 0 "low-vm-commit fallback test failed: $($lowVmRes.Output)"
+            Assert-True ($lowVmRes.Output -match 'LOW_VM_COMMIT_OK') "Missing LOW_VM_COMMIT_OK: $($lowVmRes.Output)"
+            Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter "*.json" -ErrorAction SilentlyContinue)).Count 0 "low-vm-commit fallback must create zero locks"
         }
         finally {
             Remove-DirectoryTreeSafe -Path $case12Root

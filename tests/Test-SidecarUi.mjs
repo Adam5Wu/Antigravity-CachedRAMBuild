@@ -129,10 +129,32 @@ registerOrderedTests(test, [
     assert.equal(cf.innerHtml().includes('mod-pill'), false, `Checkbox field must not contain .mod-pill: ${cf.innerHtml()}`);
   }
 
+  assert.equal(dom.getById('set-warmup-min')?.attrs?.min, '256');
+  assert.equal(dom.getById('set-warmup-min')?.attrs?.max, '65536');
+  assert.equal(dom.getById('set-warmup-target')?.attrs?.min, '256');
+  assert.equal(dom.getById('set-warmup-target')?.attrs?.max, '65536');
+  assert.equal(dom.getById('set-warmup-trigger'), null, 'Legacy #set-warmup-trigger must be replaced by #set-warmup-min');
+
   // 5b. app.js VM checks: dirty form, stale snap.seq drop, group-box toggle, rebuild modal & low-space warn
   const h = await createAppJsHarness();
   await h.getEl('btn-settings').dispatch('click');
   assert.equal(h.getEl('set-ccache-max').value, '2048');
+  assert.equal(h.getEl('set-warmup-min').value, '512');
+  assert.equal(h.getEl('set-warmup-target').value, '2048');
+
+  h.getEl('set-warmup-enabled').checked = false;
+  await h.getEl('set-warmup-enabled').dispatch('change');
+  assert.equal(h.getEl('set-warmup-min').disabled, true);
+  assert.equal(h.getEl('set-warmup-target').disabled, true);
+  h.getEl('set-warmup-enabled').checked = true;
+  await h.getEl('set-warmup-enabled').dispatch('change');
+  assert.equal(h.getEl('set-warmup-min').disabled, false);
+  h.getEl('set-warmup-min').value = '3072';
+  await h.getEl('set-warmup-min').dispatch('input');
+  assert.equal(h.fieldRows.get('build.vmWarmupMinMB').classList.contains('is-dirty'), true);
+  await h.getEl('btn-settings-apply').dispatch('click');
+  assert.equal(h.postedActions.at(-1).build.vmWarmupMinMB, 2048, 'collectSettingsPayload must clamp vmWarmupMinMB <= vmWarmupTargetMB');
+  await h.getEl('btn-settings-reset').dispatch('click');
 
   h.getEl('set-ccache-max').value = '4096';
   await h.getEl('set-ccache-max').dispatch('input');
@@ -186,7 +208,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 5, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 5, generateManualReadme: true },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '1' }, ccache: { installed: true }, defenderAvailable: false },
       detectedAimDisks: [{ driveLetter: 'R', mounted: true, sizeGB: 4, dynamic: true, label: 'RAMBUILD', freeBytes: 500 * 1024 * 1024, suggestedRootSubfolder: '' }],
@@ -407,7 +429,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -584,7 +606,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -743,7 +765,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -867,7 +889,7 @@ registerOrderedTests(test, [
         state: 'unmounted',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -954,7 +976,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1118,7 +1140,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1210,7 +1232,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1376,7 +1398,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
       freeDriveLetters: ['R'],
@@ -1458,7 +1480,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: true },
       freeDriveLetters: ['R', 'S', 'T'],
@@ -1632,7 +1654,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1741,7 +1763,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
       detectedAimDisks: [],
@@ -1847,7 +1869,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1881,7 +1903,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1993,7 +2015,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -2271,7 +2293,7 @@ registerOrderedTests(test, [
             state: 'active',
             ownershipMode: 'managed',
             volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
           },
           prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
           freeDriveLetters: ['R', 'S'],
@@ -2443,7 +2465,7 @@ registerOrderedTests(test, [
             state: 'active',
             ownershipMode: 'managed',
             volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
           },
           prerequisites: {
             elevatedExec: { ready: true, status: 'ready', requiredProtocolVersion: 2, detectedProtocolVersion: 2 },
@@ -2635,7 +2657,7 @@ registerOrderedTests(test, [
             state: 'dormant',
             ownershipMode: 'managed',
             volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
           },
           prerequisites: {
             elevatedExec: {

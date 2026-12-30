@@ -37,7 +37,7 @@ function Get-DefaultCrbConfig {
             ccacheMaxSizeMB       = 2048
             ccachePath            = ""
             vmWarmupEnabled       = $true
-            vmWarmupTriggerMB     = 1024
+            vmWarmupMinMB         = 512
             vmWarmupTargetMB      = 2048
             lowSpaceWarnPct       = 10
             generateManualReadme  = $true
@@ -144,6 +144,24 @@ function ConvertTo-NormalizedCrbConfig {
     $merged["volume"] = $vol
 
     $rawBuild = Get-CrbJsonPropertyValue $RawConfig "build" $null
+    $parseIntInRange = {
+        param([object]$RawVal, [int]$MinVal, [int]$MaxVal)
+        if ($null -ne $RawVal -and -not ($RawVal -is [bool]) -and -not ($RawVal -is [char])) {
+            $rawStr = [string]$RawVal
+            if (-not [string]::IsNullOrWhiteSpace($rawStr)) {
+                $parsedDbl = 0.0
+                if ([double]::TryParse($rawStr, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedDbl)) {
+                    if (-not [double]::IsNaN($parsedDbl) -and -not [double]::IsInfinity($parsedDbl) -and $parsedDbl -ge $MinVal -and $parsedDbl -le $MaxVal) {
+                        $parsedInt = [int]$parsedDbl
+                        if ([double]$parsedInt -eq $parsedDbl) {
+                            return [Nullable[int]]$parsedInt
+                        }
+                    }
+                }
+            }
+        }
+        return [Nullable[int]]$null
+    }
     $bld = [ordered]@{}
     foreach ($k in $defaults.build.Keys) {
         if ($k -eq "extraDefaultBuildDirs") {
@@ -159,22 +177,30 @@ function ConvertTo-NormalizedCrbConfig {
         }
         elseif ($k -eq "lowSpaceWarnPct") {
             $rawPct = Get-CrbJsonPropertyValue $rawBuild $k $null
-            $normPct = $defaults.build[$k]
-            if ($null -ne $rawPct -and -not ($rawPct -is [bool]) -and -not ($rawPct -is [char])) {
-                $rawStr = [string]$rawPct
-                if (-not [string]::IsNullOrWhiteSpace($rawStr)) {
-                    $parsedDbl = 0.0
-                    if ([double]::TryParse($rawStr, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedDbl)) {
-                        if (-not [double]::IsNaN($parsedDbl) -and -not [double]::IsInfinity($parsedDbl) -and $parsedDbl -ge 5 -and $parsedDbl -le 20) {
-                            $parsedInt = [int]$parsedDbl
-                            if ([double]$parsedInt -eq $parsedDbl) {
-                                $normPct = $parsedInt
-                            }
-                        }
-                    }
+            $parsedPct = & $parseIntInRange $rawPct 5 20
+            $bld[$k] = if ($null -ne $parsedPct) { [int]$parsedPct } else { [int]$defaults.build[$k] }
+        }
+        elseif ($k -eq "vmWarmupTargetMB") {
+            $rawTarget = Get-CrbJsonPropertyValue $rawBuild $k $null
+            $parsedTarget = & $parseIntInRange $rawTarget 256 65536
+            $bld[$k] = if ($null -ne $parsedTarget) { [int]$parsedTarget } else { [int]$defaults.build[$k] }
+        }
+        elseif ($k -eq "vmWarmupMinMB") {
+            $rawMin = Get-CrbJsonPropertyValue $rawBuild $k $null
+            if ($null -ne $rawMin) {
+                $parsedMin = & $parseIntInRange $rawMin 256 65536
+                $bld[$k] = if ($null -ne $parsedMin) { [int]$parsedMin } else { [int]$defaults.build[$k] }
+            }
+            else {
+                $rawLegacy = Get-CrbJsonPropertyValue $rawBuild "vmWarmupTriggerMB" $null
+                $parsedLegacy = & $parseIntInRange $rawLegacy 0 65536
+                if ($null -ne $parsedLegacy) {
+                    $bld[$k] = [math]::Max(256, [int]$parsedLegacy)
+                }
+                else {
+                    $bld[$k] = [int]$defaults.build[$k]
                 }
             }
-            $bld[$k] = $normPct
         }
         else {
             $v = Get-CrbJsonPropertyValue $rawBuild $k $defaults.build[$k]
@@ -183,6 +209,9 @@ function ConvertTo-NormalizedCrbConfig {
             }
             $bld[$k] = $v
         }
+    }
+    if ([int]$bld["vmWarmupMinMB"] -gt [int]$bld["vmWarmupTargetMB"]) {
+        $bld["vmWarmupMinMB"] = [int]$bld["vmWarmupTargetMB"]
     }
     $merged["build"] = $bld
 
@@ -495,7 +524,7 @@ function Resolve-ActiveRamConfig {
             CcachePath            = [string]$bld.ccachePath
             LowSpaceWarnPct       = [int]$bld.lowSpaceWarnPct
             VmWarmupEnabled       = [bool]$bld.vmWarmupEnabled
-            VmWarmupTriggerMB     = [int]$bld.vmWarmupTriggerMB
+            VmWarmupMinMB         = [int]$bld.vmWarmupMinMB
             VmWarmupTargetMB      = [int]$bld.vmWarmupTargetMB
             GenerateManualReadme  = [bool]$bld.generateManualReadme
             ExtraDefaultBuildDirs = [string[]]@($bld.extraDefaultBuildDirs)
@@ -575,7 +604,7 @@ function Resolve-ActiveRamConfig {
         CcachePath            = [string]$bld.ccachePath
         LowSpaceWarnPct       = [int]$bld.lowSpaceWarnPct
         VmWarmupEnabled       = [bool]$bld.vmWarmupEnabled
-        VmWarmupTriggerMB     = [int]$bld.vmWarmupTriggerMB
+        VmWarmupMinMB         = [int]$bld.vmWarmupMinMB
         VmWarmupTargetMB      = [int]$bld.vmWarmupTargetMB
         GenerateManualReadme  = [bool]$bld.generateManualReadme
         ExtraDefaultBuildDirs = [string[]]@($bld.extraDefaultBuildDirs)

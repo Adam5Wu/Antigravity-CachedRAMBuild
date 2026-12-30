@@ -40,6 +40,21 @@ param(
     [AllowNull()]
     [string]$RamDiskRoot = "",
 
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(0, 65536)]
+    [int]$EstimatedRamDiskMB = 256,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(0, 65536)]
+    [int]$AdditionalRamTargetMB = 128,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(0, 65536)]
+    [int]$AdditionalRamMinMB = 128,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipMemWarmup,
+
     [Parameter(Mandatory = $false, ValueFromRemainingArguments = $true)]
     [AllowEmptyCollection()]
     [AllowEmptyString()]
@@ -51,6 +66,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 . (Join-Path $PSScriptRoot "_RamBuildCommon.ps1")
+
+if (-not (Test-Path -LiteralPath "Function:\local:Test-LightweightTestCommand")) {
+    $vmLib = Join-Path $PSScriptRoot "lib\CrbVmWarmup.ps1"
+    if ([System.IO.File]::Exists($vmLib)) {
+        . $vmLib
+    }
+}
 
 # Strip leading "--" separator if present (PS 5.1 preserves it in ValueFromRemainingArguments)
 $cmdTokens = @()
@@ -73,6 +95,8 @@ if ($cmdTokens.Count -gt 1) {
     $cmdArgs = [string[]]@($cmdTokens[1..($cmdTokens.Count - 1)])
 }
 
+$effectiveSkipWarmup = [bool]$SkipMemWarmup -or (Test-LightweightTestCommand -CommandTokens $cmdTokens)
+
 $scratchHandle = $null
 $exitCode = 1
 try {
@@ -80,7 +104,11 @@ try {
         -ProjectName $ProjectName `
         -MinFreeMB $MinFreeMB `
         -NoRamTemp:$NoRamTemp `
-        -RamDiskRoot $RamDiskRoot
+        -RamDiskRoot $RamDiskRoot `
+        -EstimatedRamDiskMB $EstimatedRamDiskMB `
+        -AdditionalRamTargetMB $AdditionalRamTargetMB `
+        -AdditionalRamMinMB $AdditionalRamMinMB `
+        -SkipMemWarmup:$effectiveSkipWarmup
 
     Invoke-CrbTargetCommand -Executable $exe -Arguments $cmdArgs -ExitCodeRef ([ref]$exitCode) -NoPushLocation
 }

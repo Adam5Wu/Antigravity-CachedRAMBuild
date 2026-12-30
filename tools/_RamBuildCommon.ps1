@@ -6,6 +6,7 @@ $_crbSharedPsDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\sh
 foreach ($_crbSharedMod in @(
     "FileAtomic.ps1",
     "ProcessLiveness.ps1",
+    "VmMemoryWarmup.ps1",
     "TestRamScratch.ps1"
 )) {
     $_crbSharedPath = Join-Path $_crbSharedPsDir $_crbSharedMod
