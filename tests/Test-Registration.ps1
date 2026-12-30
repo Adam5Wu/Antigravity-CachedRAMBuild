@@ -12,11 +12,26 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $registerScript = Join-Path $repoRoot "Register-Plugin.ps1"
+$docsCheckScript = Join-Path $repoRoot "shared\test\Invoke-RepoEncodingAndDocsCheck.ps1"
 
 . (Join-Path $repoRoot "shared\ps\SafeDelete.ps1")
 . (Join-Path $repoRoot "shared\test\TestCliResolvers.ps1")
 . (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
 Initialize-CrbTestCounters
+
+function Test-BundleRelativeLinks {
+    param(
+        [Parameter(Mandatory = $true)][string]$BundleDir,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    Assert-True ([System.IO.File]::Exists($docsCheckScript)) "Missing Invoke-RepoEncodingAndDocsCheck.ps1 at '$docsCheckScript'"
+    $global:LASTEXITCODE = 0
+    & $docsCheckScript -RepoRoot $BundleDir -CheckRelativeLinksOnly -Quiet
+    $gateExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+    $global:LASTEXITCODE = 0
+    Assert-Equal $gateExit 0 "Invoke-RepoEncodingAndDocsCheck -CheckRelativeLinksOnly failed for $Label ('$BundleDir')"
+}
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_reg_" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
@@ -112,9 +127,10 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\sidecarBootstrap.mjs"))) "Copy mode must mirror shared/js runtime"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\fsAtomic.mjs"))) "Copy mode must mirror shared/js/fsAtomic.mjs"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\js\classicUiBundle.mjs"))) "Copy mode must mirror shared/js/classicUiBundle.mjs"
-        foreach ($sharedUiRel in @("shared\ui\sidecarClient.js", "shared\ui\themeSync.js", "shared\ui\twoClickArm.js")) {
+        foreach ($sharedUiRel in @("shared\ui\sidecarClient.js", "shared\ui\themeTokens.css", "shared\ui\themeSync.js", "shared\ui\twoClickArm.js")) {
             Assert-True ([System.IO.File]::Exists((Join-Path $copyDir $sharedUiRel))) "Copy mode must mirror $sharedUiRel"
         }
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir "scripts"))) "Copy mode must exclude dev-only scripts"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir "shared\lint"))) "Copy mode must exclude dev-only shared/lint"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir "shared\.github"))) "Copy mode must exclude dev-only shared/.github"
         foreach ($excludedRel in @(
@@ -132,6 +148,7 @@ try {
 
         $sidecarCfg = [System.IO.File]::ReadAllText((Join-Path $mgrDir "sidecar.json"), $utf8NoBom) | ConvertFrom-Json
         Assert-Equal ([string]$sidecarCfg.args[0]) "main.mjs" "Copy mode sidecar.json args[0] must be relative main.mjs"
+        Test-BundleRelativeLinks -BundleDir $copyDir -Label "copy-mode bundle"
     }
 
     Assert-Test "3. -LinkSource sidecar cleanup leaves only sidecar.json + runtime state & junctions tools" {
@@ -202,6 +219,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\TestRamScratch.ps1"))) "shared/ps/TestRamScratch.ps1 must be copied via -PluginDir alias"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\VmMemoryWarmup.ps1"))) "shared/ps/VmMemoryWarmup.ps1 must be copied via -PluginDir alias"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ui\sidecarClient.js"))) "shared/ui/sidecarClient.js must be copied"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ui\themeTokens.css"))) "shared/ui/themeTokens.css must be copied"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ui\themeSync.js"))) "shared/ui/themeSync.js must be copied"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "sidecars\manager\app.js"))) "sidecars/manager/app.js must be copied"
     }
@@ -251,16 +269,18 @@ try {
             "shared\ps\Mirror-PluginFiles.ps1",
             "shared\js\fsAtomic.mjs",
             "shared\ui\sidecarClient.js",
+            "shared\ui\themeTokens.css",
             "shared\ui\themeSync.js",
             "shared\ui\twoClickArm.js"
         )) {
             Assert-True ([System.IO.File]::Exists((Join-Path $unpackedDir $zipRequired))) "Release zip missing '$zipRequired'"
         }
-        foreach ($zipExcluded in @(".git", "tests", "TODO.md", "shared\test", "shared\py")) {
+        foreach ($zipExcluded in @(".git", "tests", "scripts", "TODO.md", "shared\test", "shared\py")) {
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $unpackedDir $zipExcluded))) "Release zip must exclude '$zipExcluded'"
         }
         $zipPngs = @(Get-ChildItem -LiteralPath $unpackedDir -Filter "*.png" -Recurse -File)
         Assert-Equal $zipPngs.Count 0 "Release zip must exclude PNG screenshots"
+        Test-BundleRelativeLinks -BundleDir $unpackedDir -Label "unpacked release zip"
 
         $nodeCmd = Resolve-AgyNodeCommand -AllowSystemNodeFallback
         $launch = Resolve-NodeLaunchSpec -NodePath $nodeCmd
@@ -337,11 +357,13 @@ console.log('UNPACKED_SMOKE_OK');
                 "shared\js\fsAtomic.mjs",
                 "shared\js\classicUiBundle.mjs",
                 "shared\ui\sidecarClient.js",
+                "shared\ui\themeTokens.css",
                 "shared\ui\themeSync.js",
                 "shared\ui\twoClickArm.js"
             ) `
             -ForbiddenRelPaths @(
                 "provisioner",
+                "scripts",
                 "assets\panel-dark.png",
                 "assets\panel-light.png",
                 "TODO.md",
@@ -349,6 +371,7 @@ console.log('UNPACKED_SMOKE_OK');
                 "shared\ps\Mirror-PluginFiles.ps1"
             ) `
             -ThrowOnFailure
+        Test-BundleRelativeLinks -BundleDir $isoRegDir -Label "zip-installed bundle"
     }
 
     Assert-Test "6. -TestOnlyTrustSource guards, sidecar.json args wiring & cleanup on re-register" {

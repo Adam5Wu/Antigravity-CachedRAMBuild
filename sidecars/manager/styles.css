@@ -1,30 +1,29 @@
 /*
  * Cached RAM Build Auxiliary Side Pane Styles.
- * Syncs automatically with Antigravity light & dark themes via preload.js CSS variables.
+ * Consumes shared --agy-* tokens prepended from shared/ui/themeTokens.css.
  */
 :root {
-  color-scheme: light;
-  --crb-bg: var(--background, #f7f7f8);
-  --crb-surface: var(--card, #ffffff);
-  --crb-fg: var(--foreground, #1d1f21);
-  --crb-fg-2: var(--secondary-foreground, #3d4348);
-  --crb-fg-muted: var(--muted-foreground, #616b74);
-  --crb-fg-faint: var(--placeholder, #949ea7);
-  --crb-border: var(--border, rgba(0, 0, 0, 0.12));
-  --crb-primary: var(--primary, #007acc);
-  --crb-primary-fg: var(--primary-foreground, #ffffff);
-  --crb-error: var(--error, #cb3d3d);
-  --crb-success: #1f8b4c;
-  --crb-warning: #b46d0a;
-  --crb-info: #0277bd;
+  --crb-bg: var(--agy-bg);
+  --crb-surface: var(--agy-surface);
+  --crb-fg: var(--agy-fg);
+  --crb-fg-2: var(--agy-fg-2);
+  --crb-fg-muted: var(--agy-fg-muted);
+  --crb-fg-faint: var(--agy-fg-faint);
+  --crb-border: var(--agy-border);
+  --crb-primary: var(--agy-primary);
+  --crb-primary-fg: var(--agy-primary-fg);
+  --crb-error: var(--agy-error);
+  --crb-success: var(--agy-success);
+  --crb-warning: var(--agy-warning);
+  --crb-info: var(--agy-info);
   --crb-purple: #7c3aed;
   --crb-teal: #0d9488;
   --crb-tests: #db2777;
 
-  --crb-hover: color-mix(in srgb, var(--crb-fg) 6%, transparent);
-  --crb-field: color-mix(in srgb, var(--crb-fg) 4.5%, transparent);
-  --crb-badge-bg: color-mix(in srgb, var(--crb-fg) 8%, transparent);
-  --crb-ring: color-mix(in srgb, var(--crb-primary) 65%, transparent);
+  --crb-hover: var(--agy-hover);
+  --crb-field: var(--agy-field);
+  --crb-badge-bg: var(--agy-badge-bg);
+  --crb-ring: var(--agy-ring);
   --crb-float-bg: color-mix(in srgb, var(--crb-surface) 95%, transparent);
   --crb-float-border: color-mix(in srgb, var(--crb-fg) 20%, var(--crb-border));
   --crb-float-shadow:
@@ -32,26 +31,14 @@
     0 6px 20px rgba(15, 23, 42, 0.16),
     0 0 0 1px color-mix(in srgb, var(--crb-primary) 16%, transparent);
 
-  --crb-font: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-  --crb-mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace);
-
-  --r-sm: 4px;
-  --r-md: 6px;
-  --r-lg: 8px;
+  --crb-font: var(--agy-font);
+  --crb-mono: var(--agy-mono);
 }
 
 :root[data-theme="dark"] {
-  color-scheme: dark;
-  --crb-error: var(--error, #f87171);
-  --crb-success: #4ade80;
-  --crb-warning: #fbbf24;
-  --crb-info: #38bdf8;
   --crb-purple: #a78bfa;
   --crb-teal: #2dd4bf;
   --crb-tests: #f472b6;
-  --crb-hover: color-mix(in srgb, var(--crb-fg) 8%, transparent);
-  --crb-field: color-mix(in srgb, var(--crb-fg) 7%, transparent);
-  --crb-badge-bg: color-mix(in srgb, var(--crb-fg) 10%, transparent);
   --crb-float-bg: color-mix(in srgb, var(--crb-surface) 92%, #ffffff 4%);
   --crb-float-border: color-mix(in srgb, var(--crb-fg) 24%, var(--crb-border));
   --crb-float-shadow:
@@ -76,10 +63,6 @@ html, body {
   font-size: 12.5px;
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
-}
-
-.hidden {
-  display: none !important;
 }
 
 button, input, select {

@@ -81,6 +81,7 @@ if (-not $sameLocation) {
     $requiredSourceRelPaths.Add('shared\js\fsSafeDelete.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\js\classicUiBundle.mjs') | Out-Null
     $requiredSourceRelPaths.Add('shared\ui\sidecarClient.js') | Out-Null
+    $requiredSourceRelPaths.Add('shared\ui\themeTokens.css') | Out-Null
     $requiredSourceRelPaths.Add('shared\ui\themeSync.js') | Out-Null
     $requiredSourceRelPaths.Add('shared\ui\twoClickArm.js') | Out-Null
     $requiredSourceRelPaths.Add('sidecars\manager\sidecar.json') | Out-Null
@@ -324,6 +325,7 @@ if (-not $sameLocation) {
         'shared\js\fsSafeDelete.mjs',
         'shared\js\classicUiBundle.mjs',
         'shared\ui\sidecarClient.js',
+        'shared\ui\themeTokens.css',
         'shared\ui\themeSync.js',
         'shared\ui\twoClickArm.js',
         'sidecars\manager\sidecar.json'
@@ -335,6 +337,7 @@ if (-not $sameLocation) {
             -RequiredRelPaths $commonRequiredRelPaths `
             -ForbiddenRelPaths @(
                 'provisioner',
+                'scripts',
                 'assets\panel-dark.png',
                 'assets\panel-light.png',
                 'sidecars\manager\main.mjs',
@@ -357,6 +360,7 @@ if (-not $sameLocation) {
             )) `
             -ForbiddenRelPaths @(
                 'provisioner',
+                'scripts',
                 'assets\panel-dark.png',
                 'assets\panel-light.png',
                 'shared\test',

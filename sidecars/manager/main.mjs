@@ -298,6 +298,8 @@ export async function startManager(options = {}) {
     configStore,
     probeSystem: options.probeSystem,
     detectCcacheInfo: options.detectCcacheInfo,
+    scanRamDisk: options.scanRamDisk,
+    getCcacheStats: options.getCcacheStats,
     resolveProcessStartTimes: options.resolveProcessStartTimes,
     provisionerCatalog,
     probeProvisionerMutex: options.probeProvisionerMutex,

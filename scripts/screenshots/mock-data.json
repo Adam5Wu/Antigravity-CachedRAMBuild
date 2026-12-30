@@ -1,0 +1,259 @@
+{
+  "config": {
+    "schemaVersion": 1,
+    "state": "active",
+    "ownershipMode": "managed",
+    "pendingJob": null,
+    "pendingPostRebootMount": null,
+    "volume": {
+      "driveLetter": "R",
+      "sizeGB": 4,
+      "blockSizeExp": 17,
+      "dynamic": true,
+      "fileSystem": "NTFS",
+      "label": "RAMBUILD",
+      "defenderExclusion": true,
+      "aimVersion": "2026.01"
+    },
+    "build": {
+      "rootSubfolder": "",
+      "ccacheEnabled": true,
+      "ccacheMaxSizeMB": 2048,
+      "ccachePath": "",
+      "vmWarmupEnabled": true,
+      "vmWarmupMinMB": 512,
+      "vmWarmupTargetMB": 2048,
+      "lowSpaceWarnPct": 10,
+      "generateManualReadme": false,
+      "extraDefaultBuildDirs": []
+    }
+  },
+  "systemProbe": {
+    "aimToolkit": {
+      "installed": true,
+      "version": "2026.01",
+      "rebootPending": false,
+      "trust": {
+        "status": "trusted",
+        "installedVersion": "2026.01",
+        "recordedVersion": "2026.01",
+        "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "aimDisks": [
+      {
+        "driveLetter": "R",
+        "mounted": true,
+        "label": "RAMBUILD",
+        "sizeGB": 4,
+        "dynamic": true,
+        "blockSizeExp": 17,
+        "fileSystem": "NTFS",
+        "registrySource": "prefixed",
+        "totalBytes": 4294967296,
+        "freeBytes": 2267545600,
+        "steadyStateAcl": {
+          "compliant": true,
+          "issues": []
+        },
+        "bootHook": {
+          "compliant": true,
+          "cimOnly": false,
+          "reasons": []
+        }
+      }
+    ],
+    "defenderAvailable": true,
+    "freeDriveLetters": ["R", "S", "T"],
+    "recommendedDriveLetter": "R",
+    "recommendedSizeGB": 4,
+    "maxStaticSizeGB": 8,
+    "totalVisibleMemoryGB": 16
+  },
+  "ccacheInfo": {
+    "installed": true,
+    "path": "C:\\tools\\ccache.exe",
+    "version": "4.10.2",
+    "source": "scoop"
+  },
+  "scan": {
+    "ramRoot": "R:\\",
+    "driveRoot": "R:\\",
+    "mounted": true,
+    "writable": true,
+    "totalBytes": 4294967296,
+    "freeBytes": 2267545600,
+    "usedBytes": 2027421696,
+    "buildsBytes": 1210056704,
+    "cachesBytes": 676855808,
+    "compilerCacheBytes": 432537600,
+    "pioLibdepsBytes": 193986560,
+    "tempBytes": 50331648,
+    "testsBytes": 96468992,
+    "unlockedTestsBytes": 35651584,
+    "pluginsBytes": 44040192,
+    "otherBytes": 0,
+    "orphanCount": 1,
+    "hasUnresolvedTestLocks": false,
+    "ccacheStats": {
+      "available": true,
+      "cacheSizeMB": 412.5,
+      "maxSizeMB": 2048,
+      "hits": 1842,
+      "misses": 194,
+      "totalLookups": 2036,
+      "hitRate": 90.5
+    },
+    "builds": [
+      {
+        "projectKey": "firmware-app\\main",
+        "name": "firmware-app",
+        "worktreeId": "main",
+        "kind": "git-worktree",
+        "stack": "PlatformIO",
+        "sourcePath": "C:\\Projects\\firmware-app\\main",
+        "ramBuildRoot": "R:\\builds\\firmware-app\\main",
+        "bytes": 358612992,
+        "lastBuildAt": "2026-12-30T10:12:00Z",
+        "isOrphan": false,
+        "hasBuildLock": true,
+        "hasShellLock": false,
+        "locked": true,
+        "locks": [
+          {
+            "pid": 4120,
+            "startFileTimeUtc": "133800000000000000",
+            "kind": "build",
+            "startedAt": "2026-12-30T10:12:00Z",
+            "command": "pio run",
+            "unverified": false
+          }
+        ]
+      },
+      {
+        "projectKey": "sensor-lib\\feat-ota",
+        "name": "sensor-lib",
+        "worktreeId": "feat-ota",
+        "kind": "git-worktree",
+        "stack": "CMake",
+        "sourcePath": "C:\\Projects\\sensor-lib\\feat-ota",
+        "ramBuildRoot": "R:\\builds\\sensor-lib\\feat-ota",
+        "bytes": 228589568,
+        "lastBuildAt": "2026-12-30T10:08:00Z",
+        "isOrphan": false,
+        "hasBuildLock": false,
+        "hasShellLock": true,
+        "locked": true,
+        "locks": [
+          {
+            "pid": 5384,
+            "startFileTimeUtc": "133800000000000000",
+            "kind": "shell",
+            "startedAt": "2026-12-30T10:08:00Z",
+            "command": "pwsh.exe",
+            "unverified": false
+          }
+        ]
+      },
+      {
+        "projectKey": "rust-cli\\main",
+        "name": "rust-cli",
+        "worktreeId": "main",
+        "kind": "git-worktree",
+        "stack": "Cargo",
+        "sourcePath": "C:\\Projects\\rust-cli\\main",
+        "ramBuildRoot": "R:\\builds\\rust-cli\\main",
+        "bytes": 520093696,
+        "lastBuildAt": "2026-12-30T09:50:00Z",
+        "isOrphan": false,
+        "hasBuildLock": false,
+        "hasShellLock": false,
+        "locked": false,
+        "locks": []
+      },
+      {
+        "projectKey": "old-demo\\cleanup",
+        "name": "old-demo",
+        "worktreeId": "cleanup",
+        "kind": "git-worktree",
+        "stack": "Generic",
+        "sourcePath": "C:\\Projects\\old-demo\\cleanup",
+        "ramBuildRoot": "R:\\builds\\old-demo\\cleanup",
+        "bytes": 102760448,
+        "lastBuildAt": "2026-12-29T18:20:00Z",
+        "isOrphan": true,
+        "hasBuildLock": false,
+        "hasShellLock": false,
+        "locked": false,
+        "locks": []
+      }
+    ],
+    "plugins": [
+      {
+        "pluginName": "serial-monitor",
+        "path": "R:\\plugins\\serial-monitor",
+        "bytes": 44040192,
+        "locked": true,
+        "locks": [
+          {
+            "pid": 6210,
+            "startFileTimeUtc": "133800000000000000",
+            "kind": "stream",
+            "reason": "UART log stream",
+            "startedAt": "2026-12-30T10:05:00Z",
+            "unverified": false
+          }
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "runDir": "firmware-app-20261230-101500-a1b2c3",
+        "project": "firmware-app / pytest-unit",
+        "path": "R:\\tests\\user\\firmware-app-20261230-101500-a1b2c3",
+        "bytes": 60817408,
+        "locked": true,
+        "currentUser": true,
+        "unverified": false,
+        "mtimeAt": "2026-12-30T10:15:00Z",
+        "locks": [
+          {
+            "pid": 7104,
+            "startFileTimeUtc": "133800000000000000",
+            "kind": "test",
+            "nonce": "a1b2c3",
+            "project": "firmware-app / pytest-unit",
+            "userKey": "user",
+            "runDir": "firmware-app-20261230-101500-a1b2c3",
+            "startedAt": "2026-12-30T10:15:00Z",
+            "unverified": false
+          }
+        ]
+      },
+      {
+        "runDir": "sensor-lib-20261230-094200-d4e5f6",
+        "project": "sensor-lib / ctest",
+        "path": "R:\\tests\\user\\sensor-lib-20261230-094200-d4e5f6",
+        "bytes": 35651584,
+        "locked": false,
+        "currentUser": true,
+        "unverified": false,
+        "mtimeAt": "2026-12-30T09:42:00Z",
+        "locks": []
+      }
+    ],
+    "testLocks": [
+      {
+        "pid": 7104,
+        "startFileTimeUtc": "133800000000000000",
+        "kind": "test",
+        "nonce": "a1b2c3",
+        "project": "firmware-app / pytest-unit",
+        "userKey": "user",
+        "runDir": "firmware-app-20261230-101500-a1b2c3",
+        "startedAt": "2026-12-30T10:15:00Z",
+        "unverified": false
+      }
+    ]
+  }
+}

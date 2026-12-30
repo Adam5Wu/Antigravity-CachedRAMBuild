@@ -4,7 +4,7 @@ Cached RAM Build enforces strict privilege separation between Medium-IL build/UI
 
 ---
 
-## 1. Trust Boundary & Privilege Separation
+## Trust Boundary & Privilege Separation
 
 ```text
 CLI Wrappers / Build Processes (Medium IL)
@@ -25,7 +25,7 @@ C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1 + lib\*.ps1
 
 ---
 
-## 2. GitHub-Origin Provisioner & AIM Trust Chain
+## GitHub-Origin Provisioner & AIM Trust Chain
 
 ### Locked-Down GitHub HTTPS & Release Checksums
 
@@ -50,7 +50,7 @@ AIM Toolkit distributions pair Arsenal Authenticode-signed components (`aim_ll.e
 | InspectAimTrust / Cab | Non-throwing Authenticode, snapshot, HKLM digest, and authoritative catalog checks (zero HKLM writes). |
 | Install / Mount / Move | Verified package extraction or `Assert-InstalledAimTrusted` before any registry, service, or mount mutations. |
 | Rebuild | Verified staging, dismount + zero-unit / zero-process verification, driver-change teardown, and trusted mount. |
-| InitVolumeAcl | Boot mode runs 25 s mutex wait, 25 s settle loop, and `Test-AimLlSigned` + volume check; interactive `-RegisterBootHook` enforces Program Files / admin-ACL HKLM guard. |
+| InitVolumeAcl | Boot mode runs active-mutex wait and NTFS settle loop (`Elevated-AimProvisioner.ps1` / `AimVolume.ps1`) plus `Test-AimLlSigned` and volume check; interactive `-RegisterBootHook` enforces Program Files / admin-ACL HKLM guard. |
 | Unmount / Label / Defender | Signed-only escape hatch (`Test-AimLlSigned` Authenticode only) so unsigned tool drift never blocks teardown, label edits, or Defender toggles. |
 | UninstallAll | Verified driver uninstall removes HKLM trust store, Program Files provisioner, ProgramData (`boot\` and staging), and boot hooks; dismount-only stays signed-only. |
 
@@ -62,7 +62,7 @@ AIM Toolkit distributions pair Arsenal Authenticode-signed components (`aim_ll.e
 
 ---
 
-## 3. Staging ACLs, ProgramData Boundary, TOCTOU & Archive Guards
+## Staging ACLs, ProgramData Boundary, TOCTOU & Archive Guards
 
 - **ProgramData Boundary (`C:\ProgramData\CachedRamBuild\`)**: All four writers (`Set-CrbProgramDataRootAcl` in `AimVolume.ps1`, `Assert-AdminOnlyStagingBase` in `AimInstaller.ps1`, `New-OnDiskStagingRunDir` in `AimVolume.ps1`, and `buildBootstrapTrampoline` in `elevatedClient.mjs`) enforce a protected Administrators-owned root granting SYSTEM and Administrators FullControl and `BUILTIN\Users` solely non-inheritable `Traverse, ReadAttributes` (zero `ListDirectory`, `ReadPermissions`, or write/delete rights). This lets Medium-IL discovery inspect the boot hook path without exposing staging trees.
 - **Admin-Only Staging (`stage\` and `staging\`)**: `Assert-AdminOnlyStagingBase` verifies the staging root and ancestors have zero reparse points, admin ownership, zero non-admin write ACEs, and protected inheritance, falling back to hardened `C:\ProgramData\CachedRamBuild\stage\` (`SYSTEM` and `Administrators` only). `New-OnDiskStagingRunDir` restricts OnDisk migration staging solely to `C:\ProgramData\CachedRamBuild\staging\`, granting the invoking user SID access only inside `STAGED_DATA_PRESERVED` recovery exits after elevated operations stop.
@@ -71,7 +71,7 @@ AIM Toolkit distributions pair Arsenal Authenticode-signed components (`aim_ll.e
 
 ---
 
-## 4. Multi-User Volume ACLs, Boot Auto-Initialization & Reparse-Safe Controls
+## Multi-User Volume ACLs, Boot Auto-Initialization & Reparse-Safe Controls
 
 - **Admin-Only Mount-to-Restore**: Newly mounted `R:\` and `CRB_STAGE` volumes strip defaults and stay strictly SYSTEM/Administrators-only throughout robocopy restore (and `-AdminOnly` staging mounts skip boot-hook registration).
 - **Simplified 4-Role / 3-Boundary Steady-State ACLs**: After restore finishes, `Set-RamDiskSteadyStateAcl` protects `temp\` and `tests\` first (so `Users:(OI)(CI)RX` never transiently propagates into existing per-user trees), then protects volume root `R:\`, leaving only three protected boundaries (`AreAccessRulesProtected = $true`: root, `temp\`, and `tests\`). All inheriting roles perform a two-step `SetOwner` to Administrators before unprotecting so no prior non-admin owner retains `WRITE_DAC` or `WRITE_OWNER`:
@@ -80,12 +80,12 @@ AIM Toolkit distributions pair Arsenal Authenticode-signed components (`aim_ll.e
   - **PrivateUserParent** (`temp\` and `tests\`, protected): Breaks `Users:(OI)(CI)RX` inheritance and grants `BUILTIN\Users:(None) RX` plus `Authenticated Users:(None) CreateFiles, CreateDirectories`, keeping `temp\<userKey>` and `tests\<userKey>` private per user.
   - **SharedLocksDir** (`tests\.locks\`, unprotected): Inherits SYSTEM, Administrators, and CREATOR OWNER FullControl, adding explicit `BUILTIN\Users:(OI)(CI)RX` and `Authenticated Users:(None) CreateFiles` (omitting `CreateDirectories`) so users can read all lock files while deleting only their own.
 - **Fail-Closed ACL Auditing**: `Test-CrbSingleSteadyStateAclTarget` rejects any Deny ACE, any inheritable `Authenticated Users` ACE across all four roles, and any `0x50000000L` generic write masks (`0x500D0156L` for Users, `0x500D0150L` for Authenticated Users), while unconditionally allowing kernel-materialized inherited `Owner:(None)F` ACEs on inheriting roles (`SharedContainer`, `SharedLocksDir`).
-- **Boot-Time Auto-Initialization & Boot-Hook Guards**: Managed mounts register `AIMtkRD` `RunObject` / `<Drive>_RunObject` pointing to `C:\ProgramData\CachedRamBuild\boot\boot-<Drive>.cmd` (inside a protected `boot\` directory granting `BUILTIN\Users:(OI)(CI)RX`). Before writing, `Set-CrbVolumeBootHook` refuses `-TestOnlyTrustSource` or non-Program-Files provisioner paths on production `HKLM`, reparse-safely deletes and recreates pre-existing `.cmd` files under a fresh non-protected `FileSecurity`, and strips unexpected alternate data streams. At boot, `InitVolumeAcl` (with `-TempRelPathB64`) waits up to 25 s on the active provisioner mutex and up to 25 s for NTFS volume readiness, verifies `Test-AimLlSigned` and active AIM disk identity, applies steady-state ACLs, and logs boot failures to the Windows `Application` Event Log (source `CachedRamBuild`, Event ID 1001). `Test-CrbVolumeBootHook` verifies registry persistence, non-reparse paths, `boot\` ACLs, file owner/ACLs/ADS, and exact script contents at Medium IL (`cimOnly` flags missing AIM registry persistence).
+- **Boot-Time Auto-Initialization & Boot-Hook Guards**: Managed mounts register `AIMtkRD` `RunObject` / `<Drive>_RunObject` pointing to `C:\ProgramData\CachedRamBuild\boot\boot-<Drive>.cmd` (inside a protected `boot\` directory granting `BUILTIN\Users:(OI)(CI)(RX)`). Before writing, `Set-CrbVolumeBootHook` refuses `-TestOnlyTrustSource` or non-Program-Files provisioner paths on production `HKLM`, reparse-safely deletes and recreates pre-existing `.cmd` files under a fresh non-protected `FileSecurity`, and strips unexpected alternate data streams. At boot, `InitVolumeAcl` (with `-TempRelPathB64`) waits on the active provisioner mutex (`Elevated-AimProvisioner.ps1`) and NTFS readiness (`AimVolume.ps1`), verifies `Test-AimLlSigned` and active AIM disk identity, applies steady-state ACLs, and logs boot failures to the Windows `Application` Event Log (source `CachedRamBuild`). `Test-CrbVolumeBootHook` verifies registry persistence, non-reparse paths, `boot\` ACLs, file owner/ACLs/ADS, and exact script contents at Medium IL (`cimOnly` flags missing AIM registry persistence).
 - **Defender & Reparse Safety**: Active discovery audits both steady-state ACLs and boot hooks (`aclDrift` is suppressed while `InitVolumeAcl` holds the provisioner mutex). Defender exclusions refuse `C:` and apply only to verified AIM volumes. All PowerShell and Node.js deletions inspect reparse points before descending, test scratch initialization verifies `tests`, `tests\.locks`, `tests\<userKey>`, and run directories are non-reparse, and `hasUnresolvedTestLocks` fails closed on unparseable or incomplete test locks before pruning.
 
 ---
 
-## 5. Broker Secret Isolation, Input Validation & HTTP Surface
+## Broker Secret Isolation, Input Validation & HTTP Surface
 
 - **Secret Stripping & Data ACLs**: Sidecar memory strips Elevated Execution broker tokens and ports before serializing any state or SSE payload. State directories are ACL-restricted to SYSTEM, Administrators, and the invoking user SID.
 - **Canonical Input & Cross-Language Parity**: Both PowerShell (`CrbConfig.ps1`, `CrbCore.ps1`, `CrbTestEnv.ps1`) and JavaScript (`shared/js/dataDir.mjs`, `config.mjs`) enforce identical allowlists for `rootSubfolder` (rejecting reserved top-level names including `tests`, colons, leading/trailing slashes, and Windows device stems), `sanitizeCrbUserKey`, and sanitized test project names. Sidecar PowerShell helpers receive JSON parameters strictly via Base64 `CRB_PS_ARGS_B64`.

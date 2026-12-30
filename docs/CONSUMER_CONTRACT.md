@@ -4,7 +4,7 @@ External plugins, build wrappers, and automation scripts integrate with Cached R
 
 ---
 
-## 1. Data Directory Resolution
+## Data Directory Resolution
 
 CRB stores its runtime state under the Antigravity app data root (never reading `ANTIGRAVITY_EXECUTABLE_DATA_DIR`):
 
@@ -16,7 +16,7 @@ When `ANTIGRAVITY_APP_DATA_DIR` is unset, the root defaults to `$HOME\.gemini\an
 
 ---
 
-## 2. State & IPC Files
+## State & IPC Files
 
 ### config.json (schemaVersion 1)
 
@@ -46,7 +46,7 @@ Written by the running sidecar manager while its loopback notification server is
 
 ---
 
-## 3. Loopback Notifications
+## Loopback Notifications
 
 Consumers that create or remove lock files notify the sidecar via POST to `http://127.0.0.1:<port>/ipc/notify` with a Bearer Authorization header and a JSON body under 256 KiB:
 
@@ -62,7 +62,7 @@ Test runners send test lock updates with `"event": "test-lock-change"`, `"projec
 
 ---
 
-## 4. Plugin Lock & Data Layout
+## Plugin Lock & Data Layout
 
 External plugins store shared data under `<RamRoot>\plugins\<pluginName>\` and place per-process JSON lock files under `.locks\<pid>-<startFileTimeUtc>[-<kind>-<nonce8>].json`:
 
@@ -82,7 +82,7 @@ External plugins store shared data under `<RamRoot>\plugins\<pluginName>\` and p
 
 ---
 
-## 5. Ephemeral Test Scratch & Lock Layout
+## Ephemeral Test Scratch & Lock Layout
 
 Any project or test runner can acquire isolated ephemeral RAMDisk scratch under `<RamRoot>\tests\` without creating build junctions.
 
@@ -103,13 +103,13 @@ Any project or test runner can acquire isolated ephemeral RAMDisk scratch under 
 ```
 
 - **Sanitization and reparse checks**: Project names allow alphanumeric characters, dots, underscores, and hyphens (trimmed of leading or trailing dots and underscores, capped at 64 characters, rejecting Windows reserved device stems, defaulting to test). Consumers must verify `tests`, `tests\.locks`, `tests\<userKey>`, and the run directory are not reparse points before creating or writing.
-- **Publish-then-check and space threshold**: Preflight requires active state, null pendingJob, valid non-C drive letter, valid rootSubfolder, writable locks directory, and sufficient free space (default 10%, configurable 5–20% via `config.json` `build.lowSpaceWarnPct`, or explicit `-MinFreeMB` override). Write the lock atomically, re-read config.json, create the run directory, and send a best-effort `test-lock-change` active notification.
+- **Publish-then-check and space threshold**: Preflight requires active state, null pendingJob, valid non-C drive letter, valid rootSubfolder, writable locks directory, and sufficient free space. Passing `-MinFreeMB 0` (the `Invoke-CachedTest.ps1` default) syncs the threshold dynamically with `config.json` `build.lowSpaceWarnPct` (5–20%, default 10%); a positive `-MinFreeMB` overrides it explicitly. Write the lock atomically, re-read config.json, create the run directory, and send a best-effort `test-lock-change` active notification.
 - **Fail-closed `hasUnresolvedTestLocks` cleanup**: On teardown, remove the run directory and own lock file, run TOCTOU-safe lazy orphan cleanup (enumerate candidate directories first, read locks second, delete dead locks owned by the current user, and delete unreferenced directories older than 10 seconds), and send an idle notification. If any lock file is unparseable or live without a `runDir` field, `hasUnresolvedTestLocks` fails closed and aborts directory pruning in both lazy cleanup and Clear Caches. Verified live and access-denied test locks block volume unmount, rebuild, root subfolder move, and uninstall.
 - **Environment wiring and re-entrancy**: Active test runs set `TEMP` and `TMP` to the run directory, preserve the original fixed-disk path in `CRB_TEST_FIXED_TEMP_DIR` and `AGY_TEST_FIXED_TEMP_DIR`, and set `AGY_TEST_RAM_SCRATCH_ACTIVE` to 1 so nested child processes do not double-acquire.
 
 ---
 
-## 6. Multi-User Temporary Directories, Auto-Layout & Environment Variables
+## Multi-User Temporary Directories, Auto-Layout & Environment Variables
 
 Under the 4-role / 3-boundary steady-state NTFS ACL model, `<RamRoot>\temp` and `<RamRoot>\tests` grant `BUILTIN\Users` non-inheritable ReadAndExecute (`This folder only`) and `Authenticated Users` non-inheritable CreateFiles and CreateDirectories (`This folder only`), while per-user `<RamRoot>\temp\<userKey>` and `<RamRoot>\tests\<userKey>` stay private to the creating user, SYSTEM, and Administrators. `<RamRoot>\tests\.locks` grants `BUILTIN\Users` inherited ReadAndExecute and `Authenticated Users` non-inheritable CreateFiles so consumers can read all lock files without modifying another user's locks.
 
@@ -120,7 +120,7 @@ On active Managed and Adopted volumes, the sidecar automatically recreates missi
 
 ---
 
-## 7. Tooling Entrypoints
+## Tooling Entrypoints
 
 External workflow helpers dot-source `<pluginRoot>\tools\_RamBuildCommon.ps1` (or `_BuildEnvCommon.ps1`) and invoke `Invoke-CachedBuild.ps1`, `Invoke-CachedTest.ps1`, `Enter-BuildEnv.ps1` (which exports Exit-BuildEnv and a scoped prompt override), or `Manage-BuildRamDisk.ps1` (whose status output reports `TestsMB` and active test lock counts alongside build, cache, plugin, and temp usage).
 

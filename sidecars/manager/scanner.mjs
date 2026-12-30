@@ -78,6 +78,8 @@ export function createScanner({
   configStore,
   probeSystem = null,
   detectCcacheInfo: detectCcacheInfoOverride = null,
+  scanRamDisk = null,
+  getCcacheStats: getCcacheStatsOverride = null,
   resolveProcessStartTimes = null,
   provisionerCatalog = null,
   probeProvisionerMutex = null,
@@ -258,6 +260,9 @@ export function createScanner({
   }
 
   async function getCcacheStats(ccacheExe, ramRoot) {
+    if (typeof getCcacheStatsOverride === 'function') {
+      return await getCcacheStatsOverride(ccacheExe, ramRoot);
+    }
     if (!ccacheExe || !ramRoot || !fs.existsSync(ccacheExe)) {
       return { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
     }
@@ -332,6 +337,24 @@ export function createScanner({
       try {
         cachedSystemProbe = await detectSystemEnvironment();
       } catch {}
+    }
+
+    if (typeof scanRamDisk === 'function') {
+      const res = await scanRamDisk({
+        config: initialConfig,
+        ccacheInfo,
+        systemProbe: cachedSystemProbe,
+      });
+      const rawScan = res && typeof res === 'object' && 'scan' in res ? res.scan : res;
+      cachedScan = {
+        ...createEmptyScan(),
+        ...(rawScan && typeof rawScan === 'object' ? rawScan : {}),
+        scannedAt: rawScan?.scannedAt || new Date().toISOString(),
+      };
+      return {
+        scan: cachedScan,
+        config: (res && typeof res === 'object' && res.config) || initialConfig,
+      };
     }
 
     let config = initialConfig;

@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Master non-elevated programmatic test runner for Antigravity-CachedRAMBuild.
-    Orchestrates all 34 focused sub-suites via shared/test/TestRunnerCore.ps1 with CRB drive-quota leasing.
+    Orchestrates all 36 focused sub-suites via shared/test/TestRunnerCore.ps1 with CRB drive-quota leasing.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -66,33 +66,47 @@ if (-not [System.IO.File]::Exists($concurrencyLibPath)) {
 function New-CrbSuiteSpec {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
-        [Parameter(Mandatory = $true)][string]$File,
+        [Parameter(Mandatory = $false)][string]$File = '',
+        [Parameter(Mandatory = $false)][string]$Path = '',
         [Parameter(Mandatory = $false)][string]$Group = '',
         [Parameter(Mandatory = $false)][double]$Weight = 20,
         [Parameter(Mandatory = $false)][int]$DriveQuota = 0,
         [Parameter(Mandatory = $false)][bool]$CiSafe = $true,
         [Parameter(Mandatory = $false)][bool]$RequiresBrowser = $false,
-        [Parameter(Mandatory = $false)][bool]$UsesNode = $false
+        [Parameter(Mandatory = $false)][bool]$UsesNode = $false,
+        [Parameter(Mandatory = $false)][string[]]$Arguments = @(),
+        [Parameter(Mandatory = $false)][bool]$OmitNodeTestFlag = $false
     )
 
-    $isMjs = $File.EndsWith('.mjs', [System.StringComparison]::OrdinalIgnoreCase)
+    $resolvedPath = if (-not [string]::IsNullOrWhiteSpace($Path)) {
+        $Path
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($File)) {
+        Join-Path $testsDir $File
+    }
+    else {
+        throw "New-CrbSuiteSpec '$Name' requires -File or -Path."
+    }
+
+    $isMjs = $resolvedPath.EndsWith('.mjs', [System.StringComparison]::OrdinalIgnoreCase)
     return [pscustomobject]@{
         Name             = $Name
         Kind             = if ($isMjs) { 'mjs' } else { 'ps1' }
         Group            = $Group
-        Path             = (Join-Path $testsDir $File)
+        Path             = $resolvedPath
         Weight           = $Weight
         DriveQuota       = $DriveQuota
         CiSafe           = $CiSafe
         UseSidecarLoader = $isMjs
-        OmitNodeTestFlag = $false
+        OmitNodeTestFlag = $OmitNodeTestFlag
+        Arguments        = $Arguments
         RequiresBrowser  = $RequiresBrowser
         UsesNode         = $UsesNode
     }
 }
 
 $allUnits = @(
-    # ManagerSidecar (9 .mjs suites, all CiSafe = $true)
+    # ManagerSidecar (10 .mjs suites, all CiSafe = $true)
     (New-CrbSuiteSpec -Name 'SidecarStateAndLocks' -File 'Test-SidecarStateAndLocks.mjs' -Group 'ManagerSidecar' -Weight 22 -DriveQuota 2 -CiSafe $true),
     (New-CrbSuiteSpec -Name 'SidecarBootAndAclDrift' -File 'Test-SidecarBootAndAclDrift.mjs' -Group 'ManagerSidecar' -Weight 24 -DriveQuota 2 -CiSafe $true),
     (New-CrbSuiteSpec -Name 'SidecarActionsCore' -File 'Test-SidecarActionsCore.mjs' -Group 'ManagerSidecar' -Weight 30 -DriveQuota 2 -CiSafe $true),
@@ -100,6 +114,7 @@ $allUnits = @(
     (New-CrbSuiteSpec -Name 'SidecarActionsCleanup' -File 'Test-SidecarActionsCleanup.mjs' -Group 'ManagerSidecar' -Weight 25 -DriveQuota 1 -CiSafe $true),
     (New-CrbSuiteSpec -Name 'SidecarSecurity' -File 'Test-SidecarSecurity.mjs' -Group 'ManagerSidecar' -Weight 23 -DriveQuota 1 -CiSafe $true),
     (New-CrbSuiteSpec -Name 'BrowserUi' -File 'Test-BrowserUi.mjs' -Group 'ManagerSidecar' -Weight 12 -DriveQuota 1 -CiSafe $true -RequiresBrowser $true),
+    (New-CrbSuiteSpec -Name 'ScreenshotCheck' -Path (Join-Path $repoRoot 'scripts\screenshots\capture-screenshots.mjs') -Group 'ManagerSidecar' -Weight 12 -DriveQuota 0 -CiSafe $true -RequiresBrowser $true -OmitNodeTestFlag $true -Arguments @('--check')),
     (New-CrbSuiteSpec -Name 'SidecarInstaller' -File 'Test-SidecarInstaller.mjs' -Group 'ManagerSidecar' -Weight 12 -DriveQuota 1 -CiSafe $true),
     (New-CrbSuiteSpec -Name 'SidecarUi' -File 'Test-SidecarUi.mjs' -Group 'ManagerSidecar' -Weight 11 -DriveQuota 0 -CiSafe $true),
 

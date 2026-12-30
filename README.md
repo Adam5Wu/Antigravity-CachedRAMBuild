@@ -20,7 +20,7 @@ A policy-agnostic Google Antigravity Sidecar Plugin that provisions and manages 
 - **Zero-UAC Adoption**: Automatically detects pre-existing AIM virtual disks and adopts them with zero UAC prompts and zero wipes, preserving unrelated directories via a configurable root subfolder.
 - **Admin-Protected High-IL Provisioner**: Elevated actions run through `C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1` (bootstrapped and self-updated over locked-down HTTPS + SHA-256 verification) using compact `@p` trampolines through Elevated Execution. High-IL provisioner modules are excluded from installed user plugin bundles.
 - **Multi-Version Trusted Catalog**: Verified AIM Toolkit releases and file digests are tracked in `trusted-aim-releases.json` as the single Source of Truth, backed by unconditional Authenticode checks and an admin-only HKLM manifest store.
-- **Multi-User Isolation & Smart Migration**: Newly mounted volumes stay admin-only until restore completes, then enforce the 4-role / 3-boundary steady-state NTFS ACL model (with per-user `<RamRoot>\temp\<userKey>` and `<RamRoot>\tests\<userKey>` directories). Managed volumes register an AIM `RunObject` boot hook (`C:\ProgramData\CachedRamBuild\boot\boot-<Drive>.cmd`) for zero-UAC post-reboot ACL auto-initialization (`InitVolumeAcl`), while the sidecar recreates missing layout trees on startup for Managed and Adopted drives (deferring cleanly to any active boot-init mutex) and surfaces ACL or boot-hook drift via a Settings gear indicator and one-click Repair Permissions. Settings changes route through 3 impact tiers: instant on-volume updates, single-UAC in-place settings (`ApplyInPlaceSettings` for label, root subfolder, Defender exclusion, or drive-letter moves), and data-preserving TempRamDisk or ProgramData OnDisk rebuilds (skipping OnDisk staging on driver-binary upgrades with upfront confirmation).
+- **Multi-User Isolation & Smart Migration**: Newly mounted volumes stay admin-only until restore completes, then enforce a 4-role / 3-boundary steady-state NTFS ACL model with per-user `temp` and `tests` directories. Managed volumes register an AIM `RunObject` boot hook for zero-UAC post-reboot ACL auto-initialization, while the sidecar recreates missing layout trees on startup and surfaces ACL or boot-hook drift via a Settings gear indicator and one-click Repair Permissions. Settings changes route through 3 tiers: instant on-volume updates, single-UAC `ApplyInPlaceSettings` (label, root subfolder, Defender exclusion, or drive-letter moves), and data-preserving TempRamDisk or ProgramData OnDisk rebuilds (skipping OnDisk staging on driver upgrades).
 
 See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), and [Consumer Contract](docs/CONSUMER_CONTRACT.md) for internals and schemas.
 
@@ -32,7 +32,7 @@ See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), an
 
 - Windows 10 or Windows 11 (x64 or arm64) with Windows PowerShell 5.1.
 - Google Antigravity desktop host.
-- Elevated Execution (`elevated-exec`) plugin installed and running for installing, provisioning, mounting, or unmounting managed AIM volumes (not required for adopted disks or dormant SSD builds).
+- Elevated Execution (`elevated-exec` `v2.0.0+`, IPC protocol v2) plugin installed and running for installing, provisioning, mounting, or unmounting managed AIM volumes (not required for adopted disks or dormant SSD builds).
 
 ### Option A: Standalone Release Zip
 
@@ -87,7 +87,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Elevated-AimProvisione
 
 ## Usage
 
-1. Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` in Antigravity to adopt an existing AIM volume or install and mount a managed RAMDisk.
+1. Open `sidecar://cached-ram-build/manager/` in Antigravity to adopt an existing AIM volume or install and mount a managed RAMDisk.
 2. Wrap builds from any project directory, Git clone, or linked Git worktree using `Invoke-CachedBuild.ps1`, or run isolated tests against `<RamRoot>\tests\` using `Invoke-CachedTest.ps1`:
 
 ```powershell
@@ -99,17 +99,17 @@ $tools = "$HOME\.gemini\config\plugins\cached-ram-build\tools"
 
 ### Auxiliary Side Pane UI
 
-- **Dormant & Adoption**: Displays prerequisite readiness (Elevated Execution, AIM Toolkit, ccache), detected AIM disks for zero-UAC adoption, and a Dormant Advanced source selector (defaulting to the pinned catalog release, conditional Latest upstream option, or local archive picker).
-- **Active Dashboard**: Shows lstat usage bars (including Test Runs), live ccache statistics, active builds, test runs, and plugin consumers protected by lock files, one-click orphan pruning, two-click guarded cache clearing, and a Settings gear drift dot when permissions or boot hooks need repair, alongside plugin update banners.
-- **Settings, Rebuild & Trust**: Provides 3-tier smart diffing with a sticky action dock, in-Settings ACL drift banner with one-click **Repair Permissions** (`repair-volume-acl` without volume-lock blocking), TempRamDisk or ProgramData OnDisk migration during rebuilds, zero-reboot active AIM Toolkit updates, and a unified trust resolution dialog.
+- **Header & Dormant / Adoption**: Shows the `#panel-version` badge, status/ownership pills, prerequisite readiness (Elevated Execution protocol v2, AIM Toolkit, ccache), detected AIM disks for zero-UAC adoption, and a Dormant Advanced source selector (pinned catalog release, conditional Latest upstream option, or local archive picker).
+- **Active Dashboard**: Displays lstat usage bars (including Test Runs), live ccache statistics, **Cached Builds**, **Cached Tests** (with two-click delete for idle runs), and **Plugin Consumers** protected by lock files, one-click orphan pruning, two-click cache clearing, and a Settings gear drift dot when permissions or boot hooks need repair, alongside plugin update banners.
+- **Settings, Rebuild & Trust**: Provides 3-tier smart diffing with a sticky action dock, `Min Free Headroom (5–20%)`, in-Settings ACL drift banner with one-click **Repair Permissions**, `In-RAM` / `On-Disk` migration staging selection with target headroom checks, zero-reboot active AIM Toolkit updates, and a unified trust resolution dialog.
 
 ### CLI Wrappers & Key Flags
 
 | Script | Key Flags | Purpose |
 |---|---|---|
 | `Invoke-CachedBuild.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowSsdFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-Stats`, `-SkipMemWarmup`, `-MemWarmupMinMB`, `-MemWarmupTargetMB`, `-RamDiskRoot`, `-BuildLockTimeoutSec`, `-- <cmd>` | Runs a command inside the RAMDisk build environment, managing build junctions, per-project mutexes, per-user temp directories, pooled ccache, and versioned PlatformIO libdeps. |
-| `Invoke-CachedTest.ps1` | `-ProjectName`, `-MinFreeMB`, `-EstimatedRamDiskMB`, `-AdditionalRamTargetMB`, `-AdditionalRamMinMB`, `-SkipMemWarmup`, `-NoRamTemp`, `-RamDiskRoot`, `-- <cmd>` | Runs any test command inside an isolated `<RamRoot>\tests\` scratch directory with proportional VM memory warm-up, per-process lock protection, and fixed-disk temp preservation, falling back cleanly to system temp when unavailable. |
-| `Enter-BuildEnv.ps1` | Same project/cache flags (must be dot-sourced) | Enters an isolated interactive shell session with `Exit-BuildEnv` and a `[RAM:<displayId>]` prompt without leaking StrictMode or helpers globally. |
+| `Invoke-CachedTest.ps1` | `-ProjectName`, `-MinFreeMB` (`0` default syncs with `build.lowSpaceWarnPct`), `-EstimatedRamDiskMB`, `-AdditionalRamTargetMB`, `-AdditionalRamMinMB`, `-SkipMemWarmup`, `-NoRamTemp`, `-RamDiskRoot`, `-- <cmd>` | Runs any test command inside an isolated `<RamRoot>\tests\` scratch directory with proportional VM memory warm-up, per-process lock protection, and fixed-disk temp preservation, falling back cleanly to system temp when unavailable. |
+| `Enter-BuildEnv.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowSsdFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-RamDiskRoot`, `-BuildLockTimeoutSec` (must be dot-sourced) | Enters an isolated interactive shell session with `Exit-BuildEnv` and a `[RAM:<displayId>]` prompt without leaking StrictMode or helpers globally. |
 | `Manage-BuildRamDisk.ps1` | `-Status` (default), `-Attach`, `-Migrate`, `-Prune`, `-Detach`, `-ProjectPath`, `-BuildDirs`, `-RamDiskRoot`, `-SearchRoots`, `-PassThru` | Read-only status inspection by default (reporting builds, cache, plugins, temp, `TestsMB`, and active build/test locks); attaches/heals junctions, migrates SSD build folders, prunes unlocked orphans, or safely detaches junctions. |
 
 Projects are keyed at depth 2: linked Git worktrees map to `<safeRepo>\<safeWtId>` (`-hash8` suffix on collisions), while standard Git clones and plain folders map to `_projects\<name>-<hash8>`.
@@ -146,8 +146,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 
 | Runner Flag | Purpose |
 |---|---|
-| `-Only <name[]>` | Run only named sub-suites (including `BrowserUi`, `EncodingAndSyntax`, `SidecarUi`, `ProvisionerContract`). |
-| `-MaxParallel <int>` | Cap concurrent worker suites (`0` auto-tunes to CPU and drive quota). |
+| `-Only <name[]>` | Run only named sub-suites or groups (including `BrowserUi`, `ScreenshotCheck`, `EncodingAndSyntax`, `SidecarUi`, `ProvisionerContract`). |
+| `-MaxWorkers <int>` | Cap concurrent worker suites (`0` auto-tunes to CPU and drive quota; alias `-MaxParallel`). |
 | `-Sequential` (`-Serial`) | Reserved strictly for failure triage or reproduction; routine runs execute in parallel. |
 | `-Order <mode>` | Parallel test order mode: `shuffle` (default), `reverse`, or `canonical`. |
 | `-OrderSeed <int>` | Positive Int32 seed for deterministic `shuffle` order replay. |
@@ -158,23 +158,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 | `-FailFast` | Abort remaining suites after the first failure. |
 | `-SkipCrossPlugin` | Skip optional sibling-repo integration checks. |
 
-The suite runs non-elevated using throwaway subst drives, temporary directories, loopback fixtures, and headless Chromium or Edge (`BrowserUi`), enforcing a 60 s per-suite parallel budget (45 s solo target) and 180 s soft total budget with >85% parallel utilization exemption, never modifying live RAMDisk volumes or user plugin registrations.
+The suite runs non-elevated using throwaway subst drives, temporary directories, loopback fixtures, and headless Chromium or Edge (`BrowserUi` and `ScreenshotCheck` dry-run), never modifying live RAMDisk volumes or user plugin registrations. See [Testing Standards](https://github.com/Adam5Wu/Antigravity-PluginCommon/blob/main/TESTING_STANDARDS.md) for shared runner budgets, order randomization, and GitHub-only lint gates.
 
 ---
 
 ## Troubleshooting
 
-- **Active state blocked or unmounted**: Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)` to remount or finish a pending post-reboot mount, or pass `-AllowSsdFallback` only with user consent.
+- **Active state blocked or unmounted**: Open `sidecar://cached-ram-build/manager/` to remount or finish a pending post-reboot mount, or pass `-AllowSsdFallback` only with user consent.
 - **409 Conflict / active lock**: Wait for running builds, test runs, exit active `Enter-BuildEnv.ps1` shells (`Exit-BuildEnv`), or stop plugin consumers; never manually delete `.build-locks` or `tests\.locks` files.
 - **ACL drift indicator & Repair Permissions**: When multi-user steady-state ACL or boot-hook verification reports drift on an active Managed volume, a warning dot appears on the Settings gear icon. Open **Settings** and click **Repair Permissions** to repair live 4-role/3-boundary ACLs and boot auto-initialization in one UAC prompt (without volume-lock blocking). If AIM registry persistence is missing (`cimOnly`), live permissions are repaired and Remount or Rebuild is required to enable boot auto-initialization; check the Windows `Application` Event Log (source `CachedRamBuild`) if post-reboot initialization fails.
 - **Trust prompt or signature errors**: Use the sidecar Trust modal (Clean Reinstall, Clean Uninstall, or Trust after verifying changes; Authenticode failures are never bypassable).
-- **Elevation failures (`1223` / `1201` / `1207`)**: Exit `1223` indicates user cancellation at UAC; `1201` indicates request cancellation and `1207` indicates process termination in `[Elevated Execution](sidecar://elevated-exec/broker/)`. Do not auto-retry denied prompts.
+- **Elevation failures (`1223` / `1201` / `1203` / `1207`)**: Exit `1223` indicates user cancellation at UAC; `1201` indicates request cancellation, `1203` indicates `SIDECAR_UNAVAILABLE` or IPC protocol mismatch (update `elevated-exec` to v2.0.0+), and `1207` indicates process termination in `sidecar://elevated-exec/broker/`. Do not auto-retry denied prompts.
 
 ---
 
 ## Uninstall
 
-1. Open `[Cached RAM Build](sidecar://cached-ram-build/manager/)`, go to Settings, and select **Remove RAMDisk** (optionally check silent AIM Toolkit driver uninstall to also remove `C:\Program Files\CachedRamBuild\`, `C:\ProgramData\CachedRamBuild\`, and the HKLM trust registry store), or select **Disconnect** for adopted volumes.
+1. Open `sidecar://cached-ram-build/manager/`, go to Settings, and select **Remove RAMDisk** (optionally check silent AIM Toolkit driver uninstall to also remove `C:\Program Files\CachedRamBuild\`, `C:\ProgramData\CachedRamBuild\`, and the HKLM trust registry store), or select **Disconnect** for adopted volumes.
 2. Remove the registered plugin folder (`$HOME\.gemini\config\plugins\cached-ram-build` or your custom `-PluginRoot`) and optional user data under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\`.
 
 ---
