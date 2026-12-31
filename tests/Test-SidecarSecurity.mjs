@@ -1775,6 +1775,58 @@ registerOrderedTests(test, [
         assert.equal(openFolderCalls[1].targetDir, validBuildDir);
         assert.equal(openFolderCalls[2].targetDir, validPluginDir);
 
+        // 13a-2. /api/open-folder kind=project-source server-side sourcePath resolution & guards
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'project-source', projectKey: '../evil' })).status, 400);
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'project-source', projectKey: 'Missing\\wt1' })).status, 404);
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'project-source', projectKey: 'RepoA\\wt1' })).status, 404);
+
+        const realSrcDir = path.join(fx.workRoot, 'RepoASrc');
+        const juncSrcDir = path.join(fx.workRoot, 'RepoASrcJunction');
+        fs.mkdirSync(realSrcDir, { recursive: true });
+        fs.symlinkSync(path.resolve(realSrcDir), juncSrcDir, 'junction');
+        const metaPath = path.join(validBuildDir, '.rambuild-meta.json');
+        fs.writeFileSync(metaPath, JSON.stringify({ sourcePath: realSrcDir }), 'utf8');
+        const rSrcOk = await fx.apiPost('/api/open-folder', {
+          kind: 'project-source',
+          projectKey: 'RepoA\\wt1',
+          sourcePath: 'C:\\Windows\\System32',
+        });
+        assert.equal(rSrcOk.status, 200);
+        assert.equal(openFolderCalls.at(-1).targetDir, path.win32.resolve(realSrcDir), 'Server must ignore client-supplied sourcePath');
+
+        // Directory junction sourcePath (e.g. workspace junction -> RAMDisk worktree) is allowed when real target is local
+        fs.writeFileSync(metaPath, JSON.stringify({ sourcePath: juncSrcDir }), 'utf8');
+        const rJuncSrcOk = await fx.apiPost('/api/open-folder', { kind: 'project-source', projectKey: 'RepoA\\wt1' });
+        assert.equal(rJuncSrcOk.status, 200);
+        assert.equal(openFolderCalls.at(-1).targetDir, path.win32.resolve(juncSrcDir));
+
+        // Reject missing/orphaned sourcePath (404), regular file sourcePath (409), UNC / control-char / relative sourcePath (409)
+        fs.writeFileSync(metaPath, JSON.stringify({ sourcePath: path.join(fx.workRoot, 'DoesNotExistDir') }), 'utf8');
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'project-source', projectKey: 'RepoA\\wt1' })).status, 404);
+        const regSrcFile = path.join(fx.workRoot, 'not-a-dir.txt');
+        fs.writeFileSync(regSrcFile, 'file', 'utf8');
+        fs.writeFileSync(metaPath, JSON.stringify({ sourcePath: regSrcFile }), 'utf8');
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'project-source', projectKey: 'RepoA\\wt1' })).status, 409);
+        for (const badSrc of ['\\\\evil\\share\\proj', '//evil/share/proj', 'relative\\proj', 'C:\\Temp\\bad\x00dir']) {
+          fs.writeFileSync(metaPath, JSON.stringify({ sourcePath: badSrc }), 'utf8');
+          assert.equal(
+            (await fx.apiPost('/api/open-folder', { kind: 'project-source', projectKey: 'RepoA\\wt1' })).status,
+            409,
+            `project-source must reject unsafe sourcePath '${badSrc}' with 409`
+          );
+        }
+
+        // Fallback to projects.json when .rambuild-meta.json is absent (or symlinked)
+        fs.rmSync(metaPath, { force: true });
+        fs.writeFileSync(
+          path.join(fx.handle.dataDir, 'projects.json'),
+          JSON.stringify({ schemaVersion: 1, projects: { 'RepoA\\wt1': { sourcePath: realSrcDir } } }),
+          'utf8'
+        );
+        const rStoreFallback = await fx.apiPost('/api/open-folder', { kind: 'project-source', projectKey: 'RepoA\\wt1' });
+        assert.equal(rStoreFallback.status, 200);
+        assert.equal(openFolderCalls.at(-1).targetDir, path.win32.resolve(realSrcDir));
+
         // 13b. /api/build-guide containment, missing guide (404), non-symlink guide check & revealInExplorer
         assert.equal((await fx.apiPost('/api/build-guide', { projectKey: '../bad' })).status, 400);
         assert.equal((await fx.apiPost('/api/build-guide', { projectKey: 'RepoA\\wt1', revealInExplorer: 'yes' })).status, 400);

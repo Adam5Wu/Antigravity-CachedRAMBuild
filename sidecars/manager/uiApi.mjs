@@ -12,6 +12,7 @@ import {
 } from './config.mjs';
 import {
   checkSafePathChain,
+  readJsonSafe,
   runPowerShellJson,
   splitRamRootChain,
   validateTestRunDir,
@@ -49,6 +50,7 @@ export function registerUiApi(
     getSeq,
     streamWaiters,
     readConfigSync,
+    readProjectsSync = null,
     getCachedSystemProbe,
     buildCachedStateSnapshotSync,
     buildStateSnapshot,
@@ -217,7 +219,7 @@ export function registerUiApi(
         const { baseRoot, baseSegments } = splitRamRootChain(ramRoot);
         const kind = typeof data.kind === 'string' ? data.kind.trim() : '';
 
-        let relSegs;
+        let relSegs = null;
         let targetDir;
         if (kind === 'test') {
           const runDir = validateTestRunDir(data.runDir);
@@ -229,32 +231,108 @@ export function registerUiApi(
           const [seg1, seg2] = projectKey.split('\\');
           relSegs = [...baseSegments, 'builds', seg1, seg2];
           targetDir = path.win32.join(ramRoot, 'builds', seg1, seg2);
+        } else if (kind === 'project-source') {
+          const projectKey = validateProjectKey(data.projectKey);
+          const [seg1, seg2] = projectKey.split('\\');
+          const buildChain = checkSafePathChain(baseRoot, [...baseSegments, 'builds', seg1, seg2], {
+            allowMissing: false,
+          });
+          if (!buildChain.ok) {
+            const status = buildChain.reason === 'missing' ? 404 : 409;
+            const msg =
+              buildChain.reason === 'missing'
+                ? `Build directory not found for '${projectKey}'.`
+                : `Refusing to inspect unsafe build directory for '${projectKey}'.`;
+            return jsonError(Response, msg, status);
+          }
+
+          const ramBuildRoot = path.win32.join(ramRoot, 'builds', seg1, seg2);
+          const metaPath = path.win32.join(ramBuildRoot, '.rambuild-meta.json');
+          let rawSource = '';
+          try {
+            const metaSt = fs.lstatSync(metaPath);
+            if (!metaSt.isSymbolicLink() && metaSt.isFile()) {
+              const meta = readJsonSafe(metaPath, null);
+              if (meta && typeof meta.sourcePath === 'string') {
+                rawSource = meta.sourcePath.trim();
+              }
+            }
+          } catch {}
+          if (!rawSource && typeof readProjectsSync === 'function') {
+            const stored = readProjectsSync()?.projects?.[projectKey] || null;
+            if (stored && typeof stored.sourcePath === 'string') {
+              rawSource = stored.sourcePath.trim();
+            }
+          }
+
+          if (!rawSource) {
+            return jsonError(Response, `Project source folder not recorded for '${projectKey}'.`, 404);
+          }
+          if (/[\x00-\x1F]/.test(rawSource) || /^[/\\]{2}/.test(rawSource) || !/^[A-Za-z]:[\\/]/.test(rawSource)) {
+            return jsonError(Response, `Refusing to open unsafe project folder: '${rawSource}'.`, 409);
+          }
+
+          const resolvedSource = path.win32.resolve(rawSource);
+          if (/^[/\\]{2}/.test(resolvedSource) || !/^[A-Za-z]:\\/.test(resolvedSource)) {
+            return jsonError(Response, `Refusing to open unsafe project folder: '${resolvedSource}'.`, 409);
+          }
+
+          let srcStat;
+          try {
+            srcStat = fs.statSync(resolvedSource);
+          } catch (err) {
+            const status = err?.code === 'ENOENT' ? 404 : 409;
+            return jsonError(
+              Response,
+              err?.code === 'ENOENT'
+                ? `Project folder not found: '${resolvedSource}'.`
+                : err?.message || `Unable to inspect project folder: '${resolvedSource}'.`,
+              status
+            );
+          }
+          if (!srcStat.isDirectory()) {
+            return jsonError(Response, `Refusing to open non-directory path: '${resolvedSource}'.`, 409);
+          }
+
+          let realSource;
+          try {
+            realSource = fs.realpathSync.native(resolvedSource);
+          } catch (err) {
+            return jsonError(Response, err?.message || `Unable to resolve project folder: '${resolvedSource}'.`, 409);
+          }
+          if (/^[/\\]{2}/.test(realSource) || !/^[A-Za-z]:\\/.test(realSource)) {
+            return jsonError(Response, `Refusing to open non-local project folder target: '${resolvedSource}'.`, 409);
+          }
+
+          targetDir = resolvedSource;
         } else if (kind === 'plugin') {
           const pluginName = validatePluginName(data.pluginName);
           relSegs = [...baseSegments, 'plugins', pluginName];
           targetDir = path.win32.join(ramRoot, 'plugins', pluginName);
         } else {
-          return jsonError(Response, "kind must be 'test', 'build', or 'plugin'.", 400);
+          return jsonError(Response, "kind must be 'test', 'build', 'project-source', or 'plugin'.", 400);
         }
 
-        const chainRes = checkSafePathChain(baseRoot, relSegs, { allowMissing: false });
-        if (!chainRes.ok) {
-          const status = chainRes.reason === 'missing' ? 404 : 409;
-          const msg =
-            chainRes.reason === 'missing'
-              ? `Folder not found: '${targetDir}'.`
-              : `Refusing to open unsafe path: '${targetDir}'.`;
-          return jsonError(Response, msg, status);
-        }
+        if (relSegs) {
+          const chainRes = checkSafePathChain(baseRoot, relSegs, { allowMissing: false });
+          if (!chainRes.ok) {
+            const status = chainRes.reason === 'missing' ? 404 : 409;
+            const msg =
+              chainRes.reason === 'missing'
+                ? `Folder not found: '${targetDir}'.`
+                : `Refusing to open unsafe path: '${targetDir}'.`;
+            return jsonError(Response, msg, status);
+          }
 
-        let st;
-        try {
-          st = fs.lstatSync(targetDir);
-        } catch (err) {
-          return jsonError(Response, err?.message || `Folder not found: '${targetDir}'.`, err?.code === 'ENOENT' ? 404 : 409);
-        }
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          return jsonError(Response, `Refusing to open non-directory or reparse point: '${targetDir}'.`, 409);
+          let st;
+          try {
+            st = fs.lstatSync(targetDir);
+          } catch (err) {
+            return jsonError(Response, err?.message || `Folder not found: '${targetDir}'.`, err?.code === 'ENOENT' ? 404 : 409);
+          }
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            return jsonError(Response, `Refusing to open non-directory or reparse point: '${targetDir}'.`, 409);
+          }
         }
 
         if (typeof openFolder === 'function') {

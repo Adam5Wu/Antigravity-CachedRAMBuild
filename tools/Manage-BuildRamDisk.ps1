@@ -382,6 +382,7 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
     $freeMB = $null
     $buildsMB = 0.0
     $cacheMB = 0.0
+    $worktreesMB = 0.0
     $pluginsMB = 0.0
     $tempMB = 0.0
     $testsMB = 0.0
@@ -389,6 +390,7 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
     $pinnedTestLocksCount = 0
 
     if ($mounted) {
+        $pathRoot = $null
         try {
             $pathRoot = [System.IO.Path]::GetPathRoot($targetRamRoot)
             if (-not [string]::IsNullOrWhiteSpace($pathRoot)) {
@@ -403,6 +405,16 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
 
         $buildsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "builds")) / 1MB, 1)
         $cacheMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "cache")) / 1MB, 1)
+        if (-not [string]::IsNullOrWhiteSpace($pathRoot)) {
+            $relSub = $targetRamRoot.Substring($pathRoot.Length).Trim('\', '/')
+            $firstSubSeg = if (-not [string]::IsNullOrWhiteSpace($relSub)) { ($relSub -split '[\\/]')[0] } else { "" }
+            if (-not $firstSubSeg.Equals("worktrees", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $worktreesPath = Join-CrbPath $pathRoot "worktrees"
+                if ([System.IO.Directory]::Exists($worktreesPath) -and (-not (Test-IsDirectoryJunction -Path $worktreesPath))) {
+                    $worktreesMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path $worktreesPath) / 1MB, 1)
+                }
+            }
+        }
         $pluginsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "plugins")) / 1MB, 1)
         $tempUserPath = Get-CrbUserTempDir -RamDiskRoot $targetRamRoot
         $tempMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path $tempUserPath) / 1MB, 1)
@@ -467,7 +479,7 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
     elseif ($mounted) {
         $spaceStr = if (($null -ne $freeMB) -and ($null -ne $totalMB)) { "${freeMB} MB free / ${totalMB} MB total" } else { "mounted" }
         Write-Host "==> RAMDisk '$targetRamRoot' status ($spaceStr, state=$($ramCfg.State))" -ForegroundColor Cyan
-        Write-Host "    Usage     : builds=${buildsMB} MB | cache=${cacheMB} MB | plugins=${pluginsMB} MB | temp=${tempMB} MB | tests=${testsMB} MB" -ForegroundColor DarkGray
+        Write-Host "    Usage     : builds=${buildsMB} MB | cache=${cacheMB} MB | worktrees=${worktreesMB} MB | plugins=${pluginsMB} MB | temp=${tempMB} MB | tests=${testsMB} MB" -ForegroundColor DarkGray
     }
     else {
         $reason = if (-not [string]::IsNullOrWhiteSpace([string]$ramCfg.BlockingReason)) { $ramCfg.BlockingReason } else { "NOT MOUNTED" }
@@ -505,6 +517,7 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
             FreeMB            = $freeMB
             BuildsMB          = $buildsMB
             CacheMB           = $cacheMB
+            WorktreesMB       = $worktreesMB
             PluginsMB         = $pluginsMB
             TempMB            = $tempMB
             TestsMB           = $testsMB

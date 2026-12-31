@@ -838,6 +838,7 @@ export async function startManager(options = {}) {
         getSeq: () => stateSeq,
         streamWaiters,
         readConfigSync: () => configStore.readConfigSync(),
+        readProjectsSync: () => configStore.readProjectsSync(),
         getCachedSystemProbe: scanner.getCachedSystemProbe,
         buildCachedStateSnapshotSync,
         buildStateSnapshot,

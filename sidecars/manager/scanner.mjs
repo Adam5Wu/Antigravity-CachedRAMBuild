@@ -37,6 +37,7 @@ function createEmptyScan() {
     usedBytes: 0,
     buildsBytes: 0,
     cachesBytes: 0,
+    worktreesBytes: 0,
     compilerCacheBytes: 0,
     pioLibdepsBytes: 0,
     tempBytes: 0,
@@ -832,7 +833,21 @@ export function createScanner({
       plugins.sort((a, b) => b.bytes - a.bytes || a.pluginName.localeCompare(b.pluginName));
     }
 
-    const otherBytes = Math.max(0, volSpace.usedBytes - buildsBytes - cachesBytes - pluginsBytes - testsBytes);
+    let worktreesBytes = 0;
+    if (skipBuildsScan && hasWarmMatchingScan && Number.isFinite(Number(cachedScan.worktreesBytes))) {
+      worktreesBytes = Number(cachedScan.worktreesBytes || 0);
+    } else {
+      const canScanWorktrees = subSegs.length === 0 || subSegs[0].toLowerCase() !== 'worktrees';
+      const worktreesDir = path.join(driveRoot, 'worktrees');
+      if (canScanWorktrees && isSafePathChain(driveRoot, ['worktrees'], { allowMissing: false })) {
+        worktreesBytes = getDirBytesNoFollow(worktreesDir);
+      }
+    }
+
+    const otherBytes = Math.max(
+      0,
+      volSpace.usedBytes - buildsBytes - cachesBytes - worktreesBytes - pluginsBytes - testsBytes
+    );
     let ccacheStats;
     if (!config.build.ccacheEnabled) {
       ccacheStats = { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
@@ -852,6 +867,7 @@ export function createScanner({
       usedBytes: volSpace.usedBytes,
       buildsBytes,
       cachesBytes,
+      worktreesBytes,
       compilerCacheBytes,
       pioLibdepsBytes,
       tempBytes,

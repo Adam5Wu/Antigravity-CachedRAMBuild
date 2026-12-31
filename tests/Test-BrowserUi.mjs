@@ -1408,19 +1408,26 @@ registerOrderedTests(test, [
             const userTestsDir = getCrbUserTestsDir(ramRoot);
             const buildDir = path.join(ramRoot, 'builds', 'GuideRepo', 'wt1');
             const holdBuildDir = path.join(ramRoot, 'builds', 'HoldRepo', 'wt2');
+            const orphanBuildDir = path.join(ramRoot, 'builds', 'OrphanRepo', 'old');
+            const wtRamDir = path.join(ramRoot, 'worktrees', 'GuideRepo', 'wt1');
             const holdSrc = path.join(fxW2.workRoot, 'HoldSrc');
             const guideSrc = path.join(fxW2.workRoot, 'GuideSrc');
+            const missingSrc = path.join(fxW2.workRoot, 'MissingOrphanSrc');
             const plugDir = path.join(ramRoot, 'plugins', 'demo-plugin');
             const failRunDir = path.join(userTestsDir, 'FailProj-20261231-010000-aa1122');
             fs.mkdirSync(buildDir, { recursive: true });
             fs.mkdirSync(holdBuildDir, { recursive: true });
+            fs.mkdirSync(orphanBuildDir, { recursive: true });
+            fs.mkdirSync(wtRamDir, { recursive: true });
             fs.mkdirSync(holdSrc, { recursive: true });
             fs.mkdirSync(guideSrc, { recursive: true });
             fs.mkdirSync(plugDir, { recursive: true });
             fs.mkdirSync(failRunDir, { recursive: true });
+            fs.writeFileSync(path.join(wtRamDir, 'sample.c'), Buffer.alloc(16384));
             fs.writeFileSync(path.join(buildDir, 'Manual-Build-Guide.md'), '# Guide\n', 'utf8');
             fs.writeFileSync(path.join(buildDir, '.rambuild-meta.json'), JSON.stringify({ sourcePath: guideSrc, name: 'GuideRepo', worktreeId: 'wt1', stack: 'PlatformIO' }));
             fs.writeFileSync(path.join(holdBuildDir, '.rambuild-meta.json'), JSON.stringify({ sourcePath: holdSrc, name: 'HoldRepo', worktreeId: 'wt2', stack: 'CMake' }));
+            fs.writeFileSync(path.join(orphanBuildDir, '.rambuild-meta.json'), JSON.stringify({ sourcePath: missingSrc, name: 'OrphanRepo', worktreeId: 'old', stack: 'Generic' }));
             fs.writeFileSync(path.join(plugDir, 'plugin.log'), 'ok', 'utf8');
             fs.writeFileSync(
               path.join(failRunDir, '.crb-retained.json'),
@@ -1455,6 +1462,20 @@ registerOrderedTests(test, [
               await page.waitForSelector('#view-active', { visible: true });
               await page.waitForSelector('#builds-list button[data-role="guide"][data-readonly="1"]', { visible: true });
               await page.waitForSelector('#tests-list button[data-role="pin"]', { visible: true });
+
+              // Worktrees bar & legend visible, non-orphan builds have clickable project-source link while orphan stays plain span
+              assert.equal(await page.isVisible('#seg-worktrees'), true, '#seg-worktrees must be visible when worktrees\\ is non-empty');
+              assert.match(await page.getText('#usage-legend'), /Worktrees:/);
+              assert.equal(
+                await page.evaluate(() => Boolean(document.querySelector('#builds-list .item-row[data-project-key="OrphanRepo\\\\old"] [data-role="open-source"]'))),
+                false,
+                'Orphan build must not render clickable project-source link',
+              );
+              assert.equal(
+                await page.evaluate(() => Boolean(document.querySelector('#builds-list .item-row[data-project-key="OrphanRepo\\\\old"] span.item-sub-path'))),
+                true,
+                'Orphan build must render plain .item-sub-path span',
+              );
 
               // Loose file in tests-list must render plain span (no data-readonly button), dir renders button[data-readonly="1"]
               const testLinkCount = await page.evaluate(() => document.querySelectorAll('#tests-list button.item-name-link[data-readonly="1"]').length);
@@ -1503,6 +1524,16 @@ registerOrderedTests(test, [
               );
               assert.equal(openGuideCalls.at(-1).projectKey, 'GuideRepo\\wt1');
               assert.equal(openFolderCalls.at(-1).kind, 'build');
+
+              const beforeSrcFolderCount = openFolderCalls.length;
+              await page.click('#builds-list .item-row[data-project-key="GuideRepo\\\\wt1"] a.item-sub-link[data-role="open-source"][data-readonly="1"]');
+              await waitUntil(
+                () => openFolderCalls.length > beforeSrcFolderCount,
+                { timeoutMs: 3000, pollMs: 50, message: 'Real Chromium click on [data-readonly="1"] project-source link must succeed during .is-view-locked' },
+              );
+              assert.equal(openFolderCalls.at(-1).kind, 'project-source');
+              assert.equal(openFolderCalls.at(-1).targetDir, path.win32.resolve(guideSrc));
+              assert.equal(await page.evaluate(() => window.location.hash), '', 'project-source link click must not mutate URL hash');
 
               releaseHold?.();
               await waitUntil(

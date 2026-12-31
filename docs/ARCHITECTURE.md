@@ -28,7 +28,7 @@ Cached RAM Build pairs a Medium-IL Antigravity Sidecar Manager (`sidecars/manage
 | Invoke-CachedBuild.ps1 | Subprocess-scoped build runner enforcing project serialization, env overrides, and MSVCRT quoting. |
 | Invoke-CachedTest.ps1 | Generic test runner acquiring RAMRoot tests scratch (`-MinFreeMB 0` syncs with `build.lowSpaceWarnPct`) with memory estimation, lightweight skip flags, 10-minute keep-on-failure retention, and `-AlwaysClean` immediate cleanup. |
 | Enter-BuildEnv.ps1 | Dot-sourced interactive shell wrapper using module closure to avoid global StrictMode/helper leakage. |
-| Manage-BuildRamDisk.ps1 | CLI for status (`TestsMB`, `TestLocks`, `PinnedTestLocks`), attach (with eager `Manual-Build-Guide.md`), migration, orphan pruning, and safe detach. |
+| Manage-BuildRamDisk.ps1 | CLI for status (`WorktreesMB`, `TestsMB`, `TestLocks`, `PinnedTestLocks`), attach (with eager `Manual-Build-Guide.md`), migration, orphan pruning, and safe detach. |
 | lib-readonly/ | Installed-bundle-only folder holding the 4 read-only fallback files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`). |
 
 ### Modular High-IL & Dual-Mode Provisioner
@@ -59,13 +59,13 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 | config.mjs | Config schema defaults (`build.lowSpaceWarnPct`), normalization, user temp keys, `validateRootSubfolder`, and worker-backed serialized store writes. |
 | fsSafe.mjs | Reparse-safe deletion, `fsAtomic.mjs` atomic writes, `validateTestRunDir`, `readRetainedMetaSafe` (symlink-safe `.crb-retained.json` reader), writability probe, lstat walk, and Base64 PS runner. |
 | locks.mjs | Build, plugin, and test lock parser (including scope-gated PID-free `kind=pin` locks with fail-closed probing), Win32 liveness filter via `psWorker`, dead-lock pruning, `hasUnresolvedTestLocks`, and conflict formatter. |
-| scanner.mjs | System discovery, ccache detection, boot-hook mutex deferral, startup layout auto-recreation, single-pass `userTestsDir` sizing, `hasManualGuide` detection, warm-cache-gated `skipBuildsScan`/`skipCcacheStats` with live lock re-projection, and DI scan hooks. |
+| scanner.mjs | System discovery, ccache detection, boot-hook mutex deferral, startup layout auto-recreation, single-pass `userTestsDir` sizing, non-reparse `worktrees\` sizing (`worktreesBytes`), `hasManualGuide` detection, warm-cache-gated `skipBuildsScan`/`skipCcacheStats` with live lock re-projection, and DI scan hooks. |
 | installer.mjs | Catalog-backed AIM installer download, CAB inspection bridge, ZipSlip-safe ZIP reader, and ccache installer. |
 | elevatedClient.mjs | `inspectElevatedRuntime` client, secret stripping, `@p` trampolines (retiring `SetVolumeLabel`/`SetDefenderExclusion` for `ApplyInPlaceSettings`), ProgramData ACLs, and reconciliation. |
 | ipc.mjs | Authenticated loopback `/ipc/notify` HTTP server with bounded body parsing, timing-safe auth, and coalesced state scans. |
 | uiApi.mjs | HTML hydration, `registerClassicUiRoutes` bundling (`/app.js`, `/styles.css` with `shared/ui/themeTokens.css` prepended), POST-only state/stream/action routes, logical-ID `/api/open-folder`, and `/api/build-guide`. |
 | actions/*.mjs | Action router (`actionInFlight` lock, fail-closed `hasUnresolvedTestLocks` on primary and secondary roots), trust plans, adopt, install, 3-tier settings, `repair-volume-acl`, `pinTestRun`/`unpinTestRun`/`sweepExpiredTestRuns`, `deleteTestRun` (direct own-pin delete), non-blocking `allowNetwork: false` finalizers, and uninstall. |
-| app.js & ui/*.js | Frontend bootstrap (`classicUiBundle.mjs`, `__CRB_UI__`) and UI modules rendering `#panel-version`, `#elev-compat-banner`, Explorer links (`data-readonly="1"` view-lock override), 1s in-place test countdown/Pin ticker, and Guide button (`toggleAuxPane` `fileView` with Explorer reveal fallback). |
+| app.js & ui/*.js | Frontend bootstrap (`classicUiBundle.mjs`, `__CRB_UI__`) and UI modules rendering `#panel-version`, `#elev-compat-banner`, Worktrees and Test Runs usage bars, clickable build/source/plugin/test Explorer links (`data-readonly="1"` view-lock override), 1s in-place test countdown/Pin ticker, and Guide button (`toggleAuxPane` `fileView` with Explorer reveal fallback). |
 | ps/*.ps1 | Persistent `sidecar-worker.ps1` (`OpenStandardInput`/`OpenStandardOutput` UTF-8 streams) plus thin scripts over `_ps-common.ps1` / `CrbCore.ps1` for discovery, locks, migration probes (`fitsInNewSize`), eager `Manual-Build-Guide.md` relinks, and RMW stores. |
 
 ### Release Packaging & Plugin Distribution

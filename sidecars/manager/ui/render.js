@@ -135,7 +135,7 @@ export function createRenderController(state, dock, modals, settings) {
     }
   }
 
-  function makeExplorerNameEl(labelText, { canOpen, tooltip, payload } = {}) {
+  function makeExplorerNameEl(labelText, { canOpen, tooltip, actionHint = 'Open in Windows Explorer', payload } = {}) {
     if (canOpen) {
       const btn = doc.createElement('button');
       btn.type = 'button';
@@ -143,7 +143,7 @@ export function createRenderController(state, dock, modals, settings) {
       btn.dataset.readonly = '1';
       btn.setAttribute('data-readonly', '1');
       btn.textContent = labelText;
-      btn.title = tooltip ? `${tooltip}\nOpen in Windows Explorer` : 'Open in Windows Explorer';
+      btn.title = tooltip ? `${tooltip}\n${actionHint}` : actionHint;
       btn.addEventListener('click', () => {
         openFolder(payload);
       });
@@ -499,6 +499,7 @@ export function createRenderController(state, dock, modals, settings) {
     const total = Math.max(1, Number(scan.totalBytes || 0));
     const buildsB = Number(scan.buildsBytes || 0);
     const cachesB = Number(scan.cachesBytes || 0);
+    const worktreesB = Number(scan.worktreesBytes || 0);
     const pluginsB = Number(scan.pluginsBytes || 0);
     const testsB = Number(scan.testsBytes || 0);
     const otherB = Number(scan.otherBytes || 0);
@@ -510,6 +511,11 @@ export function createRenderController(state, dock, modals, settings) {
 
     $('seg-builds').style.width = pct(buildsB);
     $('seg-caches').style.width = pct(cachesB);
+    const segWorktrees = $('seg-worktrees');
+    if (segWorktrees) {
+      segWorktrees.style.width = pct(worktreesB);
+      segWorktrees.classList.toggle('hidden', worktreesB <= 0);
+    }
     $('seg-plugins').style.width = pct(pluginsB);
     $('seg-plugins').classList.toggle('hidden', pluginsB <= 0);
     const segTests = $('seg-tests');
@@ -554,6 +560,7 @@ export function createRenderController(state, dock, modals, settings) {
     const legItems = [
       { cls: 'builds', label: `Cached Builds: ${formatBytesMB(buildsB)}`, show: true },
       { cls: 'caches', label: `Shared Caches: ${formatBytesMB(cachesB)}`, show: true },
+      { cls: 'worktrees', label: `Worktrees: ${formatBytesMB(worktreesB)}`, show: worktreesB > 0 },
       { cls: 'plugins', label: `Plugin Data: ${formatBytesMB(pluginsB)}`, show: pluginsB > 0 },
       { cls: 'tests', label: `Test Runs: ${formatBytesMB(testsB)}`, show: testsB > 0 || testLocks.length > 0 },
       { cls: 'other', label: `Other / External: ${formatBytesMB(otherB)}`, show: otherB > 0 },
@@ -621,6 +628,7 @@ export function createRenderController(state, dock, modals, settings) {
         {
           canOpen: Boolean(b.projectKey),
           tooltip: b.ramBuildRoot || '',
+          actionHint: 'Open cached build folder in Windows Explorer',
           payload: { kind: 'build', projectKey: b.projectKey },
         }
       );
@@ -656,8 +664,40 @@ export function createRenderController(state, dock, modals, settings) {
 
       const sub = doc.createElement('div');
       sub.className = 'item-sub mono';
-      sub.textContent = `${formatBytesMB(b.bytes)}${b.sourcePath ? ` · ${b.sourcePath}` : ''}`;
-      sub.title = b.sourcePath || b.ramBuildRoot;
+      const sizeSpan = doc.createElement('span');
+      sizeSpan.className = 'item-sub-size';
+      sizeSpan.textContent = formatBytesMB(b.bytes);
+      sub.appendChild(sizeSpan);
+      if (b.sourcePath) {
+        const sepSpan = doc.createElement('span');
+        sepSpan.className = 'item-sub-sep';
+        sepSpan.textContent = ' · ';
+        sub.appendChild(sepSpan);
+        if (!b.isOrphan && b.projectKey) {
+          const srcLink = doc.createElement('a');
+          srcLink.href = '#';
+          srcLink.className = 'item-sub-link';
+          srcLink.dataset.role = 'open-source';
+          srcLink.setAttribute('data-role', 'open-source');
+          srcLink.dataset.readonly = '1';
+          srcLink.setAttribute('data-readonly', '1');
+          srcLink.textContent = b.sourcePath;
+          srcLink.title = `${b.sourcePath}\nOpen project folder in Windows Explorer`;
+          srcLink.addEventListener('click', (ev) => {
+            ev?.preventDefault?.();
+            openFolder({ kind: 'project-source', projectKey: b.projectKey });
+          });
+          sub.appendChild(srcLink);
+        } else {
+          const srcSpan = doc.createElement('span');
+          srcSpan.className = 'item-sub-path';
+          srcSpan.textContent = b.sourcePath;
+          srcSpan.title = b.isOrphan ? `${b.sourcePath} (missing on disk)` : b.sourcePath;
+          sub.appendChild(srcSpan);
+        }
+      } else if (b.ramBuildRoot) {
+        sub.title = b.ramBuildRoot;
+      }
 
       main.append(titleLine, sub);
 

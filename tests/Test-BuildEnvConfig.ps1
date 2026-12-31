@@ -582,6 +582,9 @@ print("PY_ADAPTER_OK")
             [System.IO.Directory]::CreateDirectory($demoRunDir) | Out-Null
             [System.IO.Directory]::CreateDirectory($pinnedRunDir) | Out-Null
             [System.IO.File]::WriteAllBytes((Join-Path $demoRunDir "blob.bin"), (New-Object byte[] 204800))
+            $demoWtDir = "${ramDrive}:\worktrees\StatusDemoRepo\wt-main"
+            [System.IO.Directory]::CreateDirectory($demoWtDir) | Out-Null
+            [System.IO.File]::WriteAllBytes((Join-Path $demoWtDir "src.bin"), (New-Object byte[] 204800))
 
             $sleeper = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\ping.exe") -ArgumentList @("-n", "61", "127.0.0.1") -WindowStyle Hidden -PassThru
             $spawnedBewProcs.Add($sleeper)
@@ -629,8 +632,10 @@ print("PY_ADAPTER_OK")
             Assert-True ($null -ne $passObj.OrphanCount) "PassThru must include OrphanCount"
             Assert-True ($null -ne $passObj.LiveLocks) "PassThru must include LiveLocks"
             Assert-True ($passObj.TestsMB -ge 0.2) "PassThru TestsMB mismatch: $($passObj.TestsMB)"
+            Assert-True ($passObj.WorktreesMB -ge 0.2) "PassThru WorktreesMB mismatch: $($passObj.WorktreesMB)"
             Assert-Equal $passObj.TestLocks 2 "PassThru TestLocks must include running + live pinned (excluding stale own pin)"
             Assert-Equal $passObj.PinnedTestLocks 1 "PassThru PinnedTestLocks mismatch"
+            Assert-True ($statusOut -match 'worktrees=0\.2 MB') "Console output missing expected worktrees=0.2 MB: $statusOut"
             Assert-True ($statusOut -match 'tests=0\.2 MB') "Console output missing expected tests=0.2 MB: $statusOut"
             Assert-True ($statusOut -match 'test locks: 2 \(1 pinned\)') "Console output missing expected test locks: 2 (1 pinned): $statusOut"
             Assert-True ([System.IO.File]::Exists($deadLock)) "Manage-BuildRamDisk -Status must be read-only and NOT prune dead test locks"

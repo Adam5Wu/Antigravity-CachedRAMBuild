@@ -2158,11 +2158,13 @@ registerOrderedTests(test, [
   {
     name: '15. tests/ facility UI & scanner: scanner.mjs testsBytes/unlockedTestsBytes/otherBytes, modals.js hasActiveVolumeLock & render.js #seg-tests/badge',
     fn: async (t) => {
-      // 15a. HTML DOM checks for #seg-tests and #test-locks-badge
+      // 15a. HTML DOM checks for #seg-worktrees, #seg-tests and #test-locks-badge
       const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
       const dom = parseHtmlDom(indexHtml);
+      const segWorktreesDom = dom.getById('seg-worktrees');
       const segTestsDom = dom.getById('seg-tests');
       const badgeDom = dom.getById('test-locks-badge');
+      assert.ok(segWorktreesDom && segWorktreesDom.classes.has('usage-seg') && segWorktreesDom.classes.has('worktrees') && segWorktreesDom.classes.has('hidden'));
       assert.ok(segTestsDom && segTestsDom.classes.has('usage-seg') && segTestsDom.classes.has('tests') && segTestsDom.classes.has('hidden'));
       assert.ok(badgeDom && badgeDom.classes.has('summary-badge') && badgeDom.classes.has('hidden'));
 
@@ -2185,6 +2187,13 @@ registerOrderedTests(test, [
         fs.mkdirSync(testLocksDir, { recursive: true });
         fs.writeFileSync(path.join(userTestsDir, 'live-run', 'a.bin'), Buffer.alloc(1024));
         fs.writeFileSync(path.join(userTestsDir, 'dead-run', 'b.bin'), Buffer.alloc(2048));
+        const wtDemoDir = path.join(ramBacking, 'worktrees', 'DemoRepo', 'wt1');
+        const extWtBuildTarget = path.join(scanRoot, 'extBuildTarget');
+        fs.mkdirSync(wtDemoDir, { recursive: true });
+        fs.mkdirSync(extWtBuildTarget, { recursive: true });
+        fs.writeFileSync(path.join(wtDemoDir, 'src.bin'), Buffer.alloc(4096));
+        fs.writeFileSync(path.join(extWtBuildTarget, 'big.bin'), Buffer.alloc(65536));
+        fs.symlinkSync(path.resolve(extWtBuildTarget), path.join(wtDemoDir, '.pio'), 'junction');
         fs.writeFileSync(path.join(ramBacking, 'external.bin'), Buffer.alloc(4096));
 
         const syntheticFt = '133500000000000000';
@@ -2261,14 +2270,23 @@ registerOrderedTests(test, [
           const { scan: scanClean } = await scanner.discoverAndScanRamDisk(configStore.readConfigSync(), { installed: false });
           assert.equal(scanClean.testsBytes, 3072);
           assert.equal(scanClean.unlockedTestsBytes, 2048);
+          assert.equal(scanClean.worktreesBytes, 4096, 'worktreesBytes must count worktrees\\ without following build junctions');
           assert.equal(scanClean.hasUnresolvedTestLocks, false);
           assert.equal(scanClean.testLocks.length, 1);
           assert.equal(scanClean.testLocks[0].project, 'ScanProj');
           assert.equal(
             scanClean.otherBytes,
-            Math.max(0, scanClean.usedBytes - scanClean.buildsBytes - scanClean.cachesBytes - scanClean.pluginsBytes - 3072),
-            'otherBytes must deduct testsBytes'
+            Math.max(0, scanClean.usedBytes - scanClean.buildsBytes - scanClean.cachesBytes - scanClean.worktreesBytes - scanClean.pluginsBytes - 3072),
+            'otherBytes must deduct testsBytes and worktreesBytes'
           );
+
+          // skipBuildsScan preserves cached worktreesBytes
+          const { scan: scanWarm } = await scanner.discoverAndScanRamDisk(
+            configStore.readConfigSync(),
+            { installed: false },
+            { skipProbe: true, skipBuildsScan: true, skipCcacheStats: true }
+          );
+          assert.equal(scanWarm.worktreesBytes, 4096, 'skipBuildsScan warm cache must preserve worktreesBytes');
 
           // Adding unparseable junk .json sets hasUnresolvedTestLocks = true and unlockedTestsBytes = 0
           fs.writeFileSync(path.join(testLocksDir, 'bad-junk.json'), '{bad', 'utf8');
@@ -2865,6 +2883,7 @@ registerOrderedTests(test, [
           freeBytes: 3.995e9,
           buildsBytes: 2e6,
           cachesBytes: 1e6,
+          worktreesBytes: 2097152,
           compilerCacheBytes: 5e5,
           pioLibdepsBytes: 0,
           tempBytes: 5e5,
@@ -2879,8 +2898,8 @@ registerOrderedTests(test, [
             { pid: null, kind: 'pin', project: 'PinApp', userKey: 'u1', runDir: 'pin-dir', running: false, pinned: true, pinnedAt: finPast },
           ],
           builds: [
-            { projectKey: 'RepoA\\wt1', name: 'RepoA', worktreeId: 'wt1', stack: 'PlatformIO', bytes: 1e6, ramBuildRoot: 'R:\\builds\\RepoA\\wt1', hasManualGuide: true, locked: false, isOrphan: false, locks: [] },
-            { projectKey: 'RepoB\\wt1', name: 'RepoB', worktreeId: 'wt1', stack: 'CMake', bytes: 1e6, ramBuildRoot: 'R:\\builds\\RepoB\\wt1', hasManualGuide: false, locked: false, isOrphan: false, locks: [] },
+            { projectKey: 'RepoA\\wt1', name: 'RepoA', worktreeId: 'wt1', stack: 'PlatformIO', bytes: 1e6, sourcePath: 'R:\\worktrees\\RepoA\\wt1', ramBuildRoot: 'R:\\builds\\RepoA\\wt1', hasManualGuide: true, locked: false, isOrphan: false, locks: [] },
+            { projectKey: 'RepoB\\wt1', name: 'RepoB', worktreeId: 'wt1', stack: 'CMake', bytes: 1e6, sourcePath: 'C:\\Projects\\RepoB\\wt1', ramBuildRoot: 'R:\\builds\\RepoB\\wt1', hasManualGuide: false, locked: false, isOrphan: true, locks: [] },
           ],
           plugins: [
             { pluginName: 'esp-remote-serial', bytes: 1e6, path: 'R:\\plugins\\esp-remote-serial', locked: false, locks: [] },
@@ -2992,20 +3011,38 @@ registerOrderedTests(test, [
       assert.equal(h.getEl('dock-job-popover').classList.contains('hidden'), true);
       assert.deepEqual(badgeText(h.getEl('tests-list').children[2]), ['Failed']);
 
-      // Explorer links across all 3 sections (loose file falls back to plain span)
+      // Worktrees usage segment & legend visibility
+      assert.equal(h.getEl('seg-worktrees').classList.contains('hidden'), false, '#seg-worktrees must be visible when worktreesBytes > 0');
+      assert.equal(
+        h.getEl('usage-legend').children.some((item) => item.children?.[1]?.textContent === 'Worktrees: 2.0 MB'),
+        true,
+        '#usage-legend must display Worktrees: 2.0 MB'
+      );
+
+      // Explorer links across all 3 sections + clickable project-source subtitle link (orphans stay plain span)
       const buildLink = h.getEl('builds-list').children[0].querySelector('[data-readonly="1"]');
+      const sourceLinkA = h.getEl('builds-list').children[0].querySelector('[data-role="open-source"]');
+      const sourceLinkB = h.getEl('builds-list').children[1].querySelector('[data-role="open-source"]');
       const pluginLink = h.getEl('plugins-list').children[0].querySelector('[data-readonly="1"]');
       const testDirLink = h.getEl('tests-list').children[0].querySelector('[data-readonly="1"]');
       const looseNameEl = h.getEl('tests-list').children[3].children[0].children[0].children[0];
       assert.equal(buildLink?.tagName, 'BUTTON');
+      assert.match(buildLink?.title || '', /Open cached build folder in Windows Explorer/);
+      assert.equal(sourceLinkA?.tagName, 'A');
+      assert.equal(sourceLinkA?.getAttribute('data-readonly'), '1');
+      assert.equal(sourceLinkA?.textContent, 'R:\\worktrees\\RepoA\\wt1');
+      assert.match(sourceLinkA?.title || '', /Open project folder in Windows Explorer/);
+      assert.equal(sourceLinkB, null, 'Orphan build must not render clickable project-source link');
       assert.equal(pluginLink?.tagName, 'BUTTON');
       assert.equal(testDirLink?.tagName, 'BUTTON');
       assert.equal(looseNameEl?.tagName, 'SPAN', 'Loose test file must render plain span, not Explorer button');
       await buildLink.dispatch('click');
+      await sourceLinkA.dispatch('click');
       await pluginLink.dispatch('click');
       await testDirLink.dispatch('click');
       assert.deepEqual(h.openFolderRequests, [
         { kind: 'build', projectKey: 'RepoA\\wt1' },
+        { kind: 'project-source', projectKey: 'RepoA\\wt1' },
         { kind: 'plugin', pluginName: 'esp-remote-serial' },
         { kind: 'test', runDir: 'run-dir' },
       ]);

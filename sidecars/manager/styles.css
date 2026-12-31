@@ -18,6 +18,7 @@
   --crb-info: var(--agy-info);
   --crb-purple: #7c3aed;
   --crb-teal: #0d9488;
+  --crb-worktrees: #16a34a;
   --crb-tests: #db2777;
 
   --crb-hover: var(--agy-hover);
@@ -38,6 +39,7 @@
 :root[data-theme="dark"] {
   --crb-purple: #a78bfa;
   --crb-teal: #2dd4bf;
+  --crb-worktrees: #4ade80;
   --crb-tests: #f472b6;
   --crb-float-bg: color-mix(in srgb, var(--crb-surface) 92%, #ffffff 4%);
   --crb-float-border: color-mix(in srgb, var(--crb-fg) 24%, var(--crb-border));
@@ -773,6 +775,7 @@ code, pre, .mono {
 
 .usage-seg.builds { background: var(--crb-primary); }
 .usage-seg.caches { background: var(--crb-teal); }
+.usage-seg.worktrees { background: var(--crb-worktrees); min-width: 4px; }
 .usage-seg.plugins { background: var(--crb-purple); min-width: 4px; }
 .usage-seg.tests { background: var(--crb-tests); min-width: 4px; }
 .usage-seg.other { background: var(--crb-warning); }
@@ -801,6 +804,7 @@ code, pre, .mono {
 
 .legend-dot.builds { background: var(--crb-primary); }
 .legend-dot.caches { background: var(--crb-teal); }
+.legend-dot.worktrees { background: var(--crb-worktrees); }
 .legend-dot.plugins { background: var(--crb-purple); }
 .legend-dot.tests { background: var(--crb-tests); }
 .legend-dot.other { background: var(--crb-warning); }
@@ -872,6 +876,22 @@ code, pre, .mono {
   font-size: 11px;
   color: var(--crb-fg-muted);
   word-break: break-all;
+}
+
+.item-sub-link {
+  padding: 2px 0;
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 38%, transparent);
+  text-underline-offset: 2px;
+  transition: color 110ms ease, text-decoration-color 110ms ease;
+}
+
+.item-sub-link:hover,
+.item-sub-link:focus-visible {
+  color: var(--crb-info);
+  text-decoration-color: currentColor;
 }
 
 .item-actions {

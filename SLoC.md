@@ -13,16 +13,16 @@ Measured directly from repository source, test, and documentation files via shar
 
 | Category | Files | SLoC (with comments) | SLoC (without comments) | Lines | Words |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Implementation | 73 | 35402 | 34865 | — | — |
-| Tests | 45 | 27735 | 27069 | — | — |
-| Documentation | 7 | — | — | 844 | 11716 |
+| Implementation | 73 | 35562 | 35025 | — | — |
+| Tests | 45 | 27858 | 27185 | — | — |
+| Documentation | 7 | — | — | 845 | 11856 |
 
 ## Per-Feature Breakdown
 
 | Feature / Module | Implementation Files | Implementation SLoC (with comments) | Tests Files | Tests SLoC (with comments) |
 | :--- | ---: | ---: | ---: | ---: |
-| CLI Wrappers, Junctions, Caching & RAMDisk Tools | 17 | 6783 | 8 | 3723 |
+| CLI Wrappers, Junctions, Caching & RAMDisk Tools | 17 | 6796 | 8 | 3728 |
 | High-IL AIM Provisioner & Release Builder | 9 | 10138 | 9 | 5303 |
-| Sidecar Manager Backend, PS Worker & IPC | 34 | 12108 | 8 | 10191 |
-| Sidecar Web UI & Screenshots | 9 | 5977 | 3 | 4626 |
+| Sidecar Manager Backend, PS Worker & IPC | 34 | 12196 | 8 | 10238 |
+| Sidecar Web UI & Screenshots | 9 | 6036 | 3 | 4697 |
 | Plugin Registration, AgentTooling, Synergy & Runner | 4 | 396 | 17 | 3892 |

@@ -147,6 +147,8 @@ async function main() {
           const panelVersion = document.getElementById('panel-version')?.textContent?.trim() || '';
           const buildsRows = document.querySelectorAll('#builds-list .item-row').length;
           const guideButtons = document.querySelectorAll('#builds-list [data-role="guide"]').length;
+          const sourceLinks = document.querySelectorAll('#builds-list a.item-sub-link[data-role="open-source"][data-readonly="1"]').length;
+          const worktreesSegVisible = !document.getElementById('seg-worktrees')?.classList.contains('hidden');
           const testsRows = document.querySelectorAll('#tests-list .item-row').length;
           const pluginsRows = document.querySelectorAll('#plugins-list .item-row').length;
           const elevHidden = Boolean(document.getElementById('elev-compat-banner')?.classList.contains('hidden'));
@@ -164,6 +166,8 @@ async function main() {
             panelVersion,
             buildsRows,
             guideButtons,
+            sourceLinks,
+            worktreesSegVisible,
             testsRows,
             pluginsRows,
             elevHidden,
@@ -180,12 +184,15 @@ async function main() {
         assert.equal(info.panelVersion, EXPECTED_PANEL_VERSION, `${theme}: unexpected #panel-version`);
         assert.equal(info.buildsRows, 4, `${theme}: expected 4 build rows`);
         assert.equal(info.guideButtons, 3, `${theme}: expected 3 Guide buttons on showcase builds`);
+        assert.equal(info.sourceLinks, 3, `${theme}: expected 3 clickable project-source links on non-orphan showcase builds`);
+        assert.equal(info.worktreesSegVisible, true, `${theme}: #seg-worktrees must be visible`);
         assert.equal(info.testsRows, 3, `${theme}: expected 3 test rows`);
         assert.equal(info.pluginsRows, 1, `${theme}: expected 1 plugin row`);
         assert.equal(info.elevHidden, true, `${theme}: #elev-compat-banner must be hidden`);
         assert.equal(info.updateHidden, true, `${theme}: #plugin-update-banner must be hidden`);
         assert.equal(info.aclWarnHidden, true, `${theme}: #acl-drift-warn must be hidden`);
         assert.ok(info.legendText.includes('Cached Builds'), `${theme}: legend missing Cached Builds`);
+        assert.ok(info.legendText.includes('Worktrees'), `${theme}: legend missing Worktrees`);
         assert.ok(info.legendText.includes('Test Runs'), `${theme}: legend missing Test Runs`);
         assert.equal(info.countdownText, '05:42', `${theme}: expected deterministic 05:42 countdown`);
         assert.equal(info.pinnedBtnText, 'Pinned', `${theme}: expected Pinned button state`);
