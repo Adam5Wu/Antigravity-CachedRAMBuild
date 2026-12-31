@@ -238,9 +238,19 @@ try {
         Assert-True ($testShimText -notmatch 'Assert-CrbShimNotCanonicalRepo') "Invoke-ProjectTest.ps1 must skip Assert-CrbShimNotCanonicalRepo"
         Assert-True ($testShimText -match 'Invoke-CachedTest\.ps1') "Invoke-ProjectTest.ps1 must forward to Invoke-CachedTest.ps1"
         Assert-True ($testShimText -match 'Resolve-CrbShimPluginToolsDir') "Invoke-ProjectTest.ps1 must include Resolve-CrbShimPluginToolsDir marker"
-        foreach ($paramName in @('ProjectName', 'MinFreeMB', 'NoRamTemp', 'RamDiskRoot')) {
+        foreach ($paramName in @('ProjectName', 'MinFreeMB', 'NoRamTemp', 'RamDiskRoot', 'AlwaysClean')) {
             Assert-True ($testShimText -match "\`$PSBoundParameters\.ContainsKey\('$paramName'\)|\`$$paramName") "Invoke-ProjectTest.ps1 must forward -$paramName"
         }
+
+        $testShimAst = [System.Management.Automation.Language.Parser]::ParseFile($testShimPath, [ref]$tokens, [ref]$parseErrors)
+        $testShimParams = @($testShimAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        Assert-True ($testShimParams -contains 'AlwaysClean') "Invoke-ProjectTest.ps1 AST ParamBlock must declare -AlwaysClean"
+        Assert-True ($testShimText -match "\`$forward\['AlwaysClean'\]\s*=\s*\`$true") "Invoke-ProjectTest.ps1 must forward AlwaysClean in `$forward hashtable"
+
+        $buildShimAst = [System.Management.Automation.Language.Parser]::ParseFile($buildShimPath, [ref]$tokens, [ref]$parseErrors)
+        $buildShimParams = @($buildShimAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        Assert-True ($buildShimParams -notcontains 'AlwaysClean') "Invoke-ProjectBuild.ps1 AST ParamBlock must NOT declare -AlwaysClean"
+        Assert-True ($buildShimText -notmatch '\$AlwaysClean') "Invoke-ProjectBuild.ps1 must NOT reference `$AlwaysClean"
 
         [System.IO.File]::WriteAllText($testShimPath, "# custom script`n", $utf8NoBom)
         Assert-Throws { & $installShimsScript -AgentToolingDir $isoShimDir | Out-Null } "Refusing to overwrite existing non-CRB script" "Install-BuildAgentShims.ps1 must refuse overwriting foreign Invoke-ProjectTest.ps1 without -Force"
@@ -249,23 +259,59 @@ try {
         $fakeHome = Join-Path $shimRoot "fake_home"
         $fakeTools = Join-Path $fakeHome ".gemini\config\plugins\cached-ram-build\tools"
         $fakeCanonicalDir = Join-Path $fakeHome "Documents\GitHub\FakeCanonicalRepo"
+        $fakeWorkDir = Join-Path $shimRoot "fake_worktree"
         [System.IO.Directory]::CreateDirectory($fakeTools) | Out-Null
         [System.IO.Directory]::CreateDirectory($fakeCanonicalDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($fakeWorkDir) | Out-Null
 
         $mockCachedTest = @'
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$ProjectName = "",
     [int]$MinFreeMB = 1024,
     [switch]$NoRamTemp,
     [string]$RamDiskRoot = "",
+    [switch]$AlwaysClean,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Command = @()
 )
-Write-Output "MOCK_TEST_OUT:ProjectName=$ProjectName;MinFreeMB=$MinFreeMB;NoRamTemp=$([bool]$NoRamTemp);RamDiskRoot=$RamDiskRoot;Command=$($Command -join '|')"
+Write-Output "MOCK_TEST_OUT:ProjectName=$ProjectName;MinFreeMB=$MinFreeMB;NoRamTemp=$([bool]$NoRamTemp);RamDiskRoot=$RamDiskRoot;AlwaysClean=$([bool]$AlwaysClean);Command=$($Command -join '|')"
 exit 42
+'@
+        $mockCachedBuild = @'
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [string]$ProjectPath = "",
+    [string[]]$BuildDirs = @(),
+    [switch]$AllowSsdFallback,
+    [switch]$NoCache,
+    [switch]$RefreshDeps,
+    [switch]$IsolatedDeps,
+    [switch]$Stats,
+    [switch]$SkipMemWarmup,
+    [Nullable[int]]$MemWarmupMinMB = $null,
+    [Nullable[int]]$MemWarmupTargetMB = $null,
+    [string]$RamDiskRoot = "",
+    [int]$BuildLockTimeoutSec = 600,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$Command = @()
+)
+Write-Output "MOCK_BUILD_OUT:ProjectPath=$ProjectPath;Command=$($Command -join '|')"
+exit 0
 '@
         $utf8Bom = New-Object System.Text.UTF8Encoding($true)
         [System.IO.File]::WriteAllText((Join-Path $fakeTools "Invoke-CachedTest.ps1"), $mockCachedTest, $utf8Bom)
+        [System.IO.File]::WriteAllText((Join-Path $fakeTools "Invoke-CachedBuild.ps1"), $mockCachedBuild, $utf8Bom)
+
+        $escapedBuildShim = $buildShimPath.Replace("'", "''")
+        $buildFwdRes = Invoke-InProcessPowerShell -EnvOverrides @{ USERPROFILE = $fakeHome } -WorkingDirectory $fakeWorkDir -ScriptText @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+& '$escapedBuildShim' -- echo ok
+"@
+        Assert-Equal $buildFwdRes.ExitCode 0 "Invoke-ProjectBuild.ps1 must succeed with exit 0 under StrictMode (output: $($buildFwdRes.Output))"
+        Assert-True ($buildFwdRes.Output -match 'MOCK_BUILD_OUT:ProjectPath=.*fake_worktree;Command=--\|echo\|ok') "Invoke-ProjectBuild.ps1 failed to forward args cleanly: $($buildFwdRes.Output)"
+        Assert-True ($buildFwdRes.Output -notmatch 'VariableIsUndefined|AlwaysClean') "Invoke-ProjectBuild.ps1 must not hit VariableIsUndefined on AlwaysClean: $($buildFwdRes.Output)"
 
         $escapedShim = $testShimPath.Replace("'", "''")
         $fwdRes = Invoke-InProcessPowerShell -EnvOverrides @{ USERPROFILE = $fakeHome } -WorkingDirectory $fakeCanonicalDir -ScriptText @"
@@ -273,7 +319,14 @@ exit 42
 & '$escapedShim' -ProjectName 'demo-proj' -MinFreeMB 512 -NoRamTemp -RamDiskRoot 'Q:\' -- pytest -q
 "@
         Assert-Equal $fwdRes.ExitCode 42 "Invoke-ProjectTest.ps1 must preserve child exit code 42 (output: $($fwdRes.Output))"
-        Assert-True ($fwdRes.Output -match 'MOCK_TEST_OUT:ProjectName=demo-proj;MinFreeMB=512;NoRamTemp=True;RamDiskRoot=Q:\\;Command=--\|pytest\|-q') "Invoke-ProjectTest.ps1 failed to forward args cleanly: $($fwdRes.Output)"
+        Assert-True ($fwdRes.Output -match 'MOCK_TEST_OUT:ProjectName=demo-proj;MinFreeMB=512;NoRamTemp=True;RamDiskRoot=Q:\\;AlwaysClean=False;Command=--\|pytest\|-q') "Invoke-ProjectTest.ps1 failed to forward args cleanly: $($fwdRes.Output)"
+
+        $fwdAlwaysCleanRes = Invoke-InProcessPowerShell -EnvOverrides @{ USERPROFILE = $fakeHome } -WorkingDirectory $fakeCanonicalDir -ScriptText @"
+`$ErrorActionPreference = 'Stop'
+& '$escapedShim' -ProjectName 'demo-proj' -AlwaysClean -- pytest -k smoke
+"@
+        Assert-Equal $fwdAlwaysCleanRes.ExitCode 42 "Invoke-ProjectTest.ps1 -AlwaysClean must preserve child exit code 42 (output: $($fwdAlwaysCleanRes.Output))"
+        Assert-True ($fwdAlwaysCleanRes.Output -match 'MOCK_TEST_OUT:ProjectName=demo-proj;MinFreeMB=1024;NoRamTemp=False;RamDiskRoot=;AlwaysClean=True;Command=--\|pytest\|-k\|smoke') "Invoke-ProjectTest.ps1 failed to forward -AlwaysClean at runtime: $($fwdAlwaysCleanRes.Output)"
     }
 
     Invoke-RegisteredCrbTests -Salt 'AgentToolingBranchReuse'

@@ -113,6 +113,37 @@ try {
         Assert-True ($null -eq (Get-Item -LiteralPath $wtDet -Force -ErrorAction SilentlyContinue)) "Detached -Ephemeral workspace junction must be removed"
     }
 
+    Assert-Test "3. New-RepoProject.ps1: eagerly creates <RamBuildRoot>\Manual-Build-Guide.md when junctions exist & never writes legacy readme or .git/info/exclude" {
+        $excludePath = Join-Path $centralOrigin ".git\info\exclude"
+        $excludeBefore = if ([System.IO.File]::Exists($excludePath)) { [System.IO.File]::ReadAllText($excludePath) } else { "" }
+
+        $wtGuideStd = Join-Path $wsRoot "wt-guide-std"
+        $resStd = & $newScript -Repo $originBare -Project "wt-guide-std" -ProjectPath $wtGuideStd -CentralRoot $centralRoot -BuildDirs @("build")
+        Assert-True (@($resStd.JunctionedDirs) -contains "build") "Expected build junction on standard worktree when -BuildDirs @('build') is passed"
+        Assert-True (-not [string]::IsNullOrWhiteSpace([string]$resStd.RamBuildRoot)) "Expected RamBuildRoot to be returned"
+        $stdGuidePath = Join-Path ([string]$resStd.RamBuildRoot) "Manual-Build-Guide.md"
+        Assert-True ([System.IO.File]::Exists($stdGuidePath)) "Expected eager Manual-Build-Guide.md at '$stdGuidePath' before any build runs"
+        $stdGuideText = [System.IO.File]::ReadAllText($stdGuidePath)
+        Assert-True ($stdGuideText -match 'Set-Location -LiteralPath ') "Manual-Build-Guide.md must use Set-Location -LiteralPath"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $wtGuideStd "!! Manual Build Readme !!.md"))) "Standard worktree must never receive !! Manual Build Readme !!.md"
+        & $removeScript -WorktreePath $wtGuideStd | Out-Null
+
+        $wtGuideEph = Join-Path $wsRoot "wt-guide-eph"
+        $resGuideEph = & $newScript -Repo $originBare -Project "wt-guide-eph" -ProjectPath $wtGuideEph -CentralRoot $centralRoot -Ephemeral -BuildDirs @("build")
+        Assert-True (@($resGuideEph.JunctionedDirs) -contains "build") "Expected build junction on -Ephemeral worktree when -BuildDirs @('build') is passed"
+        Assert-True (-not [string]::IsNullOrWhiteSpace([string]$resGuideEph.RamBuildRoot)) "Expected RamBuildRoot to be returned for -Ephemeral worktree"
+        $ephGuidePath = Join-Path ([string]$resGuideEph.RamBuildRoot) "Manual-Build-Guide.md"
+        Assert-True ([System.IO.File]::Exists($ephGuidePath)) "Expected eager Manual-Build-Guide.md at '$ephGuidePath' before any build runs"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $wtGuideEph "!! Manual Build Readme !!.md"))) "Ephemeral workspace junction must never receive !! Manual Build Readme !!.md"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path ([string]$resGuideEph.RamWorktreePath) "!! Manual Build Readme !!.md"))) "Ephemeral RAM worktree must never receive !! Manual Build Readme !!.md"
+
+        $excludeAfter = if ([System.IO.File]::Exists($excludePath)) { [System.IO.File]::ReadAllText($excludePath) } else { "" }
+        Assert-Equal $excludeAfter $excludeBefore "New-RepoProject.ps1 must never modify .git/info/exclude"
+        Assert-True ($excludeAfter -notmatch 'Manual Build Readme') ".git/info/exclude must not contain legacy Manual Build Readme pattern"
+
+        & $removeScript -WorktreePath $wtGuideEph | Out-Null
+    }
+
     Invoke-RegisteredCrbTests -Salt 'AgentToolingEphemeral'
 }
 finally {
