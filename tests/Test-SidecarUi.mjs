@@ -2845,7 +2845,7 @@ registerOrderedTests(test, [
       );
 
       // 15b. Cached Tests badges (Running…, Pinned, Failed, Cached, Unverified), Pin/Unpin lightweight updates, Explorer links, Guide button, ticker teardown
-      let nowMs = 1_700_000_000_000;
+      const nowMs = 1_700_000_000_000;
       const expFuture = new Date(nowMs + 95_000).toISOString();
       const finPast = new Date(nowMs - 505_000).toISOString();
       const baseSnap = {

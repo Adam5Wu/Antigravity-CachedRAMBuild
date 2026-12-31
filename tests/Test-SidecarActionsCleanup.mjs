@@ -1237,7 +1237,6 @@ registerOrderedTests(test, [
         // 21d. sweepExpiredTestRuns & pruneOrphans unit checks (getCachedCcacheInfo safety, skipCcacheStats on pre-prune scan, allowNetwork: false, busy skip, fail-closed, EBUSY)
         const snapOptsSeen = [];
         const scanOptsSeen = [];
-        let actionBusy = false;
         let unitCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
         const unitDispatcher = createActionDispatcher({
           dataDir: fx.handle.dataDir,

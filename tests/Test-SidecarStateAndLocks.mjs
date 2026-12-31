@@ -926,7 +926,7 @@ registerOrderedTests(test, [
         const { PassThrough } = await import('node:stream');
         let fallbackCalls = 0;
         let spawnCount = 0;
-        let lastSentIds = [];
+        const lastSentIds = [];
         let killedCount = 0;
 
         const makeFakeChild = ({ delayMs = 0, badId = false, emitReady = true } = {}) => {
@@ -938,10 +938,10 @@ registerOrderedTests(test, [
           child.stderr = new PassThrough();
           child.kill = () => {
             killedCount++;
-            setImmediate(() => child.emit('exit', 1, null));
+            setTimeout(() => child.emit('exit', 1, null), 0);
           };
           if (emitReady) {
-            setImmediate(() => child.stdout.write('{"ready":true}\n'));
+            setTimeout(() => child.stdout.write('{"ready":true}\n'), 0);
           }
           let inBuf = '';
           child.stdin.on('data', (chunk) => {
