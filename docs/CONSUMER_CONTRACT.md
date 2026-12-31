@@ -27,7 +27,7 @@ Consumers read `config.json` to determine whether the RAMDisk is active before s
 | schemaVersion | integer | Always 1. |
 | state | string | One of dormant, provisioning, active, unmounted, rebuilding, or reboot_required. |
 | ownershipMode | string | Either managed or adopted. |
-| pendingJob | object or null | Non-null while an exclusive volume or cleanup job holds or awaits locks. Consumers must fall back to SSD when non-null. |
+| pendingJob | object or null | Non-null while an exclusive volume or cleanup job holds or awaits locks. Consumers must fall back to disk when non-null. |
 | volume.driveLetter | string or null | Uppercase drive letter (for example R) when configured. |
 | build.rootSubfolder | string | Relative folder under the drive root, or empty string for the drive root itself. |
 

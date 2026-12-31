@@ -5,9 +5,9 @@
 
 .DESCRIPTION
     - Policy-agnostic: works on linked Git worktrees, standard Git repositories, and non-Git project folders.
-    - Dormant mode: passes through cleanly to SSD builds (skipping VM memory warm-up) with a 1-line notice and dangling-junction warning if any exist.
+    - Dormant mode: passes through cleanly to disk builds (skipping VM memory warm-up) with a 1-line notice and dangling-junction warning if any exist.
     - Active mode: acquires per-project build serialization mutex and a per-process hard lock under <RamRoot>\builds\<projectKey>\.build-locks\, verifies config state against TOCTOU races, repairs RAMDisk layout & junctions, pools PlatformIO lib_deps, scopes TEMP/TMP/ccache/sccache/GOCACHE, upserts projects.json, and sends loopback /ipc/notify events.
-    - Active-unavailable / intermediate state: fails fast unless -AllowSsdFallback is explicitly specified.
+    - Active-unavailable / intermediate state: fails fast unless -AllowDiskFallback is explicitly specified.
     - Streams stdout/stderr live with TTY color intact and preserves the exact child exit code.
 
 .EXAMPLE
@@ -34,7 +34,8 @@ param(
     [string[]]$BuildDirs = @(),
 
     [Parameter(Mandatory = $false)]
-    [switch]$AllowSsdFallback,
+    [Alias('AllowSsdFallback')]
+    [switch]$AllowDiskFallback,
 
     [Parameter(Mandatory = $false)]
     [switch]$NoCache,
@@ -114,7 +115,7 @@ $stackInfo = Get-ProjectPrimaryBuildStack -ProjectRoot $ctx.ProjectRoot
 $gitCfgDirs = Get-ProjectGitConfigBuildDirs -ProjectContext $ctx
 Assert-SafeBuildDirs -BuildDirs $BuildDirs -ExtraDefaultBuildDirs @($ramCfg.ExtraDefaultBuildDirs) -ProjectContext $ctx -GitConfigBuildDirs $gitCfgDirs
 
-# Branch 1: Dormant mode (clean SSD pass-through, skip VM warm-up)
+# Branch 1: Dormant mode (clean disk pass-through, skip VM warm-up)
 if ($ramCfg.IsDormant) {
     $prep = Initialize-ProjectBuildEnv `
         -ProjectPath $ctx.ProjectRoot `
@@ -125,7 +126,7 @@ if ($ramCfg.IsDormant) {
         -RamConfig $ramCfg `
         -StackInfo $stackInfo
 
-    Write-Host "[cached-ram-build] Dormant mode — running build on SSD ($($ctx.ProjectRoot))." -ForegroundColor DarkGray
+    Write-Host "[cached-ram-build] Dormant mode — running build on disk ($($ctx.ProjectRoot))." -ForegroundColor DarkGray
     $savedEnv = Save-CrbEnvSnapshot -EnvOverrides $prep.EnvOverrides
     $exitCode = 0
     try {
@@ -144,7 +145,7 @@ if (-not $ramCfg.IsActive) {
     $prep = Initialize-ProjectBuildEnv `
         -ProjectPath $ctx.ProjectRoot `
         -BuildDirs $BuildDirs `
-        -AllowSsdFallback:$AllowSsdFallback `
+        -AllowDiskFallback:$AllowDiskFallback `
         -NoCache:$NoCache `
         -WarmupVmMemory:($shouldWarmup -and $ramCfg.VmWarmupEnabled) `
         -MemWarmupMinMB $MemWarmupMinMB `
@@ -192,7 +193,7 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
         $prep = Initialize-ProjectBuildEnv `
             -ProjectPath $ctx.ProjectRoot `
             -BuildDirs $BuildDirs `
-            -AllowSsdFallback:$AllowSsdFallback `
+            -AllowDiskFallback:$AllowDiskFallback `
             -NoCache:$NoCache `
             -RefreshDeps:$RefreshDeps `
             -IsolatedDeps:$IsolatedDeps `

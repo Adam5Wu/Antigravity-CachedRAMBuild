@@ -16,7 +16,7 @@ A policy-agnostic Google Antigravity Sidecar Plugin that provisions and manages 
 
 ## Overview
 
-- **Dormant by Default**: Registering the plugin makes zero disk, service, or system registry changes; build wrappers pass through cleanly to standard SSD builds.
+- **Dormant by Default**: Registering the plugin makes zero disk, service, or system registry changes; build wrappers pass through cleanly to standard disk builds.
 - **Zero-UAC Adoption**: Automatically detects pre-existing AIM virtual disks and adopts them with zero UAC prompts and zero wipes, preserving unrelated directories via a configurable root subfolder.
 - **Admin-Protected High-IL Provisioner**: Elevated actions run through `C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1` (bootstrapped and self-updated over locked-down HTTPS + SHA-256 verification) using compact `@p` trampolines through Elevated Execution. High-IL provisioner modules are excluded from installed user plugin bundles.
 - **Multi-Version Trusted Catalog**: Verified AIM Toolkit releases and file digests are tracked in `trusted-aim-releases.json` as the single Source of Truth, backed by unconditional Authenticode checks and an admin-only HKLM manifest store.
@@ -32,7 +32,7 @@ See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), an
 
 - Windows 10 or Windows 11 (x64 or arm64) with Windows PowerShell 5.1.
 - Google Antigravity desktop host.
-- Elevated Execution (`elevated-exec` `v2.0.0+`, IPC protocol v2) plugin installed and running for installing, provisioning, mounting, or unmounting managed AIM volumes (not required for adopted disks or dormant SSD builds).
+- Elevated Execution (`elevated-exec` `v2.0.0+`, IPC protocol v2) plugin installed and running for installing, provisioning, mounting, or unmounting managed AIM volumes (not required for adopted disks or dormant disk builds).
 
 ### Option A: Standalone Release Zip
 
@@ -107,10 +107,10 @@ $tools = "$HOME\.gemini\config\plugins\cached-ram-build\tools"
 
 | Script | Key Flags | Purpose |
 |---|---|---|
-| `Invoke-CachedBuild.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowSsdFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-Stats`, `-SkipMemWarmup`, `-MemWarmupMinMB`, `-MemWarmupTargetMB`, `-RamDiskRoot`, `-BuildLockTimeoutSec`, `-- <cmd>` | Runs a command inside the RAMDisk build environment, managing build junctions, per-project mutexes, per-user temp directories, pooled ccache, versioned PlatformIO libdeps, and eager `<RamBuildRoot>\Manual-Build-Guide.md` creation. |
+| `Invoke-CachedBuild.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowDiskFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-Stats`, `-SkipMemWarmup`, `-MemWarmupMinMB`, `-MemWarmupTargetMB`, `-RamDiskRoot`, `-BuildLockTimeoutSec`, `-- <cmd>` | Runs a command inside the RAMDisk build environment, managing build junctions, per-project mutexes, per-user temp directories, pooled ccache, versioned PlatformIO libdeps, and eager `<RamBuildRoot>\Manual-Build-Guide.md` creation. |
 | `Invoke-CachedTest.ps1` | `-ProjectName`, `-MinFreeMB` (`0` default syncs with `build.lowSpaceWarnPct`), `-EstimatedRamDiskMB`, `-AdditionalRamTargetMB`, `-AdditionalRamMinMB`, `-SkipMemWarmup`, `-AlwaysClean`, `-RamDiskRoot`, `-- <cmd>` | Runs any test command inside an isolated `<RamRoot>\tests\` scratch directory with proportional VM memory warm-up, per-process lock protection, 10-minute retention on failure (pass `-AlwaysClean` or set `AGY_TEST_ALWAYS_CLEAN=1` to wipe immediately), and fixed-disk temp preservation. |
-| `Enter-BuildEnv.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowSsdFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-RamDiskRoot`, `-BuildLockTimeoutSec` (must be dot-sourced) | Enters an isolated interactive shell session with `Exit-BuildEnv` and a `[RAM:<displayId>]` prompt without leaking StrictMode or helpers globally. |
-| `Manage-BuildRamDisk.ps1` | `-Status` (default), `-Attach`, `-Migrate`, `-Prune`, `-Detach`, `-ProjectPath`, `-BuildDirs`, `-RamDiskRoot`, `-SearchRoots`, `-PassThru` | Read-only status inspection by default (reporting builds, cache, plugins, temp, `TestsMB`, total `TestLocks`, and `PinnedTestLocks`); attaches/heals junctions and eagerly writes `Manual-Build-Guide.md`, migrates SSD build folders, prunes unlocked orphans, or safely detaches junctions. |
+| `Enter-BuildEnv.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowDiskFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-RamDiskRoot`, `-BuildLockTimeoutSec` (must be dot-sourced) | Enters an isolated interactive shell session with `Exit-BuildEnv` and a `[RAM:<displayId>]` prompt without leaking StrictMode or helpers globally. |
+| `Manage-BuildRamDisk.ps1` | `-Status` (default), `-Attach`, `-Migrate`, `-Prune`, `-Detach`, `-ProjectPath`, `-BuildDirs`, `-RamDiskRoot`, `-SearchRoots`, `-PassThru` | Read-only status inspection by default (reporting builds, cache, plugins, temp, `TestsMB`, total `TestLocks`, and `PinnedTestLocks`); attaches/heals junctions and eagerly writes `Manual-Build-Guide.md`, migrates disk build folders, prunes unlocked orphans, or safely detaches junctions. |
 
 Projects are keyed at depth 2: linked Git worktrees map to `<safeRepo>\<safeWtId>` (`-hash8` suffix on collisions), while standard Git clones and plain folders map to `_projects\<name>-<hash8>`.
 
@@ -165,7 +165,7 @@ The suite runs non-elevated using throwaway subst drives, temporary directories,
 
 ## Troubleshooting
 
-- **Active state blocked or unmounted**: Open `sidecar://cached-ram-build/manager/` to remount or finish a pending post-reboot mount, or pass `-AllowSsdFallback` only with user consent.
+- **Active state blocked or unmounted**: Open `sidecar://cached-ram-build/manager/` to remount or finish a pending post-reboot mount, or pass `-AllowDiskFallback` only with user consent.
 - **409 Conflict / active lock**: Wait for running builds, test runs, exit active `Enter-BuildEnv.ps1` shells (`Exit-BuildEnv`), unpin or delete pinned test runs in the Cached RAM Build panel, or stop plugin consumers; never manually delete `.build-locks` or `tests\.locks` files. Headless failed test runs created while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or reboot.
 - **ACL drift indicator & Repair Permissions**: When multi-user steady-state ACL or boot-hook verification reports drift on an active Managed volume, a warning dot appears on the Settings gear icon. Open **Settings** and click **Repair Permissions** to repair live 4-role/3-boundary ACLs and boot auto-initialization in one UAC prompt (without volume-lock blocking). If AIM registry persistence is missing (`cimOnly`), live permissions are repaired and Remount or Rebuild is required to enable boot auto-initialization; check the Windows `Application` Event Log (source `CachedRamBuild`) if post-reboot initialization fails.
 - **Trust prompt or signature errors**: Use the sidecar Trust modal (Clean Reinstall, Clean Uninstall, or Trust after verifying changes; Authenticode failures are never bypassable).

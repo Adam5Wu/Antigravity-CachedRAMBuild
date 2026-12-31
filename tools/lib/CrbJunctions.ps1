@@ -359,7 +359,7 @@ function Initialize-ProjectBuildJunctions {
                     continue
                 }
                 if (-not $Quiet) {
-                    Write-Host "    Migrating existing SSD build dir '$rel' -> '$normTarget'..." -ForegroundColor DarkCyan
+                    Write-Host "    Migrating existing disk build dir '$rel' -> '$normTarget'..." -ForegroundColor DarkCyan
                 }
                 Copy-DirectoryContentsRecursive -SourceDir $linkPath -DestDir $normTarget
                 Remove-DirectoryTreeSafe -Path $linkPath
@@ -367,7 +367,7 @@ function Initialize-ProjectBuildJunctions {
                 $junctioned.Add($rel)
             }
             else {
-                Write-Warning "Skipping '$linkPath': non-empty directory already exists on SSD. Clean it or re-run with -Migrate to move contents onto '$normRam'."
+                Write-Warning "Skipping '$linkPath': non-empty directory already exists on disk. Clean it or re-run with -Migrate to move contents onto '$normRam'."
                 $skipped.Add($rel)
             }
         }

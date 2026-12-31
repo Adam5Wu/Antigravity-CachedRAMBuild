@@ -382,6 +382,9 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
             Assert-True (-not [System.IO.File]::Exists((Join-Path $wtDir "Manual-Build-Guide.md"))) "Worktree ProjectRoot must not receive Manual-Build-Guide.md"
             $wtGuideText = [System.IO.File]::ReadAllText($wtGuidePath)
             Assert-True ($wtGuideText -match 'Invoke-CachedBuild\.ps1') "Guide missing Invoke-CachedBuild.ps1"
+            Assert-True ($wtGuideText -match 'Source on Disk, builds on RAMDisk') "Guide must use generic Disk wording"
+            Assert-True ($wtGuideText -match '-AllowDiskFallback') "Guide must document -AllowDiskFallback"
+            Assert-True ($wtGuideText -notmatch '\bSSD\b') "Guide must not hardcode SSD assumptions"
             $wtEscapedRoot = [regex]::Escape(($wtCtx.ProjectRoot).Replace("'", "''"))
             $setLocMatches = [regex]::Matches($wtGuideText, "Set-Location -LiteralPath '$wtEscapedRoot'")
             Assert-Equal $setLocMatches.Count 3 "All 3 PowerShell code blocks in Manual-Build-Guide.md must begin with Set-Location -LiteralPath '...'"

@@ -1,6 +1,6 @@
 ---
 name: cached-ram-build
-description: Provision and manage a dynamic AIM NTFS RAMDisk, run zero-SSD-wear accelerated builds and isolated tests (Invoke-CachedBuild.ps1 / Invoke-CachedTest.ps1 / Enter-BuildEnv.ps1 / Manage-BuildRamDisk.ps1), pool ccache and PlatformIO libdeps, and inspect build/test/plugin RAMDisk locks in Antigravity on Windows. Activate when configuring a RAMDisk, running accelerated builds or tests, troubleshooting RAMDisk junctions/locks, or opening the Cached RAM Build side panel.
+description: Provision and manage a dynamic AIM NTFS RAMDisk, run zero-disk-wear accelerated builds and isolated tests (Invoke-CachedBuild.ps1 / Invoke-CachedTest.ps1 / Enter-BuildEnv.ps1 / Manage-BuildRamDisk.ps1), pool ccache and PlatformIO libdeps, and inspect build/test/plugin RAMDisk locks in Antigravity on Windows. Activate when configuring a RAMDisk, running accelerated builds or tests, troubleshooting RAMDisk junctions/locks, or opening the Cached RAM Build side panel.
 ---
 
 # Cached RAM Build (`cached-ram-build`)
@@ -37,7 +37,7 @@ Wrapper scripts live under `<plugin-root>\tools\` (sibling to `skills\cached-ram
 - **Agents Use `Invoke-CachedBuild.ps1` and `Invoke-CachedTest.ps1`**: Each shell command starts a fresh process; use `Invoke-CachedBuild.ps1` for builds (`Enter-BuildEnv.ps1` is for interactive human shells only) and `Invoke-CachedTest.ps1` to scope test temp directories into `<RamRoot>\tests\` without creating junctions (safe in canonical clones, worktrees, and non-Git folders).
 - **Failed Test Retention & `-AlwaysClean`**: Passing test runs wipe their scratch directory immediately, while failing runs (including uncaught runner exceptions) retain `<RamRoot>\tests\<userKey>\<runDir>` for 10 minutes with `.crb-retained.json` so logs and artifacts can be inspected or pinned in the side panel (note that scripts whose own `finally` block deletes an inner subfolder leave only `.crb-retained.json` and remaining files). Pass `-AlwaysClean` (or set `AGY_TEST_ALWAYS_CLEAN=1`) for immediate cleanup on failure. Because `Invoke-AgyTestOrphanGc` is retired, headless failures created while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or reboot.
 - **RAMDisk-Resident Manual Build Guide**: Build setup and junction relinking eagerly write `<RamBuildRoot>\Manual-Build-Guide.md` for both Git and non-Git projects (zero `.git/info/exclude` or source-tree writes). Open it via the **Guide** button in the panel's Cached Builds section.
-- **Explicit SSD Fallback**: If active builds fail because the volume is unmounted, rebuilding, or awaiting reboot, ask the user before passing `-AllowSsdFallback`.
+- **Explicit Disk Fallback**: If active builds fail because the volume is unmounted, rebuilding, or awaiting reboot, ask the user before passing `-AllowDiskFallback`.
 
 ```powershell
 $tools = "<plugin-root>\tools"
@@ -47,7 +47,7 @@ $tools = "<plugin-root>\tools"
 & "$tools\Manage-BuildRamDisk.ps1" -Status
 ```
 
-Dormant mode passes through to SSD builds; compile-free commands (clean, erase, upload fast-paths) skip Hyper-V warm-up while keeping process locks active. Concurrent builds serialize via `Local\Antigravity-CRB-Build-*`.
+Dormant mode passes through to disk builds; compile-free commands (clean, erase, upload fast-paths) skip Hyper-V warm-up while keeping process locks active. Concurrent builds serialize via `Local\Antigravity-CRB-Build-*`.
 
 ---
 
@@ -55,7 +55,7 @@ Dormant mode passes through to SSD builds; compile-free commands (clean, erase, 
 
 1. **Data Directory**: State files (`config.json`, `projects.json`, `runtime.json`) reside under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\` (defaulting to `$HOME\.gemini\antigravity\...`, overridden in tests via `CACHED_RAM_BUILD_DATA_DIR`; `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). User temporary and test run directories live under `<RamRoot>\temp\<userKey>\` and `<RamRoot>\tests\<userKey>\`.
 2. **Common Failures**:
-   - **Unmounted or Reboot Required**: Direct the user to the side panel for Remount or Finish Mount After Reboot, or ask before `-AllowSsdFallback`.
+   - **Unmounted or Reboot Required**: Direct the user to the side panel for Remount or Finish Mount After Reboot, or ask before `-AllowDiskFallback`.
    - **Active Lock / 409 Conflict**: Wait for running builds or tests, run `Exit-BuildEnv` in open shells, unpin or delete pinned test runs in the side panel, or stop holding plugin consumers; never remove lock files manually. `Manage-BuildRamDisk.ps1 -Status` reports total `TestLocks` and `PinnedTestLocks`.
    - **Boot Auto-Init & ACL Drift**: Managed volumes auto-reapply steady-state ACLs on post-reboot mount via `C:\ProgramData\CachedRamBuild\boot\boot-<Drive>.cmd`, and sidecar startup recreates missing layout directories once boot finishes. When `aclDrift` lights the Settings gear dot, direct the user to **Settings → Repair Permissions** (non-blocking on volume locks); if `cimOnly` is reported, live permissions are repaired and Remount or Rebuild is required for boot auto-init. Check the Windows `Application` Event Log (source `CachedRamBuild`) on boot failures.
    - **Trust / Signature Errors**: Direct the user to the side panel trust dialog (Clean Reinstall, Clean Uninstall, or Trust where offered).

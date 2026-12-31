@@ -15,7 +15,7 @@
     -Attach (optionally with -Migrate):
       - Attaches missing build-directory junctions (and heals dangling targets) on active projects,
         writes .rambuild-meta.json, upserts projects.json, and writes/refreshes <RamBuildRoot>\Manual-Build-Guide.md.
-      - Pass -Migrate to move non-empty SSD build dirs onto the active RAMDisk.
+      - Pass -Migrate to move non-empty disk build dirs onto the active RAMDisk.
 
     -Prune:
       - Deletes orphaned <RamRoot>\builds\<lvl1>\<lvl2> directories that no longer match any existing project
@@ -462,7 +462,7 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
     $orphanMB = [math]::Round($orphanBytes / 1MB, 1)
 
     if ($ramCfg.IsDormant -and (-not $ramCfg.IsOverride)) {
-        Write-Host "==> Cached RAM Build status: DORMANT (no RAMDisk active; builds pass through to SSD)" -ForegroundColor DarkGray
+        Write-Host "==> Cached RAM Build status: DORMANT (no RAMDisk active; builds pass through to disk)" -ForegroundColor DarkGray
     }
     elseif ($mounted) {
         $spaceStr = if (($null -ne $freeMB) -and ($null -ne $totalMB)) { "${freeMB} MB free / ${totalMB} MB total" } else { "mounted" }

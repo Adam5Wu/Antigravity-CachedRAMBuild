@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Tests .git segment rejection in Resolve-SafeRelativeBuildDir, config extraDefaultBuildDirs,
-    git config rambuild.buildDir / worktree.buildDir, and all CLI entrypoints across Active, Dormant, and SSD-Fallback.
+    git config rambuild.buildDir / worktree.buildDir, and all CLI entrypoints across Active, Dormant, and Disk-Fallback.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param()
@@ -251,7 +251,7 @@ try {
         }
     }
 
-    Assert-Test "9d. Config extraDefaultBuildDirs, Dormant CLI & AllowSsdFallback .git rejection" {
+    Assert-Test "9d. Config extraDefaultBuildDirs, Dormant CLI & AllowDiskFallback .git rejection" {
         try {
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder "" -ExtraDefaultBuildDirs @('.git')
             $resExtraDef = & $invokeViaPs9 "& '$invokeScript' -ProjectPath '$cloneRepo' -- cmd /c 'echo SHOULD_FAIL'"
@@ -271,27 +271,27 @@ try {
 
             $freshUnmounted = @(Get-FreeTestDriveLetters -Count 1)[0]
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $freshUnmounted -RootSubfolder ""
-            $resFallbackInv = & $invokeViaPs9 "& '$invokeScript' -ProjectPath '$cloneRepo' -AllowSsdFallback -BuildDirs @('.git') -- cmd /c 'echo SHOULD_FAIL'"
-            Assert-True ($resFallbackInv.ExitCode -ne 0) "Unmounted -AllowSsdFallback Invoke-CachedBuild with -BuildDirs '.git' must fail: $($resFallbackInv.Output)"
+            $resFallbackInv = & $invokeViaPs9 "& '$invokeScript' -ProjectPath '$cloneRepo' -AllowDiskFallback -BuildDirs @('.git') -- cmd /c 'echo SHOULD_FAIL'"
+            Assert-True ($resFallbackInv.ExitCode -ne 0) "Unmounted -AllowDiskFallback Invoke-CachedBuild with -BuildDirs '.git' must fail: $($resFallbackInv.Output)"
             Assert-True ($resFallbackInv.Output -notmatch 'SHOULD_FAIL') "Fallback command ran despite -BuildDirs '.git': $($resFallbackInv.Output)"
 
             Invoke-GitStrict @("-C", $cloneRepo, "config", "rambuild.buildDir", ".git") | Out-Null
             Invoke-GitStrict @("-C", $centralRepo, "config", "worktree.buildDir", ".git/hooks") | Out-Null
             try {
-                $resCfgFbInv = & $invokeViaPs9 "& '$invokeScript' -ProjectPath '$cloneRepo' -AllowSsdFallback -- cmd /c 'echo SHOULD_FAIL'"
-                Assert-True ($resCfgFbInv.ExitCode -ne 0) "Unmounted -AllowSsdFallback Invoke-CachedBuild with rambuild.buildDir=.git must fail: $($resCfgFbInv.Output)"
+                $resCfgFbInv = & $invokeViaPs9 "& '$invokeScript' -ProjectPath '$cloneRepo' -AllowDiskFallback -- cmd /c 'echo SHOULD_FAIL'"
+                Assert-True ($resCfgFbInv.ExitCode -ne 0) "Unmounted -AllowDiskFallback Invoke-CachedBuild with rambuild.buildDir=.git must fail: $($resCfgFbInv.Output)"
                 Assert-True ($resCfgFbInv.Output -notmatch 'SHOULD_FAIL') "Fallback command ran despite rambuild.buildDir=.git: $($resCfgFbInv.Output)"
 
-                $resCfgFbWtInv = & $invokeViaPs9 "& '$invokeScript' -ProjectPath '$wtDir' -AllowSsdFallback -- cmd /c 'echo SHOULD_FAIL'"
-                Assert-True ($resCfgFbWtInv.ExitCode -ne 0) "Unmounted -AllowSsdFallback Invoke-CachedBuild with worktree.buildDir=.git/hooks must fail: $($resCfgFbWtInv.Output)"
+                $resCfgFbWtInv = & $invokeViaPs9 "& '$invokeScript' -ProjectPath '$wtDir' -AllowDiskFallback -- cmd /c 'echo SHOULD_FAIL'"
+                Assert-True ($resCfgFbWtInv.ExitCode -ne 0) "Unmounted -AllowDiskFallback Invoke-CachedBuild with worktree.buildDir=.git/hooks must fail: $($resCfgFbWtInv.Output)"
                 Assert-True ($resCfgFbWtInv.Output -notmatch 'SHOULD_FAIL') "Fallback worktree command ran despite worktree.buildDir=.git/hooks: $($resCfgFbWtInv.Output)"
 
-                $resCfgFbEnter = & $invokeViaPs9 ". '$enterScript' -ProjectPath '$cloneRepo' -AllowSsdFallback"
-                Assert-True ($resCfgFbEnter.ExitCode -ne 0) "Unmounted -AllowSsdFallback Enter-BuildEnv with rambuild.buildDir=.git must fail: $($resCfgFbEnter.Output)"
+                $resCfgFbEnter = & $invokeViaPs9 ". '$enterScript' -ProjectPath '$cloneRepo' -AllowDiskFallback"
+                Assert-True ($resCfgFbEnter.ExitCode -ne 0) "Unmounted -AllowDiskFallback Enter-BuildEnv with rambuild.buildDir=.git must fail: $($resCfgFbEnter.Output)"
                 Assert-True ($resCfgFbEnter.Output -match '\.git' -and $resCfgFbEnter.Output -notmatch 'entered .* build env') "Fallback Enter-BuildEnv did not reject rambuild.buildDir=.git cleanly: $($resCfgFbEnter.Output)"
 
-                $resCfgFbWtEnter = & $invokeViaPs9 ". '$enterScript' -ProjectPath '$wtDir' -AllowSsdFallback"
-                Assert-True ($resCfgFbWtEnter.ExitCode -ne 0) "Unmounted -AllowSsdFallback Enter-BuildEnv with worktree.buildDir=.git/hooks must fail: $($resCfgFbWtEnter.Output)"
+                $resCfgFbWtEnter = & $invokeViaPs9 ". '$enterScript' -ProjectPath '$wtDir' -AllowDiskFallback"
+                Assert-True ($resCfgFbWtEnter.ExitCode -ne 0) "Unmounted -AllowDiskFallback Enter-BuildEnv with worktree.buildDir=.git/hooks must fail: $($resCfgFbWtEnter.Output)"
                 Assert-True ($resCfgFbWtEnter.Output -match '\.git' -and $resCfgFbWtEnter.Output -notmatch 'entered .* build env') "Fallback Enter-BuildEnv did not reject worktree.buildDir=.git/hooks cleanly: $($resCfgFbWtEnter.Output)"
             }
             finally {

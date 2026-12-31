@@ -507,7 +507,7 @@ export function createModalsController(state, dock) {
         if (selectedMode === 'on-disk') {
           note.textContent = `Temporarily writes ~${estMb} MB to ${driveText} while the volume is rebuilt.`;
         } else {
-          note.textContent = `Stages ${formatBytesMB(plan.userDataBytes)} in RAM via ${plan.tempRamDriveLetter || '?'}:\\ (zero SSD wear)${plan.needsVmWarmup ? ' · warms up Hyper-V dynamic memory first' : ''}.`;
+          note.textContent = `Stages ${formatBytesMB(plan.userDataBytes)} in RAM via ${plan.tempRamDriveLetter || '?'}:\\ (zero disk wear)${plan.needsVmWarmup ? ' · warms up Hyper-V dynamic memory first' : ''}.`;
         }
         note.classList.remove('hidden');
       }
@@ -524,7 +524,7 @@ export function createModalsController(state, dock) {
       chk.disabled = false;
       if (lbl) lbl.textContent = `Preserve RAMDisk data in memory (Temp Dynamic RAMDisk ${plan.tempRamDriveLetter || '?'}:\\)`;
       if (note) {
-        note.textContent = `Stages ${formatBytesMB(plan.userDataBytes)} in RAM via ${plan.tempRamDriveLetter || '?'}:\\ (zero SSD wear)${plan.needsVmWarmup ? ' · warms up Hyper-V dynamic memory first' : ''}.`;
+        note.textContent = `Stages ${formatBytesMB(plan.userDataBytes)} in RAM via ${plan.tempRamDriveLetter || '?'}:\\ (zero disk wear)${plan.needsVmWarmup ? ' · warms up Hyper-V dynamic memory first' : ''}.`;
         note.classList.remove('hidden');
       }
       return;

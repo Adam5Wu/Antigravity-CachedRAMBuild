@@ -95,7 +95,7 @@ try {
 
     $sessShared = New-TestRunspaceSession
 
-    Assert-Test "6a. Dormant pass-through, dangling junction warning & active-unmounted/intermediate fail-fast + AllowSsdFallback" {
+    Assert-Test "6a. Dormant pass-through, dangling junction warning & active-unmounted/intermediate fail-fast + AllowDiskFallback" {
         $danglingBacking = Join-Path $testRoot ("dangling_backing_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         $danglingPath = Join-Path $nonGitDir "dangling_build"
         try {
@@ -138,9 +138,26 @@ try {
                 $failRes = & $invokeViaPs "& '$invokeScript' -ProjectPath '$nonGitDir' -- cmd /c 'echo SHOULD_FAIL'"
                 Assert-True ($failRes.ExitCode -ne 0) "Expected fail-fast for state=$($badCase.State) drive=$($badCase.Drive), got exit 0: $($failRes.Output)"
             }
-            $fbRes = & $invokeViaPs "& '$invokeScript' -ProjectPath '$nonGitDir' -AllowSsdFallback -- cmd /c 'echo FALLBACK_OK'"
-            Assert-Equal $fbRes.ExitCode 0 "AllowSsdFallback failed: $($fbRes.Output)"
+            $fbRes = & $invokeViaPs "& '$invokeScript' -ProjectPath '$nonGitDir' -AllowDiskFallback -- cmd /c 'echo FALLBACK_OK'"
+            Assert-Equal $fbRes.ExitCode 0 "AllowDiskFallback failed: $($fbRes.Output)"
             Assert-True ($fbRes.Output -match 'FALLBACK_OK') "Expected FALLBACK_OK output"
+
+            $fbAliasRes = & $invokeViaPs "& '$invokeScript' -ProjectPath '$nonGitDir' -AllowSsdFallback -- cmd /c 'echo ALIAS_FALLBACK_OK'"
+            Assert-Equal $fbAliasRes.ExitCode 0 "Legacy AllowSsdFallback alias failed: $($fbAliasRes.Output)"
+            Assert-True ($fbAliasRes.Output -match 'ALIAS_FALLBACK_OK') "Expected ALIAS_FALLBACK_OK output"
+
+            Write-TestConfig -ConfigPath $configPath -State "dormant" -DriveLetter "" -RootSubfolder ""
+            $dormantShellScript = @"
+function prompt { 'ORIG> ' }
+. '$enterScript' -ProjectPath '$nonGitDir'
+`$p = prompt
+Exit-BuildEnv
+Write-Output ("PROMPT=`$p")
+"@
+            $dormantPromptRes = Invoke-InRunspaceSession -Session $sessShared -WorkingDirectory $nonGitDir -ScriptText $dormantShellScript
+            Assert-Equal $dormantPromptRes.ExitCode 0 "Dormant Enter-BuildEnv failed: $($dormantPromptRes.Output)"
+            Assert-True ($dormantPromptRes.Output -match 'PROMPT=\[DISK:') "Expected [DISK: prompt in Dormant mode: $($dormantPromptRes.Output)"
+            Assert-True ($dormantPromptRes.Output -notmatch '\[SSD:') "Dormant prompt must not use [SSD: tag: $($dormantPromptRes.Output)"
         }
         finally {
             if (Test-IsDirectoryJunction -Path $danglingPath) { Remove-DirectoryJunction -Path $danglingPath | Out-Null }
@@ -371,9 +388,9 @@ Write-Output 'CATCHABLE_THROW_OK'
 
             # Active-lock refusal for Manage-BuildRamDisk -Attach [-Migrate]
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
-            $ssdPioDir = Join-Path $wtDir ".pio"
-            [System.IO.Directory]::CreateDirectory($ssdPioDir) | Out-Null
-            [System.IO.File]::WriteAllText((Join-Path $ssdPioDir "ssd_marker.txt"), "ssd-data")
+            $diskPioDir = Join-Path $wtDir ".pio"
+            [System.IO.Directory]::CreateDirectory($diskPioDir) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $diskPioDir "disk_marker.txt"), "disk-data")
             [System.IO.Directory]::CreateDirectory($wtLockDir) | Out-Null
             $lockSleeper2 = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\ping.exe") -ArgumentList @("-n", "61", "127.0.0.1") -WindowStyle Hidden -PassThru
             $lFt2 = $lockSleeper2.StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)
@@ -383,19 +400,19 @@ Write-Output 'CATCHABLE_THROW_OK'
                 $attachLocked = & $invokeViaPs "& '$manageScript' -Attach -Migrate -ProjectPath '$wtDir'"
                 Assert-True ($attachLocked.ExitCode -ne 0) "Manage-BuildRamDisk -Attach -Migrate -ProjectPath must fail closed when active lock is held: $($attachLocked.Output)"
                 Assert-True ($attachLocked.Output -match 'Cannot -Attach.*active RAMDisk lock') "Expected active-lock refusal message on -Attach -Migrate -ProjectPath: $($attachLocked.Output)"
-                Assert-True (-not (Test-IsDirectoryJunction -Path $ssdPioDir)) "-Attach -Migrate must NOT replace .pio with junction while active lock is held"
-                Assert-True ([System.IO.File]::Exists((Join-Path $ssdPioDir "ssd_marker.txt"))) "SSD .pio data must remain untouched when -Attach -Migrate refuses active lock"
+                Assert-True (-not (Test-IsDirectoryJunction -Path $diskPioDir)) "-Attach -Migrate must NOT replace .pio with junction while active lock is held"
+                Assert-True ([System.IO.File]::Exists((Join-Path $diskPioDir "disk_marker.txt"))) "Disk .pio data must remain untouched when -Attach -Migrate refuses active lock"
 
                 $attachOmitted = & $invokeViaPs "& '$manageScript' -Attach -Migrate"
                 Assert-Equal $attachOmitted.ExitCode 0 "Manage-BuildRamDisk -Attach -Migrate without -ProjectPath must warn and skip cleanly: $($attachOmitted.Output)"
                 Assert-True ($attachOmitted.Output -match 'Skipping -Attach.*active RAMDisk lock') "Expected Skipping -Attach warning without -ProjectPath: $($attachOmitted.Output)"
-                Assert-True (-not (Test-IsDirectoryJunction -Path $ssdPioDir)) "Omitted -ProjectPath -Attach -Migrate must NOT replace .pio with junction while active lock is held"
-                Assert-True ([System.IO.File]::Exists((Join-Path $ssdPioDir "ssd_marker.txt"))) "SSD .pio data must remain untouched when omitted -ProjectPath -Attach -Migrate skips active lock"
+                Assert-True (-not (Test-IsDirectoryJunction -Path $diskPioDir)) "Omitted -ProjectPath -Attach -Migrate must NOT replace .pio with junction while active lock is held"
+                Assert-True ([System.IO.File]::Exists((Join-Path $diskPioDir "disk_marker.txt"))) "Disk .pio data must remain untouched when omitted -ProjectPath -Attach -Migrate skips active lock"
             }
             finally {
                 Remove-Item -LiteralPath $wtLockFile2 -Force -ErrorAction SilentlyContinue
                 if (-not $lockSleeper2.HasExited) { try { $lockSleeper2.Kill(); $lockSleeper2.WaitForExit(3000) | Out-Null } catch {} }
-                Remove-DirectoryTreeSafe -Path $ssdPioDir
+                Remove-DirectoryTreeSafe -Path $diskPioDir
             }
         }
         finally {

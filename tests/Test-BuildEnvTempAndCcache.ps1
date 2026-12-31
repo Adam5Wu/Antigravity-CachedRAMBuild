@@ -713,7 +713,7 @@ Write-Output 'EXIT_FAILED_OK'
             $missingDrive = @(Get-FreeTestDriveLetters -Count 1 -ExcludeLetters @($ramDrive))[0]
             $fallbackCfg = [ordered]@{ schemaVersion = 1; state = "active"; ownershipMode = "managed"; pendingJob = $null; volume = [ordered]@{ driveLetter = $missingDrive }; build = [ordered]@{ rootSubfolder = ""; ccacheEnabled = $true } }
             [System.IO.File]::WriteAllText($cfgPath, (($fallbackCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
-            & $checkNoCacheMode "SSD-Fallback" "-AllowSsdFallback -SkipMemWarmup"
+            & $checkNoCacheMode "Disk-Fallback" "-AllowDiskFallback -SkipMemWarmup"
 
             $actCfg = [ordered]@{ schemaVersion = 1; state = "active"; ownershipMode = "managed"; pendingJob = $null; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ rootSubfolder = ""; ccacheEnabled = $true; pioLibDepsPoolEnabled = $false } }
             [System.IO.File]::WriteAllText($cfgPath, (($actCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)

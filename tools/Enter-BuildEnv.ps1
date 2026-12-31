@@ -9,7 +9,7 @@
 
     Defines Exit-BuildEnv to cleanly restore every modified environment variable, release the shell lock,
     and restore the original prompt function.
-    Updates the prompt with [RAM:<displayId>] (or [SSD:<displayId>]) and displays [OUTSIDE-PROJECT!] if PWD
+    Updates the prompt with [RAM:<displayId>] (or [DISK:<displayId>]) and displays [OUTSIDE-PROJECT!] if PWD
     leaves the configured project root.
     VM Dynamic Memory warm-up is off by default for interactive sessions; call Invoke-VmMemoryWarmup manually
     before heavy builds if desired.
@@ -29,7 +29,8 @@ param(
     [string[]]$BuildDirs = @(),
 
     [Parameter(Mandatory = $false)]
-    [switch]$AllowSsdFallback,
+    [Alias('AllowSsdFallback')]
+    [switch]$AllowDiskFallback,
 
     [Parameter(Mandatory = $false)]
     [switch]$NoCache,
@@ -86,7 +87,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             $prep = Initialize-ProjectBuildEnv `
                 -ProjectPath $ctx.ProjectRoot `
                 -BuildDirs $P.BuildDirs `
-                -AllowSsdFallback:$P.AllowSsdFallback `
+                -AllowDiskFallback:$P.AllowDiskFallback `
                 -NoCache:$P.NoCache `
                 -WarmupVmMemory:$false `
                 -RamDiskRoot $P.RamDiskRoot `
@@ -110,7 +111,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                     $prepRes = Initialize-ProjectBuildEnv `
                         -ProjectPath $ctx.ProjectRoot `
                         -BuildDirs $P.BuildDirs `
-                        -AllowSsdFallback:$P.AllowSsdFallback `
+                        -AllowDiskFallback:$P.AllowDiskFallback `
                         -NoCache:$P.NoCache `
                         -RefreshDeps:$P.RefreshDeps `
                         -IsolatedDeps:$P.IsolatedDeps `
@@ -174,7 +175,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 $snap = if ($null -ne $snapVar) { $snapVar.Value } else { $null }
                 $prefix = ""
                 if ($null -ne $snap) {
-                    $tag = if ($snap.UsingRamDisk) { "[RAM:$($snap.DisplayId)]" } else { "[SSD:$($snap.DisplayId)]" }
+                    $tag = if ($snap.UsingRamDisk) { "[RAM:$($snap.DisplayId)]" } else { "[DISK:$($snap.DisplayId)]" }
                     $inside = $false
                     $loc = Get-Location
                     if (($null -ne $loc) -and ($null -ne $loc.Provider) -and ($loc.Provider.Name -eq "FileSystem")) {
@@ -244,10 +245,10 @@ if ($MyInvocation.InvocationName -ne '.') {
                 Write-Host "==> Entered RAMDisk build env for '$($ctx.DisplayId)' ($($ctx.ProjectKey)) — run 'Exit-BuildEnv' when done." -ForegroundColor Green
             }
             elseif ($ramCfg.IsDormant) {
-                Write-Host "[cached-ram-build] Dormant mode — entered SSD build env for '$($ctx.DisplayId)' (run 'Exit-BuildEnv' when done)." -ForegroundColor DarkGray
+                Write-Host "[cached-ram-build] Dormant mode — entered disk build env for '$($ctx.DisplayId)' (run 'Exit-BuildEnv' when done)." -ForegroundColor DarkGray
             }
             else {
-                Write-Host "==> Entered SSD-fallback build env for '$($ctx.DisplayId)' (run 'Exit-BuildEnv' when done)." -ForegroundColor Yellow
+                Write-Host "==> Entered disk-fallback build env for '$($ctx.DisplayId)' (run 'Exit-BuildEnv' when done)." -ForegroundColor Yellow
             }
         }
         catch {
@@ -264,7 +265,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     ProjectPath         = $ProjectPath
     HasProjectPath      = $PSBoundParameters.ContainsKey('ProjectPath')
     BuildDirs           = $BuildDirs
-    AllowSsdFallback    = [bool]$AllowSsdFallback
+    AllowDiskFallback   = [bool]$AllowDiskFallback
     NoCache             = [bool]$NoCache
     RefreshDeps         = [bool]$RefreshDeps
     IsolatedDeps        = [bool]$IsolatedDeps

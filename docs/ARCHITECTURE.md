@@ -1,6 +1,6 @@
 # Architecture (`cached-ram-build`)
 
-Cached RAM Build pairs a Medium-IL Antigravity Sidecar Manager (`sidecars/manager/`), policy-agnostic PowerShell 5.1 CLI wrappers (`tools/`), and a modular, admin-protected High-IL AIM Toolkit provisioner (`C:\Program Files\CachedRamBuild\`, sourced from `provisioner/` and invoked via auditable Elevated Execution trampolines) to manage a dynamic NTFS RAMDisk and redirect build directories into RAM without touching source checkouts on SSD.
+Cached RAM Build pairs a Medium-IL Antigravity Sidecar Manager (`sidecars/manager/`), policy-agnostic PowerShell 5.1 CLI wrappers (`tools/`), and a modular, admin-protected High-IL AIM Toolkit provisioner (`C:\Program Files\CachedRamBuild\`, sourced from `provisioner/` and invoked via auditable Elevated Execution trampolines) to manage a dynamic NTFS RAMDisk and redirect build directories into RAM without touching source checkouts on disk.
 
 ---
 
@@ -213,7 +213,7 @@ stateDiagram-v2
 
 - **Tier 1 & Tier 2a ApplyInPlaceSettings**: Combines label edits, atomic 5-directory root subfolder relocation (`Invoke-CrbRelocateSubfolder`), steady-state ACL hardening, boot-hook refresh, and Defender exclusion toggles into one High-IL UAC prompt (replacing retired `SetVolumeLabel` and `SetDefenderExclusion`), then relinks junctions.
 - **Tier 2b Unlocked Drive Move**: Mounts the new drive, mirrors non-temp/non-test data while admin-only, relocates subfolders (`-NewTempRelPath`), applies steady-state ACLs and the new boot hook before dismounting the old drive, and preserves `previousDriveLetter` and `previousRootSubfolder` when reboot is required.
-- **Tier 3 Data-Preserving Rebuild & Active AIM Update**: `probe-migration.ps1` checks `fitsInNewSize` (against `build.lowSpaceWarnPct` headroom) and prefers zero-SSD-wear TempRamDisk staging before ProgramData OnDisk staging. Driver-binary upgrades skip OnDisk staging (with upfront modal warnings) because `REBOOT_REQUIRED` is expected.
+- **Tier 3 Data-Preserving Rebuild & Active AIM Update**: `probe-migration.ps1` checks `fitsInNewSize` (against `build.lowSpaceWarnPct` headroom) and prefers zero-disk-wear TempRamDisk staging before ProgramData OnDisk staging. Driver-binary upgrades skip OnDisk staging (with upfront modal warnings) because `REBOOT_REQUIRED` is expected.
 - **Post-Reboot Boot Auto-Initialization & Repair**: Non-AdminOnly managed actions register `C:\ProgramData\CachedRamBuild\boot\boot-<Drive>.cmd` in AIM `RunObject` / `<Drive>_RunObject` (cleaned up on dismount/uninstall; `BOOT_HOOK_SKIPPED=CIM_ONLY` flags missing registry keys). At boot, `AIMtkRD` launches `InitVolumeAcl` with `-TempRelPathB64`, waiting on the provisioner mutex and NTFS readiness (`Elevated-AimProvisioner.ps1` / `AimVolume.ps1`) before applying steady-state ACLs and logging errors to the `Application` Event Log (`CachedRamBuild`); see [Security Model](SECURITY.md) for the 4-role / 3-boundary ACL and boot-hook guards. During startup scans, `scanner.mjs` defers via `probe-provisioner-mutex.ps1` when `InitVolumeAcl` holds the mutex, then auto-recreates missing layout directories for Managed and Adopted drives. Drift lights `#settings-drift-dot` and reveals `#acl-drift-warn` + **Repair Permissions** (`repair-volume-acl`) inside Settings.
 
 ---

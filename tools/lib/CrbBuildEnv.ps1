@@ -235,7 +235,7 @@ function Write-ProjectManualBuildGuide {
     }
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("## Key Nuances")
-    [void]$sb.AppendLine("- **Source on SSD, builds on RAMDisk (``$normRam``)**: Redirected dir(s) ($dirListText) are NTFS junctions into ``$ramBuildRoot``. Uncommitted source edits stay durable on SSD; build outputs clear on reboot and self-heal on demand when you build via the wrappers below.")
+    [void]$sb.AppendLine("- **Source on Disk, builds on RAMDisk (``$normRam``)**: Redirected dir(s) ($dirListText) are NTFS junctions into ``$ramBuildRoot``. Uncommitted source edits stay durable on disk; build outputs clear on reboot and self-heal on demand when you build via the wrappers below.")
     $cleanupWarning = if ($ProjectContext.IsGit) {
         "never run raw ``git worktree remove`` or PowerShell 5.1 ``Remove-Item`` on junctions"
     }
@@ -243,7 +243,7 @@ function Write-ProjectManualBuildGuide {
         "never run raw PowerShell 5.1 ``Remove-Item`` on junctions"
     }
     [void]$sb.AppendLine("- **Always build via the wrappers (especially after reboot)**: Do not run raw $($snippets.RawToolName) directly after a reboot before the junction target is recreated, and $cleanupWarning.")
-    [void]$sb.AppendLine("- **Missing ``$normRam`` guard**: Wrappers fail fast if ``$normRam`` is unmounted. Pass ``-AllowSsdFallback`` only if you intentionally want an SSD build.")
+    [void]$sb.AppendLine("- **Missing ``$normRam`` guard**: Wrappers fail fast if ``$normRam`` is unmounted. Pass ``-AllowDiskFallback`` only if you intentionally want a disk build.")
     [void]$sb.AppendLine("- **VM Dynamic Memory warm-up**: ``Invoke-CachedBuild.ps1`` automatically warms up Hyper-V Dynamic Memory when enabled and free commit drops below threshold (auto-skipped for ``clean``/``upload``; pass ``-SkipMemWarmup`` to bypass).")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("## Idiomatic Commands ($($stackInfo.DisplayName))")
@@ -276,7 +276,7 @@ function Write-ProjectManualBuildGuide {
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine('```powershell')
     [void]$sb.AppendLine("Set-Location -LiteralPath '$escapedProjectRoot'")
-    [void]$sb.AppendLine('# Detach RAMDisk junctions (rollback to local SSD builds; preserves source files)')
+    [void]$sb.AppendLine('# Detach RAMDisk junctions (rollback to local disk builds; preserves source files)')
     [void]$sb.AppendLine("& '$escapedManageScript' -Detach -ProjectPath '.'")
     [void]$sb.AppendLine('```')
 
@@ -523,7 +523,7 @@ function Resolve-CrbNonActiveBuildEnv {
         [Parameter(Mandatory = $true)][psobject]$StackInfo,
         [Parameter(Mandatory = $true)][psobject]$RamConfig,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowNull()][string[]]$CandidateDirs,
-        [Parameter(Mandatory = $true)][bool]$AllowSsdFallback,
+        [Parameter(Mandatory = $true)][Alias('AllowSsdFallback')][bool]$AllowDiskFallback,
         [Parameter(Mandatory = $true)][bool]$EffectiveNoCache,
         [Parameter(Mandatory = $true)][bool]$WarmupVmMemory,
         [Parameter(Mandatory = $true)][int]$MinMB,
@@ -541,14 +541,14 @@ function Resolve-CrbNonActiveBuildEnv {
         return (New-CrbBuildEnvResult -Context $ProjectContext -StackInfo $StackInfo -RamConfig $RamConfig -IsDormant $true -UsingRamDisk $false -RamDiskRoot $null -RamBuildRoot $null -EnvOverrides $envOverrides -CcacheMaxSizeMB $CcacheMaxSizeMB)
     }
 
-    if (-not $AllowSsdFallback) {
-        throw "$($RamConfig.BlockingReason) Resolve via the Cached RAM Build side panel or pass -AllowSsdFallback explicitly to allow SSD build writes."
+    if (-not $AllowDiskFallback) {
+        throw "$($RamConfig.BlockingReason) Resolve via the Cached RAM Build side panel or pass -AllowDiskFallback explicitly to allow disk build writes."
     }
-    Write-Warning "$($RamConfig.BlockingReason) Proceeding on SSD (-AllowSsdFallback specified). RAMDisk redirection and pooled caching are disabled for this run."
+    Write-Warning "$($RamConfig.BlockingReason) Proceeding on disk (-AllowDiskFallback specified). RAMDisk redirection and pooled caching are disabled for this run."
     $dangling = @(Get-ProjectDanglingRamJunctions -ProjectContext $ProjectContext -CandidateRelDirs $CandidateDirs -RamDiskRoot ([string]$RamConfig.RamRoot))
     if ($dangling.Count -gt 0) {
         $relList = ($dangling | ForEach-Object { $_.RelativePath }) -join ", "
-        Write-Warning "Detected dangling RAMDisk junction(s) in '$($ProjectContext.ProjectRoot)' ($relList). Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ProjectContext.ProjectRoot)`"' to unlink them before building on SSD."
+        Write-Warning "Detected dangling RAMDisk junction(s) in '$($ProjectContext.ProjectRoot)' ($relList). Run 'Manage-BuildRamDisk.ps1 -Detach -ProjectPath `"$($ProjectContext.ProjectRoot)`"' to unlink them before building on disk."
     }
     $warmupResFallback = if ($WarmupVmMemory -and $RamConfig.VmWarmupEnabled) {
         Invoke-CrbBuildVmWarmup -MinMB $MinMB -TargetMB $TargetMB
@@ -570,7 +570,8 @@ function Initialize-ProjectBuildEnv {
         [string[]]$BuildDirs = @(),
 
         [Parameter(Mandatory = $false)]
-        [switch]$AllowSsdFallback,
+        [Alias('AllowSsdFallback')]
+        [switch]$AllowDiskFallback,
 
         [Parameter(Mandatory = $false)]
         [switch]$NoCache,
@@ -633,7 +634,7 @@ function Initialize-ProjectBuildEnv {
     if ($ramCfg.IsDormant -or (-not $ramCfg.IsActive)) {
         return (Resolve-CrbNonActiveBuildEnv `
             -ProjectContext $ctx -StackInfo $stackObj -RamConfig $ramCfg -CandidateDirs $candidateDirs `
-            -AllowSsdFallback:([bool]$AllowSsdFallback) -EffectiveNoCache $effectiveNoCache `
+            -AllowDiskFallback:([bool]$AllowDiskFallback) -EffectiveNoCache $effectiveNoCache `
             -WarmupVmMemory:([bool]$WarmupVmMemory) -MinMB $effectiveMinMB -TargetMB $effectiveTargetMB `
             -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB)
     }

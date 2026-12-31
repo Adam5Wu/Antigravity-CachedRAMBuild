@@ -283,7 +283,8 @@ exit 42
 param(
     [string]$ProjectPath = "",
     [string[]]$BuildDirs = @(),
-    [switch]$AllowSsdFallback,
+    [Alias('AllowSsdFallback')]
+    [switch]$AllowDiskFallback,
     [switch]$NoCache,
     [switch]$RefreshDeps,
     [switch]$IsolatedDeps,
