@@ -261,7 +261,7 @@ if ($SkipCrossPlugin) {
 
 $savedEnv = @{}
 foreach ($envName in @(
-    'CRB_TEST_DRIVE_POOL',
+    'AGY_TEST_DRIVE_POOL',
     'CRB_TEST_RUNSPACE_DLL',
     'CRB_TEST_ARG_PROBE_EXE',
     'ESP_REMOTE_SERIAL_ROOT',
@@ -272,8 +272,8 @@ foreach ($envName in @(
 $script:precompileDir = $null
 
 try {
-    # Clear inherited CRB_TEST_DRIVE_POOL before dot-sourcing/probing upfront drive letters.
-    [Environment]::SetEnvironmentVariable('CRB_TEST_DRIVE_POOL', $null, 'Process')
+    # Clear inherited AGY_TEST_DRIVE_POOL before dot-sourcing/probing upfront drive letters.
+    [Environment]::SetEnvironmentVariable('AGY_TEST_DRIVE_POOL', $null, 'Process')
     . $concurrencyLibPath
 
     $resolveDrivePool = {
@@ -346,7 +346,7 @@ try {
         -TotalBudgetSeconds 180.0 `
         -FailFast:$FailFast `
         -ResolveDrivePool $resolveDrivePool `
-        -DrivePoolEnvVar 'CRB_TEST_DRIVE_POOL' `
+        -DrivePoolEnvVar 'AGY_TEST_DRIVE_POOL' `
         -OnBeforeRun $onBeforeRun
 
     $failedRows = @($matrix.Results | Where-Object { $_.Status -eq 'FAIL' })

@@ -51,6 +51,11 @@ Assert-Test "CRB-specific manifest contracts (plugin name, sidecar entrypoint, p
         throw "sidecars/manager/package.json.private must be true."
     }
 
+    $pluginVer = [string]$pluginJson.version
+    if ([string]::IsNullOrWhiteSpace($pluginVer)) {
+        throw "plugin.json.version must be non-empty."
+    }
+
     $metaPath = Join-Path $repoRoot "provisioner\manifest-meta.json"
     if (-not [System.IO.File]::Exists($metaPath)) {
         throw "Required manifest file not found: '$metaPath'."
@@ -58,6 +63,20 @@ Assert-Test "CRB-specific manifest contracts (plugin name, sidecar entrypoint, p
     $metaJson = ([System.IO.File]::ReadAllText($metaPath, $strictUtf8)) | ConvertFrom-Json
     if ($null -eq $metaJson.protocol -or [int]$metaJson.protocol -lt 1) {
         throw "provisioner/manifest-meta.json.protocol must be a positive integer."
+    }
+    $metaVer = [string]$metaJson.version
+    if ([string]::IsNullOrWhiteSpace($metaVer)) {
+        throw "provisioner/manifest-meta.json.version must be non-empty."
+    }
+    if ($metaVer -cne $pluginVer) {
+        throw "provisioner/manifest-meta.json.version ('$metaVer') must match plugin.json.version ('$pluginVer')."
+    }
+    $metaTag = [string]$metaJson.releaseTag
+    if ([string]::IsNullOrWhiteSpace($metaTag)) {
+        throw "provisioner/manifest-meta.json.releaseTag must be non-empty."
+    }
+    if ($metaTag -cne "v$metaVer") {
+        throw "provisioner/manifest-meta.json.releaseTag ('$metaTag') must match 'v$metaVer'."
     }
 }
 

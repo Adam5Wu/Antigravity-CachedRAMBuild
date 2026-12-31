@@ -129,7 +129,7 @@ State files reside under the Antigravity app data root (defaulting to `$HOME\.ge
 | `ANTIGRAVITY_APP_DATA_DIR` | Overrides the base Antigravity app data directory holding plugin state (`config.json`, `projects.json`, `runtime.json`, `advisory-catalog.json`). |
 | `CACHED_RAM_BUILD_DATA_DIR` | Direct data-directory override reserved for automated test harnesses (`ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). |
 | `TEMP`, `TMP`, `CCACHE_TEMPDIR` | Redirected per-user onto `<RamRoot>\temp\<userKey>` and `<RamRoot>\temp\<userKey>\ccache` during active builds, or `<RamRoot>\tests\<userKey>\<runDir>` during `Invoke-CachedTest.ps1` test runs. |
-| `CRB_TEST_FIXED_TEMP_DIR`, `AGY_TEST_FIXED_TEMP_DIR`, `AGY_TEST_RAM_SCRATCH_ACTIVE`, `AGY_TEST_ALWAYS_CLEAN` | Preserved fixed-disk temp root, re-entrancy guard, and immediate failure-cleanup opt-out (`=1`) during active RAMDisk test scratch runs. |
+| `AGY_TEST_FIXED_TEMP_DIR`, `AGY_TEST_RAM_SCRATCH_ACTIVE`, `AGY_TEST_ALWAYS_CLEAN` | Preserved fixed-disk temp root, re-entrancy guard, and immediate failure-cleanup opt-out (`=1`) during active RAMDisk test scratch runs. |
 | `CCACHE_DIR`, `CCACHE_MAXSIZE`, `CRB_CCACHE_EXE`, `SCCACHE_DIR`, `GOCACHE`, `RUSTC_WRAPPER`, `PLATFORMIO_EXTRA_SCRIPTS` | Build cache environment overrides injected automatically unless `-NoCache` is passed or ccache is disabled. |
 
 External plugins and wrappers integrate against [Consumer Contract](docs/CONSUMER_CONTRACT.md) (check-after-publish plugin lock files, `/ipc/notify` notifications, and `_RamBuildCommon.ps1` aliases).

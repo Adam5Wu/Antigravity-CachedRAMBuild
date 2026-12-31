@@ -111,7 +111,7 @@ function getStaticReservedDriveLetters() {
 
 export function getFreeDriveLetters(excludeLetters = []) {
   const excl = normalizeDriveLetterList(excludeLetters);
-  const poolRaw = process.env.CRB_TEST_DRIVE_POOL || '';
+  const poolRaw = process.env.AGY_TEST_DRIVE_POOL || '';
   if (poolRaw.trim().length > 0) {
     const seenPool = new Set();
     const poolMatches = poolRaw.toUpperCase().match(/[A-Z]/g) || [];
@@ -205,7 +205,6 @@ export function buildStoredZip(files) {
 export async function withTestFileLock(lockName, fn, { timeoutMs = 30000, staleMs = 60000 } = {}) {
   const lockDir =
     (process.env.AGY_TEST_FIXED_TEMP_DIR || '').trim() ||
-    (process.env.CRB_TEST_FIXED_TEMP_DIR || '').trim() ||
     os.tmpdir();
   fs.mkdirSync(lockDir, { recursive: true });
   const lockPath = path.join(lockDir, `${lockName}.lock`);

@@ -1,0 +1,32 @@
+{
+  "repoName": "Antigravity-CachedRAMBuild",
+  "includeShared": false,
+  "testPatterns": ["tests/**", "scripts/screenshots/**"],
+  "features": [
+    {
+      "name": "CLI Wrappers, Junctions, Caching & RAMDisk Tools",
+      "implementation": ["tools/*.ps1", "tools/*.py", "tools/lib/*.ps1"],
+      "tests": ["tests/Test-BuildDirGitGuard.ps1", "tests/Test-BuildEnvConfig.ps1", "tests/Test-BuildEnvLifecycle.ps1", "tests/Test-BuildEnvTempAndCcache.ps1", "tests/Test-BuildLocksAndLiveness.ps1", "tests/Test-CachedBuildAndTestCli.ps1", "tests/Test-EncodingAndBuildMutex.ps1", "tests/Test-ProjectKeyingAndConfig.ps1"]
+    },
+    {
+      "name": "High-IL AIM Provisioner & Release Builder",
+      "implementation": ["provisioner/**/*.ps1", "scripts/Build-ProvisionerRelease.ps1"],
+      "tests": ["tests/Test-BuildProvisionerRelease.ps1", "tests/Test-Provisioner*.ps1", "tests/lib/TestProvisionerFixtures.ps1"]
+    },
+    {
+      "name": "Sidecar Manager Backend, PS Worker & IPC",
+      "implementation": ["sidecars/manager/*.mjs", "sidecars/manager/actions/*.mjs", "sidecars/manager/ps/*.ps1"],
+      "tests": ["tests/Test-SidecarActions*.mjs", "tests/Test-SidecarBootAndAclDrift.mjs", "tests/Test-SidecarInstaller.mjs", "tests/Test-SidecarMigrationAndTrust.mjs", "tests/Test-SidecarSecurity.mjs", "tests/Test-SidecarStateAndLocks.mjs", "tests/lib/sidecarFixture.mjs"]
+    },
+    {
+      "name": "Sidecar Web UI & Screenshots",
+      "implementation": ["sidecars/manager/app.js", "sidecars/manager/index.html", "sidecars/manager/styles.css", "sidecars/manager/ui/*.js"],
+      "tests": ["tests/Test-SidecarUi.mjs", "tests/Test-BrowserUi.mjs", "scripts/screenshots/capture-screenshots.mjs"]
+    },
+    {
+      "name": "Plugin Registration, AgentTooling, Synergy & Runner",
+      "implementation": ["Register-Plugin.ps1", "eslint.config.mjs", ".github/workflows/*.yml"],
+      "tests": ["tests/Run-ProgrammaticChecks.ps1", "tests/Test-Registration.ps1", "tests/Test-EncodingAndSyntax.ps1", "tests/Test-AgentTooling*.ps1", "tests/Test-CrossPlugin*.ps1", "tests/lib/TestAssertions.ps1", "tests/lib/TestConcurrency.ps1", "tests/lib/TestGitFixtures.ps1", "tests/lib/TestResolvers.ps1", "tests/lib/TestRunspace.ps1", "tests/lib/TestSynergyHelpers.ps1"]
+    }
+  ]
+}

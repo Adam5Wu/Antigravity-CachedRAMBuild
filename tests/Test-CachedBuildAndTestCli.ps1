@@ -27,7 +27,6 @@ $savedExecData = $env:ANTIGRAVITY_EXECUTABLE_DATA_DIR
 $savedTemp = $env:TEMP
 $savedTmp = $env:TMP
 $savedAgyFixedTemp = $env:AGY_TEST_FIXED_TEMP_DIR
-$savedCrbFixedTemp = $env:CRB_TEST_FIXED_TEMP_DIR
 $savedAgyScratchActive = $env:AGY_TEST_RAM_SCRATCH_ACTIVE
 $savedPyNoBytecode = $env:PYTHONDONTWRITEBYTECODE
 
@@ -98,7 +97,7 @@ try {
             [System.IO.Directory]::CreateDirectory($fakeOrigTemp) | Out-Null
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             [System.IO.File]::WriteAllText($buildProbePy, "import json, sys`nprint(json.dumps(sys.argv[1:]))`n", $utf8NoBom)
-            [System.IO.File]::WriteAllText($testProbePy, "import json, os, sys`nprint(json.dumps({'args': sys.argv[1:], 'TEMP': os.environ.get('TEMP'), 'TMP': os.environ.get('TMP'), 'CRB_FIXED': os.environ.get('CRB_TEST_FIXED_TEMP_DIR'), 'AGY_FIXED': os.environ.get('AGY_TEST_FIXED_TEMP_DIR'), 'ACTIVE': os.environ.get('AGY_TEST_RAM_SCRATCH_ACTIVE')}))`n", $utf8NoBom)
+            [System.IO.File]::WriteAllText($testProbePy, "import json, os, sys`nprint(json.dumps({'args': sys.argv[1:], 'TEMP': os.environ.get('TEMP'), 'TMP': os.environ.get('TMP'), 'AGY_FIXED': os.environ.get('AGY_TEST_FIXED_TEMP_DIR'), 'ACTIVE': os.environ.get('AGY_TEST_RAM_SCRATCH_ACTIVE')}))`n", $utf8NoBom)
 
             $dataDir = Get-CrbDataDir
             $cfgPath = Join-Path $dataDir "config.json"
@@ -153,7 +152,7 @@ exit 0
             $psiCt.EnvironmentVariables["ANTIGRAVITY_APP_DATA_DIR"] = $appData
             $psiCt.EnvironmentVariables["TEMP"] = $fakeOrigTemp
             $psiCt.EnvironmentVariables["TMP"] = $fakeOrigTemp
-            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR", "CRB_TEST_FIXED_TEMP_DIR")) {
+            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR")) {
                 if ($psiCt.EnvironmentVariables.ContainsKey($rmVar)) { $psiCt.EnvironmentVariables.Remove($rmVar) }
             }
             $procCt = [System.Diagnostics.Process]::Start($psiCt)
@@ -195,7 +194,6 @@ exit 0
             Assert-Equal $parsed.args[2] "space val" "14a space arg mismatch"
             Assert-True ($parsed.TEMP.StartsWith("${userTestsDir}\CtDemo-", [System.StringComparison]::OrdinalIgnoreCase)) "TEMP not redirected: $($parsed.TEMP)"
             Assert-Equal $parsed.TMP $parsed.TEMP "TMP != TEMP"
-            Assert-Equal $parsed.CRB_FIXED $fakeOrigTemp "CRB_TEST_FIXED_TEMP_DIR mismatch"
             Assert-Equal $parsed.AGY_FIXED $fakeOrigTemp "AGY_TEST_FIXED_TEMP_DIR mismatch"
             Assert-Equal $parsed.ACTIVE "1" "AGY_TEST_RAM_SCRATCH_ACTIVE must be 1"
 
@@ -227,7 +225,7 @@ exit 0
         try {
             [System.IO.Directory]::CreateDirectory($fakeOrigTemp) | Out-Null
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($probePy, "import json, os, sys`nprint(json.dumps({'args': sys.argv[1:], 'TEMP': os.environ.get('TEMP'), 'TMP': os.environ.get('TMP'), 'CRB_FIXED': os.environ.get('CRB_TEST_FIXED_TEMP_DIR'), 'AGY_FIXED': os.environ.get('AGY_TEST_FIXED_TEMP_DIR'), 'ACTIVE': os.environ.get('AGY_TEST_RAM_SCRATCH_ACTIVE')}))`n", $utf8NoBom)
+            [System.IO.File]::WriteAllText($probePy, "import json, os, sys`nprint(json.dumps({'args': sys.argv[1:], 'TEMP': os.environ.get('TEMP'), 'TMP': os.environ.get('TMP'), 'AGY_FIXED': os.environ.get('AGY_TEST_FIXED_TEMP_DIR'), 'ACTIVE': os.environ.get('AGY_TEST_RAM_SCRATCH_ACTIVE')}))`n", $utf8NoBom)
 
             $dataDir = Get-CrbDataDir
             $cfgPath = Join-Path $dataDir "config.json"
@@ -248,7 +246,6 @@ exit 0
 
 `$env:AGY_TEST_RAM_SCRATCH_ACTIVE = '1'
 `$env:AGY_TEST_FIXED_TEMP_DIR = 'C:\pre_fixed'
-`$env:CRB_TEST_FIXED_TEMP_DIR = 'C:\pre_fixed'
 
 [Console]::Out.WriteLine('---CRB_T14B2_BEGIN---'); [Console]::Out.Flush()
 & '$invokeTestScript' -ProjectName 'CtReentrant' -MinFreeMB 1 -SkipMemWarmup -- '$pyExe' '$probePy'
@@ -257,7 +254,6 @@ exit 0
 
 Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue
 Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
-Remove-Item Env:\CRB_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
 
 [Console]::Out.WriteLine('---CRB_T14B4_BEGIN---'); [Console]::Out.Flush()
 & '$invokeTestScript' -ProjectName 'CtEstFlags' -MinFreeMB 1 -EstimatedRamDiskMB 64 -AdditionalRamTargetMB 256 -AdditionalRamMinMB 128 -SkipMemWarmup -- '$pyExe' '$probePy' 'est'
@@ -283,7 +279,7 @@ exit 0
             $psiCt.EnvironmentVariables["ANTIGRAVITY_APP_DATA_DIR"] = $appData
             $psiCt.EnvironmentVariables["TEMP"] = $fakeOrigTemp
             $psiCt.EnvironmentVariables["TMP"] = $fakeOrigTemp
-            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR", "CRB_TEST_FIXED_TEMP_DIR")) {
+            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR")) {
                 if ($psiCt.EnvironmentVariables.ContainsKey($rmVar)) { $psiCt.EnvironmentVariables.Remove($rmVar) }
             }
             $procCt = [System.Diagnostics.Process]::Start($psiCt)
@@ -320,7 +316,7 @@ exit 0
             $b2 = $Matches[1]
             $reJson = ($b2 -split "`r?`n" | Where-Object { $_.Trim() -match '^\{.*\}$' } | Select-Object -Last 1) | ConvertFrom-Json
             Assert-Equal $reJson.TEMP $fakeOrigTemp "Re-entrant Invoke-CachedTest must keep outer TEMP"
-            Assert-Equal $reJson.CRB_FIXED "C:\pre_fixed" "Re-entrant Invoke-CachedTest must preserve CRB_TEST_FIXED_TEMP_DIR"
+            Assert-Equal $reJson.AGY_FIXED "C:\pre_fixed" "Re-entrant Invoke-CachedTest must preserve AGY_TEST_FIXED_TEMP_DIR"
 
             Assert-True ($resOut -match '(?s)---CRB_T14B4_BEGIN---\r?\n(.*?)\r?\n---CRB_T14B4_END---') "Missing T14B4 block: $resOut"
             $b4 = $Matches[1]
@@ -408,7 +404,7 @@ exit `$LASTEXITCODE
             $psiRet.EnvironmentVariables["ANTIGRAVITY_APP_DATA_DIR"] = $appData
             $psiRet.EnvironmentVariables["TEMP"] = $fakeOrigTemp
             $psiRet.EnvironmentVariables["TMP"] = $fakeOrigTemp
-            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR", "CRB_TEST_FIXED_TEMP_DIR", "AGY_TEST_ALWAYS_CLEAN")) {
+            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR", "AGY_TEST_ALWAYS_CLEAN")) {
                 if ($psiRet.EnvironmentVariables.ContainsKey($rmVar)) { $psiRet.EnvironmentVariables.Remove($rmVar) }
             }
             $procRet = [System.Diagnostics.Process]::Start($psiRet)
@@ -449,7 +445,7 @@ exit `$LASTEXITCODE
             $psiEnvClean.EnvironmentVariables["TEMP"] = $fakeOrigTemp
             $psiEnvClean.EnvironmentVariables["TMP"] = $fakeOrigTemp
             $psiEnvClean.EnvironmentVariables["AGY_TEST_ALWAYS_CLEAN"] = "1"
-            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR", "CRB_TEST_FIXED_TEMP_DIR")) {
+            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR")) {
                 if ($psiEnvClean.EnvironmentVariables.ContainsKey($rmVar)) { $psiEnvClean.EnvironmentVariables.Remove($rmVar) }
             }
             $procEnvClean = [System.Diagnostics.Process]::Start($psiEnvClean)
@@ -484,7 +480,6 @@ finally {
     if ($null -eq $savedTemp) { Remove-Item Env:\TEMP -ErrorAction SilentlyContinue } else { $env:TEMP = $savedTemp }
     if ($null -eq $savedTmp) { Remove-Item Env:\TMP -ErrorAction SilentlyContinue } else { $env:TMP = $savedTmp }
     if ($null -eq $savedAgyFixedTemp) { Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue } else { $env:AGY_TEST_FIXED_TEMP_DIR = $savedAgyFixedTemp }
-    if ($null -eq $savedCrbFixedTemp) { Remove-Item Env:\CRB_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue } else { $env:CRB_TEST_FIXED_TEMP_DIR = $savedCrbFixedTemp }
     if ($null -eq $savedAgyScratchActive) { Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue } else { $env:AGY_TEST_RAM_SCRATCH_ACTIVE = $savedAgyScratchActive }
     if ($null -eq $savedPyNoBytecode) { Remove-Item Env:\PYTHONDONTWRITEBYTECODE -ErrorAction SilentlyContinue } else { $env:PYTHONDONTWRITEBYTECODE = $savedPyNoBytecode }
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue

@@ -5,7 +5,7 @@ import {
   ELEVATED_EXIT_CODES,
   REQUIRED_ELEVATED_PROTOCOL_VERSION,
   createElevatedIpcClient,
-  encodeProvisionerWireArgs as encodeSharedProvisionerWireArgs,
+  encodePowerShellWireArgs as encodeSharedPowerShellWireArgs,
   inspectElevatedRuntime,
 } from '../../shared/js/elevatedClient.mjs';
 import { readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
@@ -56,7 +56,7 @@ export function encodeProvisionerWireArgs(psArgs) {
   if (!Array.isArray(psArgs)) {
     throw new Error('Provisioner arguments must be an array.');
   }
-  return encodeSharedProvisionerWireArgs(psArgs, { knownSwitches: KNOWN_PROVISIONER_SWITCHES });
+  return encodeSharedPowerShellWireArgs(psArgs, { knownSwitches: KNOWN_PROVISIONER_SWITCHES });
 }
 
 function escapePsSingleQuoted(value) {

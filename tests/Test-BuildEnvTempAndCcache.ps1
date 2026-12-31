@@ -27,7 +27,6 @@ $savedExecData = $env:ANTIGRAVITY_EXECUTABLE_DATA_DIR
 $savedTemp = $env:TEMP
 $savedTmp = $env:TMP
 $savedAgyFixedTemp = $env:AGY_TEST_FIXED_TEMP_DIR
-$savedCrbFixedTemp = $env:CRB_TEST_FIXED_TEMP_DIR
 $savedAgyScratchActive = $env:AGY_TEST_RAM_SCRATCH_ACTIVE
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_bew_tc_" + [Guid]::NewGuid().ToString("N"))
@@ -296,7 +295,7 @@ if (`$lockName -notmatch '^\d+-\d+-test-[0-9a-f]{8}\.json`$') { throw "Unexpecte
 if (`$lockObj.kind -ne 'test' -or `$lockObj.project -ne 'My_Test_Proj' -or `$lockObj.userKey -ne '$userKey') { throw "Unexpected lock JSON: `$(`$lockObj | ConvertTo-Json -Compress)" }
 if (`$lockObj.runDir -ne [System.IO.Path]::GetFileName(`$h.RunDir)) { throw 'runDir mismatch in lock JSON' }
 if (`$env:TEMP -ne `$h.RunDir -or `$env:TMP -ne `$h.RunDir) { throw 'TEMP/TMP not redirected to RunDir' }
-if (`$env:CRB_TEST_FIXED_TEMP_DIR -ne '$fakeOrigTemp' -or `$env:AGY_TEST_FIXED_TEMP_DIR -ne '$fakeOrigTemp') { throw 'FIXED_TEMP_DIR not set to origTemp' }
+if (`$env:AGY_TEST_FIXED_TEMP_DIR -ne '$fakeOrigTemp') { throw 'AGY_TEST_FIXED_TEMP_DIR not set to origTemp' }
 if (`$env:AGY_TEST_RAM_SCRATCH_ACTIVE -ne '1') { throw 'AGY_TEST_RAM_SCRATCH_ACTIVE not set to 1' }
 
 `$hRe = Enter-CrbTestRamScratch -ProjectName 'NestedProj' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup
@@ -310,7 +309,7 @@ if ([System.IO.File]::Exists(`$h.LockPath)) { throw 'LockPath not removed by Exi
 if ([System.IO.Directory]::Exists(`$h.RunDir)) { throw 'RunDir not removed by Exit-CrbTestRamScratch' }
 if (`$env:TEMP -ne '$fakeOrigTemp' -or `$env:TMP -ne '$fakeOrigTemp') { throw 'TEMP/TMP not restored' }
 if (`$null -ne `$env:AGY_TEST_RAM_SCRATCH_ACTIVE) { throw 'AGY_TEST_RAM_SCRATCH_ACTIVE not restored to null' }
-if (`$null -ne `$env:CRB_TEST_FIXED_TEMP_DIR -or `$null -ne `$env:AGY_TEST_FIXED_TEMP_DIR) { throw 'FIXED_TEMP_DIR not restored to null' }
+if (`$null -ne `$env:AGY_TEST_FIXED_TEMP_DIR) { throw 'AGY_TEST_FIXED_TEMP_DIR not restored to null' }
 Write-Output 'CRB_TEST_ENV_HAPPY_OK'
 "@
             $happyRes = Invoke-InProcessPowerShell -ScriptText $happyScript -EnvOverrides @{
@@ -320,13 +319,11 @@ Write-Output 'CRB_TEST_ENV_HAPPY_OK'
                 GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
                 AGY_TEST_FIXED_TEMP_DIR     = $null
-                CRB_TEST_FIXED_TEMP_DIR     = $null
             }
             Assert-Equal $happyRes.ExitCode 0 "CrbTestEnv happy path failed: $($happyRes.Output)"
             Assert-True ($happyRes.Output -match 'CRB_TEST_ENV_HAPPY_OK') "Missing CRB_TEST_ENV_HAPPY_OK: $($happyRes.Output)"
 
             $preAgyFixed = Join-Path $case12Root "pre_agy_fixed"
-            $preCrbFixed = Join-Path $case12Root "pre_crb_fixed"
             $preserveScript = @"
 `$ErrorActionPreference = 'Stop'
 . '$buildEnvScript'
@@ -334,12 +331,11 @@ Write-Output 'CRB_TEST_ENV_HAPPY_OK'
 try {
     if (-not `$h.Active) { throw 'Expected Active=true' }
     if (`$env:AGY_TEST_FIXED_TEMP_DIR -ne '$preAgyFixed') { throw "AGY_TEST_FIXED_TEMP_DIR overwritten: `$env:AGY_TEST_FIXED_TEMP_DIR" }
-    if (`$env:CRB_TEST_FIXED_TEMP_DIR -ne '$preCrbFixed') { throw "CRB_TEST_FIXED_TEMP_DIR overwritten: `$env:CRB_TEST_FIXED_TEMP_DIR" }
 }
 finally {
     Exit-CrbTestRamScratch -Handle `$h
 }
-if (`$env:AGY_TEST_FIXED_TEMP_DIR -ne '$preAgyFixed' -or `$env:CRB_TEST_FIXED_TEMP_DIR -ne '$preCrbFixed') { throw 'Pre-existing FIXED_TEMP_DIR altered on exit' }
+if (`$env:AGY_TEST_FIXED_TEMP_DIR -ne '$preAgyFixed') { throw 'Pre-existing AGY_TEST_FIXED_TEMP_DIR altered on exit' }
 Write-Output 'PRESERVE_FIXED_OK'
 "@
             $presRes = Invoke-InProcessPowerShell -ScriptText $preserveScript -EnvOverrides @{
@@ -349,7 +345,6 @@ Write-Output 'PRESERVE_FIXED_OK'
                 GITHUB_ACTIONS              = $null
                 AGY_TEST_RAM_SCRATCH_ACTIVE = $null
                 AGY_TEST_FIXED_TEMP_DIR     = $preAgyFixed
-                CRB_TEST_FIXED_TEMP_DIR     = $preCrbFixed
             }
             Assert-Equal $presRes.ExitCode 0 "FIXED_TEMP preservation failed: $($presRes.Output)"
             Assert-True ($presRes.Output -match 'PRESERVE_FIXED_OK') "Missing PRESERVE_FIXED_OK: $($presRes.Output)"
@@ -838,7 +833,6 @@ finally {
     if ($null -eq $savedTemp) { Remove-Item Env:\TEMP -ErrorAction SilentlyContinue } else { $env:TEMP = $savedTemp }
     if ($null -eq $savedTmp) { Remove-Item Env:\TMP -ErrorAction SilentlyContinue } else { $env:TMP = $savedTmp }
     if ($null -eq $savedAgyFixedTemp) { Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue } else { $env:AGY_TEST_FIXED_TEMP_DIR = $savedAgyFixedTemp }
-    if ($null -eq $savedCrbFixedTemp) { Remove-Item Env:\CRB_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue } else { $env:CRB_TEST_FIXED_TEMP_DIR = $savedCrbFixedTemp }
     if ($null -eq $savedAgyScratchActive) { Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue } else { $env:AGY_TEST_RAM_SCRATCH_ACTIVE = $savedAgyScratchActive }
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

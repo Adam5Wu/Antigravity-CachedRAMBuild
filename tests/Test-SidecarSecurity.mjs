@@ -70,7 +70,7 @@ import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 function getFixedTempRoot() {
-  const fixed = (process.env.CRB_TEST_FIXED_TEMP_DIR || process.env.AGY_TEST_FIXED_TEMP_DIR || '').trim();
+  const fixed = (process.env.AGY_TEST_FIXED_TEMP_DIR || '').trim();
   const base = fixed || os.tmpdir();
   fs.mkdirSync(base, { recursive: true });
   return base;

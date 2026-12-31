@@ -25,10 +25,7 @@ Initialize-CrbTestCounters
 $script:IsCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_va_" + [Guid]::NewGuid().ToString("N"))
-$fixedTempBase = if (-not [string]::IsNullOrWhiteSpace($env:CRB_TEST_FIXED_TEMP_DIR)) {
-    $env:CRB_TEST_FIXED_TEMP_DIR.Trim()
-}
-elseif (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) {
+$fixedTempBase = if (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) {
     $env:AGY_TEST_FIXED_TEMP_DIR.Trim()
 }
 else {

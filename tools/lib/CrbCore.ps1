@@ -15,7 +15,6 @@ $script:CrbProjectsMutexName = "Local\Crb-ProjectsJson"
 $script:CrbConfigMutexName = "Local\Crb-ConfigJson"
 $script:CrbBuildMutexPrefix = "Local\Antigravity-CRB-Build-"
 $script:CrbPioDepsMutexPrefix = "Local\Crb-PioDeps-"
-$script:CrbVmWarmupMutexName = "Local\Crb-VmWarmup"
 $script:ManualBuildGuideName = "Manual-Build-Guide.md"
 
 # ==============================================================================

@@ -22,10 +22,7 @@ Initialize-CrbTestCounters
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_mig_" + [Guid]::NewGuid().ToString("N"))
 $testStageBase = Join-Path $testRoot "test_stage_base"
-$fixedTempBase = if (-not [string]::IsNullOrWhiteSpace($env:CRB_TEST_FIXED_TEMP_DIR)) {
-    $env:CRB_TEST_FIXED_TEMP_DIR.Trim()
-}
-elseif (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) {
+$fixedTempBase = if (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) {
     $env:AGY_TEST_FIXED_TEMP_DIR.Trim()
 }
 else {
@@ -529,7 +526,7 @@ Write-Output 'R3_PROVISIONER_OK'
             $testRootDriveInfo = New-Object System.IO.DriveInfo("${testRootDriveLtr}:\")
             if (($testRootDriveInfo.DriveType -eq [System.IO.DriveType]::Ram) -or
                 (([int]$testRootDriveInfo.DriveType) -eq 6) -or
-                ((-not [string]::IsNullOrWhiteSpace($env:CRB_TEST_FIXED_TEMP_DIR)) -and ($testRootDriveLtr -ne $fixedRootDriveLtr))) {
+                ((-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) -and ($testRootDriveLtr -ne $fixedRootDriveLtr))) {
                 Assert-Throws {
                     Assert-SafeOnDiskStagingDir -StagingDir (Join-Path $testRoot "ram_ondisk_rejected")
                 } "disallowed drive type|Win32_Volume\.DriveType=6|virtual RAMDisk" "OnDisk staging on live RAMDisk must be rejected"

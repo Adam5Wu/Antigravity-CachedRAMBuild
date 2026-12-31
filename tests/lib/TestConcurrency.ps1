@@ -32,9 +32,6 @@ function Invoke-WithTestFileLock {
     $lockDir = if (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_FIXED_TEMP_DIR)) {
         $env:AGY_TEST_FIXED_TEMP_DIR.Trim()
     }
-    elseif (-not [string]::IsNullOrWhiteSpace($env:CRB_TEST_FIXED_TEMP_DIR)) {
-        $env:CRB_TEST_FIXED_TEMP_DIR.Trim()
-    }
     else {
         [System.IO.Path]::GetTempPath()
     }
@@ -165,7 +162,7 @@ function Get-FreeTestDriveLetters {
     $candidates = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-    $poolRaw = $env:CRB_TEST_DRIVE_POOL
+    $poolRaw = $env:AGY_TEST_DRIVE_POOL
     if (-not [string]::IsNullOrWhiteSpace($poolRaw)) {
         foreach ($m in [regex]::Matches($poolRaw.ToUpperInvariant(), '[A-Z]')) {
             if ($seen.Add($m.Value)) {

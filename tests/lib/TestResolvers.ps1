@@ -54,7 +54,25 @@ function Resolve-PyserialPython {
     [CmdletBinding()]
     param()
 
-    return (Resolve-PythonToolCommand -RequireModule 'serial' -Optional)
+    $pioCandidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:PLATFORMIO_CORE_DIR)) {
+        $pioCandidates.Add((Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $pioCandidates.Add((Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe'))
+        $pioCandidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\versions\platformio\Scripts\python.exe'))
+        $pioCandidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\platformio\Scripts\python.exe'))
+        $pioCandidates.Add((Join-Path $env:USERPROFILE 'pipx\venvs\platformio\Scripts\python.exe'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+        $pioCandidates.Add((Join-Path $env:APPDATA 'uv\tools\platformio\Scripts\python.exe'))
+    }
+
+    return (Resolve-PythonToolCommand `
+        -ExtraEnvVars @('SERIAL_MONITOR_PYTHON') `
+        -ExtraCandidates ([string[]]@($pioCandidates.ToArray())) `
+        -RequireModule 'serial' `
+        -Optional)
 }
 
 $script:CrbArgProbeSource = @'

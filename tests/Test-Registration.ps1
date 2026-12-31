@@ -147,6 +147,9 @@ try {
         )) {
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir $excludedRel))) "Production bundle must exclude High-IL artifact '$excludedRel'"
         }
+        foreach ($excludedDocRel in @("SLoC.md", "sloc.config.json")) {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir $excludedDocRel))) "Copy mode must exclude '$excludedDocRel'"
+        }
 
         $sidecarCfg = [System.IO.File]::ReadAllText((Join-Path $mgrDir "sidecar.json"), $utf8NoBom) | ConvertFrom-Json
         Assert-Equal ([string]$sidecarCfg.args[0]) "main.mjs" "Copy mode sidecar.json args[0] must be relative main.mjs"
@@ -279,7 +282,7 @@ try {
         )) {
             Assert-True ([System.IO.File]::Exists((Join-Path $unpackedDir $zipRequired))) "Release zip missing '$zipRequired'"
         }
-        foreach ($zipExcluded in @(".git", "tests", "scripts", "TODO.md", "shared\test", "shared\py")) {
+        foreach ($zipExcluded in @(".git", "tests", "scripts", "TODO.md", "SLoC.md", "sloc.config.json", "shared\test", "shared\py")) {
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $unpackedDir $zipExcluded))) "Release zip must exclude '$zipExcluded'"
         }
         $zipPngs = @(Get-ChildItem -LiteralPath $unpackedDir -Filter "*.png" -Recurse -File)
