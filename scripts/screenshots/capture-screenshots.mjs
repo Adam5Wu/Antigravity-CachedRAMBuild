@@ -120,6 +120,7 @@ async function main() {
       viewport: { width: 440, height: 720 },
     });
 
+    const FROZEN_NOW_MS = Date.parse('2026-12-30T10:16:00.000Z');
     const dashboardShots = await capturePanelThemes({
       browser,
       url: baseUrl,
@@ -132,6 +133,12 @@ async function main() {
       checkOnly: true,
       artifactName: 'crb-dashboard',
       themes,
+      beforeGoto: async (page) => {
+        await page.addInitScript(`(() => {
+          const fixedNow = ${FROZEN_NOW_MS};
+          Date.now = () => fixedNow;
+        })();`);
+      },
       setupPage: async (page) => {
         await page.waitForSelector('#view-active:not(.hidden)', { visible: true });
       },
@@ -139,6 +146,7 @@ async function main() {
         const info = await page.evaluate(() => {
           const panelVersion = document.getElementById('panel-version')?.textContent?.trim() || '';
           const buildsRows = document.querySelectorAll('#builds-list .item-row').length;
+          const guideButtons = document.querySelectorAll('#builds-list [data-role="guide"]').length;
           const testsRows = document.querySelectorAll('#tests-list .item-row').length;
           const pluginsRows = document.querySelectorAll('#plugins-list .item-row').length;
           const elevHidden = Boolean(document.getElementById('elev-compat-banner')?.classList.contains('hidden'));
@@ -146,10 +154,16 @@ async function main() {
           const aclWarnHidden = Boolean(document.getElementById('acl-drift-warn')?.classList.contains('hidden'));
           const legendText = document.getElementById('usage-legend')?.textContent || '';
           const buildsText = document.getElementById('builds-list')?.textContent || '';
+          const countdownText =
+            document.querySelector('#tests-list [data-role="pin"].is-countdown .test-pin-idle-label')?.textContent?.trim() || '';
+          const pinnedBtnText =
+            document.querySelector('#tests-list [data-role="pin"].is-pinned .test-pin-idle-label')?.textContent?.trim() || '';
+          const testLocksBadgeText = document.getElementById('test-locks-badge')?.textContent?.trim() || '';
           const overflow = document.documentElement.scrollWidth > window.innerWidth;
           return {
             panelVersion,
             buildsRows,
+            guideButtons,
             testsRows,
             pluginsRows,
             elevHidden,
@@ -157,18 +171,25 @@ async function main() {
             aclWarnHidden,
             legendText,
             buildsText,
+            countdownText,
+            pinnedBtnText,
+            testLocksBadgeText,
             overflow,
           };
         });
         assert.equal(info.panelVersion, EXPECTED_PANEL_VERSION, `${theme}: unexpected #panel-version`);
         assert.equal(info.buildsRows, 4, `${theme}: expected 4 build rows`);
-        assert.equal(info.testsRows, 2, `${theme}: expected 2 test rows`);
+        assert.equal(info.guideButtons, 3, `${theme}: expected 3 Guide buttons on showcase builds`);
+        assert.equal(info.testsRows, 3, `${theme}: expected 3 test rows`);
         assert.equal(info.pluginsRows, 1, `${theme}: expected 1 plugin row`);
         assert.equal(info.elevHidden, true, `${theme}: #elev-compat-banner must be hidden`);
         assert.equal(info.updateHidden, true, `${theme}: #plugin-update-banner must be hidden`);
         assert.equal(info.aclWarnHidden, true, `${theme}: #acl-drift-warn must be hidden`);
         assert.ok(info.legendText.includes('Cached Builds'), `${theme}: legend missing Cached Builds`);
         assert.ok(info.legendText.includes('Test Runs'), `${theme}: legend missing Test Runs`);
+        assert.equal(info.countdownText, '05:42', `${theme}: expected deterministic 05:42 countdown`);
+        assert.equal(info.pinnedBtnText, 'Pinned', `${theme}: expected Pinned button state`);
+        assert.equal(info.testLocksBadgeText, '1 active · 1 pinned', `${theme}: expected mixed test locks badge`);
         for (const proj of ['firmware-app', 'sensor-lib', 'rust-cli', 'old-demo']) {
           assert.ok(info.buildsText.includes(proj), `${theme}: missing expected build ${proj}`);
         }
@@ -203,6 +224,7 @@ async function main() {
           const warmupTargetVal = document.getElementById('set-warmup-target')?.value ?? '';
           const aclWarnHidden = Boolean(document.getElementById('acl-drift-warn')?.classList.contains('hidden'));
           const elevHidden = Boolean(document.getElementById('elev-compat-banner')?.classList.contains('hidden'));
+          const manualReadmeRemoved = document.getElementById('set-manual-readme') === null;
           const overflow = document.documentElement.scrollWidth > window.innerWidth;
           return {
             panelVersion,
@@ -213,6 +235,7 @@ async function main() {
             warmupTargetVal,
             aclWarnHidden,
             elevHidden,
+            manualReadmeRemoved,
             overflow,
           };
         });
@@ -224,6 +247,7 @@ async function main() {
         assert.equal(info.warmupTargetVal, '2048', `${theme}: unexpected #set-warmup-target value`);
         assert.equal(info.aclWarnHidden, true, `${theme}: #acl-drift-warn must be hidden`);
         assert.equal(info.elevHidden, true, `${theme}: #elev-compat-banner must be hidden`);
+        assert.equal(info.manualReadmeRemoved, true, `${theme}: #set-manual-readme must be removed`);
         assert.equal(info.overflow, false, `${theme}: settings horizontal overflow detected`);
       },
     });

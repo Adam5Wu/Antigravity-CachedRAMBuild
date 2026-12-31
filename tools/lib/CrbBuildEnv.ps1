@@ -2,7 +2,7 @@
 Set-StrictMode -Version Latest
 
 # ==============================================================================
-# Git info/exclude, Manual Build Readme & Unified Build Environment Preparation
+# Manual Build Guide & Unified Build Environment Preparation
 # ==============================================================================
 
 function Get-ProjectDanglingRamJunctions {
@@ -51,67 +51,6 @@ function Get-ProjectDanglingRamJunctions {
     return @($existing | Where-Object { -not $_.IsLive })
 }
 
-function Add-GitExcludePattern {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$GitCommonDir,
-
-        [Parameter(Mandatory = $false)]
-        [string]$Pattern = $script:ManualBuildReadmeExcludePattern
-    )
-
-    if ([string]::IsNullOrWhiteSpace($GitCommonDir) -or (-not [System.IO.Directory]::Exists($GitCommonDir))) {
-        return $false
-    }
-
-    $infoDir = Join-CrbPath $GitCommonDir "info"
-    if (-not [System.IO.Directory]::Exists($infoDir)) {
-        [System.IO.Directory]::CreateDirectory($infoDir) | Out-Null
-    }
-
-    $excludePath = Join-CrbPath $infoDir "exclude"
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $existingText = ""
-    if ([System.IO.File]::Exists($excludePath)) {
-        $existingText = [System.IO.File]::ReadAllText($excludePath, $utf8NoBom)
-        $lines = $existingText -split '\r?\n'
-        foreach ($line in $lines) {
-            if ($line.Trim() -ceq $Pattern) {
-                return $false
-            }
-        }
-    }
-
-    $prefix = if (($existingText.Length -gt 0) -and (-not $existingText.EndsWith("`n"))) { "`n" } else { "" }
-    $newText = $existingText + $prefix + $Pattern + "`n"
-    if ($existingText -ceq $newText) {
-        return $false
-    }
-
-    Write-TextFileAtomicUtf8NoBom -Path $excludePath -Content $newText
-    return $true
-}
-
-function Remove-ProjectManualBuildReadme {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$ProjectRoot
-    )
-
-    if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
-        return $false
-    }
-
-    $readmePath = Join-CrbPath (Resolve-NormalizedPath -Path $ProjectRoot) $script:ManualBuildReadmeName
-    if ([System.IO.File]::Exists($readmePath)) {
-        [System.IO.File]::Delete($readmePath)
-        return $true
-    }
-    return $false
-}
-
 function Get-ManualBuildStackSnippets {
     [CmdletBinding()]
     param(
@@ -127,6 +66,8 @@ function Get-ManualBuildStackSnippets {
         [Parameter(Mandatory = $true)]
         [string[]]$RedirectedDirs
     )
+
+    $escapedInvoke = $InvokeScript.Replace("'", "''")
 
     $rawToolName = switch ($StackInfo.Stack) {
         "PlatformIO" { "``pio``" }
@@ -156,55 +97,55 @@ function Get-ManualBuildStackSnippets {
     switch ($StackInfo.Stack) {
         "PlatformIO" {
             $cmdLines.Add("# Build firmware (heals $NormRam junctions, pools lib_deps, enables ccache)")
-            $cmdLines.Add("& `"$InvokeScript`" -- pio run")
+            $cmdLines.Add("& '$escapedInvoke' -- pio run")
             if ($StackInfo.HasFilesystem) {
                 $cmdLines.Add("")
                 $cmdLines.Add("# Build LittleFS filesystem image")
-                $cmdLines.Add("& `"$InvokeScript`" -- pio run -t buildfs")
+                $cmdLines.Add("& '$escapedInvoke' -- pio run -t buildfs")
             }
             $cmdLines.Add("")
             $cmdLines.Add("# Clean build outputs (fullclean safely preserves ${NormRam}\cache\deps\)")
-            $cmdLines.Add("& `"$InvokeScript`" -- pio run -t clean")
-            $cmdLines.Add("& `"$InvokeScript`" -- pio run -t fullclean")
+            $cmdLines.Add("& '$escapedInvoke' -- pio run -t clean")
+            $cmdLines.Add("& '$escapedInvoke' -- pio run -t fullclean")
             $cmdLines.Add("")
             $cmdLines.Add("# Refresh floating-branch lib_deps pool / bypass ccache for one run")
-            $cmdLines.Add("& `"$InvokeScript`" -RefreshDeps -- pio run")
-            $cmdLines.Add("& `"$InvokeScript`" -NoCache -- pio run")
+            $cmdLines.Add("& '$escapedInvoke' -RefreshDeps -- pio run")
+            $cmdLines.Add("& '$escapedInvoke' -NoCache -- pio run")
             $extraStackNote = '*(When flashing via `upload` / `uploadfs`, pass `--disable-auto-clean` so PlatformIO does not wipe `.pio\build\` before flashing.)*'
         }
         "Cargo" {
             $cmdLines.Add("# Build, test, and clean (heals $NormRam junctions and uses sccache if installed)")
-            $cmdLines.Add("& `"$InvokeScript`" -- cargo build")
-            $cmdLines.Add("& `"$InvokeScript`" -- cargo test")
-            $cmdLines.Add("& `"$InvokeScript`" -- cargo clean")
+            $cmdLines.Add("& '$escapedInvoke' -- cargo build")
+            $cmdLines.Add("& '$escapedInvoke' -- cargo test")
+            $cmdLines.Add("& '$escapedInvoke' -- cargo clean")
         }
         "Meson" {
             $cmdLines.Add("# Configure, compile, and test (heals $NormRam junctions and enables ccache)")
-            $cmdLines.Add("& `"$InvokeScript`" -- meson setup builddir")
-            $cmdLines.Add("& `"$InvokeScript`" -- meson compile -C builddir")
-            $cmdLines.Add("& `"$InvokeScript`" -- meson test -C builddir")
+            $cmdLines.Add("& '$escapedInvoke' -- meson setup builddir")
+            $cmdLines.Add("& '$escapedInvoke' -- meson compile -C builddir")
+            $cmdLines.Add("& '$escapedInvoke' -- meson test -C builddir")
         }
         "CMake" {
             $cmdLines.Add("# Configure, build, and test (heals $NormRam junctions and enables ccache)")
-            $cmdLines.Add("& `"$InvokeScript`" -- cmake -B build")
-            $cmdLines.Add("& `"$InvokeScript`" -- cmake --build build")
-            $cmdLines.Add("& `"$InvokeScript`" -- ctest --test-dir build")
+            $cmdLines.Add("& '$escapedInvoke' -- cmake -B build")
+            $cmdLines.Add("& '$escapedInvoke' -- cmake --build build")
+            $cmdLines.Add("& '$escapedInvoke' -- ctest --test-dir build")
         }
         "PythonUv" {
             if ($StackInfo.HasPyprojectOrLock) {
                 $cmdLines.Add("# Sync virtualenv onto $NormRam and run tests")
-                $cmdLines.Add("& `"$InvokeScript`" -- uv sync")
-                $cmdLines.Add("& `"$InvokeScript`" -- uv run pytest")
+                $cmdLines.Add("& '$escapedInvoke' -- uv sync")
+                $cmdLines.Add("& '$escapedInvoke' -- uv run pytest")
             }
             else {
                 $cmdLines.Add("# Create virtualenv on $NormRam and install requirements")
-                $cmdLines.Add("& `"$InvokeScript`" -- uv venv")
-                $cmdLines.Add("& `"$InvokeScript`" -- uv pip install -r requirements.txt")
+                $cmdLines.Add("& '$escapedInvoke' -- uv venv")
+                $cmdLines.Add("& '$escapedInvoke' -- uv pip install -r requirements.txt")
             }
         }
         default {
             $cmdLines.Add("# Run your project build inside the RAMDisk-backed build environment (redirected: $($RedirectedDirs -join ', '))")
-            $cmdLines.Add("& `"$InvokeScript`" -- <build-command>")
+            $cmdLines.Add("& '$escapedInvoke' -- <build-command>")
         }
     }
 
@@ -216,7 +157,7 @@ function Get-ManualBuildStackSnippets {
     }
 }
 
-function Write-ProjectManualBuildReadme {
+function Write-ProjectManualBuildGuide {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -229,35 +170,51 @@ function Write-ProjectManualBuildReadme {
         [string]$RamDiskRoot,
 
         [Parameter(Mandatory = $false)]
-        [bool]$RamDiskAvailable = $true,
-
-        [Parameter(Mandatory = $false)]
         [string]$PluginToolsDir = (Split-Path -Parent $PSScriptRoot)
     )
-
-    if (-not $ProjectContext.IsGit) {
-        return $false
-    }
 
     $normProject = Resolve-NormalizedPath -Path $ProjectContext.ProjectRoot
     $dirs = @($RedirectedDirs | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($dirs.Count -eq 0) {
-        Remove-ProjectManualBuildReadme -ProjectRoot $normProject | Out-Null
         return $false
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace([string]$ProjectContext.GitCommonDir)) {
-        Add-GitExcludePattern -GitCommonDir $ProjectContext.GitCommonDir -Pattern $script:ManualBuildReadmeExcludePattern | Out-Null
     }
 
     $normRam = Resolve-RamDiskRoot -RamDiskRoot $RamDiskRoot
     $ramBuildRoot = Get-ProjectRamBuildRoot -ProjectKey $ProjectContext.ProjectKey -RamDiskRoot $normRam
+    if (-not (Test-AgyTestDirectoryNonReparse -Path $ramBuildRoot -RequireExists)) {
+        Write-Warning "Skipping manual build guide: RAMDisk build root '$ramBuildRoot' does not exist or is a reparse point."
+        return $false
+    }
+
+    $guidePath = Join-CrbPath $ramBuildRoot $script:ManualBuildGuideName
+    $guideBlocked = $false
+    try {
+        $guideAttrs = [System.IO.File]::GetAttributes($guidePath)
+        if ((($guideAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or
+            (($guideAttrs -band [System.IO.FileAttributes]::Directory) -ne 0)) {
+            $guideBlocked = $true
+        }
+    }
+    catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+        $guideBlocked = $false
+    }
+    catch {
+        $guideBlocked = $true
+    }
+    if ($guideBlocked) {
+        Write-Warning "Refusing to overwrite non-regular or reparse-point guide '$guidePath'."
+        return $false
+    }
+
     $stackInfo = Get-ProjectPrimaryBuildStack -ProjectRoot $normProject
     $dirListText = ($dirs | ForEach-Object { "``$_``" }) -join ", "
 
     $invokeScript = Join-CrbPath $PluginToolsDir "Invoke-CachedBuild.ps1"
     $enterScript = Join-CrbPath $PluginToolsDir "Enter-BuildEnv.ps1"
     $manageScript = Join-CrbPath $PluginToolsDir "Manage-BuildRamDisk.ps1"
+    $escapedProjectRoot = $normProject.Replace("'", "''")
+    $escapedEnterScript = $enterScript.Replace("'", "''")
+    $escapedManageScript = $manageScript.Replace("'", "''")
     $snippets = Get-ManualBuildStackSnippets -StackInfo $stackInfo -NormRam $normRam -InvokeScript $invokeScript -RedirectedDirs $dirs
 
     $titleTarget = if (-not [string]::IsNullOrWhiteSpace([string]$ProjectContext.WorktreeId)) {
@@ -270,23 +227,31 @@ function Write-ProjectManualBuildReadme {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("# Manual Build Guide ($titleTarget)")
     [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("> Auto-generated for this RAMDisk-backed Git project (locally ignored via ``.git/info/exclude``; do not commit).")
-    if (-not $RamDiskAvailable) {
-        [void]$sb.AppendLine(">")
-        [void]$sb.AppendLine("> **Note**: ``$normRam`` was not mounted when this guide was generated. Once ``$normRam`` is mounted, run ``& `"$manageScript`" -Attach -ProjectPath `".`"`` (or build via ``Invoke-CachedBuild.ps1``) to attach the build junctions.")
+    if ($ProjectContext.IsGit) {
+        [void]$sb.AppendLine("> Auto-generated inside RAMDisk build storage (``$ramBuildRoot``) for this Git project. No files are written to your source working tree.")
+    }
+    else {
+        [void]$sb.AppendLine("> Auto-generated inside RAMDisk build storage (``$ramBuildRoot``) for this project folder. No files are written to your source directory.")
     }
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("## Key Nuances")
     [void]$sb.AppendLine("- **Source on SSD, builds on RAMDisk (``$normRam``)**: Redirected dir(s) ($dirListText) are NTFS junctions into ``$ramBuildRoot``. Uncommitted source edits stay durable on SSD; build outputs clear on reboot and self-heal on demand when you build via the wrappers below.")
-    [void]$sb.AppendLine("- **Always build via the wrappers (especially after reboot)**: Do not run raw $($snippets.RawToolName) directly after a reboot before the junction target is recreated, and never run raw ``git worktree remove`` or PowerShell 5.1 ``Remove-Item`` on junctions.")
+    $cleanupWarning = if ($ProjectContext.IsGit) {
+        "never run raw ``git worktree remove`` or PowerShell 5.1 ``Remove-Item`` on junctions"
+    }
+    else {
+        "never run raw PowerShell 5.1 ``Remove-Item`` on junctions"
+    }
+    [void]$sb.AppendLine("- **Always build via the wrappers (especially after reboot)**: Do not run raw $($snippets.RawToolName) directly after a reboot before the junction target is recreated, and $cleanupWarning.")
     [void]$sb.AppendLine("- **Missing ``$normRam`` guard**: Wrappers fail fast if ``$normRam`` is unmounted. Pass ``-AllowSsdFallback`` only if you intentionally want an SSD build.")
     [void]$sb.AppendLine("- **VM Dynamic Memory warm-up**: ``Invoke-CachedBuild.ps1`` automatically warms up Hyper-V Dynamic Memory when enabled and free commit drops below threshold (auto-skipped for ``clean``/``upload``; pass ``-SkipMemWarmup`` to bypass).")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine("## Idiomatic Commands ($($stackInfo.DisplayName))")
     [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("Run from this project root in PowerShell:")
+    [void]$sb.AppendLine("This guide is stored under ``$ramBuildRoot``. Change to your project root (``$normProject``) and run in PowerShell:")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine('```powershell')
+    [void]$sb.AppendLine("Set-Location -LiteralPath '$escapedProjectRoot'")
     foreach ($cl in $snippets.CommandLines) {
         [void]$sb.AppendLine($cl)
     }
@@ -299,7 +264,8 @@ function Write-ProjectManualBuildReadme {
     [void]$sb.AppendLine("## Interactive Shell Session (Multiple Commands)")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine('```powershell')
-    [void]$sb.AppendLine(". `"$enterScript`"")
+    [void]$sb.AppendLine("Set-Location -LiteralPath '$escapedProjectRoot'")
+    [void]$sb.AppendLine(". '$escapedEnterScript'")
     [void]$sb.AppendLine('# Optional: pre-warm Hyper-V Dynamic Memory if enabled')
     [void]$sb.AppendLine('Invoke-VmMemoryWarmup')
     [void]$sb.AppendLine("# Run $($snippets.InteractiveExamples) directly")
@@ -309,16 +275,16 @@ function Write-ProjectManualBuildReadme {
     [void]$sb.AppendLine("## Manual Cleanup & Rollback")
     [void]$sb.AppendLine("")
     [void]$sb.AppendLine('```powershell')
+    [void]$sb.AppendLine("Set-Location -LiteralPath '$escapedProjectRoot'")
     [void]$sb.AppendLine('# Detach RAMDisk junctions (rollback to local SSD builds; preserves source files)')
-    [void]$sb.AppendLine("& `"$manageScript`" -Detach -ProjectPath `".`"")
+    [void]$sb.AppendLine("& '$escapedManageScript' -Detach -ProjectPath '.'")
     [void]$sb.AppendLine('```')
 
     $content = $sb.ToString() -replace "`r`n", "`n"
-    $readmePath = Join-CrbPath $normProject $script:ManualBuildReadmeName
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    if ([System.IO.File]::Exists($readmePath)) {
+    if ([System.IO.File]::Exists($guidePath)) {
         try {
-            $existing = [System.IO.File]::ReadAllText($readmePath, $utf8NoBom)
+            $existing = [System.IO.File]::ReadAllText($guidePath, $utf8NoBom)
             if ($existing -ceq $content) {
                 return $true
             }
@@ -326,7 +292,7 @@ function Write-ProjectManualBuildReadme {
         catch {}
     }
 
-    Write-TextFileAtomicUtf8NoBom -Path $readmePath -Content $content
+    Write-TextFileAtomicUtf8NoBom -Path $guidePath -Content $content
     return $true
 }
 
@@ -710,18 +676,15 @@ function Initialize-ProjectBuildEnv {
         -BuildDirs $BuildDirs `
         -ExtraDefaultBuildDirs $extraDefaults
 
-    [string[]]$finalJunctionedDirs = Repair-ProjectDanglingJunctions `
+    [string[]]$finalJunctionedDirs = [string[]]@(Repair-ProjectDanglingJunctions `
         -ProjectContext $ctx `
         -RamDiskRoot $normRam `
         -CandidateRelDirs $candidateDirs `
-        -InitialJunctionedDirs @($jRes.JunctionedDirs)
+        -InitialJunctionedDirs @($jRes.JunctionedDirs))
     [string[]]$finalSkippedDirs = [string[]]@($jRes.SkippedDirs)
 
-    if ($ramCfg.GenerateManualReadme) {
-        Write-ProjectManualBuildReadme -ProjectContext $ctx -RedirectedDirs $finalJunctionedDirs -RamDiskRoot $normRam -RamDiskAvailable $true -PluginToolsDir $toolsDir | Out-Null
-    }
-    else {
-        Remove-ProjectManualBuildReadme -ProjectRoot $ctx.ProjectRoot | Out-Null
+    if ($finalJunctionedDirs.Count -gt 0) {
+        Write-ProjectManualBuildGuide -ProjectContext $ctx -RedirectedDirs $finalJunctionedDirs -RamDiskRoot $normRam -PluginToolsDir $toolsDir | Out-Null
     }
 
     $envInfo = New-CrbRamDiskEnvOverrides -NormRam $normRam -ProjectRoot $ctx.ProjectRoot -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB -NoCache $effectiveNoCache -ConfiguredCcachePath $ramCfg.CcachePath -ToolsDir $toolsDir

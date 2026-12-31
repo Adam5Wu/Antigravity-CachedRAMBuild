@@ -158,7 +158,6 @@ export function createInstallActions({
           driveLetter,
           rootSubfolder: nextRootSubfolder,
           ccacheMaxSizeMB: prevCfg.build.ccacheMaxSizeMB,
-          generateManualReadme: prevCfg.build.generateManualReadme,
           oldDriveLetterForRefresh,
           relink:
             actionName === 'FinishPostRebootMount'
@@ -324,7 +323,6 @@ export function createInstallActions({
                 driveLetter: activeUpper,
                 rootSubfolder: prevCfg.build.rootSubfolder,
                 ccacheMaxSizeMB: prevCfg.build.ccacheMaxSizeMB,
-                generateManualReadme: prevCfg.build.generateManualReadme,
                 onMountedChange: (v) => {
                   elevMountedNewVolume = v;
                 },

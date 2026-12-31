@@ -831,6 +831,7 @@ code, pre, .mono {
 
 .item-main {
   min-width: 0;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -848,6 +849,25 @@ code, pre, .mono {
   word-break: break-word;
 }
 
+.item-name-link {
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font-weight: 600;
+  text-decoration: none;
+  transition: color 110ms ease, text-decoration-color 110ms ease;
+}
+
+.item-name-link:hover,
+.item-name-link:focus-visible {
+  color: var(--crb-info);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .item-sub {
   font-size: 11px;
   color: var(--crb-fg-muted);
@@ -859,6 +879,79 @@ code, pre, .mono {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.summary-badge.is-pinned {
+  background: color-mix(in srgb, var(--crb-primary) 18%, transparent);
+  color: var(--crb-primary);
+}
+
+.test-pin-btn {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 56px;
+  font-variant-numeric: tabular-nums;
+}
+
+.test-pin-progress {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--crb-info) 24%, transparent);
+  transform-origin: left center;
+  transform: scaleX(var(--pin-progress, 0));
+  pointer-events: none;
+  z-index: 0;
+  transition: transform 250ms linear;
+}
+
+.test-pin-btn.is-pinned {
+  border-color: color-mix(in srgb, var(--crb-primary) 55%, var(--crb-border));
+  background: color-mix(in srgb, var(--crb-primary) 14%, var(--crb-field));
+  color: var(--crb-primary);
+  font-weight: 600;
+}
+
+.btn.test-pin-btn.is-pinned:hover:not(:disabled),
+.btn.test-pin-btn.is-pinned:focus-visible:not(:disabled) {
+  border-color: color-mix(in srgb, var(--crb-warning) 65%, var(--crb-border));
+  background: color-mix(in srgb, var(--crb-warning) 14%, var(--crb-field));
+  color: var(--crb-warning);
+}
+
+.test-pin-btn.is-pinned .test-pin-progress {
+  opacity: 0;
+}
+
+.test-pin-stack {
+  position: relative;
+  z-index: 1;
+  display: inline-grid;
+  place-items: center;
+}
+
+.test-pin-idle-label,
+.test-pin-hover-label {
+  grid-area: 1 / 1;
+  transition: opacity 100ms ease;
+}
+
+.test-pin-hover-label {
+  opacity: 0;
+}
+
+.test-pin-btn:not(:disabled):hover .test-pin-idle-label,
+.test-pin-btn:not(:disabled):focus-visible .test-pin-idle-label {
+  opacity: 0;
+}
+
+.test-pin-btn:not(:disabled):hover .test-pin-hover-label,
+.test-pin-btn:not(:disabled):focus-visible .test-pin-hover-label {
+  opacity: 1;
 }
 
 .stack-chip {
@@ -979,6 +1072,12 @@ code, pre, .mono {
 .main-scroll.is-view-locked .card > * {
   opacity: 0.48;
   pointer-events: none;
+}
+
+.main-scroll.is-view-locked [data-readonly="1"] {
+  pointer-events: auto;
+  cursor: pointer;
+  opacity: 1;
 }
 
 .main-scroll.is-view-locked .settings-top-bar {

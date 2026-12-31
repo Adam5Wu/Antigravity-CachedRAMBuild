@@ -184,7 +184,6 @@ export async function finalizeVolumeOperation(
     driveLetter,
     rootSubfolder = '',
     ccacheMaxSizeMB = 2048,
-    generateManualReadme = true,
     tier = null,
     onMountedChange = null,
     ensureLayout = true,
@@ -265,7 +264,6 @@ export async function finalizeVolumeOperation(
           await runPsProjectJunctionHelper('relink-all', {
             oldRamRoot: relink.oldRamRoot,
             newRamRoot: relink.newRamRoot,
-            generateManualReadme,
           });
         }
       }
@@ -307,7 +305,7 @@ export async function finalizeVolumeOperation(
     elevatedState: null,
     message: 'Refreshing environment state…',
   });
-  const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+  const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false });
   finalizeUiJobSnapshot(snap);
   return { ok: true, ...(tier ? { tier } : {}), rebootRequired: Boolean(rebootRequired), state: snap };
 }

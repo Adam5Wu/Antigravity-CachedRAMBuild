@@ -14,7 +14,7 @@
 
     -Attach (optionally with -Migrate):
       - Attaches missing build-directory junctions (and heals dangling targets) on active projects,
-        writes .rambuild-meta.json, upserts projects.json, and writes/refreshes "!! Manual Build Readme !!.md".
+        writes .rambuild-meta.json, upserts projects.json, and writes/refreshes <RamBuildRoot>\Manual-Build-Guide.md.
       - Pass -Migrate to move non-empty SSD build dirs onto the active RAMDisk.
 
     -Prune:
@@ -22,8 +22,8 @@
         and have no live .build-locks\ (preserves cache\ and plugins\).
 
     -Detach:
-      - Cleanly unlinks all RAMDisk-targeted junctions and removes "!! Manual Build Readme !!.md" across
-        existing projects without touching source files (works in Dormant or unmounted states; blocked by live locks).
+      - Cleanly unlinks all RAMDisk-targeted junctions across existing projects without touching source files
+        (works in Dormant or unmounted states; blocked by live locks).
 
 .EXAMPLE
     & "...\Manage-BuildRamDisk.ps1"
@@ -386,6 +386,7 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
     $tempMB = 0.0
     $testsMB = 0.0
     $testLocksCount = 0
+    $pinnedTestLocksCount = 0
 
     if ($mounted) {
         try {
@@ -408,7 +409,9 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
         $testsUserPath = Get-CrbUserTestsDir -RamDiskRoot $targetRamRoot
         $testsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path $testsUserPath) / 1MB, 1)
         # Strictly read-only: NEVER prune during Status
-        $testLocksCount = @(Get-CrbTestLocks -RamDiskRoot $targetRamRoot).Count
+        $testLocks = @(Get-CrbTestLocks -RamDiskRoot $targetRamRoot)
+        $testLocksCount = $testLocks.Count
+        $pinnedTestLocksCount = @($testLocks | Where-Object { $_.Pinned }).Count
     }
 
     $liveJunctions = 0
@@ -471,7 +474,13 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
         Write-Host "==> RAMDisk '$targetRamRoot' status: $reason" -ForegroundColor Yellow
     }
 
-    Write-Host "    Projects  : $($existingProjects.Count) active | junctions: $liveJunctions live, $danglingJunctions dangling | live locks: $liveLocksCount | test locks: $testLocksCount" -ForegroundColor DarkGray
+    $testLocksDisplay = if ($pinnedTestLocksCount -gt 0) {
+        "$testLocksCount ($pinnedTestLocksCount pinned)"
+    }
+    else {
+        "$testLocksCount"
+    }
+    Write-Host "    Projects  : $($existingProjects.Count) active | junctions: $liveJunctions live, $danglingJunctions dangling | live locks: $liveLocksCount | test locks: $testLocksDisplay" -ForegroundColor DarkGray
     if ($orphans.Count -gt 0) {
         Write-Host "    Orphans   : $($orphans.Count) tree(s) (${orphanMB} MB) — run with -Prune to reclaim:" -ForegroundColor Yellow
         foreach ($o in $orphans) {
@@ -504,6 +513,7 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
             DanglingJunctions = $danglingJunctions
             LiveLocks         = $liveLocksCount
             TestLocks         = $testLocksCount
+            PinnedTestLocks   = $pinnedTestLocksCount
             OrphanCount       = $orphans.Count
             OrphanMB          = $orphanMB
             OrphanPaths       = @($orphans | ForEach-Object { $_.FullPath })
@@ -582,8 +592,6 @@ if ($Detach) {
                 Write-Host "    Detached junction '$($j.FullPath)' (was -> '$($j.Target)')" -ForegroundColor Yellow
             }
         }
-
-        Remove-ProjectManualBuildReadme -ProjectRoot $proj.ProjectRoot | Out-Null
 
         if ($proj.InProjectsJson -and ($projDetached -gt 0) -and (-not [string]::IsNullOrWhiteSpace([string]$proj.RamRoot))) {
             Set-CrbProjectEntry -ProjectContext $proj.Context -RamRoot ([string]$proj.RamRoot) -JunctionedDirs @() -Stack $proj.Stack | Out-Null
@@ -694,20 +702,11 @@ if ($Attach) {
             if ($jDirs.Count -gt 0) {
                 Write-ProjectRamMeta -ProjectContext $proj.Context -RamBuildRoot $res.RamBuildRoot -Stack $proj.Stack | Out-Null
                 Set-CrbProjectEntry -ProjectContext $proj.Context -RamRoot $targetRamRoot -JunctionedDirs $jDirs -Stack $proj.Stack | Out-Null
-                if ($ramCfg.GenerateManualReadme) {
-                    Write-ProjectManualBuildReadme `
-                        -ProjectContext $proj.Context `
-                        -RedirectedDirs $jDirs `
-                        -RamDiskRoot $targetRamRoot `
-                        -RamDiskAvailable $true `
-                        -PluginToolsDir $PSScriptRoot | Out-Null
-                }
-                else {
-                    Remove-ProjectManualBuildReadme -ProjectRoot $proj.ProjectRoot | Out-Null
-                }
-            }
-            else {
-                Remove-ProjectManualBuildReadme -ProjectRoot $proj.ProjectRoot | Out-Null
+                Write-ProjectManualBuildGuide `
+                    -ProjectContext $proj.Context `
+                    -RedirectedDirs $jDirs `
+                    -RamDiskRoot $targetRamRoot `
+                    -PluginToolsDir $PSScriptRoot | Out-Null
             }
 
             return [pscustomobject]@{

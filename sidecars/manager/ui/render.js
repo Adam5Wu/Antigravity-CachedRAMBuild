@@ -4,11 +4,157 @@ import { DELAYED_PROGRESS_MS, ELEV_INSTALL_URL, formatBytesMB } from './state.js
  * Cached RAM Build Side Pane — View Rendering & Snapshot Application.
  */
 
+const DEFAULT_TEST_RETAIN_MS = 600_000;
+
+function formatCountdownMmSs(remainingMs) {
+  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export function createRenderController(state, dock, modals, settings) {
-  const { doc, $, ui, handleTwoClickConfirm } = state;
-  const { isViewLocked, syncViewLockUi, clearPersistentDockError, failJobProgress, syncJobProgressView, runOperation } = dock;
+  const { doc, $, ui, env, win, now, apiPostJson, handleTwoClickConfirm } = state;
+  const {
+    isViewLocked,
+    syncViewLockUi,
+    clearPersistentDockError,
+    failJobProgress,
+    showCompactSuccessNotice,
+    syncJobProgressView,
+    runOperation,
+  } = dock;
   const { setRebuildConfirmOpen, refreshRebuildModalLocks, syncRebuildConfirmButtonState } = modals;
   const { populateSettingsFromSnapshot } = settings;
+
+  const setIntervalFn = env?.setInterval || globalThis.setInterval;
+  const clearIntervalFn = env?.clearInterval || globalThis.clearInterval;
+  let countdownEntries = [];
+  let countdownIntervalId = null;
+
+  function updateSingleCountdown(entry, nowMs) {
+    const remainingMs = Math.max(0, entry.expiresAtMs - nowMs);
+    const ratio = entry.totalMs > 0 ? Math.max(0, Math.min(1, remainingMs / entry.totalMs)) : 0;
+    entry.idleSpan.textContent = formatCountdownMmSs(remainingMs);
+    if (typeof entry.btn.style?.setProperty === 'function') {
+      entry.btn.style.setProperty('--pin-progress', ratio.toFixed(4));
+    }
+  }
+
+  function stopTestCountdownTicker() {
+    if (countdownIntervalId !== null) {
+      clearIntervalFn(countdownIntervalId);
+      countdownIntervalId = null;
+    }
+  }
+
+  function tickTestCountdowns() {
+    if (
+      !ui.paneVisible ||
+      ui.settingsOpen ||
+      ui.snapshot?.config?.state !== 'active' ||
+      countdownEntries.length === 0
+    ) {
+      stopTestCountdownTicker();
+      return;
+    }
+    const nowMs = now();
+    for (const entry of countdownEntries) {
+      updateSingleCountdown(entry, nowMs);
+    }
+  }
+
+  function syncTestCountdownTicker() {
+    const shouldRun = Boolean(
+      ui.paneVisible &&
+      !ui.settingsOpen &&
+      ui.snapshot?.config?.state === 'active' &&
+      countdownEntries.length > 0
+    );
+    if (!shouldRun) {
+      stopTestCountdownTicker();
+      return;
+    }
+    tickTestCountdowns();
+    if (countdownIntervalId === null) {
+      countdownIntervalId = setIntervalFn(tickTestCountdowns, 1000);
+    }
+  }
+
+  async function openFolder(payload) {
+    try {
+      await apiPostJson('/api/open-folder', payload);
+    } catch (err) {
+      failJobProgress({
+        title: 'Failed to Open Folder',
+        message: err?.message || 'Unable to open folder in Windows Explorer.',
+        persistent: false,
+      });
+    }
+  }
+
+  async function openBuildGuide(build) {
+    if (!build?.projectKey) return;
+    const isEmbeddedAgy = Boolean(
+      win &&
+      win.parent &&
+      win.parent !== win &&
+      typeof win?.sidecar?.ui?.toggleAuxPane === 'function'
+    );
+    try {
+      if (isEmbeddedAgy) {
+        const res = await apiPostJson('/api/build-guide', { projectKey: build.projectKey });
+        if (res?.uri) {
+          win.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri: res.uri });
+        } else {
+          failJobProgress({
+            title: 'Failed to Open Build Guide',
+            message: 'Manual Build Guide URI was not returned.',
+            persistent: false,
+          });
+        }
+        return;
+      }
+      const res = await apiPostJson('/api/build-guide', {
+        projectKey: build.projectKey,
+        revealInExplorer: true,
+      });
+      const buildLabel = build.worktreeId ? `${build.name} / ${build.worktreeId}` : (build.name || build.projectKey);
+      showCompactSuccessNotice({
+        title: 'Manual Build Guide',
+        message: res?.title
+          ? `Revealed ${res.title} (${buildLabel}) in Windows Explorer.`
+          : `Revealed Manual-Build-Guide.md for ${buildLabel} in Windows Explorer.`,
+      });
+    } catch (err) {
+      failJobProgress({
+        title: 'Failed to Open Build Guide',
+        message: err?.message || 'Unable to open Manual Build Guide.',
+        persistent: false,
+      });
+    }
+  }
+
+  function makeExplorerNameEl(labelText, { canOpen, tooltip, payload } = {}) {
+    if (canOpen) {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'item-name item-name-link';
+      btn.dataset.readonly = '1';
+      btn.setAttribute('data-readonly', '1');
+      btn.textContent = labelText;
+      btn.title = tooltip ? `${tooltip}\nOpen in Windows Explorer` : 'Open in Windows Explorer';
+      btn.addEventListener('click', () => {
+        openFolder(payload);
+      });
+      return btn;
+    }
+    const span = doc.createElement('span');
+    span.className = 'item-name';
+    span.textContent = labelText;
+    if (tooltip) span.title = tooltip;
+    return span;
+  }
 
   function renderPrereqs(snap) {
     const elevRow = $('prereq-elev-row');
@@ -377,9 +523,23 @@ export function createRenderController(state, dock, modals, settings) {
     const testLocksBadge = $('test-locks-badge');
     if (testLocksBadge) {
       if (testLocks.length > 0) {
-        testLocksBadge.textContent = testLocks.length === 1 ? '1 test run active' : `${testLocks.length} test runs active`;
+        const runningLocks = testLocks.filter((tl) => !tl.pinned);
+        const pinnedLocks = testLocks.filter((tl) => Boolean(tl.pinned));
+        if (runningLocks.length > 0 && pinnedLocks.length > 0) {
+          testLocksBadge.textContent = `${runningLocks.length} active · ${pinnedLocks.length} pinned`;
+        } else if (runningLocks.length > 0) {
+          testLocksBadge.textContent =
+            runningLocks.length === 1 ? '1 test run active' : `${runningLocks.length} test runs active`;
+        } else {
+          testLocksBadge.textContent =
+            pinnedLocks.length === 1 ? '1 test run pinned' : `${pinnedLocks.length} test runs pinned`;
+        }
         testLocksBadge.title = testLocks
-          .map((tl) => `${tl.project || 'test'} (PID ${tl.pid || '?'})${tl.unverified ? ' [unverified]' : ''}`)
+          .map((tl) =>
+            tl.pinned
+              ? `${tl.project || tl.runDir || 'test'} (pinned${tl.pinnedAt ? ` · ${tl.pinnedAt}` : ''})`
+              : `${tl.project || 'test'} (PID ${tl.pid || '?'})${tl.unverified ? ' [unverified]' : ''}`
+          )
           .join('\n');
         testLocksBadge.classList.remove('hidden');
       } else {
@@ -456,9 +616,14 @@ export function createRenderController(state, dock, modals, settings) {
       const titleLine = doc.createElement('div');
       titleLine.className = 'item-title-line';
 
-      const nameEl = doc.createElement('span');
-      nameEl.className = 'item-name';
-      nameEl.textContent = b.worktreeId ? `${b.name} / ${b.worktreeId}` : b.name;
+      const nameEl = makeExplorerNameEl(
+        b.worktreeId ? `${b.name} / ${b.worktreeId}` : b.name,
+        {
+          canOpen: Boolean(b.projectKey),
+          tooltip: b.ramBuildRoot || '',
+          payload: { kind: 'build', projectKey: b.projectKey },
+        }
+      );
       titleLine.appendChild(nameEl);
 
       const chip = doc.createElement('span');
@@ -498,9 +663,26 @@ export function createRenderController(state, dock, modals, settings) {
 
       const actions = doc.createElement('div');
       actions.className = 'item-actions';
+      if (b.hasManualGuide === true) {
+        const guideBtn = doc.createElement('button');
+        guideBtn.type = 'button';
+        guideBtn.className = 'btn secondary compact-btn guide-btn';
+        guideBtn.dataset.role = 'guide';
+        guideBtn.setAttribute('data-role', 'guide');
+        guideBtn.dataset.readonly = '1';
+        guideBtn.setAttribute('data-readonly', '1');
+        guideBtn.textContent = 'Guide';
+        guideBtn.title = 'Open Manual Build Guide';
+        guideBtn.addEventListener('click', () => {
+          openBuildGuide(b);
+        });
+        actions.appendChild(guideBtn);
+      }
       const delBtn = doc.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
+      delBtn.dataset.role = 'delete';
+      delBtn.setAttribute('data-role', 'delete');
       delBtn.dataset.baseDisabled = b.locked ? '1' : '0';
       delBtn.disabled = b.locked || isViewLocked();
       delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
@@ -514,7 +696,7 @@ export function createRenderController(state, dock, modals, settings) {
               lockView: true,
               progressDelayMs: DELAYED_PROGRESS_MS,
               title: 'Deleting Build',
-              initialMessage: `Deleting build directory for ${buildLabel}…`,
+              initialMessage: `Requesting deletion of build directory for ${buildLabel}…`,
               completionMessage: `Deleted build for ${buildLabel}.`,
               errorTitle: 'Failed to Delete Build',
               successToast: `Deleted build for ${buildLabel}.`,
@@ -550,9 +732,11 @@ export function createRenderController(state, dock, modals, settings) {
       const titleLine = doc.createElement('div');
       titleLine.className = 'item-title-line';
 
-      const nameEl = doc.createElement('span');
-      nameEl.className = 'item-name';
-      nameEl.textContent = p.pluginName;
+      const nameEl = makeExplorerNameEl(p.pluginName, {
+        canOpen: Boolean(p.pluginName),
+        tooltip: p.path || p.pluginName || '',
+        payload: { kind: 'plugin', pluginName: p.pluginName },
+      });
       titleLine.appendChild(nameEl);
 
       if (p.locked) {
@@ -574,6 +758,8 @@ export function createRenderController(state, dock, modals, settings) {
       const delBtn = doc.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
+      delBtn.dataset.role = 'delete';
+      delBtn.setAttribute('data-role', 'delete');
       delBtn.dataset.baseDisabled = p.locked ? '1' : '0';
       delBtn.disabled = p.locked || isViewLocked();
       delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
@@ -586,7 +772,7 @@ export function createRenderController(state, dock, modals, settings) {
               lockView: true,
               progressDelayMs: DELAYED_PROGRESS_MS,
               title: 'Deleting Plugin Data',
-              initialMessage: `Deleting plugin data for ${p.pluginName}…`,
+              initialMessage: `Requesting deletion of plugin data for ${p.pluginName}…`,
               completionMessage: `Deleted plugin data for ${p.pluginName}.`,
               errorTitle: 'Failed to Delete Plugin Data',
               successToast: `Deleted plugin data for ${p.pluginName}.`,
@@ -601,6 +787,7 @@ export function createRenderController(state, dock, modals, settings) {
     }
 
     const tests = scan.tests || [];
+    countdownEntries = [];
     const testsSection = $('tests-section');
     if (testsSection) {
       testsSection.classList.toggle('hidden', tests.length === 0);
@@ -610,6 +797,9 @@ export function createRenderController(state, dock, modals, settings) {
       if (testsList) {
         testsList.innerHTML = '';
         for (const t of tests) {
+          const isRunning = Boolean(t.running ?? (t.locked && !t.pinned));
+          const isPinned = Boolean(!isRunning && t.pinned);
+
           const row = doc.createElement('div');
           row.className = 'item-row';
           if (t.runDir) row.setAttribute('data-run-dir', String(t.runDir));
@@ -619,30 +809,47 @@ export function createRenderController(state, dock, modals, settings) {
           const titleLine = doc.createElement('div');
           titleLine.className = 'item-title-line';
 
-          const nameEl = doc.createElement('span');
-          nameEl.className = 'item-name';
-          nameEl.textContent = t.project || t.runDir || 'test';
+          const nameEl = makeExplorerNameEl(t.project || t.runDir || 'test', {
+            canOpen: Boolean(t.currentUser && t.runDir && t.path && t.isDirectory === true),
+            tooltip: t.path || '',
+            payload: { kind: 'test', runDir: t.runDir },
+          });
           titleLine.appendChild(nameEl);
 
-          if (t.locked) {
-            const lk = (t.locks || [])[0];
+          if (isRunning) {
+            const lk = (t.locks || []).find((l) => !l.pinned) || (t.locks || [])[0];
             const badge = doc.createElement('span');
             badge.className = 'summary-badge info';
             badge.textContent = 'Running…';
             const tipParts = [lk?.pid ? `PID ${lk.pid}` : '', lk?.startedAt ? `started ${lk.startedAt}` : ''].filter(Boolean);
             if (tipParts.length > 0) badge.title = tipParts.join(' · ');
             titleLine.appendChild(badge);
+          } else if (isPinned) {
+            const badge = doc.createElement('span');
+            badge.className = 'summary-badge info is-pinned';
+            badge.textContent = 'Pinned';
+            if (t.pinnedAt) badge.title = `Pinned ${t.pinnedAt}`;
+            titleLine.appendChild(badge);
+          } else if (t.status === 'failed') {
+            const badge = doc.createElement('span');
+            badge.className = 'summary-badge warn';
+            badge.textContent = 'Failed';
+            const tipParts = [
+              t.exitCode != null ? `exit ${t.exitCode}` : '',
+              t.finishedAt ? `finished ${t.finishedAt}` : '',
+            ].filter(Boolean);
+            if (tipParts.length > 0) badge.title = tipParts.join(' · ');
+            titleLine.appendChild(badge);
+          } else if (!t.unverified) {
+            const badge = doc.createElement('span');
+            badge.className = 'summary-badge';
+            badge.textContent = 'Cached';
+            titleLine.appendChild(badge);
           }
           if (t.unverified) {
             const badge = doc.createElement('span');
             badge.className = 'summary-badge warn';
             badge.textContent = 'Unverified';
-            titleLine.appendChild(badge);
-          }
-          if (!t.locked && !t.unverified) {
-            const badge = doc.createElement('span');
-            badge.className = 'summary-badge';
-            badge.textContent = 'Cached';
             titleLine.appendChild(badge);
           }
 
@@ -655,10 +862,95 @@ export function createRenderController(state, dock, modals, settings) {
 
           const actions = doc.createElement('div');
           actions.className = 'item-actions';
+
+          if (t.currentUser && !isRunning && t.isDirectory === true && t.runDir) {
+            const pinBtn = doc.createElement('button');
+            pinBtn.type = 'button';
+            pinBtn.dataset.role = 'pin';
+            pinBtn.setAttribute('data-role', 'pin');
+            pinBtn.dataset.runDir = String(t.runDir);
+            pinBtn.setAttribute('data-run-dir', String(t.runDir));
+            const pinBaseDisabled = Boolean(scan.hasUnresolvedTestLocks);
+            pinBtn.dataset.baseDisabled = pinBaseDisabled ? '1' : '0';
+            pinBtn.disabled = pinBaseDisabled || isViewLocked();
+
+            const progSpan = doc.createElement('span');
+            progSpan.className = 'test-pin-progress';
+            const stackSpan = doc.createElement('span');
+            stackSpan.className = 'test-pin-stack';
+            const idleSpan = doc.createElement('span');
+            idleSpan.className = 'test-pin-idle-label';
+            const hoverSpan = doc.createElement('span');
+            hoverSpan.className = 'test-pin-hover-label';
+
+            if (isPinned) {
+              pinBtn.className = 'btn secondary compact-btn test-pin-btn is-pinned';
+              idleSpan.textContent = 'Pinned';
+              hoverSpan.textContent = 'Unpin';
+              pinBtn.title = 'Click to unpin (restores 10-minute auto-cleanup timer)';
+            } else {
+              const expiresAtMs = t.expiresAt ? Date.parse(t.expiresAt) : NaN;
+              const finishedAtMs = t.finishedAt ? Date.parse(t.finishedAt) : NaN;
+              if (Number.isFinite(expiresAtMs)) {
+                const totalMs =
+                  Number.isFinite(finishedAtMs) && expiresAtMs > finishedAtMs
+                    ? expiresAtMs - finishedAtMs
+                    : DEFAULT_TEST_RETAIN_MS;
+                pinBtn.className = 'btn secondary compact-btn test-pin-btn is-countdown';
+                pinBtn.dataset.expiresAt = String(t.expiresAt);
+                pinBtn.setAttribute('data-expires-at', String(t.expiresAt));
+                hoverSpan.textContent = 'Pin';
+                pinBtn.title = 'Auto-cleans when countdown reaches 00:00 · Click to pin';
+                const entry = { btn: pinBtn, idleSpan, expiresAtMs, totalMs };
+                updateSingleCountdown(entry, now());
+                countdownEntries.push(entry);
+              } else {
+                pinBtn.className = 'btn secondary compact-btn test-pin-btn';
+                idleSpan.textContent = 'Pin';
+                hoverSpan.textContent = 'Pin';
+                pinBtn.title = 'Pin test run (exempt from auto-cleanup)';
+              }
+            }
+
+            stackSpan.append(idleSpan, hoverSpan);
+            pinBtn.append(progSpan, stackSpan);
+            pinBtn.addEventListener('click', () => {
+              if (!t.runDir || pinBtn.disabled || ui.actionBusy) return;
+              if (isPinned) {
+                runOperation(
+                  'unpin-test-run',
+                  { runDir: t.runDir },
+                  {
+                    lockView: false,
+                    progressDelayMs: null,
+                    title: 'Unpinning Test Run',
+                    errorTitle: 'Failed to Unpin Test Run',
+                    successToast: null,
+                  }
+                );
+              } else {
+                runOperation(
+                  'pin-test-run',
+                  { runDir: t.runDir },
+                  {
+                    lockView: false,
+                    progressDelayMs: null,
+                    title: 'Pinning Test Run',
+                    errorTitle: 'Failed to Pin Test Run',
+                    successToast: null,
+                  }
+                );
+              }
+            });
+            actions.appendChild(pinBtn);
+          }
+
           const delBtn = doc.createElement('button');
           delBtn.type = 'button';
           delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
-          const baseDisabled = Boolean(t.locked || !t.currentUser || scan.hasUnresolvedTestLocks || !t.runDir);
+          delBtn.dataset.role = 'delete';
+          delBtn.setAttribute('data-role', 'delete');
+          const baseDisabled = Boolean(isRunning || !t.currentUser || scan.hasUnresolvedTestLocks || !t.runDir);
           delBtn.dataset.baseDisabled = baseDisabled ? '1' : '0';
           delBtn.disabled = baseDisabled || isViewLocked();
           delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
@@ -672,7 +964,7 @@ export function createRenderController(state, dock, modals, settings) {
                   lockView: true,
                   progressDelayMs: DELAYED_PROGRESS_MS,
                   title: 'Deleting Test Run',
-                  initialMessage: `Deleting test run ${t.runDir}…`,
+                  initialMessage: `Requesting deletion of test run ${t.runDir}…`,
                   completionMessage: `Deleted test run ${t.runDir}.`,
                   errorTitle: 'Failed to Delete Test Run',
                   successToast: `Deleted test run ${t.runDir}.`,
@@ -793,16 +1085,20 @@ export function createRenderController(state, dock, modals, settings) {
     $('view-settings').classList.toggle('hidden', !ui.settingsOpen);
 
     if (ui.settingsOpen) {
+      stopTestCountdownTicker();
       populateSettingsFromSnapshot(snap, false);
       if (ui.rebuildConfirmOpen) {
         refreshRebuildModalLocks(snap);
         syncRebuildConfirmButtonState();
       }
     } else if (cfg.state === 'dormant') {
+      stopTestCountdownTicker();
       renderDormant(snap);
     } else if (cfg.state === 'active') {
       renderActiveDashboard(snap);
+      syncTestCountdownTicker();
     } else if (showUnmountedRecovery) {
+      stopTestCountdownTicker();
       const isAdopted = cfg.ownershipMode === 'adopted';
       $('unmounted-diag').textContent = showTransientFallback
         ? `RAMDisk state is '${cfg.state}' with no active job running. Click Recheck Volume, Open Settings, or Return to Dormant to recover.`
@@ -810,6 +1106,7 @@ export function createRenderController(state, dock, modals, settings) {
       $('unmounted-managed-actions').classList.toggle('hidden', isAdopted);
       $('unmounted-adopted-actions').classList.toggle('hidden', !isAdopted);
     } else if (cfg.state === 'reboot_required') {
+      stopTestCountdownTicker();
       const postReboot = cfg.pendingPostRebootMount || null;
       const diagEl = $('reboot-diag');
       if (diagEl) {
@@ -824,6 +1121,8 @@ export function createRenderController(state, dock, modals, settings) {
         }
       }
       $('btn-finish-post-reboot-mount')?.classList.toggle('hidden', !postReboot);
+    } else {
+      stopTestCountdownTicker();
     }
 
     syncViewLockUi();
@@ -833,5 +1132,7 @@ export function createRenderController(state, dock, modals, settings) {
     syncDormantAimSourceUi,
     renderDormant,
     applySnapshot,
+    syncTestCountdownTicker,
+    stopTestCountdownTicker,
   };
 }

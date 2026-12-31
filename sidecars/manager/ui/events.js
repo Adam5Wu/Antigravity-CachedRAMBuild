@@ -38,7 +38,13 @@ export function createEventsController({ state, dock, modals, settings, render }
     populateSettingsFromSnapshot,
     collectSettingsPayload,
   } = settings;
-  const { syncDormantAimSourceUi, renderDormant, applySnapshot } = render;
+  const {
+    syncDormantAimSourceUi,
+    renderDormant,
+    applySnapshot,
+    syncTestCountdownTicker,
+    stopTestCountdownTicker,
+  } = render;
 
   const win = env?.window || env;
   const setTimer = env?.setTimeout || setTimeout;
@@ -112,7 +118,7 @@ export function createEventsController({ state, dock, modals, settings, render }
           lockView: true,
           progressDelayMs: DELAYED_PROGRESS_MS,
           title,
-          initialMessage: 'Detaching tracked project junctions…',
+          initialMessage: 'Requesting junction detach & return to dormant state…',
           completionMessage,
           errorTitle,
           persistentError: false,
@@ -131,7 +137,7 @@ export function createEventsController({ state, dock, modals, settings, render }
       lockView: true,
       progressDelayMs: 0,
       title: 'Updating AIM Toolkit',
-      initialMessage: 'Checking prerequisites…',
+      initialMessage: 'Initiating AIM Toolkit update…',
       completionMessage: (okRes) =>
         okRes?.rebootRequired
           ? 'AIM Toolkit updated — Windows reboot required to activate the updated driver.'
@@ -164,7 +170,9 @@ export function createEventsController({ state, dock, modals, settings, render }
     if (!visible) {
       disarmConfirm();
       cancelPoll();
+      stopTestCountdownTicker();
     } else {
+      syncTestCountdownTicker();
       startPollLoop();
     }
   }
@@ -185,6 +193,7 @@ export function createEventsController({ state, dock, modals, settings, render }
   function onWinPagehide() {
     disarmConfirm();
     cancelPoll();
+    stopTestCountdownTicker();
   }
 
   function bindEvents() {
@@ -253,7 +262,7 @@ export function createEventsController({ state, dock, modals, settings, render }
           lockView: true,
           progressDelayMs: 0,
           title: 'Repairing RAMDisk Permissions',
-          initialMessage: 'Repairing RAMDisk permissions and boot auto-initialization\u2026',
+          initialMessage: 'Requesting RAMDisk permission repair\u2026',
           completionMessage: (okRes) => okRes?.warning || 'RAMDisk permissions and boot auto-initialization repaired.',
           errorTitle: 'Failed to Repair RAMDisk Permissions',
           persistentError: false,
@@ -369,7 +378,7 @@ export function createEventsController({ state, dock, modals, settings, render }
         lockView: true,
         progressDelayMs: 0,
         title: 'Installing RAMDisk',
-        initialMessage: 'Checking prerequisites…',
+        initialMessage: 'Initiating RAMDisk installation…',
         completionMessage: (res) =>
           res?.rebootRequired
             ? 'AIM Toolkit installed — reboot required to mount RAMDisk.'
@@ -388,7 +397,7 @@ export function createEventsController({ state, dock, modals, settings, render }
             lockView: true,
             progressDelayMs: DELAYED_PROGRESS_MS,
             title: 'Clearing Caches',
-            initialMessage: 'Clearing compiler & temp caches…',
+            initialMessage: 'Requesting cache cleanup…',
             completionMessage: 'Cleared compiler & temp caches.',
             errorTitle: 'Failed to Clear Caches',
             successToast: 'Cleared compiler & temp caches.',
@@ -405,7 +414,7 @@ export function createEventsController({ state, dock, modals, settings, render }
           lockView: true,
           progressDelayMs: DELAYED_PROGRESS_MS,
           title: 'Pruning Orphan Builds',
-          initialMessage: 'Scanning orphaned build directories…',
+          initialMessage: 'Requesting orphan build cleanup…',
           completionMessage: 'Pruned orphaned build directories.',
           errorTitle: 'Failed to Prune Orphans',
           successToast: 'Pruned orphaned build directories.',
@@ -422,7 +431,7 @@ export function createEventsController({ state, dock, modals, settings, render }
           lockView: true,
           progressDelayMs: 0,
           title: 'Remounting RAMDisk',
-          initialMessage: 'Preparing RAMDisk remount…',
+          initialMessage: 'Initiating RAMDisk remount…',
           completionMessage: (res) =>
             res?.rebootRequired ? 'Reboot required to finish remount.' : 'RAMDisk remounted.',
           errorTitle: 'Failed to Remount RAMDisk',
@@ -440,7 +449,7 @@ export function createEventsController({ state, dock, modals, settings, render }
           lockView: true,
           progressDelayMs: 0,
           title: 'Mounting RAMDisk',
-          initialMessage: 'Mounting RAMDisk after reboot…',
+          initialMessage: 'Initiating post-reboot RAMDisk mount…',
           completionMessage: (res) =>
             res?.rebootRequired ? 'Reboot required to finish mount.' : 'RAMDisk mounted.',
           errorTitle: 'Failed to Finish Post-Reboot Mount',
@@ -587,7 +596,7 @@ export function createEventsController({ state, dock, modals, settings, render }
           lockView: true,
           progressDelayMs: 0,
           title: 'Moving RAMDisk Drive Letter',
-          initialMessage: `Moving RAMDisk from ${cfg.volume.driveLetter}:\\ to ${next.volume.driveLetter}:\\…`,
+          initialMessage: `Requesting drive letter move from ${cfg.volume.driveLetter}:\\ to ${next.volume.driveLetter}:\\…`,
           completionMessage: (okRes) =>
             okRes?.rebootRequired
               ? 'Reboot required to finish moving drive letter.'
@@ -611,7 +620,7 @@ export function createEventsController({ state, dock, modals, settings, render }
           lockView: true,
           progressDelayMs: 0,
           title: 'Updating Volume Label',
-          initialMessage: 'Updating volume label…',
+          initialMessage: 'Requesting volume label update…',
           completionMessage: 'Volume label updated.',
           errorTitle: 'Failed to Apply Settings',
           persistentError: true,
@@ -629,10 +638,10 @@ export function createEventsController({ state, dock, modals, settings, render }
         progressDelayMs: secDirty ? 0 : DELAYED_PROGRESS_MS,
         title: secDirty ? 'Updating Defender Exclusion' : 'Applying Settings',
         initialMessage: secDirty
-          ? 'Preparing Windows Defender exclusion update…'
+          ? 'Requesting Windows Defender exclusion update…'
           : subfolderDirty
-            ? 'Moving RAMDisk root subfolder & relinking junctions…'
-            : 'Applying settings…',
+            ? 'Requesting root subfolder move & junction relink…'
+            : 'Requesting settings update…',
         completionMessage: secDirty ? 'Windows Defender exclusion updated.' : 'Settings applied.',
         errorTitle: 'Failed to Apply Settings',
         persistentError: true,
@@ -702,7 +711,7 @@ export function createEventsController({ state, dock, modals, settings, render }
         lockView: true,
         progressDelayMs: 0,
         title: 'Rebuild',
-        initialMessage: preserveChecked ? 'Starting RAMDisk migration & rebuild…' : 'Starting RAMDisk rebuild…',
+        initialMessage: preserveChecked ? 'Initiating RAMDisk migration & rebuild…' : 'Initiating RAMDisk rebuild…',
         completionMessage: (okRes) =>
           okRes?.rebootRequired ? 'Reboot required to finish rebuild.' : 'RAMDisk rebuilt successfully.',
         errorTitle: 'Failed to Apply Settings',
@@ -727,7 +736,7 @@ export function createEventsController({ state, dock, modals, settings, render }
             lockView: true,
             progressDelayMs: DELAYED_PROGRESS_MS,
             title: 'Clearing Pooled Dependencies',
-            initialMessage: 'Clearing pooled PlatformIO libraries & junctions…',
+            initialMessage: 'Requesting pooled dependency cleanup…',
             completionMessage: 'Cleared pooled PlatformIO dependencies.',
             errorTitle: 'Failed to Clear Pooled Dependencies',
             persistentError: false,
@@ -786,10 +795,10 @@ export function createEventsController({ state, dock, modals, settings, render }
               ? 'Removing RAMDisk & Driver'
               : 'Removing RAMDisk',
           initialMessage: isAdopted
-            ? 'Detaching tracked project junctions…'
+            ? 'Initiating RAMDisk disconnect…'
             : uninstallDriver
-              ? 'Preparing RAMDisk & AIM Toolkit removal…'
-              : 'Preparing RAMDisk removal…',
+              ? 'Initiating RAMDisk & AIM Toolkit removal…'
+              : 'Initiating RAMDisk removal…',
           completionMessage: isAdopted
             ? 'RAMDisk disconnected. Returned to Dormant state.'
             : uninstallDriver
@@ -887,6 +896,7 @@ export function createEventsController({ state, dock, modals, settings, render }
   function destroy() {
     disarmConfirm();
     cancelPoll();
+    stopTestCountdownTicker();
     clearJobProgressTimer();
     resizeObserver?.disconnect?.();
     resizeObserver = null;

@@ -8,6 +8,7 @@ import {
   isSafePathChain,
   isVolumeWritable,
   readJsonSafe,
+  readRetainedMetaSafe,
   runExe,
   runPowerShellJson,
   splitRamRootChain,
@@ -83,6 +84,7 @@ export function createScanner({
   resolveProcessStartTimes = null,
   provisionerCatalog = null,
   probeProvisionerMutex = null,
+  psWorker = null,
   onBootMutexSettled = null,
 }) {
   const BOOT_MUTEX_POLL_INTERVAL_MS = 500;
@@ -90,6 +92,7 @@ export function createScanner({
   let cachedSystemProbe = null;
   let cachedCcacheInfo = null;
   let cachedCcachePathKey = null;
+  let cachedCcacheEnvKey = null;
   let cachedScan = createEmptyScan();
   let rebootRequiredWhileMounted = false;
   let bootMutexHeld = false;
@@ -111,6 +114,7 @@ export function createScanner({
   async function probeProvisionerMutexState() {
     return probeSharedProvisionerMutexState({
       probeProvisionerMutex,
+      psWorker,
       psDir,
       dataDir,
       logPrefix: 'scanner',
@@ -200,11 +204,17 @@ export function createScanner({
     return res;
   }
 
+  function getCurrentCcacheEnvKey() {
+    return `${process.env.USERPROFILE || ''}\0${process.env.PATH || ''}`;
+  }
+
   async function detectCcacheInfo(config) {
+    const envKey = getCurrentCcacheEnvKey();
     if (typeof detectCcacheInfoOverride === 'function') {
       const res = await detectCcacheInfoOverride(config);
       cachedCcacheInfo = res;
       cachedCcachePathKey = String(config?.build?.ccachePath || '');
+      cachedCcacheEnvKey = envKey;
       return res;
     }
 
@@ -238,6 +248,7 @@ export function createScanner({
       const res = createEmptyCcacheInfo();
       cachedCcacheInfo = res;
       cachedCcachePathKey = String(config?.build?.ccachePath || '');
+      cachedCcacheEnvKey = envKey;
       return res;
     }
 
@@ -256,6 +267,7 @@ export function createScanner({
     };
     cachedCcacheInfo = res;
     cachedCcachePathKey = String(config?.build?.ccachePath || '');
+    cachedCcacheEnvKey = envKey;
     return res;
   }
 
@@ -330,7 +342,11 @@ export function createScanner({
     }
   }
 
-  async function discoverAndScanRamDisk(initialConfig, ccacheInfo, { skipProbe = false } = {}) {
+  async function discoverAndScanRamDisk(
+    initialConfig,
+    ccacheInfo,
+    { skipProbe = false, skipBuildsScan = false, skipCcacheStats = false } = {}
+  ) {
     const currentScanGen = ++scanGen;
 
     if (!skipProbe || !cachedSystemProbe) {
@@ -344,6 +360,9 @@ export function createScanner({
         config: initialConfig,
         ccacheInfo,
         systemProbe: cachedSystemProbe,
+        skipProbe,
+        skipBuildsScan,
+        skipCcacheStats,
       });
       const rawScan = res && typeof res === 'object' && 'scan' in res ? res.scan : res;
       cachedScan = {
@@ -479,77 +498,123 @@ export function createScanner({
     const { buildLocksByKey, pluginLocksByName, testLocks, hasUnresolvedTestLocks } = await scanLocks(ramRoot, {
       psDir,
       dataDir,
+      psWorker,
       resolveProcessStartTimes,
     });
     const projectsStore = configStore.readProjectsSync();
 
-    const buildsMap = new Map();
-    const buildsDir = path.join(ramRoot, 'builds');
-    let buildsBytes = 0;
+    const hasWarmMatchingScan = Boolean(
+      cachedScan &&
+      cachedScan.scannedAt != null &&
+      cachedScan.mounted &&
+      cachedScan.ramRoot &&
+      String(cachedScan.ramRoot).toLowerCase() === String(ramRoot).toLowerCase()
+    );
+
     const subSegs = splitSubPathSegments(config.build.rootSubfolder || '');
     const ramRootSafe = isSafePathChain(driveRoot, subSegs, { allowMissing: false });
 
-    if (ramRootSafe && isSafeNonSymlinkDir(buildsDir)) {
-      let lvl1 = [];
-      try {
-        lvl1 = fs.readdirSync(buildsDir, { withFileTypes: true });
-      } catch {}
-      for (const d1 of lvl1) {
-        if (!d1.isDirectory() || d1.isSymbolicLink()) continue;
-        const p1 = path.join(buildsDir, d1.name);
-        if (!isSafeNonSymlinkDir(p1)) continue;
-        let lvl2 = [];
+    let builds = [];
+    let buildsBytes = 0;
+    let orphanCount = 0;
+
+    if (skipBuildsScan && hasWarmMatchingScan) {
+      builds = (cachedScan.builds || []).map((b) => {
+        const locks = buildLocksByKey.get(b.projectKey) || [];
+        const hasBuildLock = locks.some((l) => l.kind === 'build');
+        const hasShellLock = locks.some((l) => l.kind === 'shell');
+        return {
+          ...b,
+          locks: locks.map((l) => ({
+            pid: l.pid,
+            startFileTimeUtc: l.startFileTimeUtc,
+            kind: l.kind,
+            startedAt: l.startedAt,
+            command: l.command,
+            unverified: Boolean(l.unverified),
+          })),
+          hasBuildLock,
+          hasShellLock,
+          locked: locks.length > 0,
+        };
+      });
+      buildsBytes = Number(cachedScan.buildsBytes || 0);
+      orphanCount = Number(cachedScan.orphanCount || 0);
+    } else {
+      const buildsMap = new Map();
+      const buildsDir = path.join(ramRoot, 'builds');
+
+      if (ramRootSafe && isSafeNonSymlinkDir(buildsDir)) {
+        let lvl1 = [];
         try {
-          lvl2 = fs.readdirSync(p1, { withFileTypes: true });
+          lvl1 = fs.readdirSync(buildsDir, { withFileTypes: true });
         } catch {}
-        for (const d2 of lvl2) {
-          if (!d2.isDirectory() || d2.isSymbolicLink()) continue;
-          const projectKey = `${d1.name}\\${d2.name}`;
-          const ramBuildRoot = path.join(p1, d2.name);
-          if (!isSafeNonSymlinkDir(ramBuildRoot)) continue;
-          const bytes = getDirBytesNoFollow(ramBuildRoot);
-          buildsBytes += bytes;
+        for (const d1 of lvl1) {
+          if (!d1.isDirectory() || d1.isSymbolicLink()) continue;
+          const p1 = path.join(buildsDir, d1.name);
+          if (!isSafeNonSymlinkDir(p1)) continue;
+          let lvl2 = [];
+          try {
+            lvl2 = fs.readdirSync(p1, { withFileTypes: true });
+          } catch {}
+          for (const d2 of lvl2) {
+            if (!d2.isDirectory() || d2.isSymbolicLink()) continue;
+            const projectKey = `${d1.name}\\${d2.name}`;
+            const ramBuildRoot = path.join(p1, d2.name);
+            if (!isSafeNonSymlinkDir(ramBuildRoot)) continue;
+            const bytes = getDirBytesNoFollow(ramBuildRoot);
+            buildsBytes += bytes;
 
-          const meta = readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null);
-          const stored = projectsStore.projects[projectKey] || null;
-          const sourcePath = meta?.sourcePath || stored?.sourcePath || '';
-          const locks = buildLocksByKey.get(projectKey) || [];
-          const hasBuildLock = locks.some((l) => l.kind === 'build');
-          const hasShellLock = locks.some((l) => l.kind === 'shell');
-          const isOrphan = !sourcePath || !fs.existsSync(sourcePath);
+            const meta = readJsonSafe(path.join(ramBuildRoot, '.rambuild-meta.json'), null);
+            const stored = projectsStore.projects[projectKey] || null;
+            const sourcePath = meta?.sourcePath || stored?.sourcePath || '';
+            const locks = buildLocksByKey.get(projectKey) || [];
+            const hasBuildLock = locks.some((l) => l.kind === 'build');
+            const hasShellLock = locks.some((l) => l.kind === 'shell');
+            const isOrphan = !sourcePath || !fs.existsSync(sourcePath);
 
-          buildsMap.set(projectKey, {
-            projectKey,
-            name: meta?.name || stored?.name || d2.name,
-            worktreeId: meta?.worktreeId ?? stored?.worktreeId ?? (d1.name === '_projects' ? null : d2.name),
-            kind: meta?.kind || stored?.kind || (d1.name === '_projects' ? 'folder' : 'git-worktree'),
-            stack: meta?.stack || stored?.stack || 'Generic',
-            sourcePath,
-            ramBuildRoot,
-            bytes,
-            lastBuildAt: meta?.lastBuildAt || stored?.lastSeenAt || null,
-            isOrphan,
-            locks: locks.map((l) => ({
-              pid: l.pid,
-              startFileTimeUtc: l.startFileTimeUtc,
-              kind: l.kind,
-              startedAt: l.startedAt,
-              command: l.command,
-              unverified: Boolean(l.unverified),
-            })),
-            hasBuildLock,
-            hasShellLock,
-            locked: locks.length > 0,
-          });
+            let hasManualGuide = false;
+            try {
+              const gSt = fs.lstatSync(path.join(ramBuildRoot, 'Manual-Build-Guide.md'));
+              hasManualGuide = !gSt.isSymbolicLink() && gSt.isFile();
+            } catch {
+              hasManualGuide = false;
+            }
+
+            buildsMap.set(projectKey, {
+              projectKey,
+              name: meta?.name || stored?.name || d2.name,
+              worktreeId: meta?.worktreeId ?? stored?.worktreeId ?? (d1.name === '_projects' ? null : d2.name),
+              kind: meta?.kind || stored?.kind || (d1.name === '_projects' ? 'folder' : 'git-worktree'),
+              stack: meta?.stack || stored?.stack || 'Generic',
+              sourcePath,
+              ramBuildRoot,
+              bytes,
+              lastBuildAt: meta?.lastBuildAt || stored?.lastSeenAt || null,
+              isOrphan,
+              hasManualGuide,
+              locks: locks.map((l) => ({
+                pid: l.pid,
+                startFileTimeUtc: l.startFileTimeUtc,
+                kind: l.kind,
+                startedAt: l.startedAt,
+                command: l.command,
+                unverified: Boolean(l.unverified),
+              })),
+              hasBuildLock,
+              hasShellLock,
+              locked: locks.length > 0,
+            });
+          }
         }
       }
-    }
 
-    const builds = [...buildsMap.values()].sort((a, b) => {
-      if (b.bytes !== a.bytes) return b.bytes - a.bytes;
-      return String(b.lastBuildAt || '').localeCompare(String(a.lastBuildAt || ''));
-    });
-    const orphanCount = builds.filter((b) => b.isOrphan).length;
+      builds = [...buildsMap.values()].sort((a, b) => {
+        if (b.bytes !== a.bytes) return b.bytes - a.bytes;
+        return String(b.lastBuildAt || '').localeCompare(String(a.lastBuildAt || ''));
+      });
+      orphanCount = builds.filter((b) => b.isOrphan).length;
+    }
 
     const cacheDir = path.join(ramRoot, 'cache');
     const cacheSafe = ramRootSafe && isSafeNonSymlinkDir(cacheDir);
@@ -566,36 +631,8 @@ export function createScanner({
     const sharedTestsDir = path.join(ramRoot, 'tests');
     const userTestsDir = getCrbUserTestsDir(ramRoot);
     const testsSafe = ramRootSafe && isSafeNonSymlinkDir(sharedTestsDir) && isSafeNonSymlinkDir(userTestsDir);
-    const testsBytes = testsSafe ? getDirBytesNoFollow(userTestsDir) : 0;
     const currentUserKey = getCurrentCrbUserKey().toLowerCase();
-    const lockedTestRunDirs = new Set();
-    for (const tl of testLocks) {
-      if (tl.runDir && (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)) {
-        lockedTestRunDirs.add(String(tl.runDir).toLowerCase());
-      }
-    }
-    let unlockedTestsBytes = 0;
-    if (!hasUnresolvedTestLocks && testsSafe) {
-      try {
-        const entries = fs.readdirSync(userTestsDir, { withFileTypes: true });
-        for (const ent of entries) {
-          if (ent.isSymbolicLink()) continue;
-          const full = path.join(userTestsDir, ent.name);
-          if (ent.isDirectory()) {
-            if (!lockedTestRunDirs.has(ent.name.toLowerCase())) {
-              unlockedTestsBytes += getDirBytesNoFollow(full);
-            }
-          } else if (ent.isFile()) {
-            try {
-              const st = fs.lstatSync(full);
-              if (!st.isSymbolicLink() && st.isFile()) {
-                unlockedTestsBytes += st.size;
-              }
-            } catch {}
-          }
-        }
-      } catch {}
-    }
+
     const formattedTestLocks = testLocks.map((l) => ({
       pid: l.pid,
       startFileTimeUtc: l.startFileTimeUtc,
@@ -605,6 +642,9 @@ export function createScanner({
       userKey: l.userKey,
       runDir: l.runDir,
       startedAt: l.startedAt,
+      pinned: l.kind === 'pin',
+      pinnedAt: l.pinnedAt || null,
+      running: l.kind !== 'pin',
       unverified: Boolean(l.unverified),
     }));
 
@@ -618,6 +658,8 @@ export function createScanner({
       }
     });
 
+    let testsBytes = 0;
+    let unlockedTestsBytes = 0;
     const tests = [];
     if (testsSafe) {
       let testEntries = [];
@@ -634,40 +676,92 @@ export function createScanner({
           continue;
         }
         if (st.isSymbolicLink()) continue;
-        if (ent.isDirectory()) {
-          if (!isSafeNonSymlinkDir(full)) continue;
+        if (ent.isDirectory() && st.isDirectory()) {
           const bytes = getDirBytesNoFollow(full);
+          testsBytes += bytes;
           const matchedEntries = currentUserLocksByRunDir.get(ent.name.toLowerCase()) || [];
           const locks = matchedEntries.map((m) => {
             matchedLockIndices.add(m.idx);
             return m.lock;
           });
+          const running = locks.some((l) => l.kind !== 'pin');
+          const pinned = locks.some((l) => l.kind === 'pin');
+          const pinnedAt = locks.find((l) => l.kind === 'pin')?.pinnedAt || null;
+          const locked = locks.length > 0;
+          if (!hasUnresolvedTestLocks && !locked) {
+            unlockedTestsBytes += bytes;
+          }
+          const retainedMeta = readRetainedMetaSafe(full);
           const prefixMatch = ent.name.match(/^(.*)-\d{8}-\d{6}-[0-9a-f]{6}$/i);
-          const parsedProject = (locks[0]?.project) || (prefixMatch && prefixMatch[1] ? prefixMatch[1] : ent.name);
+          const parsedProject =
+            locks[0]?.project ||
+            retainedMeta?.project ||
+            (prefixMatch && prefixMatch[1] ? prefixMatch[1] : ent.name);
+          const mtimeAt = Number.isFinite(st.mtimeMs)
+            ? new Date(st.mtimeMs).toISOString()
+            : locks[0]?.startedAt || pinnedAt || null;
+          const status = running
+            ? 'running'
+            : pinned
+              ? 'pinned'
+              : retainedMeta?.status === 'failed'
+                ? 'failed'
+                : 'cached';
+          const finishedAt = retainedMeta?.finishedAtUtc || mtimeAt || null;
+          let expiresAt = null;
+          if (!running && !pinned) {
+            if (retainedMeta?.expiresAtUtc) {
+              expiresAt = retainedMeta.expiresAtUtc;
+            } else if (Number.isFinite(st.mtimeMs)) {
+              expiresAt = new Date(st.mtimeMs + 600_000).toISOString();
+            }
+          }
           tests.push({
             runDir: ent.name,
             project: parsedProject,
             path: full,
             bytes,
-            locked: locks.length > 0,
+            isDirectory: true,
+            locked,
+            running,
+            pinned,
+            pinnedAt,
+            status,
+            exitCode: retainedMeta?.exitCode ?? null,
+            finishedAt,
+            expiresAt,
             currentUser: true,
             unverified: locks.some((l) => Boolean(l.unverified)),
             locks,
-            mtimeAt: Number.isFinite(st.mtimeMs) ? new Date(st.mtimeMs).toISOString() : (locks[0]?.startedAt || null),
+            mtimeAt,
           });
         } else if (ent.isFile() && st.isFile()) {
+          const bytes = st.size;
+          testsBytes += bytes;
+          if (!hasUnresolvedTestLocks) {
+            unlockedTestsBytes += bytes;
+          }
           const prefixMatch = ent.name.match(/^(.*)-\d{8}-\d{6}-[0-9a-f]{6}$/i);
           const parsedProject = prefixMatch && prefixMatch[1] ? prefixMatch[1] : ent.name;
+          const mtimeAt = Number.isFinite(st.mtimeMs) ? new Date(st.mtimeMs).toISOString() : null;
           tests.push({
             runDir: ent.name,
             project: parsedProject,
             path: full,
-            bytes: st.size,
+            bytes,
+            isDirectory: false,
             locked: false,
+            running: false,
+            pinned: false,
+            pinnedAt: null,
+            status: 'cached',
+            exitCode: null,
+            finishedAt: mtimeAt,
+            expiresAt: null,
             currentUser: true,
             unverified: false,
             locks: [],
-            mtimeAt: Number.isFinite(st.mtimeMs) ? new Date(st.mtimeMs).toISOString() : null,
+            mtimeAt,
           });
         }
       }
@@ -675,16 +769,25 @@ export function createScanner({
 
     formattedTestLocks.forEach((tl, idx) => {
       if (matchedLockIndices.has(idx)) return;
+      const isPin = Boolean(tl.pinned || tl.kind === 'pin');
       tests.push({
         runDir: tl.runDir || null,
         project: tl.project || 'test',
         path: null,
         bytes: null,
+        isDirectory: true,
         locked: true,
+        running: !isPin,
+        pinned: isPin,
+        pinnedAt: tl.pinnedAt || null,
+        status: isPin ? 'pinned' : 'running',
+        exitCode: null,
+        finishedAt: null,
+        expiresAt: null,
         currentUser: false,
         unverified: Boolean(tl.unverified),
         locks: [tl],
-        mtimeAt: tl.startedAt || null,
+        mtimeAt: tl.startedAt || tl.pinnedAt || null,
       });
     });
 
@@ -730,9 +833,14 @@ export function createScanner({
     }
 
     const otherBytes = Math.max(0, volSpace.usedBytes - buildsBytes - cachesBytes - pluginsBytes - testsBytes);
-    const ccacheStats = config.build.ccacheEnabled
-      ? await getCcacheStats(ccacheInfo?.path, ramRoot)
-      : { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
+    let ccacheStats;
+    if (!config.build.ccacheEnabled) {
+      ccacheStats = { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
+    } else if (skipCcacheStats && hasWarmMatchingScan && cachedScan.ccacheStats != null) {
+      ccacheStats = cachedScan.ccacheStats;
+    } else {
+      ccacheStats = await getCcacheStats(ccacheInfo?.path, ramRoot);
+    }
 
     cachedScan = {
       ramRoot,
@@ -854,11 +962,13 @@ export function createScanner({
     discoverAndScanRamDisk,
     runAdoptionDiscovery,
     getCachedSystemProbe: () => cachedSystemProbe,
-    getCachedCcacheInfo: () => cachedCcacheInfo,
+    getCachedCcacheInfo: () =>
+      cachedCcacheInfo && cachedCcacheEnvKey === getCurrentCcacheEnvKey() ? cachedCcacheInfo : null,
     getCachedCcachePathKey: () => cachedCcachePathKey,
     invalidateCcacheCache: () => {
       cachedCcacheInfo = null;
       cachedCcachePathKey = null;
+      cachedCcacheEnvKey = null;
     },
     getCachedScan: () => cachedScan,
     getRebootRequiredWhileMounted: () => rebootRequiredWhileMounted,

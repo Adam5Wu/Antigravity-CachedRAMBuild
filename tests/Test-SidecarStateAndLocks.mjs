@@ -12,6 +12,7 @@ import {
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
 import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { createPsWorker } from '../sidecars/manager/psWorker.mjs';
 import { isVolumeWritable, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { createConfigStore, getCrbUserTempDir, getCrbUserTestsDir } from '../sidecars/manager/config.mjs';
 import { createScanner } from '../sidecars/manager/scanner.mjs';
@@ -793,7 +794,7 @@ registerOrderedTests(test, [
         assert.equal(scanJunc.testLocks.length, 0);
         assert.equal(scanJunc.hasUnresolvedTestLocks, false);
 
-        // End-to-end Unmount: unparseable junk .json in tests/.locks must NOT brick Unmount (200), while AccessDenied test lock blocks Unmount (409)
+        // End-to-end Unmount: unparseable junk .json in tests/.locks MUST fail closed (409) on volume-scoped destructive ops, and AccessDenied test lock blocks Unmount (409)
         fx = await createIsolatedFixture({
           mountSubst: true,
           resolveProcessStartTimes: async (pids) => {
@@ -823,9 +824,11 @@ registerOrderedTests(test, [
         assert.equal(rJunkState.json.state.scan.hasUnresolvedTestLocks, true);
 
         const rUnmountWithJunk = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
-        assert.equal(rUnmountWithJunk.status, 200, 'Unparseable junk .json in tests/.locks must not brick Unmount');
+        assert.equal(rUnmountWithJunk.status, 409, 'Unparseable junk .json in tests/.locks must fail closed (409) on volume-scoped ops');
+        assert.match(rUnmountWithJunk.json.error, /unresolved test locks/i);
 
         // Restore active state and place unverified fallback test lock -> Unmount blocked with 409
+        fs.rmSync(path.join(fxTestLocksDir, 'junk.json'), { force: true });
         fs.writeFileSync(cfgPath, JSON.stringify(activeCfgObj));
         fs.writeFileSync(path.join(fxTestLocksDir, `${sleeper.pid}-${liveFt}-test-11223344.json`), '{corrupt', 'utf8');
         const rUnmountLocked = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
@@ -835,6 +838,358 @@ registerOrderedTests(test, [
         sleeper?.kill();
         if (fx) await fx.cleanup();
         deleteDirectorySafe(tmpRoot);
+      }
+    },
+  },
+
+  {
+    name: '9. Wave 2 persistent PS 5.1 worker (UTF-8, >80-col, FreeConsole, monotonic id, timeout kill, no mutating retry, isolation, crash restart)',
+    fn: async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-psworker-test-'));
+      const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
+      const dataDirA = path.join(tmpRoot, 'dataA');
+      const dataDirB = path.join(tmpRoot, 'dataB');
+      fs.mkdirSync(dataDirA, { recursive: true });
+      fs.mkdirSync(dataDirB, { recursive: true });
+
+      const wA = createPsWorker({ psDir, dataDir: dataDirA });
+      const wB = createPsWorker({ psDir, dataDir: dataDirB });
+      let sleeper = null;
+
+      try {
+        sleeper = await spawnTestSleeper(60);
+
+        // 9a. Per-instance isolation, UTF-8 non-ASCII + >80-col payload roundtrip
+        const longUnicode = '测试-αβγ-🚀-' + 'x'.repeat(320);
+        const cfgFileA = path.join(dataDirA, 'config.json');
+        const projFileB = path.join(dataDirB, 'projects.json');
+        const cfgPayload = JSON.stringify({ schemaVersion: 1, note: longUnicode }) + '\n';
+        const projPayload = JSON.stringify({ schemaVersion: 1, projects: { 'Repo\\wt': { note: longUnicode } } }) + '\n';
+
+        const [resA, resB] = await Promise.all([
+          wA.invoke('config-rmw', { configPath: cfgFileA, content: cfgPayload }),
+          wB.invoke('projects-rmw', { projectsPath: projFileB, mode: 'write', content: projPayload }),
+        ]);
+        assert.equal(resA.ok, true);
+        assert.equal(resB.ok, true);
+        assert.equal(fs.readFileSync(cfgFileA, 'utf8'), cfgPayload, 'UTF-8 & >80-col config-rmw must roundtrip identically');
+        assert.equal(fs.readFileSync(projFileB, 'utf8'), projPayload, 'UTF-8 & >80-col projects-rmw must roundtrip identically');
+
+        const pidA1 = wA.getPid();
+        const pidB1 = wB.getPid();
+        assert.ok(pidA1 && pidB1 && pidA1 !== pidB1, 'Separate createPsWorker instances must isolate worker PIDs');
+
+        // 9b. Serialization + query-locks + probe-provisioner-mutex reuse same worker PID
+        const [q1, q2, m1] = await Promise.all([
+          wA.invoke('query-locks', { pids: [sleeper.pid, 999999] }),
+          wA.invoke('query-locks', { pids: [process.pid] }),
+          wA.invoke('probe-provisioner-mutex', {}),
+        ]);
+        assert.equal(q1[String(sleeper.pid)]?.alive, true);
+        assert.equal(q1['999999']?.alive, false);
+        assert.equal(q2[String(process.pid)]?.alive, true);
+        assert.equal(typeof m1.held, 'boolean');
+        assert.equal(wA.getPid(), pidA1, 'Concurrent calls must serialize on the same warm worker PID');
+
+        // 9c. Crash auto-restart
+        process.kill(pidA1);
+        await new Promise((r) => setTimeout(r, 150));
+        const qAfterCrash = await wA.invoke('query-locks', { pids: [process.pid] });
+        assert.equal(qAfterCrash[String(process.pid)]?.alive, true);
+        const pidA2 = wA.getPid();
+        assert.ok(pidA2 && pidA2 !== pidA1, 'Worker must auto-restart after unexpected exit');
+
+        // 9d. FreeConsole() console-less stability via detached Node child (no console attached)
+        const detachedProbeOut = path.join(tmpRoot, 'detached-worker-out.json');
+        const detachedScript = [
+          `import fs from 'node:fs';`,
+          `import { createPsWorker } from ${JSON.stringify(new URL('../sidecars/manager/psWorker.mjs', import.meta.url).href)};`,
+          `const w = createPsWorker({ psDir: ${JSON.stringify(psDir)}, dataDir: ${JSON.stringify(dataDirA)} });`,
+          `try {`,
+          `  const r = await w.invoke('query-locks', { pids: [process.pid] });`,
+          `  fs.writeFileSync(${JSON.stringify(detachedProbeOut)}, JSON.stringify({ ok: Boolean(r?.[String(process.pid)]?.alive), pid: w.getPid() }));`,
+          `} finally { await w.stop(); }`,
+        ].join('\n');
+        const detachedJs = path.join(tmpRoot, 'detached_probe.mjs');
+        fs.writeFileSync(detachedJs, detachedScript, 'utf8');
+        const { spawn } = await import('node:child_process');
+        await new Promise((resolve, reject) => {
+          const c = spawn(process.execPath, [detachedJs], { detached: true, stdio: 'ignore', windowsHide: true });
+          c.on('error', reject);
+          c.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`Detached probe exit ${code}`))));
+        });
+        const detRes = JSON.parse(fs.readFileSync(detachedProbeOut, 'utf8'));
+        assert.equal(detRes.ok, true, 'sidecar-worker.ps1 must operate cleanly when spawned without an attached console');
+
+        // 9e. Monotonic id, kill-on-timeout desync protection & no mid-flight mutating retry vs pre-dispatch fallback
+        const { EventEmitter } = await import('node:events');
+        const { PassThrough } = await import('node:stream');
+        let fallbackCalls = 0;
+        let spawnCount = 0;
+        let lastSentIds = [];
+        let killedCount = 0;
+
+        const makeFakeChild = ({ delayMs = 0, badId = false, emitReady = true } = {}) => {
+          spawnCount++;
+          const child = new EventEmitter();
+          child.pid = 50000 + spawnCount;
+          child.stdin = new PassThrough();
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.kill = () => {
+            killedCount++;
+            setImmediate(() => child.emit('exit', 1, null));
+          };
+          if (emitReady) {
+            setImmediate(() => child.stdout.write('{"ready":true}\n'));
+          }
+          let inBuf = '';
+          child.stdin.on('data', (chunk) => {
+            inBuf += chunk.toString('utf8');
+            let idx;
+            while ((idx = inBuf.indexOf('\n')) !== -1) {
+              const raw = inBuf.slice(0, idx).trim();
+              inBuf = inBuf.slice(idx + 1);
+              if (!raw) continue;
+              const req = JSON.parse(raw);
+              lastSentIds.push(req.id);
+              if (delayMs >= 0) {
+                setTimeout(() => {
+                  if (!child.stdout.destroyed) {
+                    const replyId = badId ? req.id + 999 : req.id;
+                    child.stdout.write(JSON.stringify({ id: replyId, ok: true, result: { ok: true, reqId: req.id } }) + '\n');
+                  }
+                }, delayMs);
+              }
+            }
+          });
+          return child;
+        };
+
+        let mode = 'timeout';
+        const wUnit = createPsWorker({
+          psDir,
+          dataDir: dataDirA,
+          spawnImpl: () => {
+            if (mode === 'spawn-fail') throw new Error('ENOENT spawn');
+            if (mode === 'timeout') return makeFakeChild({ delayMs: 500 });
+            if (mode === 'bad-id') return makeFakeChild({ delayMs: 5, badId: true });
+            return makeFakeChild({ delayMs: 5 });
+          },
+          runPowerShellJsonImpl: async (scriptName) => {
+            fallbackCalls++;
+            return { fallback: scriptName };
+          },
+        });
+        try {
+          // Mid-flight timeout on mutating config-rmw must kill worker and MUST NOT retry via fallback
+          await assert.rejects(
+            () => wUnit.invoke('config-rmw', { configPath: cfgFileA, content: '{}' }, { timeoutMs: 40 }),
+            /timed out/i
+          );
+          assert.equal(fallbackCalls, 0, 'Mid-flight mutating timeout must NOT invoke one-shot fallback');
+          assert.equal(killedCount, 1, 'Timed-out worker must be killed & discarded');
+
+          // Mismatched id kills worker and rejects
+          mode = 'bad-id';
+          await assert.rejects(
+            () => wUnit.invoke('query-locks', { pids: [1] }),
+            /Mismatched worker response id/i
+          );
+          assert.equal(killedCount, 2, 'Mismatched id must kill & discard worker');
+
+          // Subsequent healthy call uses fresh worker with monotonically increasing id
+          mode = 'ok';
+          const okAfter = await wUnit.invoke('query-locks', { pids: [1] });
+          assert.equal(okAfter.ok, true);
+          assert.deepEqual(lastSentIds, [1, 2, 3], 'Request ids must be strictly monotonic across worker respawns');
+
+          // Pre-dispatch spawn failure DOES use one-shot fallback
+          await wUnit.stop();
+          const wFallback = createPsWorker({
+            psDir,
+            dataDir: dataDirA,
+            spawnImpl: () => { throw new Error('spawn failed pre-dispatch'); },
+            runPowerShellJsonImpl: async (scriptName) => {
+              fallbackCalls++;
+              return { fallback: scriptName };
+            },
+          });
+          const fbRes = await wFallback.invoke('query-locks', { pids: [1] });
+          assert.equal(fbRes.fallback, 'query-locks.ps1');
+          assert.equal(fallbackCalls, 1);
+          await wFallback.stop();
+        } finally {
+          await wUnit.stop();
+        }
+      } finally {
+        sleeper?.kill();
+        await wA.stop();
+        await wB.stop();
+        assert.equal(wA.isRunning(), false, 'stop() must terminate worker A');
+        assert.equal(wB.isRunning(), false, 'stop() must terminate worker B');
+        assert.equal(wA.getPid(), null);
+        assert.equal(wB.getPid(), null);
+        deleteDirectorySafe(tmpRoot);
+      }
+    },
+  },
+
+  {
+    name: '10. Wave 2 scanner single-pass tests[]/hasManualGuide, skipBuildsScan/skipCcacheStats warm gating, buildLocksByKey re-projection & ipc.onNotifyBurst allowNetwork:false',
+    fn: async () => {
+      const fx = await createIsolatedFixture({ mountSubst: true });
+      let networkFetchCount = 0;
+      let ccacheStatsCalls = 0;
+      try {
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const userKey = (await import('../sidecars/manager/config.mjs')).getCurrentCrbUserKey();
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(userTestsDir, { recursive: true });
+        fs.mkdirSync(testLocksDir, { recursive: true });
+
+        // Build dirs: one with valid Manual-Build-Guide.md, one without
+        const buildWithGuide = path.join(ramRoot, 'builds', 'RepoG', 'wt1');
+        const buildNoGuide = path.join(ramRoot, 'builds', 'RepoN', 'wt1');
+        fs.mkdirSync(buildWithGuide, { recursive: true });
+        fs.mkdirSync(buildNoGuide, { recursive: true });
+        fs.writeFileSync(path.join(buildWithGuide, 'Manual-Build-Guide.md'), '# Guide\n', 'utf8');
+
+        // Tests: 1 retained failed dir, 1 pinned dir, 1 loose file, 1 other-user pin lock
+        const failDir = path.join(userTestsDir, 'FailProj-20261231-010000-aa1122');
+        const pinDir = path.join(userTestsDir, 'PinProj-20261231-010000-bb3344');
+        fs.mkdirSync(failDir, { recursive: true });
+        fs.mkdirSync(pinDir, { recursive: true });
+        fs.writeFileSync(path.join(failDir, 'fail.log'), Buffer.alloc(100));
+        fs.writeFileSync(path.join(pinDir, 'pin.log'), Buffer.alloc(200));
+        const loosePath = path.join(userTestsDir, 'loose.tmp');
+        fs.writeFileSync(loosePath, Buffer.alloc(50));
+        const finIso = '2026-12-31T01:00:00.000Z';
+        const expIso = new Date(Date.now() + 300_000).toISOString();
+        fs.writeFileSync(
+          path.join(failDir, '.crb-retained.json'),
+          JSON.stringify({ schemaVersion: 1, status: 'failed', project: 'FailProj', exitCode: 3, finishedAtUtc: finIso, expiresAtUtc: expIso })
+        );
+        const cryptoMod = await import('node:crypto');
+        const pinHash8 = cryptoMod.createHash('sha256').update('pinproj-20261231-010000-bb3344', 'utf8').digest('hex').slice(0, 8);
+        const otherHash8 = cryptoMod.createHash('sha256').update('other-pin-dir', 'utf8').digest('hex').slice(0, 8);
+        fs.writeFileSync(
+          path.join(testLocksDir, `pin-${userKey}-${pinHash8}.json`),
+          JSON.stringify({ schemaVersion: 1, kind: 'pin', userKey, runDir: 'PinProj-20261231-010000-bb3344', project: 'PinProj', pinnedAt: finIso })
+        );
+        fs.writeFileSync(
+          path.join(testLocksDir, `pin-other_999-${otherHash8}.json`),
+          JSON.stringify({ schemaVersion: 1, kind: 'pin', userKey: 'other_999', runDir: 'other-pin-dir', project: 'OtherPinned', pinnedAt: finIso })
+        );
+
+        const configStore = createConfigStore({ dataDir: fx.handle.dataDir, psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'), useInProcessMutexOnly: true });
+        const cfgObj = {
+          schemaVersion: 1,
+          state: 'active',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+          build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 1024 },
+        };
+        fs.writeFileSync(configStore.configPath, JSON.stringify(cfgObj));
+
+        const scanner = createScanner({
+          dataDir: fx.handle.dataDir,
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          binDir: path.join(fx.handle.dataDir, 'bin'),
+          configStore,
+          probeSystem: async () => ({ aimToolkit: { installed: true, version: '20260420' }, aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }], freeDriveLetters: [] }),
+          getCcacheStats: async () => {
+            ccacheStatsCalls++;
+            return { available: true, cacheSizeMB: 1, maxSizeMB: 1024, hits: 5, misses: 1, totalLookups: 6, hitRate: 83.3 };
+          },
+        });
+        const ccInfo = { installed: true, path: 'mock-ccache.exe', version: '4.10', source: 'config' };
+
+        // Cold scan with skipBuildsScan: true & skipCcacheStats: true MUST still run full scan when cache is cold!
+        const coldRes = await scanner.discoverAndScanRamDisk(cfgObj, ccInfo, { skipBuildsScan: true, skipCcacheStats: true });
+        assert.equal(ccacheStatsCalls, 1, 'Cold scan must not skip ccacheStats');
+        assert.equal(coldRes.scan.builds.length, 2, 'Cold scan must not skip builds scan');
+        assert.equal(coldRes.scan.builds.find((b) => b.projectKey === 'RepoG\\wt1')?.hasManualGuide, true);
+        assert.equal(coldRes.scan.builds.find((b) => b.projectKey === 'RepoN\\wt1')?.hasManualGuide, false);
+
+        // Verify single-pass tests[] fields & unlockedTestsBytes excluding pinned runs
+        const failItem = coldRes.scan.tests.find((t) => t.runDir === 'FailProj-20261231-010000-aa1122');
+        const pinItem = coldRes.scan.tests.find((t) => t.runDir === 'PinProj-20261231-010000-bb3344');
+        const looseItem = coldRes.scan.tests.find((t) => t.runDir === 'loose.tmp');
+        const otherPinItem = coldRes.scan.tests.find((t) => t.runDir === 'other-pin-dir');
+        assert.equal(failItem?.isDirectory, true);
+        assert.equal(failItem?.status, 'failed');
+        assert.equal(failItem?.exitCode, 3);
+        assert.equal(failItem?.expiresAt, expIso);
+        assert.equal(pinItem?.isDirectory, true);
+        assert.equal(pinItem?.pinned, true);
+        assert.equal(pinItem?.running, false);
+        assert.equal(pinItem?.status, 'pinned');
+        assert.equal(pinItem?.expiresAt, null);
+        assert.equal(looseItem?.isDirectory, false);
+        assert.equal(looseItem?.expiresAt, null);
+        assert.equal(otherPinItem?.currentUser, false);
+        assert.equal(otherPinItem?.pinned, true);
+        assert.equal(otherPinItem?.running, false);
+        assert.equal(otherPinItem?.status, 'pinned');
+        assert.ok(coldRes.scan.unlockedTestsBytes < coldRes.scan.testsBytes, 'unlockedTestsBytes must exclude pinned run bytes');
+
+        // Warm scan with skipBuildsScan: true & skipCcacheStats: true skips ccacheStats & builds walk while re-projecting fresh buildLocksByKey!
+        const bLocksDir = path.join(buildWithGuide, '.build-locks');
+        fs.mkdirSync(bLocksDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(bLocksDir, `${process.pid}-133500000000000000-build-aabbccdd.json`),
+          JSON.stringify({ pid: process.pid, startFileTimeUtc: '133500000000000000', kind: 'build', command: 'pio run' })
+        );
+        const scannerWithPidMock = createScanner({
+          dataDir: fx.handle.dataDir,
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          binDir: path.join(fx.handle.dataDir, 'bin'),
+          configStore,
+          probeSystem: async () => ({ aimToolkit: { installed: true, version: '20260420' }, aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }], freeDriveLetters: [] }),
+          getCcacheStats: async () => {
+            ccacheStatsCalls++;
+            return { available: true, cacheSizeMB: 1, maxSizeMB: 1024, hits: 5, misses: 1, totalLookups: 6, hitRate: 83.3 };
+          },
+          resolveProcessStartTimes: async () => new Map([[process.pid, '133500000000000000']]),
+        });
+        await scannerWithPidMock.discoverAndScanRamDisk(cfgObj, ccInfo, { skipBuildsScan: false, skipCcacheStats: false });
+        const statsBeforeWarmSkip = ccacheStatsCalls;
+        // Remove RepoN\wt1 on disk; warm skipBuildsScan must reuse cached builds list AND still re-project fresh buildLocksByKey!
+        deleteDirectorySafe(buildNoGuide);
+        const warmSkipRes = await scannerWithPidMock.discoverAndScanRamDisk(cfgObj, ccInfo, { skipBuildsScan: true, skipCcacheStats: true });
+        assert.equal(ccacheStatsCalls, statsBeforeWarmSkip, 'Warm skipCcacheStats: true must skip getCcacheStats');
+        assert.equal(warmSkipRes.scan.builds.length, 2, 'Warm skipBuildsScan: true must reuse cached builds');
+        const reprojectedBuild = warmSkipRes.scan.builds.find((b) => b.projectKey === 'RepoG\\wt1');
+        assert.equal(reprojectedBuild?.locked, true, 'Warm skipBuildsScan must re-project fresh buildLocksByKey');
+        assert.equal(reprojectedBuild?.hasBuildLock, true);
+
+        // ipc.onNotifyBurst must pass allowNetwork: false (zero outbound fetch calls even with cold advisory/release cache)
+        const fxNet = await createIsolatedFixture({
+          mountSubst: true,
+          disableAdvisoryFetch: false,
+          fetchImpl: async () => {
+            networkFetchCount++;
+            return { ok: false, status: 500 };
+          },
+        });
+        try {
+          const seqBefore = (await fxNet.apiPost('/api/state', { cached: true })).json.seq;
+          const burstBefore = networkFetchCount;
+          const streamWait = fxNet.apiPost('/api/stream', { sinceSeq: seqBefore, waitMs: 4000 });
+          await new Promise((r) => setTimeout(r, 50));
+          const notifyRes = await fxNet.ipcNotify({ event: 'test-lock-change', project: 'IpcNet', state: 'idle' });
+          assert.equal(notifyRes.status, 200);
+          const streamDone = await streamWait;
+          assert.equal(streamDone.json.changed, true);
+          assert.equal(networkFetchCount, burstBefore, 'ipc.onNotifyBurst must pass allowNetwork: false and never trigger outbound network fetches');
+        } finally {
+          await fxNet.cleanup();
+        }
+      } finally {
+        await fx.cleanup();
       }
     },
   },

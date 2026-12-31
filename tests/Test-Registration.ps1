@@ -103,6 +103,8 @@ try {
         Assert-True ([System.IO.File]::Exists($logFile)) "*.log must be preserved across mirror sync"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "sidecar.json"))) "sidecar.json must exist"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "main.mjs"))) "Copy mode must mirror sidecar main.mjs"
+        Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "psWorker.mjs"))) "Copy mode must mirror sidecar psWorker.mjs"
+        Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "ps\sidecar-worker.ps1"))) "Copy mode must mirror sidecar ps/sidecar-worker.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $mgrDir "provisionerCatalog.mjs"))) "Copy mode must mirror sidecar provisionerCatalog.mjs"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "tools\Invoke-CachedTest.ps1"))) "Copy mode must bundle tools/Invoke-CachedTest.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "tools\lib\CrbTestEnv.ps1"))) "Copy mode must bundle tools/lib/CrbTestEnv.ps1"
@@ -261,6 +263,8 @@ try {
             "LICENSE",
             "Register-Plugin.ps1",
             "sidecars\manager\app.js",
+            "sidecars\manager\psWorker.mjs",
+            "sidecars\manager\ps\sidecar-worker.ps1",
             "shared\ps\SafeDelete.ps1",
             "shared\ps\FileAtomic.ps1",
             "shared\ps\ProcessLiveness.ps1",
@@ -346,6 +350,8 @@ console.log('UNPACKED_SMOKE_OK');
                 "tools\Invoke-CachedTest.ps1",
                 "tools\lib\CrbTestEnv.ps1",
                 "sidecars\manager\main.mjs",
+                "sidecars\manager\psWorker.mjs",
+                "sidecars\manager\ps\sidecar-worker.ps1",
                 "sidecars\manager\app.js",
                 "sidecars\manager\sidecar.json",
                 "shared\ps\SafeDelete.ps1",

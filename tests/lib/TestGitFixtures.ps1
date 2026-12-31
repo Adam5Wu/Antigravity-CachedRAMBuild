@@ -52,9 +52,6 @@ function Write-TestConfig {
         [int]$LowSpaceWarnPct = 10,
 
         [Parameter(Mandatory = $false)]
-        [bool]$GenerateManualReadme = $false,
-
-        [Parameter(Mandatory = $false)]
         [string[]]$ExtraDefaultBuildDirs = @(),
 
         [Parameter(Mandatory = $false)]
@@ -76,7 +73,6 @@ function Write-TestConfig {
         vmWarmupMinMB         = $VmWarmupMinMB
         vmWarmupTargetMB      = $VmWarmupTargetMB
         lowSpaceWarnPct       = $LowSpaceWarnPct
-        generateManualReadme  = $GenerateManualReadme
         extraDefaultBuildDirs = @($ExtraDefaultBuildDirs)
     }
     if ($null -ne $PioLibDepsPoolEnabled) {

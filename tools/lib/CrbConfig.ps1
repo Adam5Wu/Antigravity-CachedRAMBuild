@@ -40,7 +40,6 @@ function Get-DefaultCrbConfig {
             vmWarmupMinMB         = 512
             vmWarmupTargetMB      = 2048
             lowSpaceWarnPct       = 10
-            generateManualReadme  = $true
             extraDefaultBuildDirs = [string[]]@()
         }
     }
@@ -526,7 +525,6 @@ function Resolve-ActiveRamConfig {
             VmWarmupEnabled       = [bool]$bld.vmWarmupEnabled
             VmWarmupMinMB         = [int]$bld.vmWarmupMinMB
             VmWarmupTargetMB      = [int]$bld.vmWarmupTargetMB
-            GenerateManualReadme  = [bool]$bld.generateManualReadme
             ExtraDefaultBuildDirs = [string[]]@($bld.extraDefaultBuildDirs)
         }
     }
@@ -606,7 +604,6 @@ function Resolve-ActiveRamConfig {
         VmWarmupEnabled       = [bool]$bld.vmWarmupEnabled
         VmWarmupMinMB         = [int]$bld.vmWarmupMinMB
         VmWarmupTargetMB      = [int]$bld.vmWarmupTargetMB
-        GenerateManualReadme  = [bool]$bld.generateManualReadme
         ExtraDefaultBuildDirs = [string[]]@($bld.extraDefaultBuildDirs)
     }
 }

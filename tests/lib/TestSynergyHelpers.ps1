@@ -94,7 +94,6 @@ function Write-SynergyConfig {
             vmWarmupMinMB         = 512
             vmWarmupTargetMB      = 2048
             lowSpaceWarnPct       = 10
-            generateManualReadme  = $false
             extraDefaultBuildDirs = @()
         }
     }

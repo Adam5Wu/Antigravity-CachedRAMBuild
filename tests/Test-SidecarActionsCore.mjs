@@ -64,7 +64,7 @@ registerOrderedTests(test, [
             ownershipMode: 'managed',
             pendingJob: null,
             volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 1024, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 1024 },
           })
         );
 
@@ -624,7 +624,7 @@ registerOrderedTests(test, [
             ownershipMode: 'managed',
             pendingJob: null,
             volume: { driveLetter: d1, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
-            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
           })
         );
 
@@ -988,6 +988,99 @@ registerOrderedTests(test, [
         const rElevBlocked = await fx.apiPost('/api/action', { action: 'apply-settings', volume: { label: 'BLOCKED' } });
         assert.ok(rElevBlocked.status >= 400);
         assert.equal(fx.elevRequests.length, 0);
+      } finally {
+        await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '19. Wave 2: all action finalizers (adopt, settings, install, helpers, uninstall) pass allowNetwork: false',
+    fn: async () => {
+      const fx = await createIsolatedFixture({ mountSubst: true });
+      try {
+        const netCalls = [];
+        const unitRoot = path.join(fx.root, 'unitFinalizerNet');
+        const unitData = path.join(unitRoot, 'data');
+        fs.mkdirSync(unitData, { recursive: true });
+        let uCfg = {
+          schemaVersion: 1,
+          state: 'dormant',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: null, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false, aimVersion: '20260420' },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+        };
+        const uConfigStore = {
+          readConfigSync: () => JSON.parse(JSON.stringify(uCfg)),
+          readProjectsSync: () => ({ schemaVersion: 1, projects: {} }),
+          updateConfigAtomic: async (fn) => {
+            const next = await fn(JSON.parse(JSON.stringify(uCfg)));
+            if (next) uCfg = next;
+            return uCfg;
+          },
+          removeProjectsKeysSafe: async () => {},
+        };
+        const currentProbe = {
+          aimToolkit: {
+            installed: true,
+            version: '20260420',
+            rebootPending: false,
+            trust: { status: 'verified', installedVersion: '20260420', recordedVersion: '20260420', manifestSha256: 'A'.repeat(64), recordedManifestSha256: 'A'.repeat(64), signatureErrors: [], changedFiles: [] },
+          },
+          aimDisks: [{ driveLetter: fx.ramDrive, mounted: true, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', freeBytes: 1e9 }],
+          defenderAvailable: true,
+          freeDriveLetters: [fx.ramDrive],
+          recommendedDriveLetter: fx.ramDrive,
+        };
+        const { createActionDispatcher } = await import('../sidecars/manager/actions/index.mjs');
+        const netDispatcher = createActionDispatcher({
+          dataDir: unitData,
+          downloadsDir: path.join(unitRoot, 'downloads'),
+          toolsDir: path.join(REPO_ROOT, 'tools'),
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          configStore: uConfigStore,
+          scanner: {
+            getCachedSystemProbe: () => currentProbe,
+            detectSystemEnvironment: async () => currentProbe,
+            detectCcacheInfo: async () => ({ installed: false, path: null }),
+            discoverAndScanRamDisk: async () => ({ scan: { builds: [] } }),
+            runAdoptionDiscovery: async () => ({}),
+            setRebootRequiredWhileMounted: () => {},
+          },
+          installer: {
+            checkAimLatestRelease: async () => ({ version: '20260420' }),
+            verifyInstalledAgainstUpstream: async () => ({ status: 'matched', matched: true }),
+          },
+          elevatedClient: {
+            getPublicElevatedExecPrereq: () => ({ ready: true }),
+            resolveCurrentUserSid: async () => 'S-1-5-21-1-2-3',
+            invokeElevatedProvisioner: async () => ({ ok: true, rebootRequired: false, exitCode: 0 }),
+            refreshWindowsExplorerVolumeCache: async () => {},
+          },
+          buildStateSnapshot: async (opts = {}) => {
+            netCalls.push(opts);
+            return { seq: 1, config: uCfg, activeJob: null };
+          },
+          setJobProgress: () => {},
+          bumpSeq: () => 1,
+          setLastErrorBanner: () => {},
+          clearActiveUiJob: () => true,
+          resolveProcessStartTimes: async () => new Map(),
+          runPsProjectJunctionHelper: async () => {},
+        });
+        await netDispatcher.handleAction({ action: 'adopt', driveLetter: fx.ramDrive });
+        await netDispatcher.handleAction({ action: 'take-over' });
+        await netDispatcher.handleAction({ action: 'apply-settings', build: { ccacheMaxSizeMB: 1536 } });
+        await netDispatcher.handleAction({ action: 'uninstall', uninstallDriver: false });
+        await netDispatcher.handleAction({ action: 'install', driveLetter: fx.ramDrive, installCcache: false });
+        await netDispatcher.handleAction({ action: 'return-to-dormant' });
+        assert.equal(netCalls.length >= 6, true, 'Expected buildStateSnapshot calls across action finalizers');
+        assert.equal(
+          netCalls.every((c) => c.allowNetwork === false),
+          true,
+          `All action finalizers must pass allowNetwork: false, got: ${JSON.stringify(netCalls)}`
+        );
       } finally {
         await fx.cleanup();
       }

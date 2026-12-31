@@ -369,7 +369,6 @@ export function createSettingsController(state, dock, modals) {
         vmWarmupMinMB,
         vmWarmupTargetMB,
         lowSpaceWarnPct: parseOptionalIntInput($('set-low-space').value),
-        generateManualReadme: $('set-manual-readme').checked,
       },
     };
   }

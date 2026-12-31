@@ -55,6 +55,9 @@ param(
     [Parameter(Mandatory = $false)]
     [switch]$SkipMemWarmup,
 
+    [Parameter(Mandatory = $false)]
+    [switch]$AlwaysClean,
+
     [Parameter(Mandatory = $false, ValueFromRemainingArguments = $true)]
     [AllowEmptyCollection()]
     [AllowEmptyString()]
@@ -113,7 +116,11 @@ try {
     Invoke-CrbTargetCommand -Executable $exe -Arguments $cmdArgs -ExitCodeRef ([ref]$exitCode) -NoPushLocation
 }
 finally {
-    Exit-CrbTestRamScratch -Handle $scratchHandle
+    Exit-CrbTestRamScratch `
+        -Handle $scratchHandle `
+        -Failed:($exitCode -ne 0) `
+        -ExitCode $exitCode `
+        -AlwaysClean:$AlwaysClean
 }
 
 $global:LASTEXITCODE = $exitCode

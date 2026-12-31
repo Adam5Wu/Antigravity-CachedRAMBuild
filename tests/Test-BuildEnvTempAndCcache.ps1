@@ -68,7 +68,7 @@ try {
                     [System.IO.Directory]::Delete($sub.FullName, $false)
                 }
             }
-            foreach ($subName in @("platformio.ini", "!! Manual Build Readme !!.md")) {
+            foreach ($subName in @("platformio.ini")) {
                 $sp = Join-Path $projRoot $subName
                 if ([System.IO.File]::Exists($sp)) {
                     [System.IO.File]::Delete($sp)
@@ -524,103 +524,140 @@ Write-Output 'LOW_VM_COMMIT_OK'
         }
     }
 
-    Assert-Test "13. CrbTestEnv TOCTOU-safe 4-step lazy orphan GC & fail-closed invalid/corrupt lock handling" {
+    Assert-Test "13. Exit-CrbTestRamScratch -Failed retention, kind=pin & fail-closed lock handling" {
         $case13Root = Join-Path $testRoot ("crb_test_env_13_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-        $extTarget = Join-Path $case13Root "external_target"
+        $fakeOrigTemp13 = Join-Path $case13Root "orig_temp_13"
         $sleeper = $null
         try {
-            [System.IO.Directory]::CreateDirectory($extTarget) | Out-Null
-            $extSentinel = Join-Path $extTarget "keep.txt"
-            [System.IO.File]::WriteAllText($extSentinel, "intact")
+            [System.IO.Directory]::CreateDirectory($fakeOrigTemp13) | Out-Null
+
+            $dataDir = Get-CrbDataDir
+            [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
+            $cfgPath = Join-Path $dataDir "config.json"
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $actCfg = [ordered]@{ schemaVersion = 1; state = "active"; ownershipMode = "managed"; pendingJob = $null; volume = [ordered]@{ driveLetter = $ramDrive }; build = [ordered]@{ rootSubfolder = "" } }
+            [System.IO.File]::WriteAllText($cfgPath, (($actCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
 
             $locksDir = "${ramDrive}:\tests\.locks"
+            $userKey = Get-SanitizedCrbUserKey
             $userTestsDir = Get-CrbUserTestsDir -RamDiskRoot "${ramDrive}:\"
             [System.IO.Directory]::CreateDirectory($locksDir) | Out-Null
             [System.IO.Directory]::CreateDirectory($userTestsDir) | Out-Null
 
-            $oldOrphanDir = Join-Path $userTestsDir "old-orphan-run"
-            $freshDir = Join-Path $userTestsDir "fresh-run"
+            # 13a. Exit-CrbTestRamScratch -Failed retains runDir + .crb-retained.json, removes lock, and -AlwaysClean deletes immediately
+            $failScript = @"
+`$ErrorActionPreference = 'Stop'
+. '$buildEnvScript'
+`$h = Enter-CrbTestRamScratch -ProjectName 'FailRetain' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
+if (-not `$h.Active) { throw 'Expected Active=true' }
+`$runDir = `$h.RunDir
+`$lockP = `$h.LockPath
+[System.IO.File]::WriteAllText((Join-Path `$runDir 'artifact.log'), 'trace')
+Exit-CrbTestRamScratch -Handle `$h -Failed -ExitCode 7 -RetainSeconds 600
+if ([System.IO.File]::Exists(`$lockP)) { throw 'LockPath must be removed on Exit-CrbTestRamScratch -Failed' }
+if (-not [System.IO.Directory]::Exists(`$runDir)) { throw 'RunDir must be retained on Exit-CrbTestRamScratch -Failed' }
+`$metaP = Join-Path `$runDir '.crb-retained.json'
+if (-not [System.IO.File]::Exists(`$metaP)) { throw '.crb-retained.json missing on Exit-CrbTestRamScratch -Failed' }
+`$meta = [System.IO.File]::ReadAllText(`$metaP) | ConvertFrom-Json
+if (`$meta.schemaVersion -ne 1 -or `$meta.status -ne 'failed' -or `$meta.exitCode -ne 7 -or `$meta.project -ne 'FailRetain') { throw 'Unexpected .crb-retained.json payload' }
+
+`$hClean = Enter-CrbTestRamScratch -ProjectName 'FailAlwaysClean' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
+if (-not `$hClean.Active) { throw 'Expected Active=true for AlwaysClean' }
+`$cleanRunDir = `$hClean.RunDir
+`$cleanLockP = `$hClean.LockPath
+Exit-CrbTestRamScratch -Handle `$hClean -Failed -ExitCode 9 -AlwaysClean -Quiet
+if ([System.IO.File]::Exists(`$cleanLockP) -or [System.IO.Directory]::Exists(`$cleanRunDir)) { throw '-AlwaysClean must immediately remove lock and runDir' }
+Write-Output 'EXIT_FAILED_OK'
+"@
+            $failRes = Invoke-InProcessPowerShell -ScriptText $failScript -EnvOverrides @{
+                TEMP                        = $fakeOrigTemp13
+                TMP                         = $fakeOrigTemp13
+                CI                          = $null
+                GITHUB_ACTIONS              = $null
+                AGY_TEST_RAM_SCRATCH_ACTIVE = $null
+                AGY_TEST_ALWAYS_CLEAN       = $null
+            }
+            Assert-Equal $failRes.ExitCode 0 "Exit-CrbTestRamScratch -Failed probe failed: $($failRes.Output)"
+            Assert-True ($failRes.Output -match 'EXIT_FAILED_OK') "Missing EXIT_FAILED_OK: $($failRes.Output)"
+
+            # 13b. Get-CrbTestLocks & Get-AgyTestLocksSnapshot: live PID lock, live pin lock, stale pin lock & fail-closed locks
             $liveDir = Join-Path $userTestsDir "live-run"
-            $repOrphanDir = Join-Path $userTestsDir "reparse-orphan"
-            foreach ($d in @($oldOrphanDir, $freshDir, $liveDir)) {
+            $pinnedDir = Join-Path $userTestsDir "pinned-run-123"
+            foreach ($d in @($liveDir, $pinnedDir)) {
                 [System.IO.Directory]::CreateDirectory($d) | Out-Null
                 [System.IO.File]::WriteAllText((Join-Path $d "data.txt"), "x")
             }
-            New-DirectoryJunction -Path $repOrphanDir -Target $extTarget
-            ([System.IO.DirectoryInfo]::new($oldOrphanDir)).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-30)
-            ([System.IO.DirectoryInfo]::new($liveDir)).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-30)
-            ([System.IO.DirectoryInfo]::new($freshDir)).LastWriteTimeUtc = [DateTime]::UtcNow
 
             $sleeper = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\ping.exe") -ArgumentList @("-n", "61", "127.0.0.1") -WindowStyle Hidden -PassThru
             $spawnedBewProcs.Add($sleeper)
             $livePid = $sleeper.Id
             $liveFt = $sleeper.StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)
 
-            $deadLockPath = Join-Path $locksDir "999999-222222222222222222-test-deadbeef.json"
             $liveLockPath = Join-Path $locksDir "$livePid-$liveFt-test-cafe0001.json"
-            [System.IO.File]::WriteAllText($deadLockPath, '{"pid":999999,"startFileTimeUtc":"222222222222222222","kind":"test","runDir":"old-orphan-run"}')
-            [System.IO.File]::WriteAllText($liveLockPath, "{`"pid`":$livePid,`"startFileTimeUtc`":`"$liveFt`",`"kind`":`"test`",`"runDir`":`"live-run`"}")
+            [System.IO.File]::WriteAllText($liveLockPath, "{`"pid`":$livePid,`"startFileTimeUtc`":`"$liveFt`",`"kind`":`"test`",`"project`":`"LiveProj`",`"runDir`":`"live-run`"}")
 
-            # 13a. Normal GC prunes dead lock + old-orphan-run, preserves fresh-run, live-run, and reparse target
-            $gcRes = Invoke-AgyTestOrphanGc -RamDiskRoot "${ramDrive}:\"
-            Assert-Equal $gcRes.HasUnresolvedTestLocks $false "Expected HasUnresolvedTestLocks=false"
-            Assert-Equal $gcRes.PrunedLocks 1 "Expected 1 dead lock pruned"
-            Assert-Equal $gcRes.PrunedDirs 1 "Expected 1 old orphan dir pruned"
-            Assert-True (-not [System.IO.File]::Exists($deadLockPath)) "Dead lock must be pruned"
-            Assert-True (-not [System.IO.Directory]::Exists($oldOrphanDir)) "old-orphan-run must be deleted"
-            Assert-True ([System.IO.Directory]::Exists($freshDir)) "fresh-run within 10s window must be preserved"
-            Assert-True ([System.IO.Directory]::Exists($liveDir)) "live-run must be preserved"
-            Assert-True ([System.IO.File]::Exists($liveLockPath)) "live lock must be preserved"
-            Assert-True (Test-IsDirectoryJunction -Path $repOrphanDir) "reparse-orphan junction must be skipped by GC"
-            Assert-Equal ([System.IO.File]::ReadAllText($extSentinel)) "intact" "Reparse target must remain untouched"
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $pinHash8 = ([BitConverter]::ToString($sha.ComputeHash($utf8NoBom.GetBytes("pinned-run-123")))).Replace("-", "").Substring(0, 8).ToLowerInvariant()
+                $staleHash8 = ([BitConverter]::ToString($sha.ComputeHash($utf8NoBom.GetBytes("missing-pinned-dir")))).Replace("-", "").Substring(0, 8).ToLowerInvariant()
+            }
+            finally {
+                $sha.Dispose()
+            }
+            $livePinPath = Join-Path $locksDir "pin-$userKey-$pinHash8.json"
+            $stalePinPath = Join-Path $locksDir "pin-$userKey-$staleHash8.json"
+            [System.IO.File]::WriteAllText($livePinPath, "{`"schemaVersion`":1,`"kind`":`"pin`",`"userKey`":`"$userKey`",`"runDir`":`"pinned-run-123`",`"project`":`"PinnedProj`",`"pinnedAt`":`"2026-12-31T00:00:00.000Z`"}", $utf8NoBom)
+            [System.IO.File]::WriteAllText($stalePinPath, "{`"schemaVersion`":1,`"kind`":`"pin`",`"userKey`":`"$userKey`",`"runDir`":`"missing-pinned-dir`",`"project`":`"StaleProj`",`"pinnedAt`":`"2026-12-31T00:00:00.000Z`"}", $utf8NoBom)
 
-            # 13b. Unparseable junk .json triggers hasUnresolvedTestLocks = $true and aborts directory GC
-            [System.IO.Directory]::CreateDirectory($oldOrphanDir) | Out-Null
-            ([System.IO.DirectoryInfo]::new($oldOrphanDir)).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-30)
+            $snapFull = Get-AgyTestLocksSnapshot -LocksDir $locksDir -UserTestsDir $userTestsDir
+            Assert-Equal $snapFull.HasUnresolvedTestLocks $false "Valid PID + pin locks must keep HasUnresolvedTestLocks=false"
+            Assert-Equal $snapFull.LiveLocks.Count 2 "Expected 2 live locks (1 PID + 1 live pin)"
+            $pidEntry = @($snapFull.LiveLocks | Where-Object { -not $_.Pinned })[0]
+            $pinEntry = @($snapFull.LiveLocks | Where-Object { $_.Pinned })[0]
+            Assert-Equal $pidEntry.Pinned $false "Regular PID lock must expose Pinned=false"
+            Assert-Equal $pidEntry.Pid $livePid "Live PID mismatch"
+            Assert-Equal $pinEntry.Pinned $true "Pin lock must expose Pinned=true"
+            Assert-Equal $pinEntry.RunDir "pinned-run-123" "Pin lock RunDir mismatch"
+            Assert-True ($snapFull.DeadLockFiles -contains $stalePinPath) "Stale current-user pin must be classified into DeadLockFiles"
+            Assert-True ([System.IO.File]::Exists($stalePinPath)) "Get-AgyTestLocksSnapshot must remain read-only and NOT delete stale pin"
+
+            $crbLocks = @(Get-CrbTestLocks -RamDiskRoot "${ramDrive}:\")
+            Assert-Equal $crbLocks.Count 2 "Get-CrbTestLocks must return live PID + live pin and exclude stale current-user pin"
+
+            # 13c. Unparseable junk .json triggers HasUnresolvedTestLocks = $true
             $junkLock = Join-Path $locksDir "bad-junk.json"
             [System.IO.File]::WriteAllText($junkLock, "{corrupt")
-            [System.IO.File]::WriteAllText($deadLockPath, '{"pid":999998,"startFileTimeUtc":"222222222222222222","kind":"test"}')
-
-            $gcJunk = Invoke-AgyTestOrphanGc -RamDiskRoot "${ramDrive}:\"
-            Assert-Equal $gcJunk.HasUnresolvedTestLocks $true "Unparseable junk must set HasUnresolvedTestLocks=true"
-            Assert-Equal $gcJunk.PrunedLocks 1 "Confirmed dead lock must still prune even when unresolved lock exists"
-            Assert-Equal $gcJunk.PrunedDirs 0 "Directory GC must abort when HasUnresolvedTestLocks=true"
-            Assert-True ([System.IO.Directory]::Exists($oldOrphanDir)) "old-orphan-run must survive fail-closed abort"
+            $snapJunk = Get-AgyTestLocksSnapshot -LocksDir $locksDir -UserTestsDir $userTestsDir
+            Assert-Equal $snapJunk.HasUnresolvedTestLocks $true "Unparseable junk must set HasUnresolvedTestLocks=true"
             Assert-True ([System.IO.File]::Exists($junkLock)) "Unparseable junk lock must not be deleted"
             Remove-Item -LiteralPath $junkLock -Force
 
-            # 13c. Live filename-fallback lock with corrupt JSON (RunDir=$null) triggers hasUnresolvedTestLocks = $true
+            # 13d. Live filename-fallback lock with corrupt JSON (RunDir=$null) triggers HasUnresolvedTestLocks = $true
             [System.IO.File]::WriteAllText($liveLockPath, "{corrupt")
-            $gcFallback = Invoke-AgyTestOrphanGc -RamDiskRoot "${ramDrive}:\"
-            Assert-Equal $gcFallback.HasUnresolvedTestLocks $true "Corrupt live filename-fallback lock must set HasUnresolvedTestLocks=true"
-            Assert-Equal $gcFallback.PrunedDirs 0 "Directory GC must abort on live filename-fallback lock"
-            Assert-True ([System.IO.Directory]::Exists($oldOrphanDir)) "old-orphan-run must survive live filename-fallback abort"
+            $snapFallback = Get-AgyTestLocksSnapshot -LocksDir $locksDir -UserTestsDir $userTestsDir
+            Assert-Equal $snapFallback.HasUnresolvedTestLocks $true "Corrupt live filename-fallback lock must set HasUnresolvedTestLocks=true"
             $snapLocks = @(Get-CrbTestLocks -RamDiskRoot "${ramDrive}:\")
-            Assert-Equal $snapLocks.Count 1 "Get-CrbTestLocks must still report live filename-fallback lock"
-            Assert-Equal $snapLocks[0].Pid $livePid "Live fallback PID mismatch"
-            Assert-Equal $snapLocks[0].RunDir $null "Live fallback RunDir should be null"
+            $fbPidLock = @($snapLocks | Where-Object { -not $_.Pinned })[0]
+            Assert-Equal $fbPidLock.Pid $livePid "Live fallback PID mismatch"
+            Assert-Equal $fbPidLock.RunDir $null "Live fallback RunDir should be null"
 
-            # 13d. Fail-closed invalid/corrupt locks (pid <= 0, non-numeric startFileTimeUtc, corrupt pid=0 fallback) never auto-prune
+            # 13e. Fail-closed invalid/corrupt PID & pin locks never classify into DeadLockFiles
             [System.IO.File]::WriteAllText($liveLockPath, "{`"pid`":$livePid,`"startFileTimeUtc`":`"$liveFt`",`"kind`":`"test`",`"runDir`":`"live-run`"}")
             foreach ($badLockCase in @(
                 @{ File = "0-133800000000000000-test-badpid00.json"; Content = '{"pid":0,"startFileTimeUtc":"133800000000000000","kind":"test","runDir":"old-orphan-run"}'; Label = "pid=0 JSON" },
                 @{ File = "neg-133800000000000000-test-badpid01.json"; Content = '{"pid":-5,"startFileTimeUtc":"133800000000000000","kind":"test","runDir":"old-orphan-run"}'; Label = "pid=-5 JSON" },
                 @{ File = "999999-notanumber-test-badft000.json"; Content = '{"pid":999999,"startFileTimeUtc":"notanumber","kind":"test","runDir":"old-orphan-run"}'; Label = "non-numeric startFileTimeUtc JSON" },
-                @{ File = "0-133800000000000000-test-badfb000.json"; Content = '{corrupt'; Label = "pid=0 corrupt filename-fallback" }
+                @{ File = "0-133800000000000000-test-badfb000.json"; Content = '{corrupt'; Label = "pid=0 corrupt filename-fallback" },
+                @{ File = "pin-$userKey-00000000.json"; Content = "{`"schemaVersion`":1,`"kind`":`"pin`",`"userKey`":`"$userKey`",`"runDir`":`"pinned-run-123`"}"; Label = "hash8-mismatched pin JSON" },
+                @{ File = "pin-bad.json"; Content = "{`"schemaVersion`":1,`"kind`":`"pin`"}"; Label = "malformed pin filename" }
             )) {
                 $badLockPath = Join-Path $locksDir $badLockCase.File
                 [System.IO.File]::WriteAllText($badLockPath, $badLockCase.Content)
                 try {
-                    $snapBad = Get-AgyTestLocksSnapshot -LocksDir $locksDir
+                    $snapBad = Get-AgyTestLocksSnapshot -LocksDir $locksDir -UserTestsDir $userTestsDir
                     Assert-Equal $snapBad.HasUnresolvedTestLocks $true "$($badLockCase.Label) must set HasUnresolvedTestLocks=true"
-                    Assert-Equal $snapBad.DeadLockFiles.Count 0 "$($badLockCase.Label) must NOT be classified into DeadLockFiles"
-
-                    $gcBad = Invoke-AgyTestOrphanGc -RamDiskRoot "${ramDrive}:\"
-                    Assert-Equal $gcBad.HasUnresolvedTestLocks $true "$($badLockCase.Label) must abort orphan GC"
-                    Assert-Equal $gcBad.PrunedLocks 0 "$($badLockCase.Label) must NOT auto-prune"
-                    Assert-Equal $gcBad.PrunedDirs 0 "$($badLockCase.Label) must NOT prune directories"
+                    Assert-True (-not ($snapBad.DeadLockFiles -contains $badLockPath)) "$($badLockCase.Label) must NOT be classified into DeadLockFiles"
                     Assert-True ([System.IO.File]::Exists($badLockPath)) "$($badLockCase.Label) lock file must remain intact"
-                    Assert-True ([System.IO.Directory]::Exists($oldOrphanDir)) "old-orphan-run must survive $($badLockCase.Label)"
                 }
                 finally {
                     Remove-Item -LiteralPath $badLockPath -Force -ErrorAction SilentlyContinue
@@ -749,7 +786,6 @@ Write-Output 'LOW_VM_COMMIT_OK'
                     rootSubfolder        = ""
                     ccacheEnabled        = $false
                     vmWarmupEnabled      = $false
-                    generateManualReadme = $false
                 }
             }
             [System.IO.File]::WriteAllText($cfgPath, (($activeCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)

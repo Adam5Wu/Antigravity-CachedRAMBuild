@@ -89,7 +89,7 @@ export function createUninstallActions({
             elevatedState: null,
             message: 'Refreshing environment state…',
           });
-          const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: false });
+          const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: false, allowNetwork: false });
           finalizeUiJobSnapshot(snap);
           return { ok: true, state: snap };
         }
@@ -220,7 +220,7 @@ export function createUninstallActions({
               elevatedState: null,
               message: 'Refreshing environment state…',
             });
-            const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+            const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false });
             finalizeUiJobSnapshot(snap);
             return { ok: true, state: snap };
           }

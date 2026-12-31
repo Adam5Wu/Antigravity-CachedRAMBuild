@@ -15,7 +15,8 @@ export function hasActiveVolumeLock(scan) {
   return Boolean(
     (scan?.builds || []).some((b) => b.locked) ||
     (scan?.plugins || []).some((p) => p.locked) ||
-    (scan?.testLocks?.length > 0)
+    (scan?.testLocks?.length > 0) ||
+    Boolean(scan?.hasUnresolvedTestLocks)
   );
 }
 
@@ -329,12 +330,22 @@ export function createModalsController(state, dock) {
     const lockedBuild = (scan.builds || []).find((b) => b.locked);
     const lockedPlugin = (scan.plugins || []).find((p) => p.locked);
     const lockedTest = (scan.testLocks || [])[0] || null;
-    if (lockedBuild || lockedPlugin || lockedTest) {
-      const msg = lockedPlugin
-        ? `Blocked: plugin '${lockedPlugin.pluginName}' holds an active lock (PID ${lockedPlugin.locks?.[0]?.pid || ''}).`
-        : lockedBuild
-          ? `Blocked: build '${lockedBuild.projectKey}' holds an active lock (PID ${lockedBuild.locks?.[0]?.pid || ''}).`
-          : `Blocked: test run '${lockedTest.project || 'test'}' holds an active lock (PID ${lockedTest.pid || ''}).`;
+    const hasUnresolved = Boolean(scan.hasUnresolvedTestLocks);
+    if (lockedBuild || lockedPlugin || lockedTest || hasUnresolved) {
+      let msg;
+      if (lockedPlugin) {
+        msg = `Blocked: plugin '${lockedPlugin.pluginName}' holds an active lock (PID ${lockedPlugin.locks?.[0]?.pid || ''}).`;
+      } else if (lockedBuild) {
+        msg = `Blocked: build '${lockedBuild.projectKey}' holds an active lock (PID ${lockedBuild.locks?.[0]?.pid || ''}).`;
+      } else if (lockedTest) {
+        if (lockedTest.pinned) {
+          msg = `Blocked: pinned test run '${lockedTest.project || lockedTest.runDir || 'test'}' is holding a lock (unpin or delete first).`;
+        } else {
+          msg = `Blocked: test run '${lockedTest.project || 'test'}' holds an active lock (PID ${lockedTest.pid || ''}).`;
+        }
+      } else {
+        msg = 'Blocked: unresolved test lock file(s) exist in tests\\.locks.';
+      }
       blockerEl.textContent = msg;
       blockerEl.classList.remove('hidden');
     } else {

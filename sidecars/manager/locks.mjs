@@ -1,10 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { readJsonSafe, runPowerShellJson, stripBom } from './fsSafe.mjs';
-import { PLUGIN_NAME_RE } from './config.mjs';
+import crypto from 'node:crypto';
+import {
+  checkSafePathChain,
+  readJsonSafe,
+  runPowerShellJson,
+  splitRamRootChain,
+  stripBom,
+  validateTestRunDir,
+} from './fsSafe.mjs';
+import { getCurrentCrbUserKey, PLUGIN_NAME_RE } from './config.mjs';
 
 const NEW_LOCK_NAME_RE = /^(\d+)-(\d+)-(build|shell|test)-([0-9a-f]{8})\.json$/i;
 const LEGACY_LOCK_NAME_RE = /^(\d+)-(\d+)\.json$/;
+const PIN_LOCK_NAME_RE = /^pin-([a-z0-9._-]+)-([0-9a-f]{8})\.json$/;
 
 export function isPidAliveBasic(pid) {
   const num = Number(pid);
@@ -17,7 +26,63 @@ export function isPidAliveBasic(pid) {
   }
 }
 
-export function extractLockMetadataFromFile(filePath, fileName) {
+export function extractLockMetadataFromFile(filePath, fileName, { scope = null } = {}) {
+  if (scope === 'test' && fileName.toLowerCase().startsWith('pin-')) {
+    const pinMatch = fileName.match(PIN_LOCK_NAME_RE);
+    if (!pinMatch) {
+      return { parseable: false, kind: 'pin', filePath, fileName };
+    }
+    const fnUserKey = pinMatch[1];
+    const fnHash8 = pinMatch[2];
+    try {
+      const rawText = stripBom(fs.readFileSync(filePath, 'utf8'));
+      if (!rawText.trim()) {
+        return { parseable: false, kind: 'pin', filePath, fileName };
+      }
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { parseable: false, kind: 'pin', filePath, fileName };
+      }
+      if (parsed.kind !== 'pin') {
+        return { parseable: false, kind: 'pin', filePath, fileName };
+      }
+      if (typeof parsed.userKey !== 'string' || parsed.userKey !== fnUserKey) {
+        return { parseable: false, kind: 'pin', filePath, fileName };
+      }
+      if (typeof parsed.runDir !== 'string' || parsed.runDir.trim() !== parsed.runDir) {
+        return { parseable: false, kind: 'pin', filePath, fileName };
+      }
+      const safeRunDir = validateTestRunDir(parsed.runDir);
+      const hash8 = crypto.createHash('sha256').update(safeRunDir.toLowerCase(), 'utf8').digest('hex').slice(0, 8);
+      if (hash8 !== fnHash8) {
+        return { parseable: false, kind: 'pin', filePath, fileName };
+      }
+      const project =
+        typeof parsed.project === 'string' && parsed.project.trim() ? parsed.project.trim() : null;
+      const pinnedAt =
+        typeof parsed.pinnedAt === 'string' && parsed.pinnedAt.trim() ? parsed.pinnedAt.trim() : null;
+      return {
+        parseable: true,
+        filePath,
+        fileName,
+        pid: null,
+        startFileTimeUtc: null,
+        kind: 'pin',
+        nonce: null,
+        startedAt: null,
+        pinnedAt,
+        command: '',
+        plugin: null,
+        reason: '',
+        project,
+        userKey: parsed.userKey,
+        runDir: safeRunDir,
+      };
+    } catch {
+      return { parseable: false, kind: 'pin', filePath, fileName };
+    }
+  }
+
   let pid = 0;
   let startFileTimeUtc = null;
   let kind = 'build';
@@ -113,7 +178,7 @@ function normalizeLivenessEntry(val) {
   return { alive: false, unverified: false, startFileTimeUtc: null };
 }
 
-async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, psDir, dataDir } = {}) {
+async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, psWorker, psDir, dataDir } = {}) {
   const uniquePids = [...new Set(pids.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p > 0))];
   if (uniquePids.length === 0) return new Map();
 
@@ -132,7 +197,10 @@ async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, p
     return m;
   }
 
-  const parsed = await runPowerShellJson('query-locks.ps1', { pids: uniquePids }, { psDir, dataDir, timeoutMs: 25000 });
+  const parsed =
+    psWorker && typeof psWorker.invoke === 'function'
+      ? await psWorker.invoke('query-locks', { pids: uniquePids }, { timeoutMs: 25000 })
+      : await runPowerShellJson('query-locks.ps1', { pids: uniquePids }, { psDir, dataDir, timeoutMs: 25000 });
   const result = new Map();
   if (parsed && typeof parsed === 'object') {
     for (const [k, v] of Object.entries(parsed)) {
@@ -156,7 +224,7 @@ function readLockDirFiles(locksDir, baseMeta) {
   const out = [];
   for (const f of files) {
     if (!f.isFile() || !f.name.toLowerCase().endsWith('.json') || f.name.includes('.tmp.')) continue;
-    const info = extractLockMetadataFromFile(path.join(locksDir, f.name), f.name);
+    const info = extractLockMetadataFromFile(path.join(locksDir, f.name), f.name, { scope: baseMeta?.scope || null });
     out.push({ ...info, ...baseMeta });
   }
   return out;
@@ -265,6 +333,9 @@ async function evaluateLockCandidates(allFiles, opts = {}) {
     return { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, deadLocks, hasUnresolvedTestLocks };
   }
 
+  const ramRoot = opts.ramRoot || null;
+  const currentUserKey = String(opts.currentUserKey || getCurrentCrbUserKey()).toLowerCase();
+
   const candidatePids = [];
   const aliveCandidates = [];
   for (const item of allFiles) {
@@ -273,6 +344,44 @@ async function evaluateLockCandidates(allFiles, opts = {}) {
         hasUnresolvedTestLocks = true;
       }
       continue; // NEVER auto-prune unparseable files
+    }
+    if (item.scope === 'test' && item.kind === 'pin') {
+      let pinAlive = true;
+      if (ramRoot && item.userKey && item.userKey.toLowerCase() === currentUserKey) {
+        const { baseRoot, baseSegments } = splitRamRootChain(ramRoot);
+        const parentCheck = checkSafePathChain(baseRoot, [...baseSegments, 'tests', item.userKey], {
+          allowMissing: false,
+        });
+        if (!parentCheck.ok) {
+          if (parentCheck.reason === 'missing') {
+            pinAlive = false;
+          } else {
+            // Reparse point, non-directory, or access error -> fail closed (live)
+            pinAlive = true;
+          }
+        } else {
+          const targetPath = path.join(ramRoot, 'tests', item.userKey, item.runDir);
+          try {
+            fs.lstatSync(targetPath);
+            pinAlive = true;
+          } catch (err) {
+            if (err?.code === 'ENOENT') {
+              pinAlive = false;
+            } else {
+              // EACCES / EPERM / I/O error -> fail closed (live)
+              pinAlive = true;
+            }
+          }
+        }
+      }
+      if (pinAlive) {
+        const liveEntry = { ...item, unverified: false };
+        allLiveLocks.push(liveEntry);
+        testLocks.push(liveEntry);
+      } else {
+        deadLocks.push(item);
+      }
+      continue;
     }
     if (!isPidAliveBasic(item.pid)) {
       deadLocks.push(item);
@@ -321,16 +430,26 @@ async function evaluateLockCandidates(allFiles, opts = {}) {
 // Pure read-only lock scan — NEVER deletes files on disk.
 export async function scanLocks(ramRoot, opts = {}) {
   const { buildLockFiles, pluginLockFiles, testLockFiles } = collectLockCandidates(ramRoot, opts);
+  const evalOpts = {
+    ...opts,
+    ramRoot,
+    currentUserKey: opts.currentUserKey || getCurrentCrbUserKey(),
+  };
   const { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, hasUnresolvedTestLocks } =
-    await evaluateLockCandidates([...buildLockFiles, ...pluginLockFiles, ...testLockFiles], opts);
+    await evaluateLockCandidates([...buildLockFiles, ...pluginLockFiles, ...testLockFiles], evalOpts);
   return { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, hasUnresolvedTestLocks };
 }
 
 // Explicit mutating lock pruning — deletes only confirmed-dead/recycled parseable locks, never AccessDenied or unparseable files.
 export async function pruneDeadLocks(ramRoot, opts = {}) {
   const { buildLockFiles, pluginLockFiles, testLockFiles } = collectLockCandidates(ramRoot, opts);
+  const evalOpts = {
+    ...opts,
+    ramRoot,
+    currentUserKey: opts.currentUserKey || getCurrentCrbUserKey(),
+  };
   const { buildLocksByKey, pluginLocksByName, testLocks, allLiveLocks, deadLocks, hasUnresolvedTestLocks } =
-    await evaluateLockCandidates([...buildLockFiles, ...pluginLockFiles, ...testLockFiles], opts);
+    await evaluateLockCandidates([...buildLockFiles, ...pluginLockFiles, ...testLockFiles], evalOpts);
   let pruned = 0;
   for (const dead of deadLocks) {
     try {
@@ -342,6 +461,9 @@ export async function pruneDeadLocks(ramRoot, opts = {}) {
 }
 
 export function formatLockConflict(lock, verb = 'complete operation') {
+  if (lock.scope === 'test' && lock.kind === 'pin') {
+    return `Cannot ${verb}: blocked by pinned test run '${lock.project || 'test'}' (unpin or delete in Cached RAM Build panel first).`;
+  }
   const holder =
     lock.scope === 'plugin'
       ? `plugin '${lock.pluginName}'`

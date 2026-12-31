@@ -46,7 +46,8 @@ function Get-CrbTestLocks {
     )
 
     $locksDir = Get-AgyTestLocksDir -RamDiskRoot $RamDiskRoot
-    $snap = Get-AgyTestLocksSnapshot -LocksDir $locksDir
+    $userTestsDir = Get-CrbUserTestsDir -RamDiskRoot $RamDiskRoot
+    $snap = Get-AgyTestLocksSnapshot -LocksDir $locksDir -UserTestsDir $userTestsDir
     return @($snap.LiveLocks)
 }
 
@@ -113,8 +114,26 @@ function Exit-CrbTestRamScratch {
         [object]$Handle = $null,
 
         [Parameter(Mandatory = $false)]
-        [switch]$Quiet
+        [switch]$Quiet,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Failed,
+
+        [Parameter(Mandatory = $false)]
+        [Nullable[int]]$ExitCode = $null,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$AlwaysClean,
+
+        [Parameter(Mandatory = $false)]
+        [int]$RetainSeconds = 600
     )
 
-    Exit-TestRamScratch -Handle $Handle -Quiet:$Quiet
+    Exit-TestRamScratch `
+        -Handle $Handle `
+        -Quiet:$Quiet `
+        -Failed:$Failed `
+        -ExitCode $ExitCode `
+        -AlwaysClean:$AlwaysClean `
+        -RetainSeconds $RetainSeconds
 }

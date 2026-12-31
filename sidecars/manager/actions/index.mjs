@@ -17,6 +17,7 @@ export function createActionDispatcher(deps) {
     dataDir,
     toolsDir,
     psDir,
+    psWorker = null,
     configStore,
     buildStateSnapshot,
     setJobProgress,
@@ -76,7 +77,7 @@ export function createActionDispatcher(deps) {
     }
 
     if (mode === 'relink-all') {
-      const { oldRamRoot, newRamRoot, generateManualReadme } = argsObj;
+      const { oldRamRoot, newRamRoot } = argsObj;
       const store = configStore.readProjectsSync();
       const entries = Object.values(store.projects).filter((e) => e && e.sourcePath && fs.existsSync(e.sourcePath));
       if (entries.length === 0) return;
@@ -87,7 +88,6 @@ export function createActionDispatcher(deps) {
           toolsDir,
           oldRamRoot,
           newRamRoot,
-          generateManualReadme: Boolean(generateManualReadme),
           entries,
         },
         { psDir, dataDir, timeoutMs: 45000 }
@@ -180,6 +180,7 @@ export function createActionDispatcher(deps) {
         targetKey,
         psDir,
         dataDir,
+        psWorker,
         readProjectsSync: configStore.readProjectsSync,
         resolveProcessStartTimes,
         ...(emitProgress && typeof setJobProgress === 'function'
@@ -195,15 +196,21 @@ export function createActionDispatcher(deps) {
       };
 
       if (ramRoot) {
-        const { allLiveLocks } = await pruneDeadLocks(ramRoot, scanOpts);
+        const { allLiveLocks, hasUnresolvedTestLocks } = await pruneDeadLocks(ramRoot, scanOpts);
         if (allLiveLocks.length > 0) {
           throw conflictError(formatLockConflict(allLiveLocks[0], action));
         }
+        if (scope === 'volume' && hasUnresolvedTestLocks) {
+          throw conflictError(`Cannot ${action}: unresolved test locks exist on '${ramRoot}'.`);
+        }
       }
       if (secondaryRamRoot && secondaryRamRoot.toLowerCase() !== String(ramRoot || '').toLowerCase()) {
-        const { allLiveLocks } = await pruneDeadLocks(secondaryRamRoot, scanOpts);
+        const { allLiveLocks, hasUnresolvedTestLocks } = await pruneDeadLocks(secondaryRamRoot, scanOpts);
         if (allLiveLocks.length > 0) {
           throw conflictError(formatLockConflict(allLiveLocks[0], action));
+        }
+        if (scope === 'volume' && hasUnresolvedTestLocks) {
+          throw conflictError(`Cannot ${action}: unresolved test locks exist on '${secondaryRamRoot}'.`);
         }
       }
 
@@ -221,11 +228,25 @@ export function createActionDispatcher(deps) {
     }
   }
 
+  async function runSerializedInternal(fn) {
+    if (actionInFlight) {
+      return { skipped: true };
+    }
+    actionInFlight = 'internal-sweep';
+    try {
+      return await fn();
+    } finally {
+      actionInFlight = null;
+    }
+  }
+
   const shared = {
     ...deps,
+    psWorker,
     withPendingJob,
     runPsProjectJunctionHelper,
     finalizeUiJobSnapshot,
+    runSerializedInternal,
   };
 
   const adoptActions = createAdoptActions(shared);
@@ -246,6 +267,8 @@ export function createActionDispatcher(deps) {
     ['deletebuild', cleanupActions.deleteBuild],
     ['deleteplugindata', cleanupActions.deletePluginData],
     ['deletetestrun', cleanupActions.deleteTestRun],
+    ['pintestrun', cleanupActions.pinTestRun],
+    ['unpintestrun', cleanupActions.unpinTestRun],
     ['clearcaches', cleanupActions.clearCaches],
     ['clearpooleddeps', cleanupActions.clearPooledDeps],
     ['pruneorphans', cleanupActions.pruneOrphans],
@@ -295,5 +318,8 @@ export function createActionDispatcher(deps) {
     handleAction,
     withPendingJob,
     runPsProjectJunctionHelper,
+    isActionInFlight: () => Boolean(actionInFlight),
+    runSerializedInternal,
+    sweepExpiredTestRuns: cleanupActions.sweepExpiredTestRuns,
   };
 }

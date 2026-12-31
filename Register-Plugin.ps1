@@ -106,10 +106,11 @@ if (-not $sameLocation) {
     }
     else {
         foreach ($f in @(
-            'package.json', 'main.mjs', 'provisionerCatalog.mjs',
+            'package.json', 'main.mjs', 'provisionerCatalog.mjs', 'psWorker.mjs',
             'config.mjs', 'elevatedClient.mjs', 'fsSafe.mjs', 'installer.mjs', 'ipc.mjs', 'locks.mjs', 'scanner.mjs', 'uiApi.mjs',
             'actions\adopt.mjs', 'actions\cleanup.mjs', 'actions\helpers.mjs', 'actions\index.mjs',
             'actions\install.mjs', 'actions\settings.mjs', 'actions\trustPreflight.mjs', 'actions\uninstall.mjs',
+            'ps\sidecar-worker.ps1',
             'index.html', 'styles.css', 'app.js',
             'ui\state.js', 'ui\dock.js', 'ui\modals.js', 'ui\settings.js', 'ui\render.js', 'ui\events.js'
         )) {
@@ -356,7 +357,9 @@ if (-not $sameLocation) {
                 'tools\lib-readonly\AimTrust.ps1',
                 'tools\lib-readonly\trusted-aim-releases.json',
                 'sidecars\manager\app.js',
-                'sidecars\manager\main.mjs'
+                'sidecars\manager\main.mjs',
+                'sidecars\manager\psWorker.mjs',
+                'sidecars\manager\ps\sidecar-worker.ps1'
             )) `
             -ForbiddenRelPaths @(
                 'provisioner',

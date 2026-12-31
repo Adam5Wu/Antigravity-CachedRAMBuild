@@ -36,6 +36,9 @@ import {
   resolveCrbDataDir,
   sanitizeCrbUserKey,
 } from '../shared/js/dataDir.mjs';
+import { getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
+import { extractLockMetadataFromFile, scanLocks } from '../sidecars/manager/locks.mjs';
+import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
 import {
   ELEVATED_EXIT_CODES,
   KNOWN_PROVISIONER_SWITCHES,
@@ -58,6 +61,8 @@ import {
   hardenDataDirAcls,
   isSubPath,
   readJsonSafe,
+  readRetainedMetaSafe,
+  validateTestRunDir,
   writeAtomicUtf8,
   runPowerShellJson,
 } from '../sidecars/manager/fsSafe.mjs';
@@ -1300,7 +1305,7 @@ registerOrderedTests(test, [
   const fx = await createIsolatedFixture({ mountSubst: false });
   try {
     // 10a. Unauthenticated POSTs reject (401/405) & GET on JSON routes rejects with 405
-    for (const ep of ['/api/state', '/api/stream', '/api/action']) {
+    for (const ep of ['/api/state', '/api/stream', '/api/action', '/api/open-folder', '/api/build-guide']) {
       const rGet = await fetch(`http://127.0.0.1:${fx.handle.webPort}${ep}`, {
         method: 'GET',
         headers: { 'x-antigravity-token': 'ui-tok-test' },
@@ -1652,8 +1657,7 @@ registerOrderedTests(test, [
     const cfg = normalizeConfig({ state: badState });
     assert.equal(cfg.state, 'dormant', `Invalid state=${JSON.stringify(badState)} must fall back to dormant`);
   }
-  assert.equal(normalizeConfig({ state: ' active ' }).state, 'active');
-
+    assert.equal(normalizeConfig({ state: ' active ' }).state, 'active');
   for (const badSize of [0, -1, 129, 1.5, '', '   ', true, false, null, 'abc', Number.NaN, Infinity]) {
     const cfg = normalizeConfig({
       volume: { sizeGB: badSize },
@@ -1704,6 +1708,202 @@ registerOrderedTests(test, [
   assert.equal(okSub.build.rootSubfolder, 'work\\crb');
   assert.equal(okSub.pendingPostRebootMount.rootSubfolder, 'next\\crb');
   assert.equal(okSub.pendingPostRebootMount.previousRootSubfolder, 'prev\\crb');
+    },
+  },
+
+  {
+    name: '13. Wave 2 security: /api/open-folder & /api/build-guide containment, pin lock spoofing, symlinked .crb-retained.json & dual-root fail-closed volume ops',
+    fn: async () => {
+      const openFolderCalls = [];
+      const openGuideCalls = [];
+      const fx = await createIsolatedFixture({
+        mountSubst: true,
+        openFolder: async (info) => { openFolderCalls.push(info); },
+        openGuideExternal: async (info) => { openGuideCalls.push(info); },
+      });
+      try {
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const userKey = getCurrentCrbUserKey();
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(userTestsDir, { recursive: true });
+        fs.mkdirSync(testLocksDir, { recursive: true });
+
+        fs.writeFileSync(
+          path.join(fx.handle.dataDir, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+          })
+        );
+
+        // 13a. validateTestRunDir + /api/open-folder path traversal, reserved names, reparse & missing dir checks
+        for (const badRun of ['', ' ', '.', '..', '../evil', 'a/b', 'a\\b', 'C:foo', 'CON', 'nul.txt', 'LPT1', 'bad.']) {
+          assert.throws(() => validateTestRunDir(badRun), { httpStatus: 400 }, `validateTestRunDir must reject '${badRun}'`);
+          const rBadTest = await fx.apiPost('/api/open-folder', { kind: 'test', runDir: badRun });
+          assert.equal(rBadTest.status, 400, `/api/open-folder must reject runDir='${badRun}' with 400`);
+        }
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'unknown' })).status, 400);
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'build', projectKey: '../evil' })).status, 400);
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'plugin', pluginName: '../evil' })).status, 400);
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'test', runDir: 'missing-run' })).status, 404);
+
+        const looseFile = path.join(userTestsDir, 'loose-file.log');
+        fs.writeFileSync(looseFile, 'not a dir');
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'test', runDir: 'loose-file.log' })).status, 409);
+
+        const extDir = path.join(fx.workRoot, 'extOpenTarget');
+        fs.mkdirSync(extDir, { recursive: true });
+        fs.symlinkSync(path.resolve(extDir), path.join(userTestsDir, 'junc-run'), 'junction');
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'test', runDir: 'junc-run' })).status, 409);
+
+        const validTestDir = path.join(userTestsDir, 'valid-run-dir');
+        const validBuildDir = path.join(ramRoot, 'builds', 'RepoA', 'wt1');
+        const validPluginDir = path.join(ramRoot, 'plugins', 'esp-remote-serial');
+        for (const d of [validTestDir, validBuildDir, validPluginDir]) {
+          fs.mkdirSync(d, { recursive: true });
+        }
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'test', runDir: 'valid-run-dir' })).status, 200);
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'build', projectKey: 'RepoA\\wt1' })).status, 200);
+        assert.equal((await fx.apiPost('/api/open-folder', { kind: 'plugin', pluginName: 'esp-remote-serial' })).status, 200);
+        assert.equal(openFolderCalls.length, 3);
+        assert.equal(openFolderCalls[0].targetDir, validTestDir);
+        assert.equal(openFolderCalls[1].targetDir, validBuildDir);
+        assert.equal(openFolderCalls[2].targetDir, validPluginDir);
+
+        // 13b. /api/build-guide containment, missing guide (404), non-symlink guide check & revealInExplorer
+        assert.equal((await fx.apiPost('/api/build-guide', { projectKey: '../bad' })).status, 400);
+        assert.equal((await fx.apiPost('/api/build-guide', { projectKey: 'RepoA\\wt1', revealInExplorer: 'yes' })).status, 400);
+        assert.equal((await fx.apiPost('/api/build-guide', { projectKey: 'RepoA\\wt1' })).status, 404);
+
+        const extGuide = path.join(fx.workRoot, 'ext-guide.md');
+        fs.writeFileSync(extGuide, '# Secret\n');
+        const guidePath = path.join(validBuildDir, 'Manual-Build-Guide.md');
+        let symlinkCreated = false;
+        try {
+          fs.symlinkSync(extGuide, guidePath, 'file');
+          symlinkCreated = true;
+        } catch {}
+        if (symlinkCreated) {
+          const rSymGuide = await fx.apiPost('/api/build-guide', { projectKey: 'RepoA\\wt1' });
+          assert.equal(rSymGuide.status, 409, '/api/build-guide must reject symlinked Manual-Build-Guide.md');
+          fs.rmSync(guidePath, { force: true });
+        }
+
+        // Also reject directory at Manual-Build-Guide.md
+        fs.mkdirSync(guidePath, { recursive: true });
+        assert.equal((await fx.apiPost('/api/build-guide', { projectKey: 'RepoA\\wt1' })).status, 409);
+        fs.rmSync(guidePath, { recursive: true, force: true });
+
+        fs.writeFileSync(guidePath, '# Manual Build Guide\n', 'utf8');
+        const rGuideOk = await fx.apiPost('/api/build-guide', { projectKey: 'RepoA\\wt1' });
+        assert.equal(rGuideOk.status, 200);
+        assert.match(rGuideOk.json.uri, /^file:\/\/\/.*\/builds\/RepoA\/wt1\/Manual-Build-Guide\.md$/i);
+        assert.equal(openGuideCalls.length, 0);
+
+        const rGuideReveal = await fx.apiPost('/api/build-guide', { projectKey: 'RepoA\\wt1', revealInExplorer: true });
+        assert.equal(rGuideReveal.status, 200);
+        assert.equal(openGuideCalls.length, 1);
+        assert.equal(openGuideCalls[0].guidePath, guidePath);
+
+        // 13c. Symlinked .crb-retained.json rejection via readRetainedMetaSafe
+        const retainedRunDir = path.join(userTestsDir, 'retained-sym-check');
+        fs.mkdirSync(retainedRunDir, { recursive: true });
+        const fakeMetaTarget = path.join(fx.workRoot, 'fake-retained.json');
+        fs.writeFileSync(
+          fakeMetaTarget,
+          JSON.stringify({
+            schemaVersion: 1,
+            status: 'failed',
+            project: 'SymTest',
+            exitCode: 1,
+            finishedAtUtc: new Date().toISOString(),
+            expiresAtUtc: new Date(Date.now() + 600000).toISOString(),
+          })
+        );
+        let metaSymCreated = false;
+        try {
+          fs.symlinkSync(fakeMetaTarget, path.join(retainedRunDir, '.crb-retained.json'), 'file');
+          metaSymCreated = true;
+        } catch {}
+        if (metaSymCreated) {
+          assert.equal(readRetainedMetaSafe(retainedRunDir), null, 'readRetainedMetaSafe must reject symlinked .crb-retained.json');
+        }
+
+        // 13d. Pin lock scope, hash8, userKey & runDir spoofing
+        const buildLocksDir = path.join(validBuildDir, '.build-locks');
+        fs.mkdirSync(buildLocksDir, { recursive: true });
+        const buildScopePin = path.join(buildLocksDir, `pin-${userKey}-00000000.json`);
+        fs.writeFileSync(buildScopePin, JSON.stringify({ kind: 'pin', userKey, runDir: 'valid-run-dir' }));
+        const metaBuildScope = extractLockMetadataFromFile(buildScopePin, path.basename(buildScopePin), { scope: 'build' });
+        assert.equal(metaBuildScope.parseable, false, 'pin-*.json outside scope=test must never parse as pin lock');
+        fs.rmSync(buildScopePin, { force: true });
+
+        const cryptoMod = await import('node:crypto');
+        const realHash8 = cryptoMod.createHash('sha256').update('valid-run-dir', 'utf8').digest('hex').slice(0, 8);
+        for (const [fn, body] of [
+          [`pin-${userKey}-00000000.json`, JSON.stringify({ kind: 'pin', userKey, runDir: 'valid-run-dir' })],
+          [`pin-${userKey}-${realHash8}.json`, JSON.stringify({ kind: 'pin', userKey: 'other_user', runDir: 'valid-run-dir' })],
+          [`pin-${userKey}-${realHash8}.json`, JSON.stringify({ kind: 'pin', userKey, runDir: '../escape' })],
+          [`pin-${userKey}-${realHash8}.json`, JSON.stringify({ kind: 'pin', userKey, runDir: 'CON' })],
+          ['pin-badname.json', JSON.stringify({ kind: 'pin', userKey, runDir: 'valid-run-dir' })],
+        ]) {
+          const p = path.join(testLocksDir, fn);
+          fs.writeFileSync(p, body, 'utf8');
+          const scanBadPin = await scanLocks(ramRoot, { scope: 'tests', resolveProcessStartTimes: async () => new Map() });
+          assert.equal(scanBadPin.hasUnresolvedTestLocks, true, `Spoofed/corrupt pin ${fn} must set hasUnresolvedTestLocks=true`);
+          assert.equal(scanBadPin.testLocks.length, 0);
+          fs.rmSync(p, { force: true });
+        }
+
+        // 13e. Corrupt pin in tests/.locks fails closed (409) on BOTH primary ramRoot AND secondaryRamRoot in withPendingJob
+        const corruptPin = path.join(testLocksDir, `pin-${userKey}-deadbeef.json`);
+        fs.writeFileSync(corruptPin, '{corrupt', 'utf8');
+        const rPrimFailClosed = await fx.apiPost('/api/action', { action: 'uninstall', uninstallDriver: false });
+        assert.equal(rPrimFailClosed.status, 409, 'Corrupt pin on primary ramRoot must fail closed (409) on volume-scoped op');
+        assert.match(rPrimFailClosed.json.error, /unresolved test locks/i);
+        fs.rmSync(corruptPin, { force: true });
+
+        const secRoot = path.join(fx.workRoot, 'secondaryRamRoot');
+        const secLocksDir = path.join(secRoot, 'tests', '.locks');
+        fs.mkdirSync(secLocksDir, { recursive: true });
+        fs.writeFileSync(path.join(secLocksDir, `pin-${userKey}-deadbeef.json`), '{corrupt', 'utf8');
+        const unitDispatcher = createActionDispatcher({
+          dataDir: fx.handle.dataDir,
+          toolsDir: path.join(REPO_ROOT, 'tools'),
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          configStore: {
+            readConfigSync: () => JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8')),
+            readProjectsSync: () => ({ schemaVersion: 1, projects: {} }),
+            updateConfigAtomic: async (fn) => fn(JSON.parse(fs.readFileSync(path.join(fx.handle.dataDir, 'config.json'), 'utf8'))),
+          },
+          buildStateSnapshot: async () => ({}),
+          setJobProgress: () => {},
+          bumpSeq: () => 1,
+          setLastErrorBanner: () => {},
+          clearActiveUiJob: () => false,
+          resolveProcessStartTimes: async () => new Map(),
+        });
+        await assert.rejects(
+          () =>
+            unitDispatcher.withPendingJob(
+              {
+                action: 'MoveDriveLetter',
+                scope: 'volume',
+                ramRoot,
+                secondaryRamRoot: secRoot,
+              },
+              async () => ({ ok: true })
+            ),
+          (err) => err?.httpStatus === 409 && /unresolved test locks/i.test(err.message)
+        );
+      } finally {
+        await fx.cleanup();
+      }
     },
   },
 ], { salt: 'crb-sidecar-security' });

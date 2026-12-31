@@ -90,7 +90,7 @@ export function createAdoptActions({
           },
         }));
 
-        const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: false });
+        const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: false, allowNetwork: false });
         bumpSeq();
         return { ok: true, state: snap };
       }
@@ -138,7 +138,7 @@ export function createAdoptActions({
           },
         }));
 
-        const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: false });
+        const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: false, allowNetwork: false });
         bumpSeq();
         return { ok: true, state: snap };
       }

@@ -12,6 +12,7 @@ import {
 } from './lib/sidecarFixture.mjs';
 import { createConfigStore, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
 import { createScanner } from '../sidecars/manager/scanner.mjs';
+import { computeJobLogLines } from '../sidecars/manager/ui/dock.js';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 const MANAGER_UI_SCRIPTS = [
@@ -124,7 +125,7 @@ registerOrderedTests(test, [
   assert.equal(dom.getById('inst-local-aim').isDescendantOf(dom.getById('install-form-card')), true, '#inst-local-aim must stay inside Dormant #install-form-card');
   assert.equal(dom.getById('inst-local-aim').isDescendantOf(dom.getById('view-settings')), false, '#inst-local-aim must not be inside Settings');
   const checkFields = dom.findAll((n) => n.classes.has('field-row') && n.classes.has('check-field'));
-  assert.ok(checkFields.length >= 5);
+  assert.equal(checkFields.length, 4);
   for (const cf of checkFields) {
     assert.equal(cf.innerHtml().includes('mod-pill'), false, `Checkbox field must not contain .mod-pill: ${cf.innerHtml()}`);
   }
@@ -208,7 +209,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 5, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 5 },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '1' }, ccache: { installed: true }, defenderAvailable: false },
       detectedAimDisks: [{ driveLetter: 'R', mounted: true, sizeGB: 4, dynamic: true, label: 'RAMBUILD', freeBytes: 500 * 1024 * 1024, suggestedRootSubfolder: '' }],
@@ -429,7 +430,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -606,7 +607,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -765,7 +766,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -808,10 +809,10 @@ registerOrderedTests(test, [
   const dismissBtn = h.getEl('btn-dismiss-dock-job');
 
   assert.equal(card.classList.contains('hidden'), false);
-  assert.equal(logEl.textContent, 'Checking prerequisites…');
+  assert.equal(logEl.textContent, 'Initiating RAMDisk installation…');
   assert.equal(logEl.scrollTop, logEl.scrollHeight);
 
-  // Server sends accumulated logs matching initialMessage (must NOT duplicate first line)
+  // Server sends accumulated logs after client initialMessage (must preserve both without duplicating)
   logEl.scrollHeight = 240;
   await h.pushStream({
     ...h.getSnap(),
@@ -830,6 +831,7 @@ registerOrderedTests(test, [
   });
   const lines2 = logEl.textContent.split('\n');
   assert.deepEqual(lines2, [
+    'Initiating RAMDisk installation…',
     'Checking prerequisites…',
     'Downloading AIM Toolkit (100%)…',
     'Source: https://downloads.sourceforge.net/project/aim-toolkit/20260420/AIMtk.zip',
@@ -889,7 +891,7 @@ registerOrderedTests(test, [
         state: 'unmounted',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -976,7 +978,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1067,6 +1069,7 @@ registerOrderedTests(test, [
   assert.equal(h1.getEl('aim-trust-modal').classList.contains('hidden'), false);
   assert.equal(h1.getEl('btn-confirm-aim-trust').disabled, false, '#btn-confirm-aim-trust must be immediately clickable');
   assert.deepEqual(log1.textContent.split('\n'), [
+    'Initiating RAMDisk installation…',
     'Checking prerequisites…',
     'Checking latest AIM Toolkit release on SourceForge…',
     'AIM Toolkit trust confirmation required — waiting for your choice.',
@@ -1140,7 +1143,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1195,6 +1198,7 @@ registerOrderedTests(test, [
   assert.equal(errBadge.textContent, 'Failed');
   assert.equal(errTrack.classList.contains('hidden'), false);
   assert.deepEqual(errLog.textContent.split('\n'), [
+    'Initiating RAMDisk installation…',
     'Checking prerequisites…',
     'Downloading AIM Toolkit…',
     'Network timeout',
@@ -1232,7 +1236,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1356,9 +1360,9 @@ registerOrderedTests(test, [
 
     let targetBtn;
     if (opName === 'delete-build') {
-      targetBtn = hAct.getEl('builds-list').children[0].children[1].children[0];
+      targetBtn = hAct.getEl('builds-list').children[0].querySelector('[data-role="delete"]');
     } else if (opName === 'delete-plugin-data') {
-      targetBtn = hAct.getEl('plugins-list').children[0].children[1].children[0];
+      targetBtn = hAct.getEl('plugins-list').children[0].querySelector('[data-role="delete"]');
     } else if (opName === 'clear-caches') {
       targetBtn = hAct.getEl('btn-clear-caches');
     } else {
@@ -1398,7 +1402,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
       freeDriveLetters: ['R'],
@@ -1426,7 +1430,7 @@ registerOrderedTests(test, [
 
   const rows = h.getEl('builds-list').children;
   assert.equal(rows.length, 2);
-  const orphanDelBtn = rows[0].children[1].children[0];
+  const orphanDelBtn = rows[0].querySelector('[data-role="delete"]');
 
   // Single click on orphan build triggers delete-build immediately without .armed
   await orphanDelBtn.dispatch('click');
@@ -1436,7 +1440,7 @@ registerOrderedTests(test, [
   assert.deepEqual(h.postedActions[0], { action: 'delete-build', projectKey: 'OrphanRepo/wt-dead' });
 
   // Single click on non-orphan build arms two-click confirmation without posting
-  const liveDelBtn = h.getEl('builds-list').children[1].children[1].children[0];
+  const liveDelBtn = h.getEl('builds-list').children[1].querySelector('[data-role="delete"]');
   await liveDelBtn.dispatch('click');
   assert.equal(liveDelBtn.classList.contains('armed'), true, 'Non-orphan delete button must arm first');
   assert.equal(h.postedActions.length, 1);
@@ -1480,7 +1484,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: true },
       freeDriveLetters: ['R', 'S', 'T'],
@@ -1654,7 +1658,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1763,7 +1767,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
       detectedAimDisks: [],
@@ -1869,7 +1873,7 @@ registerOrderedTests(test, [
         state: 'dormant',
         ownershipMode: 'managed',
         volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -1903,7 +1907,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -2015,7 +2019,7 @@ registerOrderedTests(test, [
         state: 'active',
         ownershipMode: 'managed',
         volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+        build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
       },
       prerequisites: {
         elevatedExec: { ready: true, status: 'ready' },
@@ -2293,7 +2297,7 @@ registerOrderedTests(test, [
             state: 'active',
             ownershipMode: 'managed',
             volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
           },
           prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
           freeDriveLetters: ['R', 'S'],
@@ -2465,7 +2469,7 @@ registerOrderedTests(test, [
             state: 'active',
             ownershipMode: 'managed',
             volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
           },
           prerequisites: {
             elevatedExec: { ready: true, status: 'ready', requiredProtocolVersion: 2, detectedProtocolVersion: 2 },
@@ -2525,8 +2529,8 @@ registerOrderedTests(test, [
       assert.equal(h.getEl('tests-count-badge').textContent, '3');
       const testRows = h.getEl('tests-list').children;
       assert.equal(testRows.length, 3);
-      assert.equal(testRows[0].children[1].children[0].disabled, true, 'Locked test run delete button must be disabled');
-      assert.equal(testRows[1].children[1].children[0].disabled, true, 'Cross-user/unverified test run delete button must be disabled');
+      assert.equal(testRows[0].querySelector('[data-role="delete"]').disabled, true, 'Locked test run delete button must be disabled');
+      assert.equal(testRows[1].querySelector('[data-role="delete"]').disabled, true, 'Cross-user/unverified test run delete button must be disabled');
       const collectText = (el) => {
         const parts = [];
         if (el?.textContent) parts.push(el.textContent);
@@ -2534,7 +2538,7 @@ registerOrderedTests(test, [
         return parts.join(' ');
       };
       assert.match(collectText(testRows[1]), /Other user|Unverified/i);
-      const cachedDelBtn = testRows[2].children[1].children[0];
+      const cachedDelBtn = testRows[2].querySelector('[data-role="delete"]');
       assert.equal(cachedDelBtn.disabled, false);
 
       // Two-click delete-test-run
@@ -2551,7 +2555,7 @@ registerOrderedTests(test, [
         seq: 2,
         scan: { ...h.getSnap().scan, hasUnresolvedTestLocks: true },
       });
-      assert.equal(h.getEl('tests-list').children[2].children[1].children[0].disabled, true, 'hasUnresolvedTestLocks must disable cached test Delete');
+      assert.equal(h.getEl('tests-list').children[2].querySelector('[data-role="delete"]').disabled, true, 'hasUnresolvedTestLocks must disable cached test Delete');
 
       // Item 9: #set-drive & #inst-drive format M:-Z: alphabetically without trailing \
       await h.getEl('btn-settings').dispatch('click');
@@ -2657,7 +2661,7 @@ registerOrderedTests(test, [
             state: 'dormant',
             ownershipMode: 'managed',
             volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
           },
           prerequisites: {
             elevatedExec: {
@@ -2776,9 +2780,9 @@ registerOrderedTests(test, [
       });
       assert.equal(h.getEl('btn-clear-caches').disabled, false);
       assert.equal(h.getEl('btn-prune-orphans').disabled, false);
-      assert.equal(h.getEl('builds-list').children[0].children[1].children[0].disabled, false);
-      assert.equal(h.getEl('plugins-list').children[0].children[1].children[0].disabled, false);
-      assert.equal(h.getEl('tests-list').children[0].children[1].children[0].disabled, false);
+      assert.equal(h.getEl('builds-list').children[0].querySelector('[data-role="delete"]').disabled, false);
+      assert.equal(h.getEl('plugins-list').children[0].querySelector('[data-role="delete"]').disabled, false);
+      assert.equal(h.getEl('tests-list').children[0].querySelector('[data-role="delete"]').disabled, false);
 
       await h.getEl('btn-settings').dispatch('click');
       assert.equal(h.getEl('btn-settings-update-aim').disabled, true);
@@ -2814,6 +2818,272 @@ registerOrderedTests(test, [
       });
       assert.equal(h.getEl('btn-uninstall').disabled, false);
       assert.equal(h.getEl('btn-take-over').disabled, false);
+    },
+  },
+
+  {
+    name: '18. Wave 2 UI: computeJobLogLines deduplication, pin/unpin/countdown, #test-locks-badge & rebuild modal, Explorer links, Guide button & ticker teardown',
+    fn: async () => {
+      // 15a. Unit test for computeJobLogLines() exact-match deduplication
+      assert.deepEqual(computeJobLogLines(null), []);
+      assert.deepEqual(
+        computeJobLogLines({
+          priorLines: ['Line A', 'Line A', '  '],
+          initialLine: 'Line B',
+          serverLines: ['Line B', 'Line B', 'Line C'],
+          extraLines: ['Line C', 'Line D'],
+        }),
+        ['Line A', 'Line B', 'Line C', 'Line D'],
+        'computeJobLogLines must deduplicate exact matches at initialLine/serverLines[0] and consecutive duplicates'
+      );
+      assert.deepEqual(
+        computeJobLogLines({
+          initialLine: 'Initiating cache cleanup…',
+          serverLines: ['Clearing compiler & temp caches…', 'Refreshing environment state…'],
+        }),
+        ['Initiating cache cleanup…', 'Clearing compiler & temp caches…', 'Refreshing environment state…']
+      );
+
+      // 15b. Cached Tests badges (Running…, Pinned, Failed, Cached, Unverified), Pin/Unpin lightweight updates, Explorer links, Guide button, ticker teardown
+      let nowMs = 1_700_000_000_000;
+      const expFuture = new Date(nowMs + 95_000).toISOString();
+      const finPast = new Date(nowMs - 505_000).toISOString();
+      const baseSnap = {
+        seq: 1,
+        config: {
+          state: 'active',
+          ownershipMode: 'managed',
+          volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
+        },
+        prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: true }, defenderAvailable: false },
+        freeDriveLetters: ['R', 'Q'],
+        scan: {
+          mounted: true,
+          totalBytes: 4e9,
+          usedBytes: 5e6,
+          freeBytes: 3.995e9,
+          buildsBytes: 2e6,
+          cachesBytes: 1e6,
+          compilerCacheBytes: 5e5,
+          pioLibdepsBytes: 0,
+          tempBytes: 5e5,
+          testsBytes: 1e6,
+          unlockedTestsBytes: 5e5,
+          pluginsBytes: 1e6,
+          otherBytes: 0,
+          orphanCount: 0,
+          hasUnresolvedTestLocks: false,
+          testLocks: [
+            { pid: 4242, kind: 'test', project: 'RunApp', userKey: 'u1', runDir: 'run-dir', running: true, pinned: false },
+            { pid: null, kind: 'pin', project: 'PinApp', userKey: 'u1', runDir: 'pin-dir', running: false, pinned: true, pinnedAt: finPast },
+          ],
+          builds: [
+            { projectKey: 'RepoA\\wt1', name: 'RepoA', worktreeId: 'wt1', stack: 'PlatformIO', bytes: 1e6, ramBuildRoot: 'R:\\builds\\RepoA\\wt1', hasManualGuide: true, locked: false, isOrphan: false, locks: [] },
+            { projectKey: 'RepoB\\wt1', name: 'RepoB', worktreeId: 'wt1', stack: 'CMake', bytes: 1e6, ramBuildRoot: 'R:\\builds\\RepoB\\wt1', hasManualGuide: false, locked: false, isOrphan: false, locks: [] },
+          ],
+          plugins: [
+            { pluginName: 'esp-remote-serial', bytes: 1e6, path: 'R:\\plugins\\esp-remote-serial', locked: false, locks: [] },
+          ],
+          tests: [
+            { runDir: 'run-dir', project: 'RunApp', path: 'R:\\tests\\u1\\run-dir', bytes: 2e5, isDirectory: true, locked: true, running: true, pinned: false, status: 'running', currentUser: true, locks: [{ pid: 4242, pinned: false }] },
+            { runDir: 'pin-dir', project: 'PinApp', path: 'R:\\tests\\u1\\pin-dir', bytes: 2e5, isDirectory: true, locked: true, running: false, pinned: true, pinnedAt: finPast, status: 'pinned', currentUser: true, locks: [{ kind: 'pin', pinned: true }] },
+            { runDir: 'fail-dir', project: 'FailApp', path: 'R:\\tests\\u1\\fail-dir', bytes: 2e5, isDirectory: true, locked: false, running: false, pinned: false, status: 'failed', exitCode: 2, finishedAt: finPast, expiresAt: expFuture, currentUser: true, locks: [] },
+            { runDir: 'loose.log', project: 'loose.log', path: 'R:\\tests\\u1\\loose.log', bytes: 1e4, isDirectory: false, locked: false, running: false, pinned: false, status: 'cached', expiresAt: null, currentUser: true, locks: [] },
+          ],
+        },
+      };
+
+      const h = await createAppJsHarness({
+        fakeTimers: true,
+        embeddedAgy: false,
+        initialSnap: baseSnap,
+        actionHandler: async (payload, snap) => {
+          if (payload.action === 'pin-test-run') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                state: {
+                  ...snap,
+                  seq: snap.seq + 1,
+                  scan: {
+                    ...snap.scan,
+                    tests: snap.scan.tests.map((t) =>
+                      t.runDir === payload.runDir ? { ...t, locked: true, pinned: true, status: 'pinned', expiresAt: null } : t
+                    ),
+                  },
+                },
+              }),
+            };
+          }
+          if (payload.action === 'unpin-test-run') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                state: {
+                  ...snap,
+                  seq: snap.seq + 1,
+                  scan: {
+                    ...snap.scan,
+                    tests: snap.scan.tests.map((t) =>
+                      t.runDir === payload.runDir
+                        ? { ...t, locked: false, pinned: false, status: 'failed', finishedAt: new Date(nowMs).toISOString(), expiresAt: new Date(nowMs + 600_000).toISOString() }
+                        : t
+                    ),
+                  },
+                },
+              }),
+            };
+          }
+          return null;
+        },
+      });
+      h.setNow(nowMs);
+      h.crb.applySnapshot({ ...baseSnap, seq: 2 });
+
+      const badgeText = (row) => {
+        const titleLine = row.children[0].children[0];
+        return titleLine.children
+          .filter((c) => {
+            const cls = typeof c.className === 'string' ? c.className.split(/\s+/) : [];
+            return cls.includes('summary-badge') || c.classList?.contains?.('summary-badge');
+          })
+          .map((c) => c.textContent);
+      };
+
+      assert.equal(h.getEl('test-locks-badge').textContent, '1 active · 1 pinned');
+      const testRows = h.getEl('tests-list').children;
+      assert.deepEqual(badgeText(testRows[0]), ['Running…']);
+      assert.deepEqual(badgeText(testRows[1]), ['Pinned']);
+      assert.deepEqual(badgeText(testRows[2]), ['Failed']);
+      assert.deepEqual(badgeText(testRows[3]), ['Cached']);
+
+      // Delete is disabled on Running…, enabled on Pinned & Failed & loose file
+      assert.equal(testRows[0].querySelector('[data-role="delete"]').disabled, true);
+      assert.equal(testRows[1].querySelector('[data-role="delete"]').disabled, false, 'Delete must be enabled on own Pinned row');
+      assert.equal(testRows[2].querySelector('[data-role="delete"]').disabled, false);
+      assert.equal(testRows[3].querySelector('[data-role="delete"]').disabled, false);
+
+      // Pin button visibility: only current-user non-running directories
+      assert.equal(testRows[0].querySelector('[data-role="pin"]'), null);
+      assert.ok(testRows[1].querySelector('[data-role="pin"]'));
+      const failPinBtn = testRows[2].querySelector('[data-role="pin"]');
+      assert.ok(failPinBtn);
+      assert.equal(testRows[3].querySelector('[data-role="pin"]'), null, 'Loose file must not render Pin button');
+      assert.match(failPinBtn.children[1].children[0].textContent, /^01:3[45]$/);
+      assert.ok(Number(failPinBtn.style['--pin-progress']) > 0);
+
+      // Click Pin -> lightweight (no #dock-job-popover, no view lock, updates row to Pinned)
+      await failPinBtn.dispatch('click');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(h.postedActions.at(-1).action, 'pin-test-run');
+      assert.equal(h.getEl('dock-job-popover').classList.contains('hidden'), true, 'Pin must not open dock-job-popover');
+      assert.equal(h.getEl('main-scroll').classList.contains('is-view-locked'), false);
+      assert.deepEqual(badgeText(h.getEl('tests-list').children[2]), ['Pinned']);
+
+      // Click Unpin -> restores countdown
+      await h.getEl('tests-list').children[2].querySelector('[data-role="pin"]').dispatch('click');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(h.postedActions.at(-1).action, 'unpin-test-run');
+      assert.equal(h.getEl('dock-job-popover').classList.contains('hidden'), true);
+      assert.deepEqual(badgeText(h.getEl('tests-list').children[2]), ['Failed']);
+
+      // Explorer links across all 3 sections (loose file falls back to plain span)
+      const buildLink = h.getEl('builds-list').children[0].querySelector('[data-readonly="1"]');
+      const pluginLink = h.getEl('plugins-list').children[0].querySelector('[data-readonly="1"]');
+      const testDirLink = h.getEl('tests-list').children[0].querySelector('[data-readonly="1"]');
+      const looseNameEl = h.getEl('tests-list').children[3].children[0].children[0].children[0];
+      assert.equal(buildLink?.tagName, 'BUTTON');
+      assert.equal(pluginLink?.tagName, 'BUTTON');
+      assert.equal(testDirLink?.tagName, 'BUTTON');
+      assert.equal(looseNameEl?.tagName, 'SPAN', 'Loose test file must render plain span, not Explorer button');
+      await buildLink.dispatch('click');
+      await pluginLink.dispatch('click');
+      await testDirLink.dispatch('click');
+      assert.deepEqual(h.openFolderRequests, [
+        { kind: 'build', projectKey: 'RepoA\\wt1' },
+        { kind: 'plugin', pluginName: 'esp-remote-serial' },
+        { kind: 'test', runDir: 'run-dir' },
+      ]);
+
+      // Guide button visibility (hasManualGuide: true only) & standalone revealInExplorer: true
+      const guideBtnA = h.getEl('builds-list').children[0].querySelector('[data-role="guide"]');
+      const guideBtnB = h.getEl('builds-list').children[1].querySelector('[data-role="guide"]');
+      assert.ok(guideBtnA, 'Build with hasManualGuide=true must render Guide button');
+      assert.equal(guideBtnA.getAttribute('data-readonly'), '1');
+      assert.equal(guideBtnB, null, 'Build with hasManualGuide=false must omit Guide button');
+      await guideBtnA.dispatch('click');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(h.buildGuideRequests.at(-1), { projectKey: 'RepoA\\wt1', revealInExplorer: true });
+      assert.equal(h.toggleAuxPaneCalls.length, 0);
+
+      // Embedded AGY calls toggleAuxPane({ tabType: 'fileView', uri })
+      const hEmb = await createAppJsHarness({ embeddedAgy: true, initialSnap: baseSnap });
+      const guideEmbBtn = hEmb.getEl('builds-list').children[0].querySelector('[data-role="guide"]');
+      await guideEmbBtn.dispatch('click');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(hEmb.buildGuideRequests.at(-1), { projectKey: 'RepoA\\wt1' });
+      assert.equal(hEmb.toggleAuxPaneCalls.length, 1);
+      assert.equal(hEmb.toggleAuxPaneCalls[0].tabType, 'fileView');
+      assert.match(hEmb.toggleAuxPaneCalls[0].uri, /^file:\/\/\/R:\/builds\/RepoA\/wt1\/Manual-Build-Guide\.md$/);
+      hEmb.destroy();
+
+      // #test-locks-badge & #rebuild-modal with pin-only & hasUnresolvedTestLocks states
+      await h.pushStream({
+        ...baseSnap,
+        seq: 10,
+        scan: {
+          ...baseSnap.scan,
+          testLocks: [{ pid: null, kind: 'pin', project: 'PinOnly', userKey: 'u1', runDir: 'pin-dir', pinned: true, running: false }],
+        },
+      });
+      assert.equal(h.getEl('test-locks-badge').textContent, '1 test run pinned');
+      await h.getEl('btn-settings').dispatch('click');
+      h.getEl('set-drive').value = 'Q';
+      await h.getEl('set-drive').dispatch('change');
+      await h.getEl('btn-settings-apply').dispatch('click');
+      assert.equal(h.getEl('rebuild-modal').classList.contains('hidden'), false);
+      assert.match(h.getEl('rebuild-lock-blocker').textContent, /pinned test run 'PinOnly'/i);
+      assert.equal(h.getEl('rebuild-lock-blocker').textContent.includes('PID'), false);
+      assert.equal(h.getEl('btn-confirm-rebuild').disabled, true);
+
+      await h.pushStream({
+        ...baseSnap,
+        seq: 11,
+        scan: { ...baseSnap.scan, testLocks: [], hasUnresolvedTestLocks: true },
+      });
+      assert.match(h.getEl('rebuild-lock-blocker').textContent, /unresolved test lock/i);
+      assert.equal(h.getEl('btn-confirm-rebuild').disabled, true);
+      await h.getEl('btn-cancel-rebuild').dispatch('click');
+      await h.getEl('btn-settings-reset').dispatch('click');
+      await h.getEl('btn-settings-back').dispatch('click');
+
+      // Ticker teardown checks: active -> state !== 'active', hidden pane, pagehide, and destroy()
+      assert.ok(h.getActiveIntervalCount() >= 1, 'Countdown ticker must be active when unpinned countdown exists');
+      await h.pushStream({ ...baseSnap, seq: 12, config: { ...baseSnap.config, state: 'unmounted' } });
+      assert.equal(h.getActiveIntervalCount(), 0, 'Ticker must stop when state !== active');
+
+      await h.pushStream({ ...baseSnap, seq: 13 });
+      assert.ok(h.getActiveIntervalCount() >= 1);
+      h.env.document.visibilityState = 'hidden';
+      await h.dispatchDocEvent('visibilitychange');
+      assert.equal(h.getActiveIntervalCount(), 0, 'Ticker must stop when pane is hidden');
+      h.env.document.visibilityState = 'visible';
+      await h.dispatchDocEvent('visibilitychange');
+      assert.ok(h.getActiveIntervalCount() >= 1);
+
+      await h.dispatchWindowEvent('pagehide');
+      assert.equal(h.getActiveIntervalCount(), 0, 'Ticker must stop on pagehide');
+
+      const hDestroy = await createAppJsHarness({ fakeTimers: true, initialSnap: baseSnap });
+      assert.ok(hDestroy.getActiveIntervalCount() >= 1);
+      hDestroy.destroy();
+      assert.equal(hDestroy.getActiveIntervalCount(), 0, 'Ticker must stop on destroy()');
+      h.destroy();
     },
   },
 ], { salt: 'crb-sidecar-ui' });

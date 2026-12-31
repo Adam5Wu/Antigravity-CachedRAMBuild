@@ -77,6 +77,7 @@ function buildSplatInvokeLines(escapedEntryScript, testFlag = '') {
 
 export async function probeProvisionerMutexState({
   probeProvisionerMutex = null,
+  psWorker = null,
   psDir = null,
   dataDir = null,
   logPrefix = 'elevatedClient',
@@ -91,7 +92,10 @@ export async function probeProvisionerMutexState({
     }
   }
   try {
-    const res = await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
+    const res =
+      psWorker && typeof psWorker.invoke === 'function'
+        ? await psWorker.invoke('probe-provisioner-mutex', {}, { timeoutMs: 25000 })
+        : await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
     return { held: Boolean(res?.held), error: false };
   } catch (err) {
     console.warn(`[${logPrefix}] provisioner mutex probe failed:`, err?.message || err);
@@ -446,6 +450,7 @@ export function createElevatedClient({
   refreshExplorerVolume,
   skipExplorerRefresh = false,
   probeProvisionerMutex = null,
+  psWorker = null,
   provisionerCatalog = null,
   sidecarVersion = DEFAULT_PKG_VERSION,
   expectedProtocol = 1,
@@ -728,6 +733,7 @@ export function createElevatedClient({
   async function probeMutexState() {
     return probeProvisionerMutexState({
       probeProvisionerMutex,
+      psWorker,
       psDir,
       dataDir,
       logPrefix: 'elevatedClient',

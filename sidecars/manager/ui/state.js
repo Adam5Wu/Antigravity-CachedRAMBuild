@@ -28,7 +28,6 @@ const SETTINGS_FIELD_DEFS = [
   { path: 'build.vmWarmupMinMB', id: 'set-warmup-min', type: 'int' },
   { path: 'build.vmWarmupTargetMB', id: 'set-warmup-target', type: 'int' },
   { path: 'build.lowSpaceWarnPct', id: 'set-low-space', type: 'int' },
-  { path: 'build.generateManualReadme', id: 'set-manual-readme', type: 'bool' },
 ];
 
 export function getByPath(obj, dotPath) {
@@ -205,10 +204,16 @@ export function createStateContext(env = globalThis) {
     });
   }
 
+  const now = typeof env?.now === 'function' ? env.now : () => (env?.Date ?? Date).now();
+  const win = env?.window || env;
+
   return {
     doc,
     $,
     ui,
+    env,
+    win,
+    now,
     SETTINGS_FIELDS,
     syncThemeScheme: () => sharedSyncThemeScheme(env),
     apiFetch: (path, options = {}) => sharedApiFetch(path, options, env),

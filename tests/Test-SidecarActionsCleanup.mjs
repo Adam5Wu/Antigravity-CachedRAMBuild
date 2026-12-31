@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import {
   REPO_ROOT,
   spawnTestSleeper,
@@ -10,7 +11,7 @@ import {
   nodeProjectJunctionHelper,
   makeRelocateElevHandler,
 } from './lib/sidecarFixture.mjs';
-import { deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
 import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
 import { getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
 import { pruneDeadLocks } from '../sidecars/manager/locks.mjs';
@@ -393,7 +394,7 @@ registerOrderedTests(test, [
           ownershipMode: 'managed',
           pendingJob: null,
           volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
-          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, generateManualReadme: false },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
         };
         const unitProjects = { schemaVersion: 1, projects: {} };
         const emittedProgress = [];
@@ -1022,6 +1023,404 @@ registerOrderedTests(test, [
         assert.equal(rOk.status, 200);
         assert.equal(rOk.json.state.activeJob, null);
         assert.equal(fs.existsSync(path.join(userTestsDir, unlockedAgedRun)), false);
+      } finally {
+        sleeper?.kill();
+        if (fx) await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '21. Wave 2 pin/unpin, direct Delete on Pinned, 10s guard bypass, Clear Caches EBUSY, sweepExpiredTestRuns backoff & pruneOrphans skipCcacheStats',
+    fn: async (t) => {
+      let sleeper = null;
+      let fx = null;
+      try {
+        sleeper = await spawnTestSleeper(60);
+        const liveFt = sleeper.startFileTimeUtc;
+        const hash8For = (runDir) =>
+          crypto.createHash('sha256').update(String(runDir).toLowerCase(), 'utf8').digest('hex').slice(0, 8);
+
+        fx = await createIsolatedFixture({
+          mountSubst: true,
+          resolveProcessStartTimes: async (pids) => {
+            const m = new Map();
+            for (const p of pids) {
+              if (p === sleeper.pid) m.set(p, liveFt);
+            }
+            return m;
+          },
+        });
+
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const cfgPath = path.join(fx.handle.dataDir, 'config.json');
+        fs.writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, lowSpaceWarnPct: 10 },
+          })
+        );
+
+        const userKey = getCurrentCrbUserKey();
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(userTestsDir, { recursive: true });
+        fs.mkdirSync(testLocksDir, { recursive: true });
+
+        // 21a. Lightweight pinTestRun & unpinTestRun (zero config.json writes, restores 600s TTL on retained fail, preserves Cached orphan without fabricating .crb-retained.json, avoids zombie dir on ENOENT)
+        const failedRun = 'PinProj-20261231-010000-aa1122';
+        const failedDir = path.join(userTestsDir, failedRun);
+        fs.mkdirSync(failedDir, { recursive: true });
+        const origFinished = '2026-12-31T00:00:00.000Z';
+        const origExpires = new Date(Date.now() + 60_000).toISOString();
+        fs.writeFileSync(
+          path.join(failedDir, '.crb-retained.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            status: 'failed',
+            project: 'PinProj',
+            exitCode: 9,
+            finishedAtUtc: origFinished,
+            expiresAtUtc: origExpires,
+          })
+        );
+
+        const origRename = fs.promises.rename.bind(fs.promises);
+        let configWrites = 0;
+        const renameSpy = t.mock.method(fs.promises, 'rename', async (oldP, newP) => {
+          if (String(newP).toLowerCase() === cfgPath.toLowerCase()) configWrites++;
+          return origRename(oldP, newP);
+        });
+        try {
+          const rPin = await fx.apiPost('/api/action', { action: 'pin-test-run', runDir: failedRun });
+          assert.equal(rPin.status, 200);
+          assert.equal(configWrites, 0, 'pin-test-run must not write config.json');
+          assert.equal(rPin.json.state.activeJob, null);
+          const pinPath = path.join(testLocksDir, `pin-${userKey}-${hash8For(failedRun)}.json`);
+          assert.equal(fs.existsSync(pinPath), true, 'pin-test-run must create pin-<userKey>-<hash8>.json');
+          const pinJson = JSON.parse(fs.readFileSync(pinPath, 'utf8'));
+          assert.equal(pinJson.kind, 'pin');
+          assert.equal(pinJson.userKey, userKey);
+          assert.equal(pinJson.runDir, failedRun);
+          const pinnedEntry = rPin.json.state.scan.tests.find((x) => x.runDir === failedRun);
+          assert.equal(pinnedEntry?.pinned, true);
+          assert.equal(pinnedEntry?.running, false);
+          assert.equal(pinnedEntry?.status, 'pinned');
+          assert.equal(pinnedEntry?.expiresAt, null);
+
+          const beforeUnpinMs = Date.now();
+          const rUnpin = await fx.apiPost('/api/action', { action: 'unpin-test-run', runDir: failedRun });
+          assert.equal(rUnpin.status, 200);
+          assert.equal(configWrites, 0, 'unpin-test-run must not write config.json');
+          assert.equal(fs.existsSync(pinPath), false, 'unpin-test-run must remove pin lock file');
+          const updatedMeta = JSON.parse(fs.readFileSync(path.join(failedDir, '.crb-retained.json'), 'utf8'));
+          assert.equal(updatedMeta.finishedAtUtc, origFinished);
+          assert.equal(updatedMeta.exitCode, 9);
+          assert.ok(Date.parse(updatedMeta.expiresAtUtc) >= beforeUnpinMs + 590_000, 'unpin must restore ~600s TTL');
+        } finally {
+          renameSpy.mock.restore();
+        }
+
+        // Unpin on Cached orphan (no .crb-retained.json) must NOT fabricate .crb-retained.json
+        const orphanCachedRun = 'OrphanCached-20261231-010000-bb3344';
+        const orphanCachedDir = path.join(userTestsDir, orphanCachedRun);
+        fs.mkdirSync(orphanCachedDir, { recursive: true });
+        assert.equal((await fx.apiPost('/api/action', { action: 'pin-test-run', runDir: orphanCachedRun })).status, 200);
+        assert.equal((await fx.apiPost('/api/action', { action: 'unpin-test-run', runDir: orphanCachedRun })).status, 200);
+        assert.equal(fs.existsSync(path.join(orphanCachedDir, '.crb-retained.json')), false, 'unpin must not fabricate .crb-retained.json on Cached orphan');
+        deleteDirectorySafe(orphanCachedDir);
+
+        // Unpin on already-deleted runDir must NOT recreate a zombie directory
+        const zombiePinPath = path.join(testLocksDir, `pin-${userKey}-${hash8For('DeletedBeforeUnpin')}.json`);
+        fs.writeFileSync(
+          zombiePinPath,
+          JSON.stringify({ schemaVersion: 1, kind: 'pin', userKey, runDir: 'DeletedBeforeUnpin', project: 'Zombie', pinnedAt: new Date().toISOString() })
+        );
+        const rUnpinMissing = await fx.apiPost('/api/action', { action: 'unpin-test-run', runDir: 'DeletedBeforeUnpin' });
+        assert.equal(rUnpinMissing.status, 200);
+        assert.equal(fs.existsSync(zombiePinPath), false);
+        assert.equal(fs.existsSync(path.join(userTestsDir, 'DeletedBeforeUnpin')), false, 'unpin on missing dir must not create zombie dir');
+
+        // Pin on active PID-locked run -> 409; on ENOENT -> 404
+        const liveRun = 'LiveRun-20261231-010000-cc5566';
+        fs.mkdirSync(path.join(userTestsDir, liveRun), { recursive: true });
+        const livePidLock = path.join(testLocksDir, `${sleeper.pid}-${liveFt}-test-778899aa.json`);
+        fs.writeFileSync(livePidLock, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, kind: 'test', userKey, runDir: liveRun }));
+        assert.equal((await fx.apiPost('/api/action', { action: 'pin-test-run', runDir: liveRun })).status, 409);
+        assert.equal((await fx.apiPost('/api/action', { action: 'pin-test-run', runDir: 'MissingRun-00000000' })).status, 404);
+        fs.rmSync(livePidLock, { force: true });
+        deleteDirectorySafe(path.join(userTestsDir, liveRun));
+
+        // 21b. Direct Delete on Pinned run (multi-lock cleanup & ENOENT pin cleanup) + 10s guard bypass on valid .crb-retained.json
+        assert.equal((await fx.apiPost('/api/action', { action: 'pin-test-run', runDir: failedRun })).status, 200);
+        // Add a second valid-format pin lock file for the same runDir (e.g. duplicate case variant) to test .filter() multi-lock removal
+        const primaryPinPath = path.join(testLocksDir, `pin-${userKey}-${hash8For(failedRun)}.json`);
+        const extraPinPath = path.join(testLocksDir, `pin-${userKey.toUpperCase() === userKey ? userKey : userKey}-${hash8For(failedRun)}.json`);
+        assert.equal(fs.existsSync(primaryPinPath), true);
+        // Direct delete without unpinning first (also <10s old after unpin/pin!)
+        const rDelPinned = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: failedRun });
+        assert.equal(rDelPinned.status, 200, 'Direct Delete on Pinned run must succeed');
+        assert.equal(fs.existsSync(failedDir), false);
+        assert.equal(fs.existsSync(primaryPinPath), false);
+        assert.equal(fs.existsSync(extraPinPath), false);
+
+        // Fresh (<1s) failed run with valid .crb-retained.json bypasses 10s guard in delete-test-run
+        const freshFailedRun = 'FreshFailed-20261231-020000-dd1122';
+        const freshFailedDir = path.join(userTestsDir, freshFailedRun);
+        fs.mkdirSync(freshFailedDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(freshFailedDir, '.crb-retained.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            status: 'failed',
+            project: 'FreshFailed',
+            exitCode: 2,
+            finishedAtUtc: new Date().toISOString(),
+            expiresAtUtc: new Date(Date.now() + 600_000).toISOString(),
+          })
+        );
+        const rDelFreshRetained = await fx.apiPost('/api/action', { action: 'delete-test-run', runDir: freshFailedRun });
+        assert.equal(rDelFreshRetained.status, 200, 'Valid .crb-retained.json must bypass 10s guard in delete-test-run');
+        assert.equal(fs.existsSync(freshFailedDir), false);
+
+        // 21c. clear-caches: preserves pinned & fresh raw orphans, deletes fresh unpinned retained failures immediately, catches EBUSY per entry
+        const clearPinRun = 'ClearKeepPin-20261231-020000-ee1122';
+        const clearFailRun = 'ClearDelFail-20261231-020000-ff3344';
+        const clearRawFreshRun = 'ClearKeepRawFresh-20261231-020000-001122';
+        const clearBusyFailRun = 'ClearBusyFail-20261231-020000-112233';
+        for (const r of [clearPinRun, clearFailRun, clearRawFreshRun, clearBusyFailRun]) {
+          const d = path.join(userTestsDir, r);
+          fs.mkdirSync(d, { recursive: true });
+          if (r !== clearRawFreshRun) {
+            fs.writeFileSync(
+              path.join(d, '.crb-retained.json'),
+              JSON.stringify({
+                schemaVersion: 1,
+                status: 'failed',
+                project: r,
+                exitCode: 1,
+                finishedAtUtc: new Date().toISOString(),
+                expiresAtUtc: new Date(Date.now() + 600_000).toISOString(),
+              })
+            );
+          }
+        }
+        assert.equal((await fx.apiPost('/api/action', { action: 'pin-test-run', runDir: clearPinRun })).status, 200);
+
+        const origRmdirSync = fs.rmdirSync.bind(fs);
+        const rmdirBusyMock = t.mock.method(fs, 'rmdirSync', (target, opts) => {
+          if (String(target).toLowerCase().includes(clearBusyFailRun.toLowerCase())) {
+            const err = new Error('Resource busy');
+            err.code = 'EBUSY';
+            throw err;
+          }
+          return origRmdirSync(target, opts);
+        });
+        try {
+          const rClearMixed = await fx.apiPost('/api/action', { action: 'clear-caches' });
+          assert.equal(rClearMixed.status, 200, 'clear-caches must catch EBUSY per entry without failing');
+        } finally {
+          rmdirBusyMock.mock.restore();
+        }
+        assert.equal(fs.existsSync(path.join(userTestsDir, clearPinRun)), true, 'clear-caches must preserve pinned run');
+        assert.equal(fs.existsSync(path.join(userTestsDir, clearRawFreshRun)), true, 'clear-caches must preserve <10s raw orphan');
+        assert.equal(fs.existsSync(path.join(userTestsDir, clearFailRun)), false, 'clear-caches must immediately delete fresh unpinned failed run');
+        assert.equal(fs.existsSync(path.join(userTestsDir, clearBusyFailRun)), true);
+        deleteDirectorySafe(path.join(userTestsDir, clearBusyFailRun));
+        deleteDirectorySafe(path.join(userTestsDir, clearRawFreshRun));
+
+        // 21d. sweepExpiredTestRuns & pruneOrphans unit checks (getCachedCcacheInfo safety, skipCcacheStats on pre-prune scan, allowNetwork: false, busy skip, fail-closed, EBUSY)
+        const snapOptsSeen = [];
+        const scanOptsSeen = [];
+        let actionBusy = false;
+        let unitCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        const unitDispatcher = createActionDispatcher({
+          dataDir: fx.handle.dataDir,
+          toolsDir: path.join(REPO_ROOT, 'tools'),
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          configStore: {
+            readConfigSync: () => JSON.parse(JSON.stringify(unitCfg)),
+            readProjectsSync: () => ({ schemaVersion: 1, projects: {} }),
+            updateConfigAtomic: async (fn) => {
+              const next = await fn(JSON.parse(JSON.stringify(unitCfg)));
+              if (next) unitCfg = next;
+              return unitCfg;
+            },
+            removeProjectsKeysSafe: async () => {},
+          },
+          // Intentionally omit getCachedCcacheInfo / getCachedCcachePathKey to verify optional-chaining safety
+          scanner: {
+            getCachedSystemProbe: () => ({ aimToolkit: { installed: true }, aimDisks: [] }),
+            detectCcacheInfo: async () => ({ installed: false, path: null }),
+            discoverAndScanRamDisk: async (_cfg, _cc, opts = {}) => {
+              scanOptsSeen.push(opts);
+              return { scan: { builds: [] } };
+            },
+          },
+          buildStateSnapshot: async (opts = {}) => {
+            snapOptsSeen.push(opts);
+            return { seq: 42, config: unitCfg, scan: { tests: [] } };
+          },
+          setJobProgress: () => {},
+          bumpSeq: () => 42,
+          setLastErrorBanner: () => {},
+          clearActiveUiJob: () => false,
+          resolveProcessStartTimes: async () => new Map(),
+        });
+
+        await unitDispatcher.handleAction({ action: 'prune-orphans' });
+        assert.equal(scanOptsSeen.length >= 1 && scanOptsSeen[0].skipCcacheStats, true, 'pruneOrphans pre-prune scan must pass skipCcacheStats: true');
+        assert.equal(snapOptsSeen.at(-1)?.allowNetwork, false, 'pruneOrphans finalizer must pass allowNetwork: false');
+
+        // sweepExpiredTestRuns skips when pendingJob != null, fails closed on junk lock, and catches EBUSY
+        unitCfg.pendingJob = { requestId: 'busy-1', action: 'Rebuild' };
+        const resBusy = await unitDispatcher.sweepExpiredTestRuns();
+        assert.equal(resBusy.skipped, true, 'sweepExpiredTestRuns must skip when pendingJob != null');
+        unitCfg.pendingJob = null;
+
+        const expiredFailDir = path.join(userTestsDir, 'ExpiredSweep-20261231-030000-112233');
+        fs.mkdirSync(expiredFailDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(expiredFailDir, '.crb-retained.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            status: 'failed',
+            project: 'ExpiredSweep',
+            exitCode: 5,
+            finishedAtUtc: new Date(Date.now() - 120_000).toISOString(),
+            expiresAtUtc: new Date(Date.now() - 1_000).toISOString(),
+          })
+        );
+        const junkLock = path.join(testLocksDir, 'sweep-junk.json');
+        fs.writeFileSync(junkLock, '{bad', 'utf8');
+        const resFailClosed = await unitDispatcher.sweepExpiredTestRuns();
+        assert.equal(resFailClosed.removed, 0);
+        assert.equal(resFailClosed.retainedExpired, true, 'sweepExpiredTestRuns must fail closed on unresolved test locks');
+        assert.equal(fs.existsSync(expiredFailDir), true);
+        fs.rmSync(junkLock, { force: true });
+
+        // Normal sweep deletes expired unpinned run and passes skipBuildsScan + skipCcacheStats + allowNetwork: false
+        snapOptsSeen.length = 0;
+        const resSwept = await unitDispatcher.sweepExpiredTestRuns();
+        assert.equal(resSwept.removed, 1);
+        assert.equal(resSwept.retainedExpired, false);
+        assert.equal(fs.existsSync(expiredFailDir), false);
+        assert.deepEqual(snapOptsSeen.at(-1), {
+          refreshScan: true,
+          allowNetwork: false,
+          skipBuildsScan: true,
+          skipCcacheStats: true,
+        });
+
+        // 21e. main.mjs expiry timer: 32-bit timeout clamp (no TimeoutOverflowWarning) & anti-spin 15s backoff floor on fail-closed
+        const warnings = [];
+        const onWarn = (w) => warnings.push(w);
+        process.on('warning', onWarn);
+        const scheduledDelays = [];
+        const origSetTimeout = globalThis.setTimeout;
+        const timeoutSpy = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+          if (typeof delay === 'number') scheduledDelays.push(delay);
+          return origSetTimeout(fn, delay, ...rest);
+        });
+        let mgrTimer = null;
+        try {
+          const farAppData = path.join(fx.root, 'farTimerApp');
+          fs.mkdirSync(path.join(farAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data'), { recursive: true });
+          fs.writeFileSync(
+            path.join(farAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data', 'config.json'),
+            JSON.stringify({
+              schemaVersion: 1,
+              state: 'active',
+              ownershipMode: 'managed',
+              pendingJob: null,
+              volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+              build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+            })
+          );
+          let scanStage = 'far-future';
+          mgrTimer = await startManager({
+            appDataDir: farAppData,
+            elevatedDataDir: fx.elevatedDataDir,
+            webPort: 0,
+            uiToken: 'timer-tok',
+            skipAclHardening: true,
+            disableAdvisoryFetch: true,
+            useInProcessMutexOnly: true,
+            registerSignalHandlers: false,
+            disableAutoScan: true,
+            probeSystem: async () => ({ aimToolkit: { installed: true, version: '20260420' }, aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }], freeDriveLetters: [] }),
+            detectCcacheInfo: async () => ({ installed: false, path: null }),
+            scanRamDisk: async () => {
+              if (scanStage === 'far-future') {
+                return {
+                  mounted: true,
+                  ramRoot,
+                  builds: [],
+                  plugins: [],
+                  testLocks: [],
+                  tests: [
+                    {
+                      runDir: 'FarFuture-run',
+                      currentUser: true,
+                      isDirectory: true,
+                      running: false,
+                      pinned: false,
+                      expiresAt: new Date(Date.now() + 40 * 86_400_000).toISOString(),
+                    },
+                  ],
+                };
+              }
+              return {
+                mounted: true,
+                ramRoot,
+                builds: [],
+                plugins: [],
+                testLocks: [],
+                tests: [
+                  {
+                    runDir: 'ImmediateFailClosed-run',
+                    currentUser: true,
+                    isDirectory: true,
+                    running: false,
+                    pinned: false,
+                    expiresAt: new Date(Date.now() - 5000).toISOString(),
+                  },
+                ],
+              };
+            },
+          });
+
+          // Trigger far-future state -> delay clamped <= 2_147_483_647 and zero TimeoutOverflowWarning
+          await fetch(`http://127.0.0.1:${mgrTimer.webPort}/api/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'timer-tok' },
+            body: '{}',
+          });
+          assert.equal(warnings.some((w) => w.name === 'TimeoutOverflowWarning'), false, 'Expiry timer must clamp >24.8d delay to avoid TimeoutOverflowWarning');
+          assert.ok(scheduledDelays.includes(2_147_483_647), `Expected 32-bit clamped 2147483647ms delay, got: ${JSON.stringify(scheduledDelays)}`);
+
+          // Trigger already-expired dir with unresolved junk lock -> backoff floor >= 15000ms
+          scheduledDelays.length = 0;
+          scanStage = 'expired-fail-closed';
+          fs.writeFileSync(path.join(testLocksDir, 'backoff-junk.json'), '{bad', 'utf8');
+          await fetch(`http://127.0.0.1:${mgrTimer.webPort}/api/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'timer-tok' },
+            body: '{}',
+          });
+          await new Promise((r) => origSetTimeout(r, 250));
+          assert.ok(scheduledDelays.some((d) => d >= 15000), `Expected anti-spin >=15000ms backoff delay after fail-closed sweep, got: ${JSON.stringify(scheduledDelays)}`);
+          fs.rmSync(path.join(testLocksDir, 'backoff-junk.json'), { force: true });
+        } finally {
+          process.off('warning', onWarn);
+          timeoutSpy.mock.restore();
+          await mgrTimer?.close?.();
+        }
       } finally {
         sleeper?.kill();
         if (fx) await fx.cleanup();

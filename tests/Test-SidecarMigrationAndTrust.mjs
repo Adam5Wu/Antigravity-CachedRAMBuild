@@ -610,7 +610,7 @@ registerOrderedTests(test, [
             ownershipMode: 'managed',
             pendingJob: null,
             volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', aimVersion: '20250101' },
-            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
           })
         );
 
@@ -1316,7 +1316,7 @@ registerOrderedTests(test, [
             ownershipMode: 'managed',
             pendingJob: null,
             volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD', defenderExclusion: false },
-            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024, generateManualReadme: true },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
           })
         );
 

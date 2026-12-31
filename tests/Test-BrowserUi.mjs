@@ -119,7 +119,6 @@ function writeTestConfig(dataDir, overrides = {}, defaultDriveLetter = getFreeDr
       vmWarmupMinMB: 512,
       vmWarmupTargetMB: 2048,
       lowSpaceWarnPct: 10,
-      generateManualReadme: true,
       extraDefaultBuildDirs: [],
     },
   };
@@ -1061,7 +1060,7 @@ registerOrderedTests(test, [
               assert.equal(await page.isVisible('#settings-drift-dot'), true);
               assert.equal(await page.getAttr('#btn-settings', 'title'), 'Settings \u2014 RAMDisk permissions need repair');
               assert.equal(await page.isDisabled('#btn-clear-caches'), true);
-              assert.equal(await page.isDisabled('#builds-list .item-row[data-project-key="locked-repo/wt1"] button'), true);
+              assert.equal(await page.isDisabled('#builds-list .item-row[data-project-key="locked-repo/wt1"] button[data-role="delete"]'), true);
 
               await page.evaluate(async () => {
                 const G = window.__CRB_UI__?.crbUi;
@@ -1166,8 +1165,8 @@ registerOrderedTests(test, [
               await page.waitForSelector('#view-active', { visible: true });
 
               // Non-orphan two-click arm (Escape disarm) vs orphan single-click Delete
-              const nonOrphanDel = '#builds-list .item-row[data-orphan="false"] button';
-              const orphanDel = '#builds-list .item-row[data-orphan="true"] button';
+              const nonOrphanDel = '#builds-list .item-row[data-orphan="false"] button[data-role="delete"]';
+              const orphanDel = '#builds-list .item-row[data-orphan="true"] button[data-role="delete"]';
               await page.click(nonOrphanDel);
               await page.waitFor(
                 (sel) => document.querySelector(sel)?.classList.contains('armed'),
@@ -1383,6 +1382,139 @@ registerOrderedTests(test, [
             });
           } finally {
             await fxAcl.cleanup();
+          }
+        },
+      },
+      {
+        name: 'Wave 2: Pin/Unpin, Explorer links, Guide button & real Chromium [data-readonly="1"] click during #main-scroll.is-view-locked',
+        fn: async () => {
+          const openFolderCalls = [];
+          const openGuideCalls = [];
+          let releaseHold = null;
+          const fxW2 = await createIsolatedFixture({
+            mountSubst: true,
+            driveLetter: testDriveLetter,
+            openFolder: async (info) => { openFolderCalls.push(info); },
+            openGuideExternal: async (info) => { openGuideCalls.push(info); },
+            runPsProjectJunctionHelper: async (mode) => {
+              if (mode === 'remove-project-junctions') {
+                await new Promise((r) => { releaseHold = r; });
+              }
+            },
+          });
+          try {
+            const ramRoot = `${testDriveLetter}:\\`;
+            const { getCrbUserTestsDir } = await import('../sidecars/manager/config.mjs');
+            const userTestsDir = getCrbUserTestsDir(ramRoot);
+            const buildDir = path.join(ramRoot, 'builds', 'GuideRepo', 'wt1');
+            const holdBuildDir = path.join(ramRoot, 'builds', 'HoldRepo', 'wt2');
+            const holdSrc = path.join(fxW2.workRoot, 'HoldSrc');
+            const guideSrc = path.join(fxW2.workRoot, 'GuideSrc');
+            const plugDir = path.join(ramRoot, 'plugins', 'demo-plugin');
+            const failRunDir = path.join(userTestsDir, 'FailProj-20261231-010000-aa1122');
+            fs.mkdirSync(buildDir, { recursive: true });
+            fs.mkdirSync(holdBuildDir, { recursive: true });
+            fs.mkdirSync(holdSrc, { recursive: true });
+            fs.mkdirSync(guideSrc, { recursive: true });
+            fs.mkdirSync(plugDir, { recursive: true });
+            fs.mkdirSync(failRunDir, { recursive: true });
+            fs.writeFileSync(path.join(buildDir, 'Manual-Build-Guide.md'), '# Guide\n', 'utf8');
+            fs.writeFileSync(path.join(buildDir, '.rambuild-meta.json'), JSON.stringify({ sourcePath: guideSrc, name: 'GuideRepo', worktreeId: 'wt1', stack: 'PlatformIO' }));
+            fs.writeFileSync(path.join(holdBuildDir, '.rambuild-meta.json'), JSON.stringify({ sourcePath: holdSrc, name: 'HoldRepo', worktreeId: 'wt2', stack: 'CMake' }));
+            fs.writeFileSync(path.join(plugDir, 'plugin.log'), 'ok', 'utf8');
+            fs.writeFileSync(
+              path.join(failRunDir, '.crb-retained.json'),
+              JSON.stringify({
+                schemaVersion: 1,
+                status: 'failed',
+                project: 'FailProj',
+                exitCode: 4,
+                finishedAtUtc: new Date().toISOString(),
+                expiresAtUtc: new Date(Date.now() + 300_000).toISOString(),
+              })
+            );
+            fs.writeFileSync(path.join(userTestsDir, 'loose.tmp'), 'x', 'utf8');
+
+            writeTestConfig(fxW2.handle.dataDir, { state: 'active', ownershipMode: 'managed' }, testDriveLetter);
+            fxW2.setProbeState(() => ({
+              ...makeBaseProbe([{
+                driveLetter: testDriveLetter,
+                mounted: true,
+                label: 'RAMBUILD',
+                sizeGB: 4,
+                dynamic: true,
+                blockSizeExp: 17,
+              }], { status: 'trusted', installedVersion: PINNED_AIM_RELEASE.version, manifestSha256: DIGEST_A }, PINNED_AIM_RELEASE.version),
+              freeDriveLetters: [altDriveLetter],
+              recommendedDriveLetter: testDriveLetter,
+            }));
+
+            const fxW2Url = `http://127.0.0.1:${fxW2.handle.webPort}/?token=${encodeURIComponent(fxW2.uiToken)}`;
+            await browser.withPage('crb-browser-ui-wave2-readonly-lock', async (page) => {
+              await page.goto(fxW2Url);
+              await page.waitForSelector('#view-active', { visible: true });
+              await page.waitForSelector('#builds-list button[data-role="guide"][data-readonly="1"]', { visible: true });
+              await page.waitForSelector('#tests-list button[data-role="pin"]', { visible: true });
+
+              // Loose file in tests-list must render plain span (no data-readonly button), dir renders button[data-readonly="1"]
+              const testLinkCount = await page.evaluate(() => document.querySelectorAll('#tests-list button.item-name-link[data-readonly="1"]').length);
+              assert.equal(testLinkCount, 1);
+
+              // Pin fail-run -> no #dock-job-popover, #test-locks-badge shows '1 test run pinned', Delete stays enabled
+              await page.click('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"] button[data-role="pin"]');
+              await waitUntil(
+                async () => (await page.getText('#test-locks-badge')) === '1 test run pinned',
+                { timeoutMs: 4000, pollMs: 50, message: 'pin-test-run must update #test-locks-badge to 1 test run pinned' },
+              );
+              assert.equal(await page.isVisible('#dock-job-popover'), false);
+              assert.equal(
+                await page.isDisabled('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"] button[data-role="delete"]'),
+                false,
+                'Pinned row Delete button must remain enabled',
+              );
+
+              // Unpin back to Failed countdown
+              await page.click('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"] button[data-role="pin"]');
+              await waitUntil(
+                async () => (await page.isVisible('#test-locks-badge')) === false,
+                { timeoutMs: 4000, pollMs: 50, message: 'unpin-test-run must clear #test-locks-badge' },
+              );
+
+              // Two-click delete HoldRepo\wt2 so runPsProjectJunctionHelper('remove-project-junctions') holds #main-scroll.is-view-locked while #view-active stays visible
+              await page.clickTwoClickArm('#builds-list .item-row[data-project-key="HoldRepo\\\\wt2"] button[data-role="delete"]');
+              await waitUntil(
+                async () => await page.hasClass('#main-scroll', 'is-view-locked'),
+                { timeoutMs: 4000, pollMs: 50, message: '#main-scroll.is-view-locked must activate during delete-build' },
+              );
+              assert.equal(await page.isDisabled('#builds-list .item-row[data-project-key="GuideRepo\\\\wt1"] button[data-role="delete"]'), true);
+
+              // Real Chromium mouse clicks on [data-readonly="1"] Guide & Explorer-link buttons while #main-scroll.is-view-locked is active!
+              const beforeGuideCount = openGuideCalls.length;
+              const beforeFolderCount = openFolderCalls.length;
+              await page.click('#builds-list .item-row[data-project-key="GuideRepo\\\\wt1"] button[data-role="guide"][data-readonly="1"]');
+              await waitUntil(
+                () => openGuideCalls.length > beforeGuideCount,
+                { timeoutMs: 3000, pollMs: 50, message: 'Real Chromium click on [data-readonly="1"] Guide button must succeed during .is-view-locked' },
+              );
+              await page.click('#builds-list .item-row[data-project-key="GuideRepo\\\\wt1"] button.item-name-link[data-readonly="1"]');
+              await waitUntil(
+                () => openFolderCalls.length > beforeFolderCount,
+                { timeoutMs: 3000, pollMs: 50, message: 'Real Chromium click on [data-readonly="1"] Explorer link must succeed during .is-view-locked' },
+              );
+              assert.equal(openGuideCalls.at(-1).projectKey, 'GuideRepo\\wt1');
+              assert.equal(openFolderCalls.at(-1).kind, 'build');
+
+              releaseHold?.();
+              await waitUntil(
+                async () => (await page.hasClass('#main-scroll', 'is-view-locked')) === false,
+                { timeoutMs: 5000, pollMs: 50, message: '#main-scroll.is-view-locked must clear after operation completes' },
+              );
+              await page.assertNoHorizontalOverflow();
+              await page.assertClean();
+            });
+          } finally {
+            releaseHold?.();
+            await fxW2.cleanup();
           }
         },
       },

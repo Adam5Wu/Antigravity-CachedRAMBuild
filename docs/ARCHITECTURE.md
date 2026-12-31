@@ -22,13 +22,13 @@ Cached RAM Build pairs a Medium-IL Antigravity Sidecar Manager (`sidecars/manage
 | lib/CrbCcache.ps1 | ccache lookup, shared ccache config sync, and stats parsing. |
 | lib/CrbPioDeps.ps1 | PlatformIO dependency fingerprinting, atomic versioned libdeps pooling, and unreferenced pool GC. |
 | lib/CrbVmWarmup.ps1 | CRB minimum-floor policy wrapper over `shared/ps/VmMemoryWarmup.ps1` and lightweight build or test command classification. |
-| lib/CrbBuildEnv.ps1 | Build env setup (`Initialize-ProjectBuildEnv`), per-user temp overrides, git exclude updates, and manual build readme. |
-| lib/CrbTestEnv.ps1 | Wrapper over `shared/ps/TestRamScratch.ps1` for ephemeral test scratch, proportional VM commit warm-up, test locks, and orphan cleanup. |
+| lib/CrbBuildEnv.ps1 | Build env setup (`Initialize-ProjectBuildEnv`), per-user temp overrides, and purely eager `<RamBuildRoot>\Manual-Build-Guide.md` generation for Git and non-Git folders (zero `.git/info/exclude` writes). |
+| lib/CrbTestEnv.ps1 | Wrapper over `shared/ps/TestRamScratch.ps1` for ephemeral test scratch, proportional VM commit warm-up, keep-on-failure retention (`-AlwaysClean`, `AGY_TEST_ALWAYS_CLEAN`), and PID-aware plus pinned test lock inspection (`-UserTestsDir`). |
 | pio_build_cache.py | PlatformIO extra script wiring pooled ccache and compiler wrapper flags during RAMDisk builds. |
 | Invoke-CachedBuild.ps1 | Subprocess-scoped build runner enforcing project serialization, env overrides, and MSVCRT quoting. |
-| Invoke-CachedTest.ps1 | Generic test runner acquiring RAMRoot tests scratch (`-MinFreeMB 0` syncs with `build.lowSpaceWarnPct`) with memory estimation and lightweight skip flags, preserving fixed-disk temp. |
+| Invoke-CachedTest.ps1 | Generic test runner acquiring RAMRoot tests scratch (`-MinFreeMB 0` syncs with `build.lowSpaceWarnPct`) with memory estimation, lightweight skip flags, 10-minute keep-on-failure retention, and `-AlwaysClean` immediate cleanup. |
 | Enter-BuildEnv.ps1 | Dot-sourced interactive shell wrapper using module closure to avoid global StrictMode/helper leakage. |
-| Manage-BuildRamDisk.ps1 | CLI for status (`TestsMB` and locks), attach, migration, orphan pruning, and safe detach. |
+| Manage-BuildRamDisk.ps1 | CLI for status (`TestsMB`, `TestLocks`, `PinnedTestLocks`), attach (with eager `Manual-Build-Guide.md`), migration, orphan pruning, and safe detach. |
 | lib-readonly/ | Installed-bundle-only folder holding the 4 read-only fallback files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`). |
 
 ### Modular High-IL & Dual-Mode Provisioner
@@ -54,24 +54,25 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 | Module | Responsibility |
 |---|---|
 | provisionerCatalog.mjs | 3-tier read-only resolution, installed metadata reader, advisory catalog check, monotonic merge, and sync planning. |
-| main.mjs | Entrypoint wiring stores, `dataDir.mjs` (`hardenDataDirAcls`, `ANTIGRAVITY_EXECUTABLE_DATA_DIR` ignored), scanner, elevated client, IPC, UI routes, and state (`aclDrift`). |
-| config.mjs | Config schema defaults (`build.lowSpaceWarnPct`), normalization, user temp keys, `validateRootSubfolder`, and serialized store writes. |
-| fsSafe.mjs | Reparse-safe deletion, `fsAtomic.mjs` atomic writes, `hardenDataDirAcls` re-export, writability probe, lstat walk, and Base64 PS runner. |
-| locks.mjs | Build, plugin, and test lock parser, Win32 liveness filter, dead-lock pruning, `hasUnresolvedTestLocks`, and conflict formatter. |
-| scanner.mjs | System discovery, ccache detection, boot-hook mutex deferral, startup layout auto-recreation, RAMDisk scan, and DI scan hooks. |
+| main.mjs | Entrypoint wiring stores, `dataDir.mjs` (`hardenDataDirAcls`, `ANTIGRAVITY_EXECUTABLE_DATA_DIR` ignored), `psWorker`, scanner, elevated client, IPC (`allowNetwork: false` on notify bursts), UI routes, single-timer backoff-safe test expiry scheduler, and state (`aclDrift`). |
+| psWorker.mjs | Per-`startManager` persistent PowerShell 5.1 NDJSON worker over UTF-8 streams with monotonic request ID correlation, kill-on-timeout desync protection, and pre-dispatch-only one-shot fallback. |
+| config.mjs | Config schema defaults (`build.lowSpaceWarnPct`), normalization, user temp keys, `validateRootSubfolder`, and worker-backed serialized store writes. |
+| fsSafe.mjs | Reparse-safe deletion, `fsAtomic.mjs` atomic writes, `validateTestRunDir`, `readRetainedMetaSafe` (symlink-safe `.crb-retained.json` reader), writability probe, lstat walk, and Base64 PS runner. |
+| locks.mjs | Build, plugin, and test lock parser (including scope-gated PID-free `kind=pin` locks with fail-closed probing), Win32 liveness filter via `psWorker`, dead-lock pruning, `hasUnresolvedTestLocks`, and conflict formatter. |
+| scanner.mjs | System discovery, ccache detection, boot-hook mutex deferral, startup layout auto-recreation, single-pass `userTestsDir` sizing, `hasManualGuide` detection, warm-cache-gated `skipBuildsScan`/`skipCcacheStats` with live lock re-projection, and DI scan hooks. |
 | installer.mjs | Catalog-backed AIM installer download, CAB inspection bridge, ZipSlip-safe ZIP reader, and ccache installer. |
 | elevatedClient.mjs | `inspectElevatedRuntime` client, secret stripping, `@p` trampolines (retiring `SetVolumeLabel`/`SetDefenderExclusion` for `ApplyInPlaceSettings`), ProgramData ACLs, and reconciliation. |
 | ipc.mjs | Authenticated loopback `/ipc/notify` HTTP server with bounded body parsing, timing-safe auth, and coalesced state scans. |
-| uiApi.mjs | HTML hydration, `registerClassicUiRoutes` bundling (`/app.js`, `/styles.css` with `shared/ui/themeTokens.css` prepended), and POST-only endpoints. |
-| actions/*.mjs | Action router, lock-scoped jobs, trust plans, adopt, install, 3-tier settings (`ApplyInPlaceSettings`, `fitsInNewSize`), `repair-volume-acl`, `deleteTestRun` (`test-run` scope, 10 s mtime guard), and uninstall. |
-| app.js & ui/*.js | Frontend bootstrap (`classicUiBundle.mjs`, `__CRB_UI__`) and UI modules rendering `#panel-version`, `#elev-compat-banner`, `In-RAM`/`On-Disk` modals, and drift alerts. |
-| ps/*.ps1 | Thin scripts over `_ps-common.ps1` / `CrbCore.ps1` for discovery, locks, migration probes (`fitsInNewSize`), junction relinks, and RMW stores. |
+| uiApi.mjs | HTML hydration, `registerClassicUiRoutes` bundling (`/app.js`, `/styles.css` with `shared/ui/themeTokens.css` prepended), POST-only state/stream/action routes, logical-ID `/api/open-folder`, and `/api/build-guide`. |
+| actions/*.mjs | Action router (`actionInFlight` lock, fail-closed `hasUnresolvedTestLocks` on primary and secondary roots), trust plans, adopt, install, 3-tier settings, `repair-volume-acl`, `pinTestRun`/`unpinTestRun`/`sweepExpiredTestRuns`, `deleteTestRun` (direct own-pin delete), non-blocking `allowNetwork: false` finalizers, and uninstall. |
+| app.js & ui/*.js | Frontend bootstrap (`classicUiBundle.mjs`, `__CRB_UI__`) and UI modules rendering `#panel-version`, `#elev-compat-banner`, Explorer links (`data-readonly="1"` view-lock override), 1s in-place test countdown/Pin ticker, and Guide button (`toggleAuxPane` `fileView` with Explorer reveal fallback). |
+| ps/*.ps1 | Persistent `sidecar-worker.ps1` (`OpenStandardInput`/`OpenStandardOutput` UTF-8 streams) plus thin scripts over `_ps-common.ps1` / `CrbCore.ps1` for discovery, locks, migration probes (`fitsInNewSize`), eager `Manual-Build-Guide.md` relinks, and RMW stores. |
 
 ### Release Packaging & Plugin Distribution
 
 - `scripts/Build-ProvisionerRelease.ps1`: Verifies manifest version parity, validates the AIM catalog, flattens `SafeDelete.ps1`, and builds 3-asset releases with `SHA256SUMS.txt`.
 - `.github/workflows/ci.yml` and `.github/workflows/release.yml` invoke `Antigravity-PluginCommon` for linting, docs hygiene, `-CiOnly` CI checks, and release publishing (`shared_include` for `ps/TestRamScratch.ps1` and `ps/VmMemoryWarmup.ps1`). Routine local checks run in parallel via `Run-ProgrammaticChecks.ps1` under shared runner budgets (`TESTING_STANDARDS.md`), reserving `-Sequential` for failure triage.
-- `Register-Plugin.ps1`: Mirrors the self-contained bundle (including `LICENSE`, `shared/ps/VmMemoryWarmup.ps1`, `shared/ps/TestRamScratch.ps1`, and `shared/ui/themeTokens.css` while excluding `scripts/`, PNG screenshots, `shared/test`, and High-IL scripts) or configures `-LinkSource` development mode.
+- `Register-Plugin.ps1`: Mirrors the self-contained bundle (including `LICENSE`, `sidecars/manager/psWorker.mjs`, `sidecars/manager/ps/sidecar-worker.ps1`, `shared/ps/VmMemoryWarmup.ps1`, `shared/ps/TestRamScratch.ps1`, and `shared/ui/themeTokens.css` while excluding `scripts/`, PNG screenshots, `shared/test`, and High-IL scripts) or configures `-LinkSource` development mode.
 
 ---
 
@@ -220,6 +221,6 @@ stateDiagram-v2
 ## Project Keying, Concurrency & Cache Pooling
 
 1. **Uniform Depth-2 Project Keys**: Linked Git worktrees map to `<safeRepo>\<safeWtId>` (`-hash8` on collisions); clones and plain folders map to `_projects\<name>-<hash8>`.
-2. **Win32 Process Locks & Mutexes**: Lock files record PID and Win32 `GetProcessTimes` timestamps, failing closed on access denied. Test locks under `tests\.locks` block volume-destructive actions when live, and `hasUnresolvedTestLocks` fails closed in lazy cleanup and Clear Caches (while `deleteTestRun` enforces `test-run` lock scope and the mtime guard in `cleanup.mjs`). Centralized mutexes serialize config writes, builds, libdeps pools, VM warm-up, and provisioner operations.
+2. **Win32 Process Locks, Pin Locks & Expiry Sweep**: Process lock files record PID and Win32 `GetProcessTimes` timestamps, failing closed on access denied. Failed test runs retain their directory for 10 minutes with `.crb-retained.json` (`Invoke-AgyTestOrphanGc` is retired) and can be protected across restarts via PID-free `kind=pin` locks (`tests\.locks\pin-<userKey>-<hash8>.json`). Active sidecars reap unpinned expired runs using a single clamped timer with a 15s–60s backoff floor, while volume-destructive actions fail closed on live test/pin locks and `hasUnresolvedTestLocks` across primary and secondary roots. Centralized mutexes serialize config writes, builds, libdeps pools, VM warm-up, and provisioner operations.
 3. **Versioned PlatformIO Libdeps Pool**: Generates immutable dependency trees marked `.ready` plus atomic `.active.json` generation pointers so `--RefreshDeps` never breaks concurrent worktree builds; lazy GC prunes unreferenced generations.
-4. **Loopback IPC, Long-Polling & UI**: Authenticated `/ipc/notify` debounces rescans (including `test-lock-change`) and wakes `/api/stream` waiters. The UI loads bundled `/app.js` and `/styles.css` (with `themeTokens.css` prepended), displaying `#panel-version`, `#elev-compat-banner` (when Elevated Execution IPC protocol mismatches), floating dock popovers, a Tests usage bar segment, Settings drift indicators, and `#plugin-update-banner`. Tunable debounce, stream, and confirmation intervals live in `ipc.mjs`, `uiApi.mjs`, and `shared/ui/twoClickArm.js`.
+4. **Loopback IPC, PS 5.1 Worker & UI**: Authenticated `/ipc/notify` debounces rescans (using `allowNetwork: false` to avoid blocking on cold caches) and wakes `/api/stream` waiters. A persistent `psWorker.mjs` / `sidecar-worker.ps1` helper eliminates cold PowerShell startup latency for lock queries, RMW config/project writes, and mutex probes, while test-only refreshes reuse warm build and ccache scans with fresh lock re-projection. The UI loads bundled `/app.js` and `/styles.css`, displaying `#panel-version`, `#elev-compat-banner`, floating dock popovers, a Tests usage bar segment, clickable Explorer titles and Guide buttons (`[data-readonly="1"]`), 1s test countdowns, and `#plugin-update-banner`. Tunable intervals live in `ipc.mjs`, `uiApi.mjs`, and `shared/ui/twoClickArm.js`.

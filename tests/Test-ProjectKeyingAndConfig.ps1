@@ -77,9 +77,11 @@ try {
                         [System.IO.Directory]::Delete($sub.FullName, $false)
                     }
                 }
-                $readmeP = Join-Path $projPath "!! Manual Build Readme !!.md"
-                if ([System.IO.File]::Exists($readmeP)) {
-                    [System.IO.File]::Delete($readmeP)
+                foreach ($legacyName in @("!! Manual Build Readme !!.md", "Manual-Build-Guide.md")) {
+                    $legacyP = Join-Path $projPath $legacyName
+                    if ([System.IO.File]::Exists($legacyP)) {
+                        [System.IO.File]::Delete($legacyP)
+                    }
                 }
             }
         }
@@ -355,10 +357,10 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
         }
     }
 
-    Assert-Test "4. Junction creation, unlinking, relinking (incl. .pio\libdeps) & !! Manual Build Readme !!.md" {
+    Assert-Test "4. Junction creation, unlinking, relinking (incl. .pio\libdeps) & eager RAMDisk Manual-Build-Guide.md" {
         $subA = "${ramDrive}:\sub_a"
         try {
-            Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder "" -GenerateManualReadme $true
+            Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
             $wtCtx = Get-ProjectRamContext -Path $wtDir
             $cloneCtx = Get-ProjectRamContext -Path $cloneRepo
             $folderCtx = Get-ProjectRamContext -Path $nonGitDir
@@ -368,24 +370,81 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
             Assert-True (Test-IsDirectoryJunction -Path $pioLink) ".pio should be a junction"
             Assert-Equal (Get-JunctionTarget -Path $pioLink) "${ramDrive}:\builds\My-Repo\feat-1\.pio" ".pio target mismatch"
 
-            $wtReadmeOk = Write-ProjectManualBuildReadme -ProjectContext $wtCtx -RedirectedDirs @($jRes.JunctionedDirs) -RamDiskRoot "${ramDrive}:\" -RamDiskAvailable $true -PluginToolsDir $toolsDir
-            Assert-True $wtReadmeOk "Worktree readme should return true"
-            $wtReadmePath = Join-Path $wtDir "!! Manual Build Readme !!.md"
-            Assert-True ([System.IO.File]::Exists($wtReadmePath)) "Worktree readme missing"
-            Assert-True (([System.IO.File]::ReadAllText($wtReadmePath)) -match 'Invoke-CachedBuild\.ps1') "Readme missing Invoke-CachedBuild.ps1"
-            $wtExclude = [System.IO.File]::ReadAllText((Join-Path $wtCtx.GitCommonDir "info\exclude"))
-            Assert-True ($wtExclude -match '/!! Manual Build Readme !!.md') "Worktree info/exclude missing readme pattern"
+            $wtExcludeBefore = if ([System.IO.File]::Exists((Join-Path $wtCtx.GitCommonDir "info\exclude"))) { [System.IO.File]::ReadAllText((Join-Path $wtCtx.GitCommonDir "info\exclude")) } else { "" }
+            $cloneExcludeBefore = if ([System.IO.File]::Exists((Join-Path $cloneCtx.GitCommonDir "info\exclude"))) { [System.IO.File]::ReadAllText((Join-Path $cloneCtx.GitCommonDir "info\exclude")) } else { "" }
 
-            $cloneReadmeOk = Write-ProjectManualBuildReadme -ProjectContext $cloneCtx -RedirectedDirs @("target") -RamDiskRoot "${ramDrive}:\" -RamDiskAvailable $true -PluginToolsDir $toolsDir
-            Assert-True $cloneReadmeOk "Clone readme should return true"
-            $cloneExclude = [System.IO.File]::ReadAllText((Join-Path $cloneCtx.GitCommonDir "info\exclude"))
-            Assert-True ($cloneExclude -match '/!! Manual Build Readme !!.md') "Clone info/exclude missing readme pattern"
-
-            $folderReadmeOk = Write-ProjectManualBuildReadme -ProjectContext $folderCtx -RedirectedDirs @("build") -RamDiskRoot "${ramDrive}:\" -RamDiskAvailable $true -PluginToolsDir $toolsDir
-            Assert-True (-not $folderReadmeOk) "Non-git folder readme must return false"
-            Assert-True (-not [System.IO.File]::Exists((Join-Path $nonGitDir "!! Manual Build Readme !!.md"))) "Non-git folder must not get readme"
-
+            $wtGuideOk = Write-ProjectManualBuildGuide -ProjectContext $wtCtx -RedirectedDirs @($jRes.JunctionedDirs) -RamDiskRoot "${ramDrive}:\" -PluginToolsDir $toolsDir
+            Assert-True $wtGuideOk "Worktree Manual-Build-Guide.md should return true"
             $ramBuildRoot = "${ramDrive}:\builds\My-Repo\feat-1"
+            $wtGuidePath = Join-Path $ramBuildRoot "Manual-Build-Guide.md"
+            Assert-True ([System.IO.File]::Exists($wtGuidePath)) "Worktree Manual-Build-Guide.md missing in RamBuildRoot"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $wtDir "!! Manual Build Readme !!.md"))) "Worktree ProjectRoot must not receive !! Manual Build Readme !!.md"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $wtDir "Manual-Build-Guide.md"))) "Worktree ProjectRoot must not receive Manual-Build-Guide.md"
+            $wtGuideText = [System.IO.File]::ReadAllText($wtGuidePath)
+            Assert-True ($wtGuideText -match 'Invoke-CachedBuild\.ps1') "Guide missing Invoke-CachedBuild.ps1"
+            $wtEscapedRoot = [regex]::Escape(($wtCtx.ProjectRoot).Replace("'", "''"))
+            $setLocMatches = [regex]::Matches($wtGuideText, "Set-Location -LiteralPath '$wtEscapedRoot'")
+            Assert-Equal $setLocMatches.Count 3 "All 3 PowerShell code blocks in Manual-Build-Guide.md must begin with Set-Location -LiteralPath '...'"
+            Assert-True ($wtGuideText -notmatch 'git/info/exclude|\.git\\info\\exclude|!! Manual Build Readme !!') "Guide must not mention legacy readme or .git/info/exclude"
+            $wtExcludeAfter = if ([System.IO.File]::Exists((Join-Path $wtCtx.GitCommonDir "info\exclude"))) { [System.IO.File]::ReadAllText((Join-Path $wtCtx.GitCommonDir "info\exclude")) } else { "" }
+            Assert-Equal $wtExcludeAfter $wtExcludeBefore "Worktree .git/info/exclude must never be modified"
+
+            $cloneRamRoot = Get-ProjectRamBuildRoot -ProjectKey $cloneCtx.ProjectKey -RamDiskRoot "${ramDrive}:\"
+            [System.IO.Directory]::CreateDirectory($cloneRamRoot) | Out-Null
+            $cloneGuideOk = Write-ProjectManualBuildGuide -ProjectContext $cloneCtx -RedirectedDirs @("target") -RamDiskRoot "${ramDrive}:\" -PluginToolsDir $toolsDir
+            Assert-True $cloneGuideOk "Clone Manual-Build-Guide.md should return true"
+            Assert-True ([System.IO.File]::Exists((Join-Path $cloneRamRoot "Manual-Build-Guide.md"))) "Clone Manual-Build-Guide.md missing in RamBuildRoot"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $cloneRepo "!! Manual Build Readme !!.md"))) "Clone ProjectRoot must stay clean"
+            $cloneExcludeAfter = if ([System.IO.File]::Exists((Join-Path $cloneCtx.GitCommonDir "info\exclude"))) { [System.IO.File]::ReadAllText((Join-Path $cloneCtx.GitCommonDir "info\exclude")) } else { "" }
+            Assert-Equal $cloneExcludeAfter $cloneExcludeBefore "Clone .git/info/exclude must never be modified"
+
+            $folderRamRoot = Get-ProjectRamBuildRoot -ProjectKey $folderCtx.ProjectKey -RamDiskRoot "${ramDrive}:\"
+            [System.IO.Directory]::CreateDirectory($folderRamRoot) | Out-Null
+            $folderGuideOk = Write-ProjectManualBuildGuide -ProjectContext $folderCtx -RedirectedDirs @("build") -RamDiskRoot "${ramDrive}:\" -PluginToolsDir $toolsDir
+            Assert-True $folderGuideOk "Non-git folder Manual-Build-Guide.md must return true in RamBuildRoot"
+            $folderGuidePath = Join-Path $folderRamRoot "Manual-Build-Guide.md"
+            Assert-True ([System.IO.File]::Exists($folderGuidePath)) "Non-git folder Manual-Build-Guide.md missing in RamBuildRoot"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $nonGitDir "!! Manual Build Readme !!.md"))) "Non-git ProjectRoot must stay clean"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $nonGitDir "Manual-Build-Guide.md"))) "Non-git ProjectRoot must not get Manual-Build-Guide.md"
+            $folderGuideText = [System.IO.File]::ReadAllText($folderGuidePath)
+            $folderEscapedRoot = [regex]::Escape(($folderCtx.ProjectRoot).Replace("'", "''"))
+            Assert-Equal ([regex]::Matches($folderGuideText, "Set-Location -LiteralPath '$folderEscapedRoot'")).Count 3 "Non-git Manual-Build-Guide.md must include 3 Set-Location -LiteralPath blocks"
+
+            # Symlink / directory-junction reparse refusal on Manual-Build-Guide.md
+            $symTargetDir = Join-Path $testRoot "guide_sym_target_dir"
+            [System.IO.Directory]::CreateDirectory($symTargetDir) | Out-Null
+            [System.IO.File]::Delete($folderGuidePath)
+            New-DirectoryJunction -Path $folderGuidePath -Target $symTargetDir
+            $juncWarns = @()
+            $juncRes = Write-ProjectManualBuildGuide -ProjectContext $folderCtx -RedirectedDirs @("build") -RamDiskRoot "${ramDrive}:\" -PluginToolsDir $toolsDir -WarningVariable juncWarns 3>$null
+            Assert-Equal $juncRes $false "Write-ProjectManualBuildGuide must refuse overwriting a reparse point/directory"
+            Assert-True (@($juncWarns).Count -ge 1) "Refused reparse overwrite must emit warning"
+            Remove-DirectoryJunction -Path $folderGuidePath | Out-Null
+            Remove-DirectoryTreeSafe -Path $symTargetDir
+
+            $symTarget = Join-Path $testRoot "guide_sym_target.md"
+            [System.IO.File]::WriteAllText($symTarget, "DO_NOT_OVERWRITE")
+            $prevSymEap = $ErrorActionPreference
+            $mkSymExit = 1
+            try {
+                $ErrorActionPreference = "Continue"
+                $null = & cmd /c mklink "`"$folderGuidePath`"" "`"$symTarget`"" 2>&1
+                $mkSymExit = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $prevSymEap
+                $global:LASTEXITCODE = 0
+            }
+            if ($mkSymExit -eq 0) {
+                $symWarns = @()
+                $symRes = Write-ProjectManualBuildGuide -ProjectContext $folderCtx -RedirectedDirs @("build") -RamDiskRoot "${ramDrive}:\" -PluginToolsDir $toolsDir -WarningVariable symWarns 3>$null
+                Assert-Equal $symRes $false "Write-ProjectManualBuildGuide must refuse overwriting a file symlink"
+                Assert-Equal ([System.IO.File]::ReadAllText($symTarget)) "DO_NOT_OVERWRITE" "Symlink target must remain unmodified"
+                Assert-True (@($symWarns).Count -ge 1) "Refused symlink overwrite must emit warning"
+                [System.IO.File]::Delete($folderGuidePath)
+            }
+            Remove-Item -LiteralPath $symTarget -Force -ErrorAction SilentlyContinue
+
             $poolLibTarget = "${ramDrive}:\cache\deps\pio-libdeps\My-Repo\abc123\esp01\MyLib"
             [System.IO.Directory]::CreateDirectory($poolLibTarget) | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $poolLibTarget "lib.h"), "#pragma once`n")
@@ -408,6 +467,27 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
             Assert-Equal $relink.RemovedDanglingLibDeps 1 "RemovedDanglingLibDeps count"
             Assert-Equal (Get-JunctionTarget -Path "${ramDrive}:\sub_a\builds\My-Repo\feat-1\.pio\libdeps\esp01\MyLib") "${ramDrive}:\sub_a\cache\deps\pio-libdeps\My-Repo\abc123\esp01\MyLib" "Relinked MyLib target"
             Assert-True (-not (Test-PathEntryExists -Path "${ramDrive}:\sub_a\builds\My-Repo\feat-1\.pio\libdeps\esp01\BrokenLib")) "BrokenLib should be removed"
+
+            $relinkedGuidePath = "${ramDrive}:\sub_a\builds\My-Repo\feat-1\Manual-Build-Guide.md"
+            $relinkPs = Join-Path $repoRoot "sidecars\manager\ps\relink-junctions.ps1"
+            $relinkArgsObj = [ordered]@{
+                toolsDir   = $toolsDir
+                oldRamRoot = "${ramDrive}:\"
+                newRamRoot = $subA
+                entries    = @(
+                    [ordered]@{
+                        sourcePath     = $wtDir
+                        ramRoot        = "${ramDrive}:\"
+                        junctionedDirs = @(".pio")
+                        stack          = "PlatformIO"
+                    }
+                )
+            }
+            $relinkB64 = [Convert]::ToBase64String(([System.Text.Encoding]::UTF8.GetBytes(($relinkArgsObj | ConvertTo-Json -Depth 6 -Compress))))
+            $relinkRun = Invoke-InProcessPowerShell -ScriptText "& '$relinkPs'" -EnvOverrides @{ CRB_PS_ARGS_B64 = $relinkB64; ANTIGRAVITY_APP_DATA_DIR = $appData }
+            Assert-Equal $relinkRun.ExitCode 0 "relink-junctions.ps1 failed: $($relinkRun.Output)"
+            Assert-True ([System.IO.File]::Exists($relinkedGuidePath)) "relink-junctions.ps1 must refresh Manual-Build-Guide.md"
+            Assert-True (([System.IO.File]::ReadAllText($relinkedGuidePath)) -match [regex]::Escape("${ramDrive}:\sub_a")) "Refreshed Manual-Build-Guide.md must reference new RAMRoot sub_a"
 
             $removed = Remove-ProjectBuildJunctions -ProjectRoot $wtDir -RamDiskRoot $subA
             Assert-True ($removed -contains ".pio") "Expected .pio in removed junctions"

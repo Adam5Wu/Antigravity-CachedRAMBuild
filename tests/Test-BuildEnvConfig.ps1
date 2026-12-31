@@ -67,7 +67,7 @@ try {
                     [System.IO.Directory]::Delete($sub.FullName, $false)
                 }
             }
-            foreach ($subName in @("platformio.ini", "!! Manual Build Readme !!.md")) {
+            foreach ($subName in @("platformio.ini")) {
                 $sp = Join-Path $projRoot $subName
                 if ([System.IO.File]::Exists($sp)) {
                     [System.IO.File]::Delete($sp)
@@ -197,7 +197,6 @@ Write-Output 'PRIORITY_OK'
                     ccacheMaxSizeMB      = 1536
                     ccachePath           = $explicitExe
                     vmWarmupEnabled      = $false
-                    generateManualReadme = $false
                 }
             }
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -207,6 +206,10 @@ Write-Output 'PRIORITY_OK'
             $expectedUserTemp = "${ramDrive}:\temp\${userKey}"
             $prep = Initialize-ProjectBuildEnv -ProjectPath $projRoot
             Assert-Equal $prep.EnvOverrides["CCACHE_MAXSIZE"] "1536Mi" "CCACHE_MAXSIZE unit mismatch"
+            $ramBuildGuide = Join-Path (Get-ProjectRamBuildRoot -ProjectKey $prep.Context.ProjectKey -RamDiskRoot $ramRoot) "Manual-Build-Guide.md"
+            Assert-True ([System.IO.File]::Exists($ramBuildGuide)) "Initialize-ProjectBuildEnv must eagerly write Manual-Build-Guide.md inside RamBuildRoot"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $projRoot "!! Manual Build Readme !!.md"))) "ProjectRoot must never receive legacy !! Manual Build Readme !!.md"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $projRoot "Manual-Build-Guide.md"))) "ProjectRoot must never receive Manual-Build-Guide.md"
             Assert-Equal $prep.EnvOverrides["CRB_CCACHE_EXE"] $explicitExe "CRB_CCACHE_EXE mismatch"
             Assert-True (-not $prep.EnvOverrides.Contains("WIN11DEV_CCACHE_EXE")) "WIN11DEV_CCACHE_EXE must be removed"
             Assert-Equal $prep.EnvOverrides["CMAKE_C_COMPILER_LAUNCHER"] $explicitExe "CMAKE_C_COMPILER_LAUNCHER mismatch"
@@ -574,8 +577,10 @@ print("PY_ADAPTER_OK")
             $userKey = Get-SanitizedCrbUserKey
             $userTestsDir = "${ramDrive}:\tests\$userKey"
             $demoRunDir = Join-Path $userTestsDir "demo-status-run"
+            $pinnedRunDir = Join-Path $userTestsDir "demo-pinned-run"
             [System.IO.Directory]::CreateDirectory($locksDir) | Out-Null
             [System.IO.Directory]::CreateDirectory($demoRunDir) | Out-Null
+            [System.IO.Directory]::CreateDirectory($pinnedRunDir) | Out-Null
             [System.IO.File]::WriteAllBytes((Join-Path $demoRunDir "blob.bin"), (New-Object byte[] 204800))
 
             $sleeper = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\ping.exe") -ArgumentList @("-n", "61", "127.0.0.1") -WindowStyle Hidden -PassThru
@@ -585,10 +590,22 @@ print("PY_ADAPTER_OK")
 
             $liveLock = Join-Path $locksDir "$livePid-$liveFt-test-live0002.json"
             $deadLock = Join-Path $locksDir "999997-111111111111111111-test-dead0001.json"
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $pinHash8 = ([BitConverter]::ToString($sha.ComputeHash($utf8NoBom.GetBytes("demo-pinned-run")))).Replace("-", "").Substring(0, 8).ToLowerInvariant()
+                $stalePinHash8 = ([BitConverter]::ToString($sha.ComputeHash($utf8NoBom.GetBytes("missing-pinned-run")))).Replace("-", "").Substring(0, 8).ToLowerInvariant()
+            }
+            finally {
+                $sha.Dispose()
+            }
+            $livePinLock = Join-Path $locksDir "pin-$userKey-$pinHash8.json"
+            $stalePinLock = Join-Path $locksDir "pin-$userKey-$stalePinHash8.json"
             $buildDeadLocksDir = "${ramDrive}:\builds\StatusDemoRepo\wt-main\.build-locks"
             [System.IO.Directory]::CreateDirectory($buildDeadLocksDir) | Out-Null
             $buildDeadLock = Join-Path $buildDeadLocksDir "999998-123456789012345678.json"
             [System.IO.File]::WriteAllText($liveLock, "{`"pid`":$livePid,`"startFileTimeUtc`":`"$liveFt`",`"kind`":`"test`",`"runDir`":`"demo-status-run`"}")
+            [System.IO.File]::WriteAllText($livePinLock, "{`"schemaVersion`":1,`"kind`":`"pin`",`"userKey`":`"$userKey`",`"runDir`":`"demo-pinned-run`",`"project`":`"PinnedDemo`",`"pinnedAt`":`"2026-12-31T00:00:00.000Z`"}", $utf8NoBom)
+            [System.IO.File]::WriteAllText($stalePinLock, "{`"schemaVersion`":1,`"kind`":`"pin`",`"userKey`":`"$userKey`",`"runDir`":`"missing-pinned-run`",`"project`":`"StalePinned`",`"pinnedAt`":`"2026-12-31T00:00:00.000Z`"}", $utf8NoBom)
             [System.IO.File]::WriteAllText($deadLock, '{"pid":999997,"startFileTimeUtc":"111111111111111111","kind":"test","runDir":"old-dead"}')
             [System.IO.File]::WriteAllText($buildDeadLock, '{"pid":999998,"startFileTimeUtc":"123456789012345678","kind":"build"}')
 
@@ -612,12 +629,24 @@ print("PY_ADAPTER_OK")
             Assert-True ($null -ne $passObj.OrphanCount) "PassThru must include OrphanCount"
             Assert-True ($null -ne $passObj.LiveLocks) "PassThru must include LiveLocks"
             Assert-True ($passObj.TestsMB -ge 0.2) "PassThru TestsMB mismatch: $($passObj.TestsMB)"
-            Assert-Equal $passObj.TestLocks 1 "PassThru TestLocks mismatch"
+            Assert-Equal $passObj.TestLocks 2 "PassThru TestLocks must include running + live pinned (excluding stale own pin)"
+            Assert-Equal $passObj.PinnedTestLocks 1 "PassThru PinnedTestLocks mismatch"
             Assert-True ($statusOut -match 'tests=0\.2 MB') "Console output missing expected tests=0.2 MB: $statusOut"
-            Assert-True ($statusOut -match 'test locks: 1') "Console output missing expected test locks: 1: $statusOut"
+            Assert-True ($statusOut -match 'test locks: 2 \(1 pinned\)') "Console output missing expected test locks: 2 (1 pinned): $statusOut"
             Assert-True ([System.IO.File]::Exists($deadLock)) "Manage-BuildRamDisk -Status must be read-only and NOT prune dead test locks"
+            Assert-True ([System.IO.File]::Exists($stalePinLock)) "Manage-BuildRamDisk -Status must be read-only and NOT prune stale pin locks"
             Assert-True ([System.IO.File]::Exists($buildDeadLock)) "Manage-BuildRamDisk -Status must be read-only and NOT prune dead build locks"
             Assert-True ([System.IO.Directory]::Exists($demoRunDir)) "Manage-BuildRamDisk -Status must not delete test run dirs"
+
+            # Verify -Attach eagerly writes Manual-Build-Guide.md inside RamBuildRoot and never touches ProjectRoot
+            [System.IO.File]::WriteAllText((Join-Path $projRoot "platformio.ini"), "[env:esp01]`nboard = esp01_1m`n")
+            $attachRes = & $manageScript -Attach -ProjectPath $projRoot -PassThru
+            Assert-True ($attachRes.AttachedCount -ge 1) "Manage-BuildRamDisk -Attach must create junction(s)"
+            $ctxAttach = Get-ProjectRamContext -Path $projRoot
+            $attachGuide = Join-Path (Get-ProjectRamBuildRoot -ProjectKey $ctxAttach.ProjectKey -RamDiskRoot "${ramDrive}:\") "Manual-Build-Guide.md"
+            Assert-True ([System.IO.File]::Exists($attachGuide)) "Manage-BuildRamDisk -Attach must eagerly write Manual-Build-Guide.md"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $projRoot "!! Manual Build Readme !!.md"))) "Manage-BuildRamDisk -Attach must never write !! Manual Build Readme !!.md"
+            Assert-True (-not [System.IO.File]::Exists((Join-Path $projRoot "Manual-Build-Guide.md"))) "Manage-BuildRamDisk -Attach must never write Manual-Build-Guide.md in ProjectRoot"
         }
         finally {
             if ($null -ne $sleeper -and (-not $sleeper.HasExited)) {

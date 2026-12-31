@@ -878,6 +878,9 @@ export async function createIsolatedFixture(opts = {}) {
     uiToken,
     skipAclHardening: true,
     useInProcessMutexOnly: opts.useInProcessMutexOnly !== undefined ? opts.useInProcessMutexOnly : true,
+    psWorker: opts.psWorker,
+    openFolder: opts.openFolder,
+    openGuideExternal: opts.openGuideExternal,
     registerSignalHandlers: false,
     disableAutoScan: true,
     userSid: opts.userSid !== undefined ? opts.userSid : 'S-1-5-21-1000-2000-3000',
@@ -1087,7 +1090,16 @@ export function parseHtmlDom(html) {
   };
 }
 
-export async function createAppJsHarness({ initialSnap, actionHandler, migrationPlanHandler, browseHandler, fakeTimers = false } = {}) {
+export async function createAppJsHarness({
+  initialSnap,
+  actionHandler,
+  migrationPlanHandler,
+  browseHandler,
+  openFolderHandler,
+  buildGuideHandler,
+  embeddedAgy = false,
+  fakeTimers = false,
+} = {}) {
   const elements = new Map();
   const fieldRows = new Map();
   const makeClassList = () => {
@@ -1133,7 +1145,34 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
       append: (...c) => children.push(...c),
       remove: () => {},
       contains: (other) => other === el || children.includes(other),
-      querySelector: (sel) => (sel === '.crb-confirm-label' ? el._lbl || null : null),
+      querySelector: (sel) => {
+        if (sel === '.crb-confirm-label') return el._lbl || null;
+        const matchNode = (node) => {
+          if (!node || typeof node !== 'object') return false;
+          if (sel === '.crb-confirm-label') return node.classList?.contains?.('crb-confirm-label');
+          const roleM = sel.match(/^\[data-role=["']([^"']+)["']\]$/);
+          if (roleM) {
+            return node.dataset?.role === roleM[1] || node.getAttribute?.('data-role') === roleM[1];
+          }
+          const roM = sel.match(/^\[data-readonly=["']([^"']+)["']\]$/);
+          if (roM) {
+            return node.dataset?.readonly === roM[1] || node.getAttribute?.('data-readonly') === roM[1];
+          }
+          if (sel.startsWith('.')) {
+            return node.classList?.contains?.(sel.slice(1));
+          }
+          return false;
+        };
+        const dfs = (cur) => {
+          for (const c of cur.children || []) {
+            if (matchNode(c)) return c;
+            const found = dfs(c);
+            if (found) return found;
+          }
+          return null;
+        };
+        return dfs(el);
+      },
       addEventListener: (t, fn) => {
         if (!listeners.has(t)) listeners.set(t, []);
         listeners.get(t).push(fn);
@@ -1155,7 +1194,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     return el;
   };
   const checkboxIds = new Set([
-    'set-dynamic', 'set-defender', 'set-ccache-enabled', 'set-warmup-enabled', 'set-manual-readme',
+    'set-dynamic', 'set-defender', 'set-ccache-enabled', 'set-warmup-enabled',
     'inst-dynamic', 'inst-defender', 'inst-ccache', 'dormant-update-aim',
     'chk-uninstall-driver', 'rebuild-force-dismount', 'rebuild-dismount-other-disks', 'rebuild-preserve-data',
     'set-update-confirm-unpinned', 'aim-trust-force-dismount',
@@ -1196,7 +1235,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
   for (const f of [
     'volume.driveLetter', 'volume.sizeGB', 'volume.blockSizeExp', 'volume.label', 'volume.dynamic', 'volume.defenderExclusion',
     'build.rootSubfolder', 'build.ccacheEnabled', 'build.ccacheMaxSizeMB', 'build.ccachePath',
-    'build.vmWarmupEnabled', 'build.vmWarmupMinMB', 'build.vmWarmupTargetMB', 'build.lowSpaceWarnPct', 'build.generateManualReadme',
+    'build.vmWarmupEnabled', 'build.vmWarmupMinMB', 'build.vmWarmupTargetMB', 'build.lowSpaceWarnPct',
   ]) {
     fieldRows.set(f, makeEl(`row-${f}`));
   }
@@ -1207,17 +1246,27 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
       state: 'active',
       ownershipMode: 'managed',
       volume: { driveLetter: 'R', sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
-      build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10, generateManualReadme: true },
+      build: { rootSubfolder: '', ccacheEnabled: true, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
     },
     prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '1' }, ccache: { installed: true }, defenderAvailable: true },
     freeDriveLetters: ['R'],
     scan: { totalBytes: 1000, usedBytes: 100, freeBytes: 900, buildsBytes: 0, cachesBytes: 100, compilerCacheBytes: 100, pioLibdepsBytes: 0, tempBytes: 0, pluginsBytes: 0, otherBytes: 0, builds: [], plugins: [], tests: [], orphanCount: 0 },
   };
   const postedActions = [];
+  const openFolderRequests = [];
+  const buildGuideRequests = [];
+  const toggleAuxPaneCalls = [];
   let streamResolver = null;
   const docListeners = new Map();
   const winListeners = new Map();
   const docEl = { dataset: {}, style: {}, clientWidth: 800, clientHeight: 600, appendChild: () => {} };
+  const collectButtonsInTree = (node, out = []) => {
+    for (const c of node?.children || []) {
+      if (c.tagName === 'BUTTON') out.push(c);
+      collectButtonsInTree(c, out);
+    }
+    return out;
+  };
   const docObj = {
     documentElement: docEl,
     visibilityState: 'visible',
@@ -1228,18 +1277,22 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
       return m ? fieldRows.get(m[1]) || null : null;
     },
     querySelectorAll: (sel) => {
-      if (sel === '#builds-list button, #plugins-list button, #tests-list button' || sel === '#builds-list button, #plugins-list button') {
+      const lockSel =
+        '#builds-list button:not([data-readonly="1"]), #plugins-list button:not([data-readonly="1"]), #tests-list button:not([data-readonly="1"])';
+      const plainSel = '#builds-list button, #plugins-list button, #tests-list button';
+      if (sel === lockSel || sel === plainSel || sel === '#builds-list button, #plugins-list button') {
+        const excludeReadonly = sel === lockSel;
         const listIds = sel.includes('#tests-list')
           ? ['builds-list', 'plugins-list', 'tests-list']
           : ['builds-list', 'plugins-list'];
         const btns = [];
         for (const listId of listIds) {
           const listEl = getEl(listId);
-          for (const row of listEl.children || []) {
-            const act = row.children?.[1];
-            for (const b of act?.children || []) {
-              if (b.tagName === 'BUTTON') btns.push(b);
+          for (const b of collectButtonsInTree(listEl)) {
+            if (excludeReadonly && (b.dataset?.readonly === '1' || b.getAttribute?.('data-readonly') === '1')) {
+              continue;
             }
+            btns.push(b);
           }
         }
         return btns;
@@ -1259,6 +1312,7 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
   let fakeNow = 0;
   let nextTimerId = 1;
   const scheduledTimers = new Map();
+  const scheduledIntervals = new Map();
   const timerSetTimeout = fakeTimers
     ? (fn, ms = 0) => {
         const id = nextTimerId++;
@@ -1271,6 +1325,26 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
         scheduledTimers.delete(id);
       }
     : clearTimeout;
+  const timerSetInterval = fakeTimers
+    ? (fn, ms = 1000) => {
+        const id = nextTimerId++;
+        const period = Math.max(1, Number(ms) || 1000);
+        scheduledIntervals.set(id, { id, fn, period, at: fakeNow + period });
+        return id;
+      }
+    : (fn, ms = 1000) => {
+        const id = setInterval(fn, ms);
+        scheduledIntervals.set(id, { id });
+        return id;
+      };
+  const timerClearInterval = fakeTimers
+    ? (id) => {
+        scheduledIntervals.delete(id);
+      }
+    : (id) => {
+        scheduledIntervals.delete(id);
+        clearInterval(id);
+      };
   const advanceTimers = async (ms) => {
     if (!fakeTimers) {
       await new Promise((r) => setTimeout(r, ms));
@@ -1279,14 +1353,26 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     const target = fakeNow + Math.max(0, Number(ms) || 0);
     while (true) {
       let earliest = null;
+      let isInterval = false;
       for (const t of scheduledTimers.values()) {
         if (t.at <= target && (!earliest || t.at < earliest.at || (t.at === earliest.at && t.id < earliest.id))) {
           earliest = t;
+          isInterval = false;
+        }
+      }
+      for (const iv of scheduledIntervals.values()) {
+        if (iv.at <= target && (!earliest || iv.at < earliest.at || (iv.at === earliest.at && iv.id < earliest.id))) {
+          earliest = iv;
+          isInterval = true;
         }
       }
       if (!earliest) break;
       fakeNow = earliest.at;
-      scheduledTimers.delete(earliest.id);
+      if (isInterval) {
+        earliest.at = fakeNow + earliest.period;
+      } else {
+        scheduledTimers.delete(earliest.id);
+      }
       await earliest.fn();
     }
     fakeNow = target;
@@ -1302,6 +1388,11 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
       if (arr) winListeners.set(t, arr.filter((f) => f !== fn));
     },
     sidecar: {
+      ui: {
+        toggleAuxPane: (req) => {
+          toggleAuxPaneCalls.push(req);
+        },
+      },
       fetch: async (p, opts = {}) => {
         if (p === '/api/state') return { ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) };
         if (p === '/api/stream') return new Promise((resolve) => { streamResolver = resolve; });
@@ -1346,6 +1437,32 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
           }
           return { ok: true, status: 200, json: async () => ({ ok: true, cancelled: true, path: null }) };
         }
+        if (p === '/api/open-folder') {
+          const payload = opts?.body ? JSON.parse(opts.body) : {};
+          openFolderRequests.push(payload);
+          if (openFolderHandler) {
+            const custom = await openFolderHandler(payload, snapObj);
+            if (custom) return custom;
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (p === '/api/build-guide') {
+          const payload = opts?.body ? JSON.parse(opts.body) : {};
+          buildGuideRequests.push(payload);
+          if (buildGuideHandler) {
+            const custom = await buildGuideHandler(payload, snapObj);
+            if (custom) return custom;
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              uri: `file:///R:/builds/${String(payload.projectKey || '').replace(/\\/g, '/')}/Manual-Build-Guide.md`,
+              title: `Manual Build Guide — ${payload.projectKey || 'project'}`,
+            }),
+          };
+        }
         if (p === '/api/action') {
           const payload = opts?.body ? JSON.parse(opts.body) : {};
           postedActions.push(payload);
@@ -1360,10 +1477,14 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     },
   };
 
+  win.parent = embeddedAgy ? { isMockParent: true } : win;
+
   const env = {
     console,
     setTimeout: timerSetTimeout,
     clearTimeout: timerClearTimeout,
+    setInterval: timerSetInterval,
+    clearInterval: timerClearInterval,
     now: fakeTimers ? () => fakeNow : () => Date.now(),
     Date,
     Headers,
@@ -1386,8 +1507,18 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     fieldRows,
     getEl,
     postedActions,
+    openFolderRequests,
+    buildGuideRequests,
+    toggleAuxPaneCalls,
+    getActiveIntervalCount: () => scheduledIntervals.size,
     advanceTimers,
     advanceClock: advanceTimers,
+    setNow: (ms) => {
+      fakeNow = ms;
+    },
+    dispatchWindowEvent: async (t, ev = {}) => {
+      for (const fn of winListeners.get(t) || []) await fn({ preventDefault: () => {}, ...ev });
+    },
     getSnap: () => snapObj,
     setSnap: (next) => { snapObj = next; },
     pushStream: async (nextSnap) => {
@@ -1402,6 +1533,11 @@ export async function createAppJsHarness({ initialSnap, actionHandler, migration
     dispatchDocKey: async (key) => {
       for (const fn of docListeners.get('keydown') || []) {
         await fn({ key, preventDefault: () => {} });
+      }
+    },
+    dispatchDocEvent: async (t, ev = {}) => {
+      for (const fn of docListeners.get(t) || []) {
+        await fn({ preventDefault: () => {}, ...ev });
       }
     },
     destroy: () => crb.destroy(),

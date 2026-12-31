@@ -43,6 +43,7 @@ import {
   parseSemver,
 } from './provisionerCatalog.mjs';
 import { createIpcServer } from './ipc.mjs';
+import { createPsWorker } from './psWorker.mjs';
 import { registerUiApi } from './uiApi.mjs';
 import { createActionDispatcher } from './actions/index.mjs';
 
@@ -258,10 +259,18 @@ export async function startManager(options = {}) {
     bumpSeq();
   }
 
+  const psWorker =
+    options.psWorker !== undefined
+      ? options.psWorker
+      : options.useInProcessMutexOnly
+        ? null
+        : createPsWorker({ psDir: PS_DIR, dataDir: DATA_DIR });
+
   const configStore = createConfigStore({
     dataDir: DATA_DIR,
     psDir: PS_DIR,
     useInProcessMutexOnly: Boolean(options.useInProcessMutexOnly),
+    psWorker,
   });
 
   const resolvedCliTestCfg = resolveTestTrustSourceConfig(
@@ -303,6 +312,7 @@ export async function startManager(options = {}) {
     resolveProcessStartTimes: options.resolveProcessStartTimes,
     provisionerCatalog,
     probeProvisionerMutex: options.probeProvisionerMutex,
+    psWorker,
     onBootMutexSettled: () => scheduleBackgroundRefresh(),
   });
 
@@ -336,6 +346,7 @@ export async function startManager(options = {}) {
     refreshExplorerVolume: options.refreshExplorerVolume,
     skipExplorerRefresh: Boolean(options.skipExplorerRefresh),
     probeProvisionerMutex: options.probeProvisionerMutex,
+    psWorker,
     provisionerCatalog,
     sidecarVersion: options.sidecarVersion || PKG_VERSION,
     expectedProtocol: options.expectedProtocol || EXPECTED_PROTOCOL,
@@ -489,7 +500,114 @@ export async function startManager(options = {}) {
     });
   }
 
-  async function buildStateSnapshot({ refreshScan = false, refreshProbe = false, allowNetwork = true } = {}) {
+  let testExpiryTimer = null;
+  let testExpiryBackoffMs = 0;
+  let lastAttemptedMinExpiryMs = null;
+  let testExpirySweepInFlight = null;
+
+  function clearTestExpiryTimer() {
+    if (testExpiryTimer) {
+      clearTimeout(testExpiryTimer);
+      testExpiryTimer = null;
+    }
+  }
+
+  function getEarliestUnpinnedTestExpiryMs(scan, cfg) {
+    if (cfg?.state !== 'active' || !scan?.mounted || !Array.isArray(scan?.tests)) {
+      return null;
+    }
+    let earliestMs = null;
+    for (const t of scan.tests) {
+      if (!t || !t.currentUser || !t.isDirectory || t.running || t.pinned || typeof t.expiresAt !== 'string') {
+        continue;
+      }
+      const ms = Date.parse(t.expiresAt);
+      if (!Number.isFinite(ms)) continue;
+      if (earliestMs === null || ms < earliestMs) {
+        earliestMs = ms;
+      }
+    }
+    return earliestMs;
+  }
+
+  function scheduleNextTestExpiry(snap = null) {
+    clearTestExpiryTimer();
+    if (closed) return;
+    const cfg = snap?.config || configStore.readConfigSync();
+    const scan = snap?.scan || scanner.getCachedScan();
+    const earliestMs = getEarliestUnpinnedTestExpiryMs(scan, cfg);
+    if (earliestMs === null) {
+      testExpiryBackoffMs = 0;
+      lastAttemptedMinExpiryMs = null;
+      return;
+    }
+    if (lastAttemptedMinExpiryMs === null || earliestMs < lastAttemptedMinExpiryMs) {
+      testExpiryBackoffMs = 0;
+    }
+    const rawDelay = Math.max(0, earliestMs - Date.now());
+    const effectiveDelay = Math.max(rawDelay, testExpiryBackoffMs);
+    const clampedDelay = Math.min(2_147_483_647, Math.max(0, effectiveDelay));
+
+    testExpiryTimer = setTimeout(() => {
+      testExpiryTimer = null;
+      if (closed) return;
+      const curCfg = configStore.readConfigSync();
+      if (actions.isActionInFlight() || curCfg.pendingJob != null) {
+        testExpiryTimer = setTimeout(() => {
+          testExpiryTimer = null;
+          if (!closed) scheduleNextTestExpiry();
+        }, 2000);
+        if (typeof testExpiryTimer.unref === 'function') {
+          testExpiryTimer.unref();
+        }
+        return;
+      }
+      lastAttemptedMinExpiryMs = earliestMs;
+      const run = Promise.resolve()
+        .then(() => actions.sweepExpiredTestRuns())
+        .then((res) => {
+          if (closed) return;
+          if (res?.skipped) {
+            testExpiryTimer = setTimeout(() => {
+              testExpiryTimer = null;
+              if (!closed) scheduleNextTestExpiry();
+            }, 2000);
+            if (typeof testExpiryTimer.unref === 'function') {
+              testExpiryTimer.unref();
+            }
+            return;
+          }
+          if (res?.retainedExpired) {
+            testExpiryBackoffMs = testExpiryBackoffMs > 0 ? Math.min(60000, testExpiryBackoffMs * 2) : 15000;
+          } else {
+            testExpiryBackoffMs = 0;
+          }
+          scheduleNextTestExpiry(res?.state ? { config: res.state.config, scan: res.state.scan } : null);
+        })
+        .catch(() => {
+          if (closed) return;
+          testExpiryBackoffMs = testExpiryBackoffMs > 0 ? Math.min(60000, testExpiryBackoffMs * 2) : 15000;
+          scheduleNextTestExpiry();
+        })
+        .finally(() => {
+          if (testExpirySweepInFlight === run) {
+            testExpirySweepInFlight = null;
+          }
+        });
+      testExpirySweepInFlight = run;
+    }, clampedDelay);
+    if (typeof testExpiryTimer.unref === 'function') {
+      testExpiryTimer.unref();
+    }
+  }
+
+  async function buildStateSnapshot({
+    refreshScan = false,
+    refreshProbe = false,
+    allowNetwork = true,
+    skipBuildsScan = false,
+    skipCcacheStats = false,
+  } = {}) {
     let config = configStore.readConfigSync();
     const elevatedExec = elevatedClient.getPublicElevatedExecPrereq();
     const ccachePathKey = String(config?.build?.ccachePath || '');
@@ -502,6 +620,8 @@ export async function startManager(options = {}) {
     if (refreshScan || !scanner.getCachedSystemProbe()) {
       const scanRes = await scanner.discoverAndScanRamDisk(config, ccacheInfo, {
         skipProbe: !refreshProbe && Boolean(scanner.getCachedSystemProbe()),
+        skipBuildsScan,
+        skipCcacheStats,
       });
       if (scanRes?.config) config = scanRes.config;
     }
@@ -509,7 +629,9 @@ export async function startManager(options = {}) {
       installer.checkAimLatestRelease({ allowNetwork }),
       provisionerCatalog.checkAdvisoryCatalog({ allowNetwork }),
     ]);
-    return assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest, advisoryState });
+    const snap = assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest, advisoryState });
+    scheduleNextTestExpiry({ config, scan: snap.scan });
+    return snap;
   }
 
   function scheduleBackgroundRefresh() {
@@ -605,6 +727,7 @@ export async function startManager(options = {}) {
     downloadsDir: DOWNLOADS_DIR,
     toolsDir: TOOLS_DIR,
     psDir: PS_DIR,
+    psWorker,
     configStore,
     scanner,
     installer,
@@ -623,11 +746,22 @@ export async function startManager(options = {}) {
     warmupVmMemory,
   });
 
+  async function handleUiAction(payload = {}) {
+    const res = await actions.handleAction(payload);
+    const actionKey = typeof payload?.action === 'string' ? payload.action.trim().toLowerCase().replace(/[^a-z0-9]/g, '') : '';
+    if (actionKey === 'deletetestrun' || actionKey === 'unpintestrun' || actionKey === 'clearcaches') {
+      testExpiryBackoffMs = 0;
+      lastAttemptedMinExpiryMs = null;
+      scheduleNextTestExpiry(res?.state ? { config: res.state.config, scan: res.state.scan } : null);
+    }
+    return res;
+  }
+
   const ipc = createIpcServer({
     bumpSeq,
     isClosed: () => closed,
     onNotifyBurst: async () => {
-      await buildStateSnapshot({ refreshScan: true });
+      await buildStateSnapshot({ refreshScan: true, allowNetwork: false });
       if (!closed) bumpSeq();
     },
   });
@@ -655,6 +789,7 @@ export async function startManager(options = {}) {
     if (closed) return;
     closed = true;
     backgroundRefreshPending = false;
+    clearTestExpiryTimer();
     elevatedClient.stopReconcilePoll();
     scanner.stopBootMutexWatcher();
     for (const w of streamWaiters) {
@@ -664,6 +799,9 @@ export async function startManager(options = {}) {
     streamWaiters.clear();
     if (backgroundRefreshPromise) {
       await backgroundRefreshPromise.catch(() => {});
+    }
+    if (testExpirySweepInFlight) {
+      await testExpirySweepInFlight.catch(() => {});
     }
     await installer.waitAimCheck();
     await provisionerCatalog.waitAdvisoryCheck();
@@ -676,6 +814,9 @@ export async function startManager(options = {}) {
     } catch {}
 
     await ipc.close();
+    if (psWorker && typeof psWorker.stop === 'function') {
+      await psWorker.stop().catch(() => {});
+    }
     try { webServer?.closeIdleConnections?.(); } catch {}
     try { webServer?.closeAllConnections?.(); } catch {}
   }
@@ -696,13 +837,16 @@ export async function startManager(options = {}) {
         dataDir: DATA_DIR,
         getSeq: () => stateSeq,
         streamWaiters,
+        readConfigSync: () => configStore.readConfigSync(),
         getCachedSystemProbe: scanner.getCachedSystemProbe,
         buildCachedStateSnapshotSync,
         buildStateSnapshot,
         scheduleBackgroundRefresh,
-        handleAction: actions.handleAction,
+        handleAction: handleUiAction,
         probeMigration,
         browseAimInstaller: options.browseAimInstaller || null,
+        openFolder: options.openFolder || null,
+        openGuideExternal: options.openGuideExternal || null,
       });
     },
     onServer: (server) => {

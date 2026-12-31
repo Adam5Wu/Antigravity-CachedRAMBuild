@@ -1,7 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { jsonError, registerClassicUiRoutes } from '../../shared/js/sidecarBootstrap.mjs';
-import { runPowerShellJson } from './fsSafe.mjs';
+import {
+  computeRamRoot,
+  getCurrentCrbUserKey,
+  validateBooleanStrict,
+  validatePluginName,
+  validateProjectKey,
+} from './config.mjs';
+import {
+  checkSafePathChain,
+  runPowerShellJson,
+  splitRamRootChain,
+  validateTestRunDir,
+} from './fsSafe.mjs';
 
 export const MAX_STREAM_WAIT_MS = 15000;
 
@@ -34,6 +48,7 @@ export function registerUiApi(
     dataDir,
     getSeq,
     streamWaiters,
+    readConfigSync,
     getCachedSystemProbe,
     buildCachedStateSnapshotSync,
     buildStateSnapshot,
@@ -41,6 +56,8 @@ export function registerUiApi(
     handleAction,
     probeMigration,
     browseAimInstaller = null,
+    openFolder = null,
+    openGuideExternal = null,
   }
 ) {
   let browseInFlight = false;
@@ -180,6 +197,165 @@ export function registerUiApi(
         });
       } finally {
         browseInFlight = false;
+      }
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/open-folder',
+    async (data) => {
+      try {
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          return jsonError(Response, 'Invalid open-folder payload.', 400);
+        }
+        const cfg = readConfigSync();
+        if (cfg?.state !== 'active' || !cfg?.volume?.driveLetter) {
+          return jsonError(Response, 'No active RAMDisk configured.', 409);
+        }
+        const ramRoot = computeRamRoot(cfg.volume.driveLetter, cfg.build?.rootSubfolder || '');
+        const { baseRoot, baseSegments } = splitRamRootChain(ramRoot);
+        const kind = typeof data.kind === 'string' ? data.kind.trim() : '';
+
+        let relSegs;
+        let targetDir;
+        if (kind === 'test') {
+          const runDir = validateTestRunDir(data.runDir);
+          const userKey = getCurrentCrbUserKey();
+          relSegs = [...baseSegments, 'tests', userKey, runDir];
+          targetDir = path.win32.join(ramRoot, 'tests', userKey, runDir);
+        } else if (kind === 'build') {
+          const projectKey = validateProjectKey(data.projectKey);
+          const [seg1, seg2] = projectKey.split('\\');
+          relSegs = [...baseSegments, 'builds', seg1, seg2];
+          targetDir = path.win32.join(ramRoot, 'builds', seg1, seg2);
+        } else if (kind === 'plugin') {
+          const pluginName = validatePluginName(data.pluginName);
+          relSegs = [...baseSegments, 'plugins', pluginName];
+          targetDir = path.win32.join(ramRoot, 'plugins', pluginName);
+        } else {
+          return jsonError(Response, "kind must be 'test', 'build', or 'plugin'.", 400);
+        }
+
+        const chainRes = checkSafePathChain(baseRoot, relSegs, { allowMissing: false });
+        if (!chainRes.ok) {
+          const status = chainRes.reason === 'missing' ? 404 : 409;
+          const msg =
+            chainRes.reason === 'missing'
+              ? `Folder not found: '${targetDir}'.`
+              : `Refusing to open unsafe path: '${targetDir}'.`;
+          return jsonError(Response, msg, status);
+        }
+
+        let st;
+        try {
+          st = fs.lstatSync(targetDir);
+        } catch (err) {
+          return jsonError(Response, err?.message || `Folder not found: '${targetDir}'.`, err?.code === 'ENOENT' ? 404 : 409);
+        }
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          return jsonError(Response, `Refusing to open non-directory or reparse point: '${targetDir}'.`, 409);
+        }
+
+        if (typeof openFolder === 'function') {
+          await openFolder({ kind, targetDir, payload: data });
+        } else {
+          const child = spawn('explorer.exe', [targetDir], {
+            detached: true,
+            stdio: 'ignore',
+          });
+          child.on('error', () => {});
+          child.unref();
+        }
+        return { ok: true };
+      } catch (err) {
+        const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
+        return jsonError(Response, err?.message || 'Failed to open folder.', status, {
+          code: err?.code ?? null,
+        });
+      }
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/build-guide',
+    async (data) => {
+      try {
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          return jsonError(Response, 'Invalid build-guide payload.', 400);
+        }
+        const projectKey = validateProjectKey(data.projectKey);
+        const revealInExplorer =
+          data.revealInExplorer === undefined
+            ? false
+            : validateBooleanStrict(data.revealInExplorer, false, 'revealInExplorer');
+
+        const cfg = readConfigSync();
+        if (cfg?.state !== 'active' || !cfg?.volume?.driveLetter) {
+          return jsonError(Response, 'No active RAMDisk configured.', 409);
+        }
+        const ramRoot = computeRamRoot(cfg.volume.driveLetter, cfg.build?.rootSubfolder || '');
+        const [seg1, seg2] = projectKey.split('\\');
+        const { baseRoot, baseSegments } = splitRamRootChain(ramRoot);
+
+        const dirCheck = checkSafePathChain(baseRoot, [...baseSegments, 'builds', seg1, seg2], {
+          allowMissing: false,
+        });
+        if (!dirCheck.ok) {
+          const status = dirCheck.reason === 'missing' ? 404 : 409;
+          return jsonError(
+            Response,
+            dirCheck.reason === 'missing'
+              ? `Build directory not found for '${projectKey}'.`
+              : `Refusing to access unsafe build directory for '${projectKey}'.`,
+            status
+          );
+        }
+
+        const guidePath = path.win32.join(ramRoot, 'builds', seg1, seg2, 'Manual-Build-Guide.md');
+        let st;
+        try {
+          st = fs.lstatSync(guidePath);
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            return jsonError(Response, `Manual build guide not found for '${projectKey}'.`, 404);
+          }
+          return jsonError(Response, err?.message || 'Unable to inspect manual build guide.', 409);
+        }
+        if (st.isSymbolicLink() || !st.isFile()) {
+          return jsonError(Response, `Refusing to access unsafe manual build guide at '${guidePath}'.`, 409);
+        }
+
+        const uri = pathToFileURL(guidePath).href;
+        const title = `Manual Build Guide — ${seg1 === '_projects' ? seg2 : `${seg1} / ${seg2}`}`;
+
+        if (revealInExplorer) {
+          if (typeof openGuideExternal === 'function') {
+            await openGuideExternal({ projectKey, guidePath, uri, title });
+          } else {
+            if (/[\s"]/.test(guidePath)) {
+              return jsonError(
+                Response,
+                'Manual build guide path contains whitespace or quotes incompatible with Explorer selection.',
+                409
+              );
+            }
+            const child = spawn('explorer.exe', [`/select,${guidePath}`], {
+              detached: true,
+              stdio: 'ignore',
+            });
+            child.on('error', () => {});
+            child.unref();
+          }
+        }
+
+        return { ok: true, uri, title };
+      } catch (err) {
+        const status = Number.isInteger(err?.httpStatus) ? err.httpStatus : 500;
+        return jsonError(Response, err?.message || 'Failed to resolve manual build guide.', status, {
+          code: err?.code ?? null,
+        });
       }
     },
     'POST'

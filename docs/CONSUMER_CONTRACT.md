@@ -86,8 +86,8 @@ External plugins store shared data under `<RamRoot>\plugins\<pluginName>\` and p
 
 Any project or test runner can acquire isolated ephemeral RAMDisk scratch under `<RamRoot>\tests\` without creating build junctions.
 
-- **Two-part layout**: `<RamRoot>\tests\.locks\` holds per-process lock files readable across users, while `<RamRoot>\tests\<userKey>\<project>-<yyyyMMdd-HHmmss>-<nonce6>\` isolates per-run scratch inside a private user directory.
-- **Lock filename and payload**: Locks use `<pid>-<startFileTimeUtc>-test-<nonce8>.json` written atomically as UTF-8 without BOM:
+- **Two-part layout**: `<RamRoot>\tests\.locks\` holds per-process and pin lock files readable across users, while `<RamRoot>\tests\<userKey>\<project>-<yyyyMMdd-HHmmss>-<nonce6>\` isolates per-run scratch inside a private user directory.
+- **Process lock filename and payload**: Active test runs use `<pid>-<startFileTimeUtc>-test-<nonce8>.json` written atomically as UTF-8 without BOM:
 
 ```json
 {
@@ -102,10 +102,48 @@ Any project or test runner can acquire isolated ephemeral RAMDisk scratch under 
 }
 ```
 
-- **Sanitization and reparse checks**: Project names allow alphanumeric characters, dots, underscores, and hyphens (trimmed of leading or trailing dots and underscores, capped at 64 characters, rejecting Windows reserved device stems, defaulting to test). Consumers must verify `tests`, `tests\.locks`, `tests\<userKey>`, and the run directory are not reparse points before creating or writing.
+- **PID-free pin lock protocol**: Retained test directories can be pinned from the Cached RAM Build panel via a PID-free lock file under `<RamRoot>\tests\.locks\pin-<userKey>-<hash8>.json`, where hash8 is the lowercase first 8 hex characters of SHA-256 over the lowercase runDir segment:
+
+```json
+{
+  "schemaVersion": 1,
+  "kind": "pin",
+  "userKey": "user_1001",
+  "runDir": "my-project-20261227-114000-f9e8d7",
+  "project": "my-project",
+  "pinnedAt": "2026-12-31T04:02:00.000Z"
+}
+```
+
+  Pin locks survive Antigravity and sidecar restarts and are accepted strictly within the test lock scope (never in build or plugin locks). Both PowerShell (`Get-AgyTestLocksSnapshot` with `-UserTestsDir`) and Node (`locks.mjs`) validate safe single-segment runDir names, userKey matching, and hash8 parity, probing target directories fail-closed via `GetAttributes` or `lstatSync` so access errors keep the lock live while missing current-user target directories classify into dead locks for pruning. Corrupt, symlinked, or mismatched pin lock files set `hasUnresolvedTestLocks` and fail closed.
+- **Sanitization and reparse checks**: Project names allow alphanumeric characters, dots, underscores, and hyphens (trimmed of leading or trailing dots and underscores, capped at 64 characters, rejecting Windows reserved device stems, defaulting to test). Consumers must verify tests, `tests\.locks`, `tests\<userKey>`, and the run directory are not reparse points before creating or writing.
 - **Publish-then-check and space threshold**: Preflight requires active state, null pendingJob, valid non-C drive letter, valid rootSubfolder, writable locks directory, and sufficient free space. Passing `-MinFreeMB 0` (the `Invoke-CachedTest.ps1` default) syncs the threshold dynamically with `config.json` `build.lowSpaceWarnPct` (5–20%, default 10%); a positive `-MinFreeMB` overrides it explicitly. Write the lock atomically, re-read config.json, create the run directory, and send a best-effort `test-lock-change` active notification.
-- **Fail-closed `hasUnresolvedTestLocks` cleanup**: On teardown, remove the run directory and own lock file, run TOCTOU-safe lazy orphan cleanup (enumerate candidate directories first, read locks second, delete dead locks owned by the current user, and delete unreferenced directories older than 10 seconds), and send an idle notification. If any lock file is unparseable or live without a `runDir` field, `hasUnresolvedTestLocks` fails closed and aborts directory pruning in both lazy cleanup and Clear Caches. Verified live and access-denied test locks block volume unmount, rebuild, root subfolder move, and uninstall.
-- **Environment wiring and re-entrancy**: Active test runs set `TEMP` and `TMP` to the run directory, preserve the original fixed-disk path in `CRB_TEST_FIXED_TEMP_DIR` and `AGY_TEST_FIXED_TEMP_DIR`, and set `AGY_TEST_RAM_SCRATCH_ACTIVE` to 1 so nested child processes do not double-acquire.
+- **Keep-on-failure retention, `-AlwaysClean`, and reaper retirement**: Passing runs and runs invoked with `-AlwaysClean` or `AGY_TEST_ALWAYS_CLEAN=1` delete their run directory and process lock immediately on exit. Failed runs (including uncaught runner exceptions) default to a 10-minute retention window: `Exit-TestRamScratch` refuses symlinked `.crb-retained.json` targets, atomically writes `.crb-retained.json` and touches the directory LastWriteTimeUtc inside independent try/catch blocks before removing the process lock and sending an idle notification:
+
+```json
+{
+  "schemaVersion": 1,
+  "status": "failed",
+  "project": "my-project",
+  "exitCode": 1,
+  "finishedAtUtc": "2026-12-31T04:00:00.000Z",
+  "expiresAtUtc": "2026-12-31T04:10:00.000Z"
+}
+```
+
+  `Invoke-AgyTestOrphanGc` is retired, so `Exit-TestRamScratch` and `Enter-TestRamScratch` never evict sibling directories. Failed runs created headlessly while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or the RAMDisk reboots. Note that retaining a run directory preserves uncleaned test/tool artifacts on disk, whereas test scripts whose own `finally` block deletes an inner subfolder leave only `.crb-retained.json` and any remaining files.
+- **Sidecar expiry timer, Clear Caches, and direct Pinned deletion**: The active sidecar arms a single unref'd timer (`sweepExpiredTestRuns`, clamped to 32-bit `setTimeout` limits with a 15s–60s retry backoff floor on busy or undeletable entries) to purge unpinned expired directories. Manual Delete and Clear Caches bypass the 10-second creation-race guard whenever a valid non-symlink `.crb-retained.json` is present (and on own pinned runs during Delete). Current-user Pinned entries support direct two-click Delete without unpinning first (removing the run directory and all matched own pin lock files), while Clear Caches removes unpinned retained failures immediately and preserves running and pinned runs.
+- **Fail-closed `hasUnresolvedTestLocks` blocking**: Unparseable or incomplete test lock files (including corrupt pin files) set `hasUnresolvedTestLocks`, aborting automatic directory pruning in both the expiry sweep and Clear Caches. Volume-destructive operations (unmount, rebuild, drive move, root subfolder relocation, and uninstall) fail closed on both live test/pin locks and `hasUnresolvedTestLocks` across primary and secondary RAMDisk roots.
+- **Environment wiring and re-entrancy**: Active test runs set TEMP and TMP to the run directory, preserve the original fixed-disk path in `CRB_TEST_FIXED_TEMP_DIR` and `AGY_TEST_FIXED_TEMP_DIR`, and set `AGY_TEST_RAM_SCRATCH_ACTIVE` to 1 so nested child processes do not double-acquire.
+
+---
+
+## Sidecar Explorer & Guide Endpoints
+
+Sidecar webview actions never pass raw filesystem paths; POST-only JSON routes accept logical identifiers and validate non-reparse path chains (`isSafePathChain`) and `lstatSync` file types under the active RAMDisk root:
+
+- `POST /api/open-folder`: Accepts `{ "kind": "test", "runDir": "<runDir>" }`, `{ "kind": "build", "projectKey": "<projectKey>" }`, or `{ "kind": "plugin", "pluginName": "<pluginName>" }`, verifies the target directory, and spawns detached `explorer.exe` without a shell.
+- `POST /api/build-guide`: Accepts `{ "projectKey": "<projectKey>", "revealInExplorer"?: boolean }`, verifies `<RamBuildRoot>\Manual-Build-Guide.md` as a regular non-symlink file, and returns `{ ok: true, uri, title }` (or HTTP 404 when absent). When `revealInExplorer` is true and the path contains no whitespace or quotes, spawns detached `explorer.exe` with unquoted `/select,<guidePath>`.
 
 ---
 
@@ -113,7 +151,7 @@ Any project or test runner can acquire isolated ephemeral RAMDisk scratch under 
 
 Under the 4-role / 3-boundary steady-state NTFS ACL model, `<RamRoot>\temp` and `<RamRoot>\tests` grant `BUILTIN\Users` non-inheritable ReadAndExecute (`This folder only`) and `Authenticated Users` non-inheritable CreateFiles and CreateDirectories (`This folder only`), while per-user `<RamRoot>\temp\<userKey>` and `<RamRoot>\tests\<userKey>` stay private to the creating user, SYSTEM, and Administrators. `<RamRoot>\tests\.locks` grants `BUILTIN\Users` inherited ReadAndExecute and `Authenticated Users` non-inheritable CreateFiles so consumers can read all lock files without modifying another user's locks.
 
-On active Managed and Adopted volumes, the sidecar automatically recreates missing layout directories (including `rootSubfolder`, builds, `cache\ccache`, plugins, temp, tests, `tests\.locks`, and current-user scratch directories) on startup after any active `InitVolumeAcl` boot-hook mutex settles. Managed volumes also auto-initialize steady-state ACLs on post-reboot mount via AIM `RunObject` (`InitVolumeAcl`).
+On active Managed and Adopted volumes, the sidecar automatically recreates missing layout directories (including rootSubfolder, builds, `cache\ccache`, plugins, temp, tests, `tests\.locks`, and current-user scratch directories) on startup after any active `InitVolumeAcl` boot-hook mutex settles. Managed volumes also auto-initialize steady-state ACLs on post-reboot mount via AIM `RunObject` (`InitVolumeAcl`). Build producers (`Initialize-ProjectBuildEnv`, `Manage-BuildRamDisk.ps1 -Attach`, `relink-junctions.ps1`, and host worktree helpers) eagerly write `<RamBuildRoot>\Manual-Build-Guide.md` for both Git and non-Git folders without touching `.git/info/exclude` or source trees.
 
 - User temp and test roots: `<RamRoot>\temp\<userKey>` and `<RamRoot>\tests\<userKey>` (generated by `Get-SanitizedCrbUserKey` and `sanitizeCrbUserKey` as lowercase sanitized name plus SID RID), with per-user ccache temp at `<RamRoot>\temp\<userKey>\ccache`.
 - Wrapper environment variables injected during active builds: TEMP, TMP, `CCACHE_DIR`, `CCACHE_TEMPDIR`, `CCACHE_MAXSIZE`, `CRB_CCACHE_EXE`, SCCACHE_DIR, GOCACHE, RUSTC_WRAPPER, and `PLATFORMIO_EXTRA_SCRIPTS`.
@@ -122,6 +160,6 @@ On active Managed and Adopted volumes, the sidecar automatically recreates missi
 
 ## Tooling Entrypoints
 
-External workflow helpers dot-source `<pluginRoot>\tools\_RamBuildCommon.ps1` (or `_BuildEnvCommon.ps1`) and invoke `Invoke-CachedBuild.ps1`, `Invoke-CachedTest.ps1`, `Enter-BuildEnv.ps1` (which exports Exit-BuildEnv and a scoped prompt override), or `Manage-BuildRamDisk.ps1` (whose status output reports `TestsMB` and active test lock counts alongside build, cache, plugin, and temp usage).
+External workflow helpers dot-source `<pluginRoot>\tools\_RamBuildCommon.ps1` (or `_BuildEnvCommon.ps1`) and invoke `Invoke-CachedBuild.ps1`, `Invoke-CachedTest.ps1` (supporting `-AlwaysClean` and `AGY_TEST_ALWAYS_CLEAN=1`), `Enter-BuildEnv.ps1` (which exports Exit-BuildEnv and a scoped prompt override), or `Manage-BuildRamDisk.ps1` (whose status output reports TestsMB, total TestLocks across running and pinned locks, and PinnedTestLocks alongside build, cache, plugin, and temp usage).
 
 Backward-compatible dot-sourced PowerShell aliases are exported for legacy helper names: Prepare-ProjectBuildEnv, Apply-CrbEnvOverrides, Acquire-RamBuildLock, Release-RamBuildLock, Upsert-CrbProjectEntry, Ensure-ProjectBuildJunctions, and Normalize-RamDiskRoot.

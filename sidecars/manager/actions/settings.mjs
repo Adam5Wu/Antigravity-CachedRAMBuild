@@ -207,7 +207,6 @@ export function createSettingsActions({
           await runPsProjectJunctionHelper('relink-all', {
             oldRamRoot,
             newRamRoot,
-            generateManualReadme: nextBuild.generateManualReadme,
           });
         } else if (buildChanged && fs.existsSync(driveRoot)) {
           syncCcacheConf(computeRamRoot(driveLetter, nextBuild.rootSubfolder), nextBuild.ccacheMaxSizeMB);
@@ -257,7 +256,7 @@ export function createSettingsActions({
         elevatedState: null,
         message: 'Refreshing environment state…',
       });
-      const snap = await buildStateSnapshot({ refreshScan: true });
+      const snap = await buildStateSnapshot({ refreshScan: true, allowNetwork: false });
       finalizeUiJobSnapshot(snap);
       return {
         handled: true,
@@ -424,7 +423,6 @@ export function createSettingsActions({
             driveLetter: nextDrive,
             rootSubfolder: nextBuild.rootSubfolder,
             ccacheMaxSizeMB: nextBuild.ccacheMaxSizeMB,
-            generateManualReadme: nextBuild.generateManualReadme,
             tier: 'in-place',
             onMountedChange: (v) => {
               elevMountedNewVolume = v;
@@ -700,7 +698,6 @@ export function createSettingsActions({
               driveLetter: nextDrive,
               rootSubfolder: nextBuild.rootSubfolder,
               ccacheMaxSizeMB: nextBuild.ccacheMaxSizeMB,
-              generateManualReadme: nextBuild.generateManualReadme,
               tier: 'rebuild',
               onMountedChange: (v) => {
                 elevMountedNewVolume = v;
@@ -747,7 +744,7 @@ export function createSettingsActions({
       }));
     }
 
-    const snap = await buildStateSnapshot({ refreshScan: true });
+    const snap = await buildStateSnapshot({ refreshScan: true, allowNetwork: false });
     finalizeUiJobSnapshot(snap);
     return { ok: true, tier: 'instant', state: snap };
   }
@@ -879,7 +876,7 @@ export function createSettingsActions({
       elevatedState: null,
       message: 'Refreshing environment state…',
     });
-    const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+    const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false });
     finalizeUiJobSnapshot(snap);
 
     return {

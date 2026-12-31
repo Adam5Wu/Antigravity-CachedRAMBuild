@@ -73,7 +73,7 @@ try {
                     [System.IO.Directory]::Delete($sub.FullName, $false)
                 }
             }
-            foreach ($subName in @("platformio.ini", "!! Manual Build Readme !!.md")) {
+            foreach ($subName in @("platformio.ini")) {
                 $sp = Join-Path $projRoot $subName
                 if ([System.IO.File]::Exists($sp)) {
                     [System.IO.File]::Delete($sp)
@@ -130,7 +130,7 @@ try {
 [Console]::Out.WriteLine("T14CS_EXIT=`$ecCs"); [Console]::Out.WriteLine('---CRB_T14CS_END---')
 
 [Console]::Out.WriteLine('---CRB_T14EX_BEGIN---'); [Console]::Out.Flush()
-& '$invokeTestScript' -ProjectName 'CtExit42' -MinFreeMB 1 -SkipMemWarmup -- cmd /c 'exit 42'
+& '$invokeTestScript' -ProjectName 'CtExit42' -MinFreeMB 1 -SkipMemWarmup -AlwaysClean -- cmd /c 'exit 42'
 `$ecEx = `$LASTEXITCODE
 [Console]::Out.WriteLine("T14EX_EXIT=`$ecEx"); [Console]::Out.WriteLine('---CRB_T14EX_END---')
 [Console]::Out.Flush()
@@ -208,8 +208,8 @@ exit 0
             Assert-True ($combOut -match '(?s)---CRB_T14EX_BEGIN---\r?\n(.*?)\r?\n---CRB_T14EX_END---') "Missing exit 42 block: $combOut"
             $exBlock = $Matches[1]
             Assert-True ($exBlock -match '(?m)^T14EX_EXIT=42\r?$') "Invoke-CachedTest must propagate exit code 42: $exBlock"
-            Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter "*.json" -ErrorAction SilentlyContinue)).Count 0 "Invoke-CachedTest must clean lock after non-zero exit"
-            Assert-Equal (@(Get-ChildItem -LiteralPath $userTestsDir -Directory -ErrorAction SilentlyContinue)).Count 0 "Invoke-CachedTest must clean runDir after non-zero exit"
+            Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter "*.json" -ErrorAction SilentlyContinue)).Count 0 "Invoke-CachedTest -AlwaysClean must clean lock after non-zero exit"
+            Assert-Equal (@(Get-ChildItem -LiteralPath $userTestsDir -Directory -ErrorAction SilentlyContinue)).Count 0 "Invoke-CachedTest -AlwaysClean must clean runDir after non-zero exit"
         }
         finally {
             Remove-Item -LiteralPath $buildProbePy -Force -ErrorAction SilentlyContinue
@@ -350,7 +350,7 @@ exit 0
         Assert-True ($initCmd.Parameters['MemWarmupMinMB'].Aliases -contains 'MemWarmupTriggerMB') "Initialize-ProjectBuildEnv -MemWarmupMinMB must keep MemWarmupTriggerMB alias"
 
         $testCmd = Get-Command $invokeTestScript
-        foreach ($pName in @('EstimatedRamDiskMB', 'AdditionalRamTargetMB', 'AdditionalRamMinMB', 'SkipMemWarmup')) {
+        foreach ($pName in @('EstimatedRamDiskMB', 'AdditionalRamTargetMB', 'AdditionalRamMinMB', 'SkipMemWarmup', 'AlwaysClean')) {
             Assert-True ($testCmd.Parameters.ContainsKey($pName)) "Invoke-CachedTest.ps1 must expose -$pName"
         }
 
@@ -375,6 +375,96 @@ exit `$LASTEXITCODE
         }
         finally {
             Remove-Item -LiteralPath $probePy -Force -ErrorAction SilentlyContinue
+            Reset-BewCaseState
+        }
+    }
+
+    Assert-Test "14d. Invoke-CachedTest.ps1 default keep-on-failure retention vs AGY_TEST_ALWAYS_CLEAN=1" {
+        $invokeTestScript = Join-Path $toolsDir "Invoke-CachedTest.ps1"
+        $dataDir = Get-CrbDataDir
+        $cfgPath = Join-Path $dataDir "config.json"
+        $locksDir = "${ramDrive}:\tests\.locks"
+        $userKey = Get-SanitizedCrbUserKey
+        $userTestsDir = "${ramDrive}:\tests\$userKey"
+        $fakeOrigTemp = Join-Path $testRoot "orig_temp_14d"
+        [System.IO.Directory]::CreateDirectory($fakeOrigTemp) | Out-Null
+        [System.IO.Directory]::CreateDirectory($locksDir) | Out-Null
+        Write-TestConfig -ConfigPath $cfgPath -State "active" -DriveLetter $ramDrive -PioLibDepsPoolEnabled $false
+
+        try {
+            $failRetainScript = @"
+& '$invokeTestScript' -ProjectName 'CtFailRetain' -MinFreeMB 1 -SkipMemWarmup -- cmd /c 'exit 42'
+exit `$LASTEXITCODE
+"@
+            $psExeLocal = Join-Path $PSHOME "powershell.exe"
+            $encRet = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($failRetainScript))
+            $psiRet = New-Object System.Diagnostics.ProcessStartInfo
+            $psiRet.FileName = $psExeLocal
+            $psiRet.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encRet"
+            $psiRet.UseShellExecute = $false
+            $psiRet.RedirectStandardOutput = $true
+            $psiRet.RedirectStandardError = $true
+            $psiRet.CreateNoWindow = $true
+            $psiRet.EnvironmentVariables["ANTIGRAVITY_APP_DATA_DIR"] = $appData
+            $psiRet.EnvironmentVariables["TEMP"] = $fakeOrigTemp
+            $psiRet.EnvironmentVariables["TMP"] = $fakeOrigTemp
+            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR", "CRB_TEST_FIXED_TEMP_DIR", "AGY_TEST_ALWAYS_CLEAN")) {
+                if ($psiRet.EnvironmentVariables.ContainsKey($rmVar)) { $psiRet.EnvironmentVariables.Remove($rmVar) }
+            }
+            $procRet = [System.Diagnostics.Process]::Start($psiRet)
+            try {
+                $retOut = ($procRet.StandardOutput.ReadToEndAsync().GetAwaiter().GetResult() + "`n" + $procRet.StandardError.ReadToEndAsync().GetAwaiter().GetResult()).Trim()
+                $retExit = [int]$procRet.ExitCode
+            }
+            finally { $procRet.Dispose() }
+
+            Assert-Equal $retExit 42 "Default keep-on-failure must preserve exit code 42: $retOut"
+            Assert-True ($retOut -match 'Retained failed test scratch' -or $retOut -match '\.crb-retained' -or $retOut -match '10 min|10-minute|Pin') "Expected retention notice on failed run: $retOut"
+            Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter "*.json" -ErrorAction SilentlyContinue)).Count 0 "Default keep-on-failure must still remove PID lock file"
+
+            $retainedDirs = @(Get-ChildItem -LiteralPath $userTestsDir -Directory -ErrorAction SilentlyContinue)
+            Assert-Equal $retainedDirs.Count 1 "Default keep-on-failure must retain 1 failed runDir"
+            $metaPath = Join-Path $retainedDirs[0].FullName ".crb-retained.json"
+            Assert-True ([System.IO.File]::Exists($metaPath)) "Retained failed runDir must contain .crb-retained.json"
+            $metaObj = ([System.IO.File]::ReadAllText($metaPath)) | ConvertFrom-Json
+            Assert-Equal ([int]$metaObj.schemaVersion) 1 ".crb-retained.json schemaVersion must be 1"
+            Assert-Equal ([string]$metaObj.status) "failed" ".crb-retained.json status must be failed"
+            Assert-Equal ([string]$metaObj.project) "CtFailRetain" ".crb-retained.json project mismatch"
+            Assert-Equal ([int]$metaObj.exitCode) 42 ".crb-retained.json exitCode must be 42"
+            $finDt = [DateTimeOffset]::Parse([string]$metaObj.finishedAtUtc)
+            $expDt = [DateTimeOffset]::Parse([string]$metaObj.expiresAtUtc)
+            $ttlSec = ($expDt - $finDt).TotalSeconds
+            Assert-True ($ttlSec -ge 595 -and $ttlSec -le 605) "Expected ~600s retention TTL, got $ttlSec"
+
+            Remove-DirectoryTreeSafe -Path $retainedDirs[0].FullName
+
+            $psiEnvClean = New-Object System.Diagnostics.ProcessStartInfo
+            $psiEnvClean.FileName = $psExeLocal
+            $psiEnvClean.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encRet"
+            $psiEnvClean.UseShellExecute = $false
+            $psiEnvClean.RedirectStandardOutput = $true
+            $psiEnvClean.RedirectStandardError = $true
+            $psiEnvClean.CreateNoWindow = $true
+            $psiEnvClean.EnvironmentVariables["ANTIGRAVITY_APP_DATA_DIR"] = $appData
+            $psiEnvClean.EnvironmentVariables["TEMP"] = $fakeOrigTemp
+            $psiEnvClean.EnvironmentVariables["TMP"] = $fakeOrigTemp
+            $psiEnvClean.EnvironmentVariables["AGY_TEST_ALWAYS_CLEAN"] = "1"
+            foreach ($rmVar in @("CI", "GITHUB_ACTIONS", "AGY_TEST_RAM_SCRATCH_ACTIVE", "AGY_TEST_FIXED_TEMP_DIR", "CRB_TEST_FIXED_TEMP_DIR")) {
+                if ($psiEnvClean.EnvironmentVariables.ContainsKey($rmVar)) { $psiEnvClean.EnvironmentVariables.Remove($rmVar) }
+            }
+            $procEnvClean = [System.Diagnostics.Process]::Start($psiEnvClean)
+            try {
+                $envCleanOut = ($procEnvClean.StandardOutput.ReadToEndAsync().GetAwaiter().GetResult() + "`n" + $procEnvClean.StandardError.ReadToEndAsync().GetAwaiter().GetResult()).Trim()
+                $envCleanExit = [int]$procEnvClean.ExitCode
+            }
+            finally { $procEnvClean.Dispose() }
+
+            Assert-Equal $envCleanExit 42 "AGY_TEST_ALWAYS_CLEAN=1 must preserve exit code 42: $envCleanOut"
+            Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter "*.json" -ErrorAction SilentlyContinue)).Count 0 "AGY_TEST_ALWAYS_CLEAN=1 must clean lock"
+            Assert-Equal (@(Get-ChildItem -LiteralPath $userTestsDir -Directory -ErrorAction SilentlyContinue)).Count 0 "AGY_TEST_ALWAYS_CLEAN=1 must immediately wipe runDir"
+        }
+        finally {
+            Remove-DirectoryTreeSafe -Path $fakeOrigTemp
             Reset-BewCaseState
         }
     }

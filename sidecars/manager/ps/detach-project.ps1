@@ -54,7 +54,6 @@ foreach ($ent in $entries) {
 
         $ctx = Get-ProjectRamContext -Path $src
         Remove-ProjectBuildJunctions -ProjectRoot $src -RamDiskRoot $ram -AdditionalRamRoots $hist -CandidateRelDirs $dirs -ProjectContext $ctx | Out-Null
-        Remove-ProjectManualBuildReadme -ProjectRoot $src | Out-Null
     }
     catch {
         $warnings.Add("[detach-project] Warning: failed detaching '$src': $($_.Exception.Message)")

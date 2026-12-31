@@ -187,7 +187,9 @@ export function createDockController(state, env = globalThis) {
       $('btn-prune-orphans').disabled = viewLocked || builds.some((b) => b.isOrphan && b.locked);
     }
     if (typeof doc?.querySelectorAll === 'function') {
-      for (const btn of doc.querySelectorAll('#builds-list button, #plugins-list button, #tests-list button')) {
+      for (const btn of doc.querySelectorAll(
+        '#builds-list button:not([data-readonly="1"]), #plugins-list button:not([data-readonly="1"]), #tests-list button:not([data-readonly="1"])'
+      )) {
         btn.disabled = viewLocked || btn.dataset.baseDisabled === '1';
       }
     }

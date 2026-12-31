@@ -83,7 +83,6 @@ export function createDefaultConfig() {
       vmWarmupMinMB: 512,
       vmWarmupTargetMB: 2048,
       lowSpaceWarnPct: 10,
-      generateManualReadme: true,
       extraDefaultBuildDirs: [],
     },
   };
@@ -207,8 +206,6 @@ export function normalizeConfig(raw) {
       vmWarmupMinMB,
       vmWarmupTargetMB,
       lowSpaceWarnPct: sanitizeBoundedInt(bld.lowSpaceWarnPct, 5, 20, def.build.lowSpaceWarnPct),
-      generateManualReadme:
-        bld.generateManualReadme !== undefined ? Boolean(bld.generateManualReadme) : def.build.generateManualReadme,
       extraDefaultBuildDirs: Array.isArray(bld.extraDefaultBuildDirs)
         ? bld.extraDefaultBuildDirs.map((d) => String(d).trim()).filter(Boolean)
         : [],
@@ -567,11 +564,6 @@ export function validateApplySettings(rawPayload, cfg, sys) {
       max: 20,
       name: 'lowSpaceWarnPct',
     }),
-    generateManualReadme: validateBooleanStrict(
-      nextBuildRaw.generateManualReadme,
-      cfg.build.generateManualReadme,
-      'build.generateManualReadme'
-    ),
     extraDefaultBuildDirs: validateExtraDefaultBuildDirs(
       nextBuildRaw.extraDefaultBuildDirs,
       cfg.build.extraDefaultBuildDirs
@@ -729,7 +721,7 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
   syncCcacheConf(ramRoot, ccacheMaxSizeMB);
 }
 
-export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = false }) {
+export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = false, psWorker = null }) {
   const configPath = path.join(dataDir, 'config.json');
   const projectsPath = path.join(dataDir, 'projects.json');
   const withConfigQueue = createSerialQueue();
@@ -745,6 +737,10 @@ export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = fals
 
   async function writeConfigText(content) {
     if (!useInProcessMutexOnly) {
+      if (psWorker && typeof psWorker.invoke === 'function') {
+        await psWorker.invoke('config-rmw', { configPath, content }, { timeoutMs: 45000 });
+        return;
+      }
       await runPowerShellJson(
         'config-rmw.ps1',
         { configPath, content },
@@ -757,6 +753,10 @@ export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = fals
 
   async function writeProjectsText(content) {
     if (!useInProcessMutexOnly) {
+      if (psWorker && typeof psWorker.invoke === 'function') {
+        await psWorker.invoke('projects-rmw', { projectsPath, mode: 'write', content }, { timeoutMs: 45000 });
+        return;
+      }
       await runPowerShellJson(
         'projects-rmw.ps1',
         { projectsPath, mode: 'write', content },
@@ -819,16 +819,17 @@ export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = fals
         return fresh;
       }
 
-      await runPowerShellJson(
-        'projects-rmw.ps1',
-        {
-          projectsPath,
-          mode: 'remove',
-          removeKeys: uniqueKeys,
-          pruneMissingSources: Boolean(pruneMissingSources),
-        },
-        { psDir, dataDir, timeoutMs: 45000 }
-      );
+      const rmwArgs = {
+        projectsPath,
+        mode: 'remove',
+        removeKeys: uniqueKeys,
+        pruneMissingSources: Boolean(pruneMissingSources),
+      };
+      if (psWorker && typeof psWorker.invoke === 'function') {
+        await psWorker.invoke('projects-rmw', rmwArgs, { timeoutMs: 45000 });
+      } else {
+        await runPowerShellJson('projects-rmw.ps1', rmwArgs, { psDir, dataDir, timeoutMs: 45000 });
+      }
       return readProjectsSync();
     });
   }

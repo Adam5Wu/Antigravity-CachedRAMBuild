@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import {
   badRequest,
   computeRamRoot,
@@ -13,20 +14,25 @@ import {
 } from '../config.mjs';
 import {
   assertSafeAncestorChain,
+  checkSafePathChain,
   deleteDirectorySafe,
   emptyDirectoryReparseSafe,
   ensureDirSync,
   isSafeNonSymlinkDir,
   isSafePathChain,
   readJsonSafe,
+  readRetainedMetaSafe,
   runExe,
   splitSubPathSegments,
+  validateTestRunDir,
+  writeAtomicUtf8Async,
 } from '../fsSafe.mjs';
 import { pruneDeadLocks } from '../locks.mjs';
 
 export function createCleanupActions({
   dataDir,
   psDir,
+  psWorker = null,
   resolveProcessStartTimes = null,
   configStore,
   scanner,
@@ -35,6 +41,8 @@ export function createCleanupActions({
   buildStateSnapshot,
   setJobProgress,
   finalizeUiJobSnapshot,
+  bumpSeq,
+  runSerializedInternal = async (fn) => fn(),
 }) {
   async function clearPendingJobFlag() {
     await configStore.updateConfigAtomic((fresh) => ({ ...fresh, pendingJob: null }));
@@ -118,14 +126,23 @@ export function createCleanupActions({
     }
   }
 
-  async function finalizeCleanupJob(action, extraResult = {}) {
+  async function finalizeCleanupJob(
+    action,
+    extraResult = {},
+    { skipBuildsScan = false, skipCcacheStats = false } = {}
+  ) {
     await clearPendingJobFlag();
     setJobProgress({
       action,
       phase: 'finalizing',
       message: 'Refreshing environment state…',
     });
-    const snap = await buildStateSnapshot({ refreshScan: true });
+    const snap = await buildStateSnapshot({
+      refreshScan: true,
+      allowNetwork: false,
+      skipBuildsScan,
+      skipCcacheStats,
+    });
     finalizeUiJobSnapshot(snap);
     return { ok: true, ...extraResult, state: snap };
   }
@@ -242,18 +259,17 @@ export function createCleanupActions({
     );
   }
 
+  function computePinLockPath(ramRoot, userKey, runDir) {
+    const hash8 = crypto
+      .createHash('sha256')
+      .update(String(runDir).toLowerCase(), 'utf8')
+      .digest('hex')
+      .slice(0, 8);
+    return path.join(ramRoot, 'tests', '.locks', `pin-${userKey}-${hash8}.json`);
+  }
+
   async function deleteTestRun(rawPayload = {}) {
-    if (typeof rawPayload?.runDir !== 'string' || !rawPayload.runDir.trim()) {
-      throw badRequest('Invalid runDir.');
-    }
-    const runDir = rawPayload.runDir.trim();
-    if (
-      /[\x00-\x1f<>:"/\\|?*]/.test(runDir) ||
-      /^\.+$/.test(runDir) ||
-      runDir.endsWith('.')
-    ) {
-      throw badRequest(`Invalid runDir '${rawPayload.runDir}'.`);
-    }
+    const runDir = validateTestRunDir(rawPayload?.runDir);
 
     const cfg = configStore.readConfigSync();
     const loc = getRamRootLocation(cfg);
@@ -285,23 +301,26 @@ export function createCleanupActions({
           scope: 'tests',
           psDir,
           dataDir,
+          psWorker,
           resolveProcessStartTimes,
         });
         if (hasUnresolvedTestLocks) {
           throw conflictError('Cannot delete test run while unresolved test locks exist.');
         }
         const currentUserKey = userKey.toLowerCase();
-        const matchingLock = testLocks.find(
+        const matchingLocks = testLocks.filter(
           (tl) =>
             tl.runDir &&
             String(tl.runDir).toLowerCase() === runDir.toLowerCase() &&
             (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)
         );
-        if (matchingLock) {
+        const blockingPidLock = matchingLocks.find((tl) => tl.kind !== 'pin');
+        if (blockingPidLock) {
           throw conflictError(
-            `Cannot delete test run '${runDir}': locked by active test process (PID ${matchingLock.pid}).`
+            `Cannot delete test run '${runDir}': locked by active test process (PID ${blockingPidLock.pid}).`
           );
         }
+        const ownPinLocks = matchingLocks.filter((tl) => tl.kind === 'pin');
 
         assertSafeAncestorChain(loc.driveRoot, ancestorSegs, { allowMissing: true });
 
@@ -310,7 +329,12 @@ export function createCleanupActions({
           st = fs.lstatSync(targetPath);
         } catch (err) {
           if (err?.code === 'ENOENT') {
-            return finalizeCleanupJob('DeleteTestRun');
+            for (const pl of ownPinLocks) {
+              try {
+                fs.rmSync(pl.filePath, { force: true });
+              } catch {}
+            }
+            return finalizeCleanupJob('DeleteTestRun', {}, { skipBuildsScan: true, skipCcacheStats: true });
           }
           throw err;
         }
@@ -320,7 +344,9 @@ export function createCleanupActions({
         if (!st.isDirectory() && !st.isFile()) {
           throw conflictError(`Refusing to delete unsupported entry at '${targetPath}'.`);
         }
-        if (Date.now() - st.mtimeMs < 10000) {
+        const retainedMeta = st.isDirectory() ? readRetainedMetaSafe(targetPath) : null;
+        const bypassMtimeGuard = Boolean(retainedMeta) || ownPinLocks.length > 0;
+        if (!bypassMtimeGuard && Date.now() - st.mtimeMs < 10000) {
           throw conflictError(`Test run '${runDir}' was modified less than 10 seconds ago; wait before deleting.`);
         }
 
@@ -330,9 +356,331 @@ export function createCleanupActions({
           message: `Deleting test run '${runDir}'…`,
         });
         deleteDirectorySafe(targetPath);
-        return finalizeCleanupJob('DeleteTestRun');
+        for (const pl of ownPinLocks) {
+          try {
+            fs.rmSync(pl.filePath, { force: true });
+          } catch {}
+        }
+        return finalizeCleanupJob('DeleteTestRun', {}, { skipBuildsScan: true, skipCcacheStats: true });
       }
     );
+  }
+
+  async function pinTestRun(rawPayload = {}) {
+    const runDir = validateTestRunDir(rawPayload?.runDir);
+    const cfg = configStore.readConfigSync();
+    if (cfg.state !== 'active' || cfg.pendingJob != null) {
+      throw conflictError(
+        cfg.pendingJob
+          ? `Cannot pin test run while '${cfg.pendingJob.action || 'job'}' is in progress.`
+          : 'RAMDisk must be active to pin a test run.'
+      );
+    }
+    const loc = getRamRootLocation(cfg);
+    if (!loc) {
+      throw conflictError('No active RAMDisk configured.');
+    }
+    const { ramRoot } = loc;
+    const userKey = getCurrentCrbUserKey();
+    const userTestsDir = getCrbUserTestsDir(ramRoot);
+    const targetPath = path.join(userTestsDir, runDir);
+    if (path.dirname(path.resolve(targetPath)).toLowerCase() !== path.resolve(userTestsDir).toLowerCase()) {
+      throw badRequest('Invalid runDir path containment.');
+    }
+
+    const userTestsCheck = checkSafePathChain(loc.driveRoot, [...loc.subSegs, 'tests', userKey], {
+      allowMissing: false,
+    });
+    if (!userTestsCheck.ok) {
+      if (userTestsCheck.reason === 'missing') {
+        const err = new Error(`Test run '${runDir}' not found.`);
+        err.httpStatus = 404;
+        throw err;
+      }
+      assertSafeAncestorChain(loc.driveRoot, [...loc.subSegs, 'tests', userKey], { allowMissing: false });
+    }
+    assertSafeAncestorChain(loc.driveRoot, [...loc.subSegs, 'tests', '.locks'], { allowMissing: true });
+
+    let st;
+    try {
+      st = fs.lstatSync(targetPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        const notFound = new Error(`Test run '${runDir}' not found.`);
+        notFound.httpStatus = 404;
+        throw notFound;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw conflictError(`Refusing to pin non-directory or reparse point '${runDir}'.`);
+    }
+
+    const { testLocks, hasUnresolvedTestLocks } = await pruneDeadLocks(ramRoot, {
+      scope: 'tests',
+      psDir,
+      dataDir,
+      psWorker,
+      resolveProcessStartTimes,
+    });
+    if (hasUnresolvedTestLocks) {
+      throw conflictError('Cannot pin test run while unresolved test locks exist.');
+    }
+
+    const currentUserKey = userKey.toLowerCase();
+    const blockingPidLock = testLocks.find(
+      (tl) =>
+        tl.kind !== 'pin' &&
+        tl.runDir &&
+        String(tl.runDir).toLowerCase() === runDir.toLowerCase() &&
+        (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)
+    );
+    if (blockingPidLock) {
+      throw conflictError(
+        `Cannot pin test run '${runDir}': locked by active test process (PID ${blockingPidLock.pid}).`
+      );
+    }
+
+    // Re-verify non-symlink directory and locks dir before writing
+    try {
+      const st2 = fs.lstatSync(targetPath);
+      if (st2.isSymbolicLink() || !st2.isDirectory()) {
+        throw conflictError(`Refusing to pin non-directory or reparse point '${runDir}'.`);
+      }
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        const notFound = new Error(`Test run '${runDir}' not found.`);
+        notFound.httpStatus = 404;
+        throw notFound;
+      }
+      throw err;
+    }
+    assertSafeAncestorChain(loc.driveRoot, [...loc.subSegs, 'tests', '.locks'], { allowMissing: true });
+    const locksDir = path.join(ramRoot, 'tests', '.locks');
+    ensureDirSync(locksDir);
+    if (!isSafeNonSymlinkDir(locksDir)) {
+      throw conflictError(`Refusing to write pin lock into unsafe locks directory '${locksDir}'.`);
+    }
+
+    const retainedMeta = readRetainedMetaSafe(targetPath);
+    const prefixMatch = runDir.match(/^(.*)-\d{8}-\d{6}-[0-9a-f]{6}$/i);
+    const project = retainedMeta?.project || (prefixMatch && prefixMatch[1] ? prefixMatch[1] : runDir);
+    const pinLockPath = computePinLockPath(ramRoot, userKey, runDir);
+    const pinPayload = {
+      schemaVersion: 1,
+      kind: 'pin',
+      userKey,
+      runDir,
+      project,
+      pinnedAt: new Date().toISOString(),
+    };
+    await writeAtomicUtf8Async(pinLockPath, JSON.stringify(pinPayload, null, 2) + '\n');
+
+    const snap = await buildStateSnapshot({
+      refreshScan: true,
+      allowNetwork: false,
+      skipBuildsScan: true,
+      skipCcacheStats: true,
+    });
+    if (snap && typeof snap === 'object') {
+      snap.seq = bumpSeq();
+    } else {
+      bumpSeq();
+    }
+    return { ok: true, state: snap };
+  }
+
+  async function unpinTestRun(rawPayload = {}) {
+    const runDir = validateTestRunDir(rawPayload?.runDir);
+    const cfg = configStore.readConfigSync();
+    if (cfg.state !== 'active' || cfg.pendingJob != null) {
+      throw conflictError(
+        cfg.pendingJob
+          ? `Cannot unpin test run while '${cfg.pendingJob.action || 'job'}' is in progress.`
+          : 'RAMDisk must be active to unpin a test run.'
+      );
+    }
+    const loc = getRamRootLocation(cfg);
+    if (!loc) {
+      throw conflictError('No active RAMDisk configured.');
+    }
+    const { ramRoot } = loc;
+    const userKey = getCurrentCrbUserKey();
+    const userTestsDir = getCrbUserTestsDir(ramRoot);
+    const targetPath = path.join(userTestsDir, runDir);
+    if (path.dirname(path.resolve(targetPath)).toLowerCase() !== path.resolve(userTestsDir).toLowerCase()) {
+      throw badRequest('Invalid runDir path containment.');
+    }
+
+    assertSafeAncestorChain(loc.driveRoot, [...loc.subSegs, 'tests', userKey], { allowMissing: true });
+    assertSafeAncestorChain(loc.driveRoot, [...loc.subSegs, 'tests', '.locks'], { allowMissing: true });
+
+    const pinLockPath = computePinLockPath(ramRoot, userKey, runDir);
+    try {
+      fs.rmSync(pinLockPath, { force: true });
+    } catch {}
+
+    let st = null;
+    try {
+      st = fs.lstatSync(targetPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+
+    if (st && !st.isSymbolicLink() && st.isDirectory()) {
+      const now = new Date();
+      const retained = readRetainedMetaSafe(targetPath);
+      if (retained) {
+        const metaPath = path.join(targetPath, '.crb-retained.json');
+        let metaSafe = false;
+        try {
+          const mst = fs.lstatSync(metaPath);
+          metaSafe = !mst.isSymbolicLink() && mst.isFile();
+        } catch {}
+        if (metaSafe) {
+          const updatedMeta = {
+            schemaVersion: 1,
+            status: 'failed',
+            ...(retained.project ? { project: retained.project } : {}),
+            ...(retained.exitCode !== null ? { exitCode: retained.exitCode } : {}),
+            finishedAtUtc: retained.finishedAtUtc,
+            expiresAtUtc: new Date(now.getTime() + 600_000).toISOString(),
+          };
+          await writeAtomicUtf8Async(metaPath, JSON.stringify(updatedMeta) + '\n');
+        }
+      }
+      try {
+        fs.utimesSync(targetPath, now, now);
+      } catch {}
+    }
+
+    const snap = await buildStateSnapshot({
+      refreshScan: true,
+      allowNetwork: false,
+      skipBuildsScan: true,
+      skipCcacheStats: true,
+    });
+    if (snap && typeof snap === 'object') {
+      snap.seq = bumpSeq();
+    } else {
+      bumpSeq();
+    }
+    return { ok: true, state: snap };
+  }
+
+  async function sweepExpiredTestRuns() {
+    return runSerializedInternal(async () => {
+      const cfg = configStore.readConfigSync();
+      if (cfg.state !== 'active' || cfg.pendingJob != null) {
+        return { ok: true, skipped: true };
+      }
+      const loc = getRamRootLocation(cfg);
+      if (!loc) {
+        return { ok: true, skipped: true };
+      }
+      const { ramRoot } = loc;
+      const userKey = getCurrentCrbUserKey();
+      const userTestsDir = getCrbUserTestsDir(ramRoot);
+      const chainCheck = checkSafePathChain(loc.driveRoot, [...loc.subSegs, 'tests', userKey], {
+        allowMissing: false,
+      });
+      if (!chainCheck.ok) {
+        if (chainCheck.reason === 'missing') {
+          return { ok: true, removed: 0, retainedExpired: false };
+        }
+        return { ok: true, removed: 0, retainedExpired: true };
+      }
+
+      const candidates = [];
+      try {
+        const entries = fs.readdirSync(userTestsDir, { withFileTypes: true });
+        for (const ent of entries) {
+          if (ent.isSymbolicLink()) continue;
+          const full = path.join(userTestsDir, ent.name);
+          try {
+            const st = fs.lstatSync(full);
+            if (!st.isSymbolicLink() && st.isDirectory()) {
+              candidates.push({ name: ent.name, fullPath: full, mtimeMs: st.mtimeMs });
+            }
+          } catch {}
+        }
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          return { ok: true, removed: 0, retainedExpired: false };
+        }
+        return { ok: true, removed: 0, retainedExpired: true };
+      }
+
+      const { testLocks, hasUnresolvedTestLocks } = await pruneDeadLocks(ramRoot, {
+        scope: 'tests',
+        psDir,
+        dataDir,
+        psWorker,
+        resolveProcessStartTimes,
+      });
+      if (hasUnresolvedTestLocks) {
+        const snap = await buildStateSnapshot({
+          refreshScan: true,
+          allowNetwork: false,
+          skipBuildsScan: true,
+          skipCcacheStats: true,
+        });
+        if (snap && typeof snap === 'object') snap.seq = bumpSeq();
+        else bumpSeq();
+        return { ok: true, removed: 0, retainedExpired: true, state: snap };
+      }
+
+      const currentUserKey = userKey.toLowerCase();
+      const lockedRunDirs = new Set();
+      for (const tl of testLocks) {
+        if (tl.runDir && (!tl.userKey || String(tl.userKey).toLowerCase() === currentUserKey)) {
+          lockedRunDirs.add(String(tl.runDir).toLowerCase());
+        }
+      }
+
+      const nowMs = Date.now();
+      let removed = 0;
+      let retainedExpired = false;
+      for (const cand of candidates) {
+        if (lockedRunDirs.has(cand.name.toLowerCase())) continue;
+        const meta = readRetainedMetaSafe(cand.fullPath);
+        const isExpired = meta
+          ? nowMs >= meta.expiresMs
+          : nowMs - cand.mtimeMs >= 600_000 && nowMs - cand.mtimeMs >= 10_000;
+        if (!isExpired) continue;
+
+        if (!isSafePathChain(loc.driveRoot, [...loc.subSegs, 'tests', userKey], { allowMissing: false })) {
+          retainedExpired = true;
+          break;
+        }
+        try {
+          if (deleteDirectorySafe(cand.fullPath)) {
+            removed++;
+          }
+        } catch (err) {
+          if (
+            err?.code === 'EBUSY' ||
+            err?.code === 'EACCES' ||
+            err?.code === 'EPERM' ||
+            err?.code === 'ENOTEMPTY'
+          ) {
+            retainedExpired = true;
+          } else {
+            retainedExpired = true;
+          }
+        }
+      }
+
+      const snap = await buildStateSnapshot({
+        refreshScan: true,
+        allowNetwork: false,
+        skipBuildsScan: true,
+        skipCcacheStats: true,
+      });
+      if (snap && typeof snap === 'object') snap.seq = bumpSeq();
+      else bumpSeq();
+      return { ok: true, removed, retainedExpired, state: snap };
+    });
   }
 
   async function clearCaches() {
@@ -362,7 +710,13 @@ export function createCleanupActions({
           phase: 'clearing',
           message: 'Clearing compiler & temp caches…',
         });
-        const ccacheInfo = await scanner.detectCcacheInfo(prevCfg);
+        const ccachePathKey = String(prevCfg?.build?.ccachePath || '');
+        const cachedCcache =
+          scanner.getCachedCcacheInfo?.() &&
+          scanner.getCachedCcachePathKey?.() === ccachePathKey
+            ? scanner.getCachedCcacheInfo()
+            : null;
+        const ccacheInfo = cachedCcache || (await scanner.detectCcacheInfo(prevCfg));
         const cacheParentDir = path.join(ramRoot, 'cache');
         const cacheParentSafe = isSafePathChain(loc.driveRoot, [...loc.subSegs, 'cache'], { allowMissing: true });
         if (cacheParentSafe) {
@@ -442,6 +796,7 @@ export function createCleanupActions({
             scope: 'tests',
             psDir,
             dataDir,
+            psWorker,
             resolveProcessStartTimes,
           });
           if (!hasUnresolvedTestLocks && isSafePathChain(loc.driveRoot, testsAncestorSegs, { allowMissing: false })) {
@@ -455,17 +810,18 @@ export function createCleanupActions({
             const cutoffMs = Date.now() - 10000;
             for (const cand of candidates) {
               if (cand.isDirectory && lockedRunDirs.has(cand.name.toLowerCase())) continue;
-              if (cand.mtimeMs >= cutoffMs) continue;
+              const hasValidRetainedMeta = cand.isDirectory && readRetainedMetaSafe(cand.fullPath) !== null;
+              if (!hasValidRetainedMeta && cand.mtimeMs >= cutoffMs) continue;
               try {
                 deleteDirectorySafe(cand.fullPath);
               } catch (err) {
-                if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
+                if (err?.code !== 'EACCES' && err?.code !== 'EPERM' && err?.code !== 'EBUSY') throw err;
               }
             }
           }
         }
 
-        return finalizeCleanupJob('ClearCaches');
+        return finalizeCleanupJob('ClearCaches', {}, { skipBuildsScan: true });
       }
     );
   }
@@ -545,8 +901,16 @@ export function createCleanupActions({
           phase: 'scanning',
           message: 'Scanning orphaned build directories…',
         });
-        const { scan } = await scanner.discoverAndScanRamDisk(prevCfg, await scanner.detectCcacheInfo(prevCfg), {
+        const ccachePathKey = String(prevCfg?.build?.ccachePath || '');
+        const cachedCcache =
+          scanner.getCachedCcacheInfo?.() &&
+          scanner.getCachedCcachePathKey?.() === ccachePathKey
+            ? scanner.getCachedCcacheInfo()
+            : null;
+        const ccacheInfo = cachedCcache || (await scanner.detectCcacheInfo(prevCfg));
+        const { scan } = await scanner.discoverAndScanRamDisk(prevCfg, ccacheInfo, {
           skipProbe: true,
+          skipCcacheStats: true,
         });
         const lockedOrphans = scan.builds.filter((b) => b.isOrphan && b.locked);
         if (lockedOrphans.length > 0) {
@@ -595,6 +959,9 @@ export function createCleanupActions({
     deleteBuild,
     deletePluginData,
     deleteTestRun,
+    pinTestRun,
+    unpinTestRun,
+    sweepExpiredTestRuns,
     clearCaches,
     clearPooledDeps,
     pruneOrphans,

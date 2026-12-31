@@ -16,8 +16,7 @@ $script:CrbConfigMutexName = "Local\Crb-ConfigJson"
 $script:CrbBuildMutexPrefix = "Local\Antigravity-CRB-Build-"
 $script:CrbPioDepsMutexPrefix = "Local\Crb-PioDeps-"
 $script:CrbVmWarmupMutexName = "Local\Crb-VmWarmup"
-$script:ManualBuildReadmeName = "!! Manual Build Readme !!.md"
-$script:ManualBuildReadmeExcludePattern = "/!! Manual Build Readme !!.md"
+$script:ManualBuildGuideName = "Manual-Build-Guide.md"
 
 # ==============================================================================
 # Internal Helpers (StrictMode-Safe JSON, Native Argument Quoting & Process Runner)

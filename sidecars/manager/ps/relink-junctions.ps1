@@ -21,7 +21,6 @@ if (-not [System.IO.File]::Exists($commonPs)) {
 
 $oldRam = [string](Get-CrbPsProp -Object $argsObj -Name 'oldRamRoot' -Default '')
 $newRam = [string](Get-CrbPsProp -Object $argsObj -Name 'newRamRoot' -Default '')
-$genReadme = [bool](Get-CrbPsProp -Object $argsObj -Name 'generateManualReadme' -Default $false)
 $warnings = New-Object System.Collections.Generic.List[string]
 
 $entriesRaw = Get-CrbPsProp -Object $argsObj -Name 'entries' -Default @()
@@ -38,11 +37,8 @@ foreach ($ent in @($entriesRaw)) {
         $dirs = @($res.RelinkedDirs)
         $stackVal = [string](Get-CrbPsProp -Object $ent -Name 'stack' -Default '')
         Set-CrbProjectEntry -ProjectContext $ctx -RamRoot $newRam -JunctionedDirs $dirs -Stack $stackVal | Out-Null
-        if ($genReadme -and $ctx.IsGit -and @($dirs).Count -gt 0) {
-            Write-ProjectManualBuildReadme -ProjectContext $ctx -RedirectedDirs $dirs -RamDiskRoot $newRam -RamDiskAvailable $true -PluginToolsDir $toolsDir | Out-Null
-        }
-        else {
-            Remove-ProjectManualBuildReadme -ProjectRoot $ctx.ProjectRoot | Out-Null
+        if (@($dirs).Count -gt 0) {
+            Write-ProjectManualBuildGuide -ProjectContext $ctx -RedirectedDirs $dirs -RamDiskRoot $newRam -PluginToolsDir $toolsDir | Out-Null
         }
     }
     catch {

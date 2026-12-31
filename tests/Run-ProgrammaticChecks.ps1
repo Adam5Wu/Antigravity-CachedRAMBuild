@@ -40,7 +40,10 @@ param(
     [switch]$NoRamTemp,
 
     [Parameter(Mandatory = $false)]
-    [switch]$FailFast
+    [switch]$FailFast,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$AlwaysClean
 )
 
 Set-StrictMode -Version Latest
@@ -333,6 +336,7 @@ try {
         -OrderSeed $OrderSeed `
         -SeedExplicit:($PSBoundParameters.ContainsKey('OrderSeed')) `
         -NoRamTemp:$NoRamTemp `
+        -AlwaysClean:$AlwaysClean `
         -JsonReport $JsonReport `
         -QuietPass:$QuietPass `
         -CiOnly:$CiOnly `

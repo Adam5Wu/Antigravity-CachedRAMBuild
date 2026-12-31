@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
-import { hardenDataDirAcls } from '../../shared/js/dataDir.mjs';
+import { hardenDataDirAcls, isWindowsReservedName } from '../../shared/js/dataDir.mjs';
 import { writeFileAtomicAsync, writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
 import {
   deleteDirectorySafeSync,
@@ -14,6 +14,79 @@ export const emptyDirectoryReparseSafe = emptyDirectoryReparseSafeSync;
 
 export function stripBom(text) {
   return typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+export function validateTestRunDir(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    const err = new Error('Invalid runDir.');
+    err.httpStatus = 400;
+    throw err;
+  }
+  const runDir = raw.trim();
+  if (
+    /[\x00-\x1f<>:"/\\|?*]/.test(runDir) ||
+    /^\.+$/.test(runDir) ||
+    runDir.includes('..') ||
+    runDir.endsWith('.') ||
+    isWindowsReservedName(runDir)
+  ) {
+    const err = new Error(`Invalid runDir '${raw}'.`);
+    err.httpStatus = 400;
+    throw err;
+  }
+  return runDir;
+}
+
+const RETAINED_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const MIN_VALID_TS_MS = Date.UTC(2000, 0, 1);
+const MAX_VALID_TS_MS = Date.UTC(2100, 0, 1);
+
+export function readRetainedMetaSafe(runDir) {
+  if (!runDir || typeof runDir !== 'string') return null;
+  const metaPath = path.join(runDir, '.crb-retained.json');
+  let st;
+  try {
+    st = fs.lstatSync(metaPath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 16384) {
+    return null;
+  }
+  let parsed;
+  try {
+    const raw = stripBom(fs.readFileSync(metaPath, 'utf8'));
+    if (!raw.trim()) return null;
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (parsed.schemaVersion !== 1 || parsed.status !== 'failed') return null;
+  if (typeof parsed.finishedAtUtc !== 'string' || typeof parsed.expiresAtUtc !== 'string') return null;
+  if (!RETAINED_ISO_RE.test(parsed.finishedAtUtc) || !RETAINED_ISO_RE.test(parsed.expiresAtUtc)) return null;
+  const finishedMs = Date.parse(parsed.finishedAtUtc);
+  const expiresMs = Date.parse(parsed.expiresAtUtc);
+  if (
+    !Number.isFinite(finishedMs) ||
+    !Number.isFinite(expiresMs) ||
+    finishedMs < MIN_VALID_TS_MS ||
+    finishedMs > MAX_VALID_TS_MS ||
+    expiresMs < MIN_VALID_TS_MS ||
+    expiresMs > MAX_VALID_TS_MS
+  ) {
+    return null;
+  }
+  return {
+    schemaVersion: 1,
+    status: 'failed',
+    project: typeof parsed.project === 'string' && parsed.project.trim() ? parsed.project.trim() : null,
+    exitCode: Number.isInteger(parsed.exitCode) ? parsed.exitCode : null,
+    finishedAtUtc: new Date(finishedMs).toISOString(),
+    expiresAtUtc: new Date(expiresMs).toISOString(),
+    finishedMs,
+    expiresMs,
+  };
 }
 
 export function readJsonSafe(filePath, fallback = null) {
