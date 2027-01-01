@@ -170,6 +170,7 @@ function resolveToolsDir(options = {}) {
 
 export async function startManager(options = {}) {
   const { SidecarApp, Response } = await loadSidecarSdk();
+  const disableTestExpirySweep = Boolean(options.disableTestExpirySweep);
 
   const DATA_DIR = resolveDataDir(options);
   const ELEVATED_DATA_DIR = resolveElevatedDataDir(options);
@@ -532,7 +533,7 @@ export async function startManager(options = {}) {
 
   function scheduleNextTestExpiry(snap = null) {
     clearTestExpiryTimer();
-    if (closed) return;
+    if (closed || disableTestExpirySweep) return;
     const cfg = snap?.config || configStore.readConfigSync();
     const scan = snap?.scan || scanner.getCachedScan();
     const earliestMs = getEarliestUnpinnedTestExpiryMs(scan, cfg);
@@ -577,7 +578,14 @@ export async function startManager(options = {}) {
             }
             return;
           }
-          if (res?.retainedExpired) {
+          const nextEarliestMs = res?.state
+            ? getEarliestUnpinnedTestExpiryMs(res.state.scan, res.state.config)
+            : null;
+          if (
+            res?.retainedExpired ||
+            !res?.state ||
+            (nextEarliestMs !== null && nextEarliestMs <= Date.now())
+          ) {
             testExpiryBackoffMs = testExpiryBackoffMs > 0 ? Math.min(60000, testExpiryBackoffMs * 2) : 15000;
           } else {
             testExpiryBackoffMs = 0;

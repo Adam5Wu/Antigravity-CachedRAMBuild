@@ -1420,6 +1420,220 @@ registerOrderedTests(test, [
           timeoutSpy.mock.restore();
           await mgrTimer?.close?.();
         }
+
+        // 21f. disableTestExpirySweep: true suppresses test-expiry timer scheduling and sweeps cleanly
+        {
+          const suppressedAppData = path.join(fx.root, 'suppressedSweepApp');
+          fs.mkdirSync(path.join(suppressedAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data'), { recursive: true });
+          fs.writeFileSync(
+            path.join(suppressedAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data', 'config.json'),
+            JSON.stringify({
+              schemaVersion: 1,
+              state: 'active',
+              ownershipMode: 'managed',
+              pendingJob: null,
+              volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+              build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+            })
+          );
+          const suppressedRun = 'SuppressedSweep-20261231-040000-aabbcc';
+          const suppressedDir = path.join(userTestsDir, suppressedRun);
+          const pastIso = new Date(Date.now() - 5000).toISOString();
+          fs.mkdirSync(suppressedDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(suppressedDir, '.crb-retained.json'),
+            JSON.stringify({
+              schemaVersion: 1,
+              status: 'failed',
+              project: 'SuppressedSweep',
+              exitCode: 1,
+              finishedAtUtc: new Date(Date.now() - 60_000).toISOString(),
+              expiresAtUtc: pastIso,
+            })
+          );
+
+          const suppressedDelays = [];
+          const origSetTimeout2 = globalThis.setTimeout;
+          const suppressedTimeoutSpy = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+            if (typeof delay === 'number') suppressedDelays.push(delay);
+            return origSetTimeout2(fn, delay, ...rest);
+          });
+          let scanStage = 'far-future';
+          let scanCalls = 0;
+          let mgrSuppressed = null;
+          try {
+            mgrSuppressed = await startManager({
+              appDataDir: suppressedAppData,
+              elevatedDataDir: fx.elevatedDataDir,
+              webPort: 0,
+              uiToken: 'suppressed-tok',
+              skipAclHardening: true,
+              disableAdvisoryFetch: true,
+              skipExplorerRefresh: true,
+              useInProcessMutexOnly: true,
+              registerSignalHandlers: false,
+              disableAutoScan: true,
+              disableTestExpirySweep: true,
+              fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) }),
+              resolveProcessStartTimes: async () => new Map(),
+              probeSystem: async () => ({ aimToolkit: { installed: true, version: '20260420' }, aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }], freeDriveLetters: [] }),
+              detectCcacheInfo: async () => ({ installed: false, path: null }),
+              scanRamDisk: async () => {
+                scanCalls += 1;
+                return {
+                  mounted: true,
+                  ramRoot,
+                  builds: [],
+                  plugins: [],
+                  testLocks: [],
+                  tests: [
+                    {
+                      runDir: suppressedRun,
+                      currentUser: true,
+                      isDirectory: true,
+                      running: false,
+                      pinned: false,
+                      expiresAt: scanStage === 'far-future'
+                        ? new Date(Date.now() + 40 * 86_400_000).toISOString()
+                        : pastIso,
+                    },
+                  ],
+                };
+              },
+            });
+
+            await fetch(`http://127.0.0.1:${mgrSuppressed.webPort}/api/state`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'suppressed-tok' },
+              body: '{}',
+            });
+            assert.equal(suppressedDelays.includes(2_147_483_647), false, 'disableTestExpirySweep must suppress far-future expiry timer');
+
+            suppressedDelays.length = 0;
+            scanCalls = 0;
+            scanStage = 'expired';
+            await fetch(`http://127.0.0.1:${mgrSuppressed.webPort}/api/state`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'suppressed-tok' },
+              body: '{}',
+            });
+            await new Promise((r) => origSetTimeout2(r, 250));
+            assert.equal(scanCalls, 1, 'disableTestExpirySweep must not trigger background expiry sweep scans');
+            assert.equal(suppressedDelays.includes(0), false, 'disableTestExpirySweep must not schedule 0ms expiry sweep timer');
+            assert.equal(fs.existsSync(suppressedDir), true, 'disableTestExpirySweep must leave expired test dir untouched');
+          } finally {
+            suppressedTimeoutSpy.mock.restore();
+            await mgrSuppressed?.close?.();
+            deleteDirectorySafe(suppressedDir);
+          }
+        }
+
+        // 21g. Anti-spin 15s+ backoff when sweepExpiredTestRuns() returns { ok: true, removed: 0, retainedExpired: false }
+        //      with missing state (e.g. tests dir absent on disk) or unchanged expired nextEarliestMs <= Date.now()
+        const antiSpinCases = [
+          {
+            name: 'missing-state',
+            rootSubfolder: 'MissingTestsSub',
+            createTestsDir: false,
+            expectedScanCalls: 1,
+            maxZeroDelays: 1,
+          },
+          {
+            name: 'unchanged-expired-state',
+            rootSubfolder: 'EmptyTestsSub',
+            createTestsDir: true,
+            expectedScanCalls: 2,
+            maxZeroDelays: 2,
+          },
+        ];
+        for (const sc of antiSpinCases) {
+          const caseSubRoot = path.join(ramRoot, sc.rootSubfolder);
+          if (sc.createTestsDir) {
+            fs.mkdirSync(path.join(caseSubRoot, 'tests', userKey), { recursive: true });
+          }
+          const caseAppData = path.join(fx.root, `antiSpin-${sc.name}`);
+          fs.mkdirSync(path.join(caseAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data'), { recursive: true });
+          fs.writeFileSync(
+            path.join(caseAppData, 'sidecar_data', 'cached-ram-build', 'manager', 'data', 'config.json'),
+            JSON.stringify({
+              schemaVersion: 1,
+              state: 'active',
+              ownershipMode: 'managed',
+              pendingJob: null,
+              volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+              build: { rootSubfolder: sc.rootSubfolder, ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+            })
+          );
+
+          const caseDelays = [];
+          const origSetTimeout3 = globalThis.setTimeout;
+          const caseTimeoutSpy = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+            if (typeof delay === 'number') caseDelays.push(delay);
+            return origSetTimeout3(fn, delay, ...rest);
+          });
+          const fixedExpiredIso = new Date(Date.now() - 5000).toISOString();
+          let caseScanCalls = 0;
+          let mgrCase = null;
+          try {
+            mgrCase = await startManager({
+              appDataDir: caseAppData,
+              elevatedDataDir: fx.elevatedDataDir,
+              webPort: 0,
+              uiToken: 'antispin-tok',
+              skipAclHardening: true,
+              disableAdvisoryFetch: true,
+              skipExplorerRefresh: true,
+              useInProcessMutexOnly: true,
+              registerSignalHandlers: false,
+              disableAutoScan: true,
+              fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) }),
+              resolveProcessStartTimes: async () => new Map(),
+              probeSystem: async () => ({ aimToolkit: { installed: true, version: '20260420' }, aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }], freeDriveLetters: [] }),
+              detectCcacheInfo: async () => ({ installed: false, path: null }),
+              scanRamDisk: async () => {
+                caseScanCalls += 1;
+                return {
+                  mounted: true,
+                  ramRoot: caseSubRoot,
+                  builds: [],
+                  plugins: [],
+                  testLocks: [],
+                  tests: [
+                    {
+                      runDir: `SyntheticExpired-${sc.name}`,
+                      currentUser: true,
+                      isDirectory: true,
+                      running: false,
+                      pinned: false,
+                      expiresAt: fixedExpiredIso,
+                    },
+                  ],
+                };
+              },
+            });
+
+            await fetch(`http://127.0.0.1:${mgrCase.webPort}/api/state`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'antispin-tok' },
+              body: '{}',
+            });
+            await new Promise((r) => origSetTimeout3(r, 250));
+
+            assert.equal(caseScanCalls, sc.expectedScanCalls, `${sc.name}: unexpected scanRamDisk call count (must not spin)`);
+            const zeroCount = caseDelays.filter((d) => d === 0).length;
+            assert.ok(zeroCount >= 1 && zeroCount <= sc.maxZeroDelays, `${sc.name}: expected 1..${sc.maxZeroDelays} zero-delay timers without spin, got ${zeroCount} (${JSON.stringify(caseDelays)})`);
+            assert.ok(
+              caseDelays.some((d) => d >= 15000 && d <= 60000),
+              `${sc.name}: expected >=15000ms anti-spin backoff delay, got: ${JSON.stringify(caseDelays)}`
+            );
+          } finally {
+            caseTimeoutSpy.mock.restore();
+            await mgrCase?.close?.();
+            if (sc.createTestsDir) {
+              deleteDirectorySafe(caseSubRoot);
+            }
+          }
+        }
       } finally {
         sleeper?.kill();
         if (fx) await fx.cleanup();

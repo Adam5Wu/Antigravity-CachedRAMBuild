@@ -96,6 +96,7 @@ async function main() {
       useInProcessMutexOnly: true,
       registerSignalHandlers: false,
       disableAutoScan: true,
+      disableTestExpirySweep: true,
       disableAdvisoryFetch: true,
       skipExplorerRefresh: true,
       fetchImpl: async () => ({
