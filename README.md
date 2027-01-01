@@ -34,7 +34,7 @@ See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), an
 - Google Antigravity desktop host.
 - Elevated Execution (`elevated-exec` `v2.0.0+`, IPC protocol v2) plugin installed and running for installing, provisioning, mounting, or unmounting managed AIM volumes (not required for adopted disks or dormant disk builds).
 
-### Option A: Standalone Release Zip
+### Standalone Release Zip
 
 1. Download `cached-ram-build-v<version>.zip` and `SHA256SUMS.txt` from the GitHub Releases page and verify the checksum with PowerShell `Get-FileHash`.
 2. Unpack the release archive (it already includes required runtime helpers from `shared/`).
@@ -44,36 +44,7 @@ See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), an
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 ```
 
-### Option B: Recursive Git Submodule Checkout
-
-Clone with submodules initialized so the `shared` submodule (`Antigravity-PluginCommon`) is present:
-
-```powershell
-git clone --recurse-submodules -b dev https://github.com/Adam5Wu/Antigravity-CachedRAMBuild.git
-cd Antigravity-CachedRAMBuild
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
-```
-
-If an existing checkout is missing the submodule contents, run `git submodule update --init --recursive` before registering.
-
-### Development Registration Modes
-
-```powershell
-# Active development install (links sidecar entrypoint and junctions tools/ + shared/)
-.\Register-Plugin.ps1 -LinkSource
-
-# Isolated test provisioner targeting %LOCALAPPDATA%\CachedRamBuild-Test\ (never modifies Program Files)
-.\Register-Plugin.ps1 -LinkSource -TestOnlyTrustSource
-```
-
-Registration options:
-
-| Flag | Default | Purpose |
-|---|---|---|
-| `-PluginRoot` | `$HOME\.gemini\config\plugins\cached-ram-build` | Target Antigravity plugin installation directory. |
-| `-LinkSource` | Off | Points sidecar manifest at repo source, prunes stale sidecar copies, and junctions tools and shared folders. |
-| `-TestOnlyTrustSource` | Off | Requires `-LinkSource` and a `-PluginRoot` distinct from the source repository; activates isolated test provisioner mode targeting `%LOCALAPPDATA%\CachedRamBuild-Test\` with a Click-1 warning banner. |
-| `-Force` | Off | Overrides non-empty target directory safety check outside the default plugins folder. |
+Pass `-PluginRoot <path>` to target a custom plugin location or `-Force` to override the non-empty directory guard. For source checkouts, `-LinkSource` or `-TestOnlyTrustSource` development modes, and automated verification, see `DEVELOPMENT.md` in the [source repository](https://github.com/Adam5Wu/Antigravity-CachedRAMBuild/blob/main/DEVELOPMENT.md).
 
 ### Air-Gapped / Manual Provisioner Install
 
@@ -127,39 +98,12 @@ State files reside under the Antigravity app data root (defaulting to `$HOME\.ge
 | Environment Variable | Role |
 |---|---|
 | `ANTIGRAVITY_APP_DATA_DIR` | Overrides the base Antigravity app data directory holding plugin state (`config.json`, `projects.json`, `runtime.json`, `advisory-catalog.json`). |
-| `CACHED_RAM_BUILD_DATA_DIR` | Direct data-directory override reserved for automated test harnesses (`ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). |
+| `CACHED_RAM_BUILD_DATA_DIR` | Direct data-directory override (`ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). |
 | `TEMP`, `TMP`, `CCACHE_TEMPDIR` | Redirected per-user onto `<RamRoot>\temp\<userKey>` and `<RamRoot>\temp\<userKey>\ccache` during active builds, or `<RamRoot>\tests\<userKey>\<runDir>` during `Invoke-CachedTest.ps1` test runs. |
 | `AGY_TEST_FIXED_TEMP_DIR`, `AGY_TEST_RAM_SCRATCH_ACTIVE`, `AGY_TEST_ALWAYS_CLEAN` | Preserved fixed-disk temp root, re-entrancy guard, and immediate failure-cleanup opt-out (`=1`) during active RAMDisk test scratch runs. |
 | `CCACHE_DIR`, `CCACHE_MAXSIZE`, `CRB_CCACHE_EXE`, `SCCACHE_DIR`, `GOCACHE`, `RUSTC_WRAPPER`, `PLATFORMIO_EXTRA_SCRIPTS` | Build cache environment overrides injected automatically unless `-NoCache` is passed or ccache is disabled. |
 
 External plugins and wrappers integrate against [Consumer Contract](docs/CONSUMER_CONTRACT.md) (check-after-publish plugin lock files and `/ipc/notify` notifications).
-
----
-
-## Testing
-
-Run the full parallelized non-elevated verification suite from the repository root (routine shuffle, reverse, and canonical runs execute in parallel; local development skips redundant `-CiOnly` runs and reserves `-CiOnly` for GitHub Actions CI):
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-ProgrammaticChecks.ps1
-```
-
-| Runner Flag | Purpose |
-|---|---|
-| `-Only <name[]>` | Run only named sub-suites or groups (including `BrowserUi`, `ScreenshotCheck`, `EncodingAndSyntax`, `SidecarUi`, `ProvisionerContract`). |
-| `-MaxWorkers <int>` | Cap concurrent worker suites (`0` auto-tunes to CPU and drive quota). |
-| `-Sequential` | Reserved strictly for failure triage or reproduction; routine runs execute in parallel. |
-| `-Order <mode>` | Parallel test order mode: `shuffle` (default), `reverse`, or `canonical`. |
-| `-OrderSeed <int>` | Positive Int32 seed for deterministic `shuffle` order replay. |
-| `-NoRamTemp` | Skip `<RamRoot>\tests\` RAM scratch and keep temporary files on fixed disk. |
-| `-AlwaysClean` | Immediately delete failed test scratch directories instead of retaining them for 10 minutes. |
-| `-JsonReport <path>` | Write machine-readable slowest-first suite timing and budget JSON. |
-| `-CiOnly` | Run only host-independent suites (reserved for GitHub Actions CI; skip locally). |
-| `-QuietPass` | Suppress per-suite output on passing suites while printing failures. |
-| `-FailFast` | Abort remaining suites after the first failure. |
-| `-SkipCrossPlugin` | Skip optional sibling-repo integration checks. |
-
-The suite runs non-elevated using throwaway subst drives, temporary directories, loopback fixtures, and headless Chromium or Edge (`BrowserUi` and `ScreenshotCheck` dry-run), never modifying live RAMDisk volumes or user plugin registrations. See [Testing Standards](https://github.com/Adam5Wu/Antigravity-PluginCommon/blob/main/TESTING_STANDARDS.md) for shared runner budgets, order randomization, and GitHub-only lint gates.
 
 ---
 

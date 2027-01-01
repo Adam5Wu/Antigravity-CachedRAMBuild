@@ -53,7 +53,7 @@ Dormant mode passes through to disk builds; compile-free commands (clean, erase,
 
 ## Data Resolution & Diagnostics
 
-1. **Data Directory**: State files (`config.json`, `projects.json`, `runtime.json`) reside under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\` (defaulting to `$HOME\.gemini\antigravity\...`, overridden in tests via `CACHED_RAM_BUILD_DATA_DIR`; `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). User temporary and test run directories live under `<RamRoot>\temp\<userKey>\` and `<RamRoot>\tests\<userKey>\`.
+1. **Data Directory**: State files (`config.json`, `projects.json`, `runtime.json`) reside under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\` (defaulting to `$HOME\.gemini\antigravity\...`, overridden via `CACHED_RAM_BUILD_DATA_DIR`; `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). User temporary and test run directories live under `<RamRoot>\temp\<userKey>\` and `<RamRoot>\tests\<userKey>\`.
 2. **Common Failures**:
    - **Unmounted or Reboot Required**: Direct the user to the side panel for Remount or Finish Mount After Reboot, or ask before `-AllowDiskFallback`.
    - **Active Lock / 409 Conflict**: Wait for running builds or tests, run `Exit-BuildEnv` in open shells, unpin or delete pinned test runs in the side panel, or stop holding plugin consumers; never remove lock files manually. `Manage-BuildRamDisk.ps1 -Status` reports total `TestLocks` and `PinnedTestLocks`.

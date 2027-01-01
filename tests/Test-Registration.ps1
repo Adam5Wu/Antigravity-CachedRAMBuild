@@ -149,7 +149,7 @@ try {
         )) {
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir $excludedRel))) "Production bundle must exclude High-IL artifact '$excludedRel'"
         }
-        foreach ($excludedDocRel in @("SLoC.md", "sloc.config.json")) {
+        foreach ($excludedDocRel in @("DEVELOPMENT.md", "SLoC.md", "sloc.config.json")) {
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $copyDir $excludedDocRel))) "Copy mode must exclude '$excludedDocRel'"
         }
 

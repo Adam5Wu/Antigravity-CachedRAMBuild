@@ -71,7 +71,6 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 ### Release Packaging & Plugin Distribution
 
 - `scripts/Build-ProvisionerRelease.ps1`: Verifies manifest version parity, validates the AIM catalog, flattens `PsPrimitives.ps1` and `SafeDelete.ps1`, and builds 3-asset releases with `SHA256SUMS.txt`.
-- `.github/workflows/ci.yml` and `.github/workflows/release.yml` invoke `Antigravity-PluginCommon` for linting, docs hygiene, `-CiOnly` CI checks, and release publishing (`shared_include` for `ps/PsPrimitives.ps1`, `ps/TestRamScratch.ps1`, and `ps/VmMemoryWarmup.ps1`, plus `ui/components.css` and `js/fsSafeDelete.mjs`). Routine local checks run in parallel via `Run-ProgrammaticChecks.ps1` under shared runner budgets (`TESTING_STANDARDS.md`), reserving `-Sequential` for failure triage.
 - `Register-Plugin.ps1`: Mirrors the self-contained bundle (including `LICENSE`, `sidecars/manager/psWorker.mjs`, `sidecars/manager/ps/sidecar-worker.ps1`, `sidecars/manager/ps/_worker-handlers.ps1`, `shared/ps/PsPrimitives.ps1`, `shared/ps/VmMemoryWarmup.ps1`, `shared/ps/TestRamScratch.ps1`, `shared/ui/themeTokens.css`, and `shared/ui/components.css` while excluding `scripts/`, PNG screenshots, `shared/test`, and High-IL scripts) or configures `-LinkSource` development mode.
 
 ---
