@@ -69,14 +69,28 @@ export function readRetainedMetaSafe(runDir) {
   ) {
     return null;
   }
+  let retainStartedMs = finishedMs;
+  if (typeof parsed.retainStartedAtUtc === 'string' && RETAINED_ISO_RE.test(parsed.retainStartedAtUtc)) {
+    const parsedStartMs = Date.parse(parsed.retainStartedAtUtc);
+    if (
+      Number.isFinite(parsedStartMs) &&
+      parsedStartMs >= MIN_VALID_TS_MS &&
+      parsedStartMs <= MAX_VALID_TS_MS &&
+      parsedStartMs <= expiresMs
+    ) {
+      retainStartedMs = parsedStartMs;
+    }
+  }
   return {
     schemaVersion: 1,
     status: 'failed',
     project: typeof parsed.project === 'string' && parsed.project.trim() ? parsed.project.trim() : null,
     exitCode: Number.isInteger(parsed.exitCode) ? parsed.exitCode : null,
     finishedAtUtc: new Date(finishedMs).toISOString(),
+    retainStartedAtUtc: new Date(retainStartedMs).toISOString(),
     expiresAtUtc: new Date(expiresMs).toISOString(),
     finishedMs,
+    retainStartedMs,
     expiresMs,
   };
 }

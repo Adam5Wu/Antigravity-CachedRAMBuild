@@ -1386,6 +1386,7 @@ registerOrderedTests(test, [
             fs.writeFileSync(path.join(holdBuildDir, '.rambuild-meta.json'), JSON.stringify({ sourcePath: holdSrc, name: 'HoldRepo', worktreeId: 'wt2', stack: 'CMake' }));
             fs.writeFileSync(path.join(orphanBuildDir, '.rambuild-meta.json'), JSON.stringify({ sourcePath: missingSrc, name: 'OrphanRepo', worktreeId: 'old', stack: 'Generic' }));
             fs.writeFileSync(path.join(plugDir, 'plugin.log'), 'ok', 'utf8');
+            const origFailFinishedAt = new Date(Date.now() - 300_000).toISOString();
             fs.writeFileSync(
               path.join(failRunDir, '.crb-retained.json'),
               JSON.stringify({
@@ -1393,7 +1394,7 @@ registerOrderedTests(test, [
                 status: 'failed',
                 project: 'FailProj',
                 exitCode: 4,
-                finishedAtUtc: new Date().toISOString(),
+                finishedAtUtc: origFailFinishedAt,
                 expiresAtUtc: new Date(Date.now() + 300_000).toISOString(),
               })
             );
@@ -1438,6 +1439,16 @@ registerOrderedTests(test, [
               const testLinkCount = await page.evaluate(() => document.querySelectorAll('#tests-list button.item-name-link[data-readonly="1"]').length);
               assert.equal(testLinkCount, 1);
 
+              // Before pinning: ~50% through initial 10-minute window
+              const initialProgress = await page.evaluate(() => {
+                const btn = document.querySelector('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"] button[data-role="pin"]');
+                return Number(btn?.style.getPropertyValue('--pin-progress'));
+              });
+              assert.ok(
+                initialProgress > 0.35 && initialProgress < 0.65,
+                `Expected initial --pin-progress around 0.5, got ${initialProgress}`,
+              );
+
               // Pin fail-run -> no #dock-job-popover, #test-locks-badge shows '1 test run pinned', Delete stays enabled
               await page.click('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"] button[data-role="pin"]');
               await waitUntil(
@@ -1451,11 +1462,28 @@ registerOrderedTests(test, [
                 'Pinned row Delete button must remain enabled',
               );
 
-              // Unpin back to Failed countdown
+              // Unpin back to Failed countdown -> restarts 10:00 timer AND resets --pin-progress to ~1.0 while keeping original finishedAt tooltip
               await page.click('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"] button[data-role="pin"]');
               await waitUntil(
                 async () => (await page.isVisible('#test-locks-badge')) === false,
                 { timeoutMs: 4000, pollMs: 50, message: 'unpin-test-run must clear #test-locks-badge' },
+              );
+              const unpinnedState = await page.evaluate(() => {
+                const row = document.querySelector('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"]');
+                const btn = row?.querySelector('button[data-role="pin"]');
+                const idle = btn?.querySelector('.test-pin-idle-label')?.textContent?.trim() || '';
+                const progress = Number(btn?.style.getPropertyValue('--pin-progress'));
+                const failedBadge = [...(row?.querySelectorAll('.summary-badge') || [])].find((b) => b.textContent?.trim() === 'Failed');
+                return { idle, progress, failedTitle: failedBadge?.title || '' };
+              });
+              assert.match(unpinnedState.idle, /^(?:10:00|09:5\d)$/, `Expected unpinned countdown ~10:00, got ${unpinnedState.idle}`);
+              assert.ok(
+                unpinnedState.progress >= 0.98 && unpinnedState.progress <= 1,
+                `Unpinned --pin-progress must reset to ~1.0 (not ~0.67), got ${unpinnedState.progress}`,
+              );
+              assert.ok(
+                unpinnedState.failedTitle.includes(origFailFinishedAt),
+                `Failed badge tooltip must preserve original finishedAt (${origFailFinishedAt}), got: ${unpinnedState.failedTitle}`,
               );
 
               // Two-click delete HoldRepo\wt2 so runPsProjectJunctionHelper('remove-project-junctions') holds #main-scroll.is-view-locked while #view-active stays visible

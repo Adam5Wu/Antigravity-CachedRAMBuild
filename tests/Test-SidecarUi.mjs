@@ -2934,7 +2934,7 @@ registerOrderedTests(test, [
                   scan: {
                     ...snap.scan,
                     tests: snap.scan.tests.map((t) =>
-                      t.runDir === payload.runDir ? { ...t, locked: true, pinned: true, status: 'pinned', expiresAt: null } : t
+                      t.runDir === payload.runDir ? { ...t, locked: true, pinned: true, status: 'pinned', retainStartedAt: null, expiresAt: null } : t
                     ),
                   },
                 },
@@ -2954,7 +2954,7 @@ registerOrderedTests(test, [
                     ...snap.scan,
                     tests: snap.scan.tests.map((t) =>
                       t.runDir === payload.runDir
-                        ? { ...t, locked: false, pinned: false, status: 'failed', finishedAt: new Date(nowMs).toISOString(), expiresAt: new Date(nowMs + 600_000).toISOString() }
+                        ? { ...t, locked: false, pinned: false, status: 'failed', retainStartedAt: new Date(nowMs).toISOString(), expiresAt: new Date(nowMs + 600_000).toISOString() }
                         : t
                     ),
                   },
@@ -2998,7 +2998,10 @@ registerOrderedTests(test, [
       assert.ok(failPinBtn);
       assert.equal(testRows[3].querySelector('[data-role="pin"]'), null, 'Loose file must not render Pin button');
       assert.match(failPinBtn.children[1].children[0].textContent, /^01:3[45]$/);
-      assert.ok(Number(failPinBtn.style['--pin-progress']) > 0);
+      assert.ok(
+        Math.abs(Number(failPinBtn.style['--pin-progress']) - 95 / 600) < 0.01,
+        `Initial progress without retainStartedAt must fall back to finishedAt (~0.1583), got ${failPinBtn.style['--pin-progress']}`
+      );
 
       // Click Pin -> lightweight (no #dock-job-popover, no view lock, updates row to Pinned)
       await failPinBtn.dispatch('click');
@@ -3008,12 +3011,22 @@ registerOrderedTests(test, [
       assert.equal(h.getEl('main-scroll').classList.contains('is-view-locked'), false);
       assert.deepEqual(badgeText(h.getEl('tests-list').children[2]), ['Pinned']);
 
-      // Click Unpin -> restores countdown
+      // Click Unpin -> restores full 10:00 countdown and resets --pin-progress to 1.0 despite preserving original finishedAt
       await h.getEl('tests-list').children[2].querySelector('[data-role="pin"]').dispatch('click');
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(h.postedActions.at(-1).action, 'unpin-test-run');
       assert.equal(h.getEl('dock-job-popover').classList.contains('hidden'), true);
-      assert.deepEqual(badgeText(h.getEl('tests-list').children[2]), ['Failed']);
+      const unpinnedRow = h.getEl('tests-list').children[2];
+      assert.deepEqual(badgeText(unpinnedRow), ['Failed']);
+      const unpinnedPinBtn = unpinnedRow.querySelector('[data-role="pin"]');
+      assert.equal(unpinnedPinBtn.children[1].children[0].textContent, '10:00');
+      assert.equal(
+        Number(unpinnedPinBtn.style['--pin-progress']),
+        1,
+        `Unpinned progress bar must reset to 1.0, got ${unpinnedPinBtn.style['--pin-progress']}`
+      );
+      const failedBadgeAfterUnpin = unpinnedRow.children[0].children[0].children.find((c) => c.textContent === 'Failed');
+      assert.match(failedBadgeAfterUnpin?.title || '', new RegExp(finPast.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
       // Worktrees usage segment & legend visibility
       assert.equal(h.getEl('seg-worktrees').classList.contains('hidden'), false, '#seg-worktrees must be visible when worktreesBytes > 0');

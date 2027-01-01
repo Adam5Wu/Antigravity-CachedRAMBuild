@@ -546,6 +546,7 @@ export function createCleanupActions({
             ...(retained.project ? { project: retained.project } : {}),
             ...(retained.exitCode !== null ? { exitCode: retained.exitCode } : {}),
             finishedAtUtc: retained.finishedAtUtc,
+            retainStartedAtUtc: now.toISOString(),
             expiresAtUtc: new Date(now.getTime() + 600_000).toISOString(),
           };
           await writeAtomicUtf8Async(metaPath, JSON.stringify(updatedMeta) + '\n');

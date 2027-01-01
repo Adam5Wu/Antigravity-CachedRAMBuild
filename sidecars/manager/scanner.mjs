@@ -709,11 +709,14 @@ export function createScanner({
                 ? 'failed'
                 : 'cached';
           const finishedAt = retainedMeta?.finishedAtUtc || mtimeAt || null;
+          let retainStartedAt = null;
           let expiresAt = null;
           if (!running && !pinned) {
             if (retainedMeta?.expiresAtUtc) {
+              retainStartedAt = retainedMeta.retainStartedAtUtc || finishedAt;
               expiresAt = retainedMeta.expiresAtUtc;
             } else if (Number.isFinite(st.mtimeMs)) {
+              retainStartedAt = mtimeAt;
               expiresAt = new Date(st.mtimeMs + 600_000).toISOString();
             }
           }
@@ -730,6 +733,7 @@ export function createScanner({
             status,
             exitCode: retainedMeta?.exitCode ?? null,
             finishedAt,
+            retainStartedAt,
             expiresAt,
             currentUser: true,
             unverified: locks.some((l) => Boolean(l.unverified)),
@@ -758,6 +762,7 @@ export function createScanner({
             status: 'cached',
             exitCode: null,
             finishedAt: mtimeAt,
+            retainStartedAt: null,
             expiresAt: null,
             currentUser: true,
             unverified: false,
@@ -784,6 +789,7 @@ export function createScanner({
         status: isPin ? 'pinned' : 'running',
         exitCode: null,
         finishedAt: null,
+        retainStartedAt: null,
         expiresAt: null,
         currentUser: false,
         unverified: Boolean(tl.unverified),

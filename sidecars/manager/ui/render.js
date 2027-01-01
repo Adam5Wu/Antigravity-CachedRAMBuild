@@ -939,11 +939,13 @@ export function createRenderController(state, dock, modals, settings) {
               pinBtn.title = 'Click to unpin (restores 10-minute auto-cleanup timer)';
             } else {
               const expiresAtMs = t.expiresAt ? Date.parse(t.expiresAt) : NaN;
+              const retainStartedAtMs = t.retainStartedAt ? Date.parse(t.retainStartedAt) : NaN;
               const finishedAtMs = t.finishedAt ? Date.parse(t.finishedAt) : NaN;
+              const windowStartMs = Number.isFinite(retainStartedAtMs) ? retainStartedAtMs : finishedAtMs;
               if (Number.isFinite(expiresAtMs)) {
                 const totalMs =
-                  Number.isFinite(finishedAtMs) && expiresAtMs > finishedAtMs
-                    ? expiresAtMs - finishedAtMs
+                  Number.isFinite(windowStartMs) && expiresAtMs > windowStartMs
+                    ? expiresAtMs - windowStartMs
                     : DEFAULT_TEST_RETAIN_MS;
                 pinBtn.className = 'btn secondary compact-btn test-pin-btn is-countdown';
                 pinBtn.dataset.expiresAt = String(t.expiresAt);

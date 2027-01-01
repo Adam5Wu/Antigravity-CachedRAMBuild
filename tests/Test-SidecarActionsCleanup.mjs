@@ -16,7 +16,7 @@ import { deleteDirectorySafeSync as deleteDirectorySafe } from '../shared/js/fsS
 import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
 import { getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
 import { pruneDeadLocks } from '../sidecars/manager/locks.mjs';
-import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
+import { readRetainedMetaSafe, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { preflightInstalledAimTrust } from '../sidecars/manager/actions/trustPreflight.mjs';
 import { createEnvGuard } from '../shared/test/headlessBrowser.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
@@ -1122,7 +1122,45 @@ registerOrderedTests(test, [
           const updatedMeta = JSON.parse(fs.readFileSync(path.join(failedDir, '.crb-retained.json'), 'utf8'));
           assert.equal(updatedMeta.finishedAtUtc, origFinished);
           assert.equal(updatedMeta.exitCode, 9);
+          assert.equal(typeof updatedMeta.retainStartedAtUtc, 'string', 'unpin must persist retainStartedAtUtc');
+          assert.ok(Date.parse(updatedMeta.retainStartedAtUtc) >= beforeUnpinMs - 1000, 'retainStartedAtUtc must record unpin time');
           assert.ok(Date.parse(updatedMeta.expiresAtUtc) >= beforeUnpinMs + 590_000, 'unpin must restore ~600s TTL');
+          assert.equal(
+            Date.parse(updatedMeta.expiresAtUtc) - Date.parse(updatedMeta.retainStartedAtUtc),
+            600_000,
+            'unpin countdown window (expiresAtUtc - retainStartedAtUtc) must be exactly 600s'
+          );
+          const unpinnedEntry = rUnpin.json.state.scan.tests.find((x) => x.runDir === failedRun);
+          assert.equal(unpinnedEntry?.pinned, false);
+          assert.equal(unpinnedEntry?.finishedAt, origFinished);
+          assert.equal(unpinnedEntry?.retainStartedAt, updatedMeta.retainStartedAtUtc);
+          assert.equal(unpinnedEntry?.expiresAt, updatedMeta.expiresAtUtc);
+          const parsedRetained = readRetainedMetaSafe(failedDir);
+          assert.equal(parsedRetained?.finishedAtUtc, origFinished);
+          assert.equal(parsedRetained?.retainStartedAtUtc, updatedMeta.retainStartedAtUtc);
+
+          // Invalid / future-past-expiry retainStartedAtUtc falls back safely to finishedAtUtc
+          const fallbackMetaDir = path.join(userTestsDir, 'FallbackMeta-20261231-010000-aa9988');
+          fs.mkdirSync(fallbackMetaDir, { recursive: true });
+          try {
+            fs.writeFileSync(
+              path.join(fallbackMetaDir, '.crb-retained.json'),
+              JSON.stringify({
+                schemaVersion: 1,
+                status: 'failed',
+                finishedAtUtc: origFinished,
+                retainStartedAtUtc: new Date(Date.parse(updatedMeta.expiresAtUtc) + 60_000).toISOString(),
+                expiresAtUtc: updatedMeta.expiresAtUtc,
+              })
+            );
+            assert.equal(
+              readRetainedMetaSafe(fallbackMetaDir)?.retainStartedAtUtc,
+              origFinished,
+              'retainStartedAtUtc later than expiresAtUtc must fall back to finishedAtUtc'
+            );
+          } finally {
+            deleteDirectorySafe(fallbackMetaDir);
+          }
         } finally {
           renameSpy.mock.restore();
         }
