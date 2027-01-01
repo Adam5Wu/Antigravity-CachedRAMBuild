@@ -455,7 +455,9 @@ html, body {
   background: var(--agy-primary-solid);
   border-color: var(--agy-primary-solid);
   color: var(--agy-primary-fg);
+  --agy-arm-hover-border: var(--agy-primary);
   --agy-cue-color: color-mix(in srgb, currentColor 68%, transparent);
+  --agy-cue-hover-color: color-mix(in srgb, currentColor 88%, transparent);
 }
 
 .btn.primary:hover:not(:disabled):not(.armed) {
@@ -472,7 +474,9 @@ html, body {
   border-color: var(--agy-warn-solid);
   color: var(--agy-warn-solid-fg);
   font-weight: 600;
+  --agy-arm-hover-border: var(--agy-warning);
   --agy-cue-color: color-mix(in srgb, currentColor 68%, transparent);
+  --agy-cue-hover-color: color-mix(in srgb, currentColor 88%, transparent);
 }
 
 .btn.warn:hover:not(:disabled):not(.armed) {
@@ -484,7 +488,9 @@ html, body {
   background: var(--agy-danger-solid);
   border-color: var(--agy-danger-solid);
   color: var(--agy-danger-solid-fg);
+  --agy-arm-hover-border: var(--agy-error);
   --agy-cue-color: color-mix(in srgb, currentColor 68%, transparent);
+  --agy-cue-hover-color: color-mix(in srgb, currentColor 88%, transparent);
 }
 
 .btn.danger:hover:not(:disabled):not(.armed) {
