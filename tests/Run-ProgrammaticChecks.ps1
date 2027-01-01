@@ -13,11 +13,9 @@ param(
     [switch]$SkipCrossPlugin,
 
     [Parameter(Mandatory = $false)]
-    [Alias('MaxParallel')]
     [int]$MaxWorkers = 0,
 
     [Parameter(Mandatory = $false)]
-    [Alias('Serial')]
     [switch]$Sequential,
 
     [Parameter(Mandatory = $false)]
@@ -123,7 +121,7 @@ $allUnits = @(
 
     # Registration / Release / Encoding (3 .ps1 suites, CiSafe = $true)
     (New-CrbSuiteSpec -Name 'Registration' -File 'Test-Registration.ps1' -Weight 19 -DriveQuota 0 -CiSafe $true -UsesNode $true),
-    (New-CrbSuiteSpec -Name 'EncodingAndSyntax' -File 'Test-EncodingAndSyntax.ps1' -Weight 10 -DriveQuota 0 -CiSafe $true -UsesNode $true),
+    (New-CrbSuiteSpec -Name 'EncodingAndSyntax' -Path (Join-Path $repoRoot 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1') -Weight 10 -DriveQuota 0 -CiSafe $true -UsesNode $true -Arguments @('-RepoRoot', $repoRoot, '-ExpectedPluginId', 'cached-ram-build', '-RequirePluginManifest', '-RequireReadmeSkeleton')),
     (New-CrbSuiteSpec -Name 'BuildProvisionerRelease' -File 'Test-BuildProvisionerRelease.ps1' -Weight 9 -DriveQuota 0 -CiSafe $true),
 
     # ProvisionerContract (7 .ps1 suites, CiSafe = $true)
@@ -159,100 +157,6 @@ $allUnits = @(
     (New-CrbSuiteSpec -Name 'CrossPluginBuildsAndUpload' -File 'Test-CrossPluginBuildsAndUpload.ps1' -Group 'CrossPluginSynergy' -Weight 34 -DriveQuota 1 -CiSafe $false -UsesNode $true),
     (New-CrbSuiteSpec -Name 'CrossPluginLogsAndIpc' -File 'Test-CrossPluginLogsAndIpc.ps1' -Group 'CrossPluginSynergy' -Weight 28 -DriveQuota 1 -CiSafe $false -UsesNode $true)
 )
-
-$aliasMap = @{
-    'SidecarActions'                      = @('SidecarActionsCore', 'SidecarActionsCleanup')
-    'Test-SidecarActions'                 = @('SidecarActionsCore', 'SidecarActionsCleanup')
-    'Test-SidecarActions.mjs'             = @('SidecarActionsCore', 'SidecarActionsCleanup')
-    'SidecarActionsSettings'              = @('SidecarActionsCore')
-    'Test-SidecarActionsSettings'         = @('SidecarActionsCore')
-    'Test-SidecarActionsSettings.mjs'     = @('SidecarActionsCore')
-    'SidecarLocksAndDrift'                = @('SidecarStateAndLocks', 'SidecarBootAndAclDrift')
-    'Test-SidecarLocksAndDrift'           = @('SidecarStateAndLocks', 'SidecarBootAndAclDrift')
-    'Test-SidecarLocksAndDrift.mjs'       = @('SidecarStateAndLocks', 'SidecarBootAndAclDrift')
-    'SidecarTrustPreflight'               = @('SidecarMigrationAndTrust')
-    'Test-SidecarTrustPreflight'          = @('SidecarMigrationAndTrust')
-    'Test-SidecarTrustPreflight.mjs'      = @('SidecarMigrationAndTrust')
-    'SidecarMigration'                    = @('SidecarMigrationAndTrust')
-    'Test-SidecarMigration'               = @('SidecarMigrationAndTrust')
-    'Test-SidecarMigration.mjs'           = @('SidecarMigrationAndTrust')
-    'CachedBuildCli'                      = @('CachedBuildAndTestCli')
-    'Test-CachedBuildCli'                 = @('CachedBuildAndTestCli')
-    'Test-CachedBuildCli.ps1'             = @('CachedBuildAndTestCli')
-    'CachedTestCli'                       = @('CachedBuildAndTestCli')
-    'Test-CachedTestCli'                  = @('CachedBuildAndTestCli')
-    'Test-CachedTestCli.ps1'              = @('CachedBuildAndTestCli')
-    'CachedBuildAndStatusCli'             = @('CachedBuildAndTestCli')
-    'Test-CachedBuildAndStatusCli'        = @('CachedBuildAndTestCli')
-    'CachedTestNativeArgs'                = @('CachedBuildAndTestCli')
-    'Test-CachedTestNativeArgs'           = @('CachedBuildAndTestCli')
-    'CachedTestIsolation'                 = @('CachedBuildAndTestCli')
-    'Test-CachedTestIsolation'            = @('CachedBuildAndTestCli')
-    'BuildDirGitGuardFallback'            = @('BuildDirGitGuard')
-    'Test-BuildDirGitGuardFallback'       = @('BuildDirGitGuard')
-    'BuildDirGitGuardConfig'              = @('BuildDirGitGuard')
-    'Test-BuildDirGitGuardConfig'         = @('BuildDirGitGuard')
-    'BuildDirGitGuardDormant'             = @('BuildDirGitGuard')
-    'Test-BuildDirGitGuardDormant'        = @('BuildDirGitGuard')
-    'BuildEnvPruneAndDetach'              = @('BuildEnvLifecycle')
-    'Test-BuildEnvPruneAndDetach'         = @('BuildEnvLifecycle')
-    'EnterBuildEnvScope'                  = @('BuildEnvLifecycle')
-    'Test-EnterBuildEnvScope'             = @('BuildEnvLifecycle')
-    'JunctionsAndBundle'                  = @('BuildEnvLifecycle')
-    'Test-JunctionsAndBundle'             = @('BuildEnvLifecycle')
-    'EncodingDetachAttach'                = @('EncodingAndBuildMutex')
-    'Test-EncodingDetachAttach'           = @('EncodingAndBuildMutex')
-    'EncodingStatus'                      = @('EncodingAndBuildMutex')
-    'Test-EncodingStatus'                 = @('EncodingAndBuildMutex')
-    'ProjectEncodingCheck'                = @('EncodingAndBuildMutex')
-    'Test-ProjectEncodingCheck'           = @('EncodingAndBuildMutex')
-    'BuildMutexConcurrency'               = @('BuildLocksAndLiveness')
-    'Test-BuildMutexConcurrency'          = @('BuildLocksAndLiveness')
-    'ProvisionerInputAndReparse'          = @('ProvisionerSelfCheck')
-    'Test-ProvisionerInputAndReparse'     = @('ProvisionerSelfCheck')
-    'ProvisionerSubfolderRelocate'        = @('ProvisionerMigration')
-    'Test-ProvisionerSubfolderRelocate'   = @('ProvisionerMigration')
-    'ProvisionerSelfUpdateState'          = @('ProvisionerSelfUpdate')
-    'Test-ProvisionerSelfUpdateState'     = @('ProvisionerSelfUpdate')
-    'ProvisionerSelfUpdateFloor'          = @('ProvisionerSelfUpdate')
-    'Test-ProvisionerSelfUpdateFloor'     = @('ProvisionerSelfUpdate')
-    'ProvisionerSelfUpdateUpToDate'       = @('ProvisionerSelfUpdate')
-    'Test-ProvisionerSelfUpdateUpToDate'  = @('ProvisionerSelfUpdate')
-    'AgentToolingEphemeralDetached'       = @('AgentToolingEphemeral')
-    'Test-AgentToolingEphemeralDetached'  = @('AgentToolingEphemeral')
-    'AgentToolingSyncConflict'            = @('AgentToolingSync')
-    'Test-AgentToolingSyncConflict'       = @('AgentToolingSync')
-    'AgentToolingNewProject'              = @('AgentToolingSync')
-    'Test-AgentToolingNewProject'         = @('AgentToolingSync')
-    'AgentToolingCopyEnv'                 = @('AgentToolingCopyEnvAndKeepBranch')
-    'Test-AgentToolingCopyEnv'            = @('AgentToolingCopyEnvAndKeepBranch')
-    'AgentToolingKeepBranch'              = @('AgentToolingCopyEnvAndKeepBranch')
-    'Test-AgentToolingKeepBranch'         = @('AgentToolingCopyEnvAndKeepBranch')
-    'AgentToolingProtection'              = @('AgentToolingCopyEnvAndKeepBranch')
-    'Test-AgentToolingProtection'         = @('AgentToolingCopyEnvAndKeepBranch')
-    'AgentToolingShims'                   = @('AgentToolingBranchReuse')
-    'Test-AgentToolingShims'              = @('AgentToolingBranchReuse')
-    'CrossPluginHardLocksRebuild'         = @('CrossPluginHardLocks')
-    'Test-CrossPluginHardLocksRebuild'    = @('CrossPluginHardLocks')
-    'CrossPluginHardLocksUninstall'       = @('CrossPluginHardLocks')
-    'Test-CrossPluginHardLocksUninstall'  = @('CrossPluginHardLocks')
-    'CrossPluginLogsAndLocks'             = @('CrossPluginLogsAndIpc')
-    'Test-CrossPluginLogsAndLocks'        = @('CrossPluginLogsAndIpc')
-    'CrossPluginCleanupAndFailover'       = @('CrossPluginBuildsAndUpload')
-    'Test-CrossPluginCleanupAndFailover'  = @('CrossPluginBuildsAndUpload')
-    'CrossPluginUploadPortLease'          = @('CrossPluginBuildsAndUpload')
-    'Test-CrossPluginUploadPortLease'     = @('CrossPluginBuildsAndUpload')
-    'Test-AgentToolingWorkflow'           = @('AgentToolingWorkflow')
-    'Test-AgentToolingWorkflow.ps1'       = @('AgentToolingWorkflow')
-    'Test-CrossPluginSynergy'             = @('CrossPluginSynergy')
-    'Test-CrossPluginSynergy.ps1'         = @('CrossPluginSynergy')
-    'Test-BuildEnvAndWarmup'              = @('BuildEnvAndWarmup')
-    'Test-BuildEnvAndWarmup.ps1'          = @('BuildEnvAndWarmup')
-    'Test-ProjectKeyingAndJunctions'      = @('ProjectKeyingAndJunctions')
-    'Test-ProjectKeyingAndJunctions.ps1'  = @('ProjectKeyingAndJunctions')
-    'Test-ProvisionerContract'            = @('ProvisionerContract')
-    'Test-ProvisionerContract.ps1'        = @('ProvisionerContract')
-}
 
 $excludeNames = @()
 if ($SkipCrossPlugin) {
@@ -328,7 +232,6 @@ try {
         -ProjectName 'Antigravity-CachedRAMBuild' `
         -RepoRoot $repoRoot `
         -Only $Only `
-        -AliasMap $aliasMap `
         -ExcludeNames $excludeNames `
         -Sequential:$Sequential `
         -Order $Order `

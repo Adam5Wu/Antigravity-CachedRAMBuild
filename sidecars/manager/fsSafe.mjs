@@ -1,16 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
-import { hardenDataDirAcls, isWindowsReservedName } from '../../shared/js/dataDir.mjs';
+import { isWindowsReservedName } from '../../shared/js/dataDir.mjs';
 import { writeFileAtomicAsync, writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
-import {
-  deleteDirectorySafeSync,
-  emptyDirectoryReparseSafeSync,
-} from '../../shared/js/fsSafeDelete.mjs';
-
-export { hardenDataDirAcls };
-export const deleteDirectorySafe = deleteDirectorySafeSync;
-export const emptyDirectoryReparseSafe = emptyDirectoryReparseSafeSync;
 
 export function stripBom(text) {
   return typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
@@ -151,6 +143,7 @@ export function isSafeNonSymlinkDir(dirPath, { allowMissing = false } = {}) {
   }
 }
 
+// SYNC-INVARIANT [SYNC-CRB-RO-RESOLVER]: Mirror of CRB/sidecars/manager/ps/_ps-common.ps1:Test-CrbNoReparseChain. Keep both implementations in sync.
 export function checkSafePathChain(baseRoot, relSegments = [], { allowMissing = false } = {}) {
   if (!baseRoot || typeof baseRoot !== 'string') {
     return { ok: false, reason: 'invalid-base', target: String(baseRoot || '') };
@@ -201,6 +194,7 @@ export function checkSafePathChain(baseRoot, relSegments = [], { allowMissing = 
   }
   return { ok: true, exists: true, target: cur };
 }
+// END SYNC-INVARIANT [SYNC-CRB-RO-RESOLVER]
 
 export function isSafePathChain(baseRoot, relSegments = [], opts = {}) {
   return checkSafePathChain(baseRoot, relSegments, opts).ok;

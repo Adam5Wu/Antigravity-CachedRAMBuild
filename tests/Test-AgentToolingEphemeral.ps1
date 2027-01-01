@@ -11,29 +11,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$agentToolingDir = $null
-foreach ($cand in @(
-    $env:AGENT_TOOLING_DIR,
-    (Join-Path (Split-Path -Parent $repoRoot) "AgentTooling"),
-    (Join-Path $env:USERPROFILE "Documents\AgentTooling")
-)) {
-    if (-not [string]::IsNullOrWhiteSpace($cand) -and [System.IO.File]::Exists((Join-Path $cand "New-RepoProject.ps1"))) {
-        $agentToolingDir = $cand
-        break
-    }
-}
-if ([string]::IsNullOrWhiteSpace($agentToolingDir)) {
-    $agentToolingDir = Join-Path $env:USERPROFILE "Documents\AgentTooling"
-}
+
+. (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-TestSuiteState
+
+$agentToolingDir = Resolve-AgentToolingDir -RepoRoot $repoRoot -ProbeFile "New-RepoProject.ps1"
 $syncScript = Join-Path $agentToolingDir "Sync-RepoProject.ps1"
 $newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
 $completeScript = Join-Path $agentToolingDir "Complete-RepoProject.ps1"
 $removeScript = Join-Path $agentToolingDir "Remove-RepoProject.ps1"
-
-. (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
-. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_atw_eph_" + [Guid]::NewGuid().ToString("N"))
@@ -81,7 +70,7 @@ try {
     Write-TestConfig -ConfigPath (Join-Path $crbDataDir "config.json") -State "active" -DriveLetter $sharedSubstDrive
     $env:ANTIGRAVITY_APP_DATA_DIR = $isoAppData
 
-    Assert-Test "1. New-RepoProject.ps1: -Ephemeral -CopyEnv & Sync-RepoProject" {
+    Register-TestCase "1. New-RepoProject.ps1: -Ephemeral -CopyEnv & Sync-RepoProject" {
         [System.IO.File]::WriteAllText((Join-Path $centralOrigin ".env.local"), "SECRET=1`n", $utf8NoBom)
         $wtEph = Join-Path $wsRoot "wt-eph"
         $resEph = & $newScript -Repo $originBare -Project "wt-eph" -ProjectPath $wtEph -CentralRoot $centralRoot -Ephemeral -CopyEnv
@@ -101,7 +90,7 @@ try {
         Assert-True ($null -eq (Get-Item -LiteralPath $wtEph -Force -ErrorAction SilentlyContinue)) "Workspace junction must be removed after Remove-RepoProject on -Ephemeral worktree"
     }
 
-    Assert-Test "2. New-RepoProject.ps1: -Ephemeral -Detached creation, refusal on Complete & cleanup" {
+    Register-TestCase "2. New-RepoProject.ps1: -Ephemeral -Detached creation, refusal on Complete & cleanup" {
         $wtDet = Join-Path $wsRoot "wt-det"
         $resDet = & $newScript -Repo $originBare -Project "wt-det" -ProjectPath $wtDet -CentralRoot $centralRoot -Ephemeral -Detached
         Assert-True ([bool]$resDet.Ephemeral) "Expected Ephemeral = true for -Ephemeral -Detached"
@@ -113,7 +102,7 @@ try {
         Assert-True ($null -eq (Get-Item -LiteralPath $wtDet -Force -ErrorAction SilentlyContinue)) "Detached -Ephemeral workspace junction must be removed"
     }
 
-    Assert-Test "3. New-RepoProject.ps1: eagerly creates <RamBuildRoot>\Manual-Build-Guide.md when junctions exist & never writes legacy readme or .git/info/exclude" {
+    Register-TestCase "3. New-RepoProject.ps1: eagerly creates <RamBuildRoot>\Manual-Build-Guide.md when junctions exist & never writes legacy readme or .git/info/exclude" {
         $excludePath = Join-Path $centralOrigin ".git\info\exclude"
         $excludeBefore = if ([System.IO.File]::Exists($excludePath)) { [System.IO.File]::ReadAllText($excludePath) } else { "" }
 
@@ -144,7 +133,7 @@ try {
         & $removeScript -WorktreePath $wtGuideEph | Out-Null
     }
 
-    Invoke-RegisteredCrbTests -Salt 'AgentToolingEphemeral'
+    Invoke-RegisteredTestCases -Salt 'AgentToolingEphemeral'
 }
 finally {
     if ($sharedSubstMapped) {
@@ -159,4 +148,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "AgentTooling Ephemeral"
+Complete-TestSuite -SuiteName "AgentTooling Ephemeral"

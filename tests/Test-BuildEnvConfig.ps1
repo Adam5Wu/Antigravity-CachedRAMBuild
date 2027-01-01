@@ -18,9 +18,10 @@ $pioAdapterScript = Join-Path $toolsDir "pio_build_cache.py"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
-Initialize-CrbTestCounters
+. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
+Initialize-TestSuiteState
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -52,37 +53,10 @@ try {
     . $buildEnvScript
 
     function Reset-BewCaseState {
-        $dataDirLocal = Get-CrbDataDir
-        $cfgLocal = Join-Path $dataDirLocal "config.json"
-        $projJsonLocal = Get-CrbProjectsPath
-        foreach ($p in @($cfgLocal, $projJsonLocal)) {
-            if ([System.IO.File]::Exists($p)) {
-                [System.IO.File]::Delete($p)
-            }
-        }
-        if ([System.IO.Directory]::Exists($projRoot)) {
-            $di = New-Object System.IO.DirectoryInfo($projRoot)
-            foreach ($sub in $di.GetDirectories()) {
-                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    [System.IO.Directory]::Delete($sub.FullName, $false)
-                }
-            }
-            foreach ($subName in @("platformio.ini")) {
-                $sp = Join-Path $projRoot $subName
-                if ([System.IO.File]::Exists($sp)) {
-                    [System.IO.File]::Delete($sp)
-                }
-            }
-        }
-        foreach ($top in @("builds", "cache", "plugins", "temp", "tests")) {
-            $ramSub = "${ramDrive}:\$top"
-            if (Test-PathEntryExists -Path $ramSub) {
-                Remove-DirectoryTreeSafe -Path $ramSub
-            }
-        }
+        Reset-CrbTestCaseState -RamDrive $ramDrive -ProjectPaths @($projRoot) -CleanupFileNames @('platformio.ini')
     }
 
-    Assert-Test "1. ccache resolution priority & binary Mi units in Sync-CcacheConfig / Prepare-ProjectBuildEnv" {
+    Register-TestCase "1. ccache resolution priority & binary Mi units in Sync-CcacheConfig / Initialize-ProjectBuildEnv" {
         $isoRoot = Join-Path $testRoot ("ccache_iso_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         $adOnlyDir = Join-Path $testRoot ("steady_ad_rx_probe_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         try {
@@ -202,7 +176,7 @@ Write-Output 'PRIORITY_OK'
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             [System.IO.File]::WriteAllText($cfgPath, (($cfgObj | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
 
-            $userKey = Get-SanitizedCrbUserKey
+            $userKey = Get-AgyTestSanitizedUserKey
             $expectedUserTemp = "${ramDrive}:\temp\${userKey}"
             $prep = Initialize-ProjectBuildEnv -ProjectPath $projRoot
             Assert-Equal $prep.EnvOverrides["CCACHE_MAXSIZE"] "1536Mi" "CCACHE_MAXSIZE unit mismatch"
@@ -220,15 +194,15 @@ Write-Output 'PRIORITY_OK'
             Assert-Equal $prep.EnvOverrides["CCACHE_TEMPDIR"] "$expectedUserTemp\ccache" "CCACHE_TEMPDIR mismatch"
             Assert-True ($prep.EnvOverrides["PLATFORMIO_EXTRA_SCRIPTS"] -match 'pre:.*pio_build_cache\.py$') "Missing PLATFORMIO_EXTRA_SCRIPTS"
 
-            Assert-Equal (Get-Command Prepare-ProjectBuildEnv -CommandType Alias).ResolvedCommand.Name "Initialize-ProjectBuildEnv" "Prepare-ProjectBuildEnv alias missing"
-            Assert-Equal (Get-Command Apply-CrbEnvOverrides -CommandType Alias).ResolvedCommand.Name "Set-CrbEnvOverrides" "Apply-CrbEnvOverrides alias missing"
-            Assert-Equal (Get-Command Acquire-RamBuildLock -CommandType Alias).ResolvedCommand.Name "Lock-RamBuildState" "Acquire-RamBuildLock alias missing"
-            Assert-Equal (Get-Command Release-RamBuildLock -CommandType Alias).ResolvedCommand.Name "Unlock-RamBuildState" "Release-RamBuildLock alias missing"
-            Assert-Equal (Get-Command Upsert-CrbProjectEntry -CommandType Alias).ResolvedCommand.Name "Set-CrbProjectEntry" "Upsert-CrbProjectEntry alias missing"
-            Assert-Equal (Get-Command Ensure-ProjectBuildJunctions -CommandType Alias).ResolvedCommand.Name "Initialize-ProjectBuildJunctions" "Ensure-ProjectBuildJunctions alias missing"
-            Assert-Equal (Get-Command Normalize-RamDiskRoot -CommandType Alias).ResolvedCommand.Name "Resolve-RamDiskRoot" "Normalize-RamDiskRoot alias missing"
+            foreach ($retiredAlias in @(
+                'Prepare-ProjectBuildEnv', 'Apply-CrbEnvOverrides', 'Acquire-RamBuildLock',
+                'Release-RamBuildLock', 'Upsert-CrbProjectEntry', 'Ensure-ProjectBuildJunctions',
+                'Normalize-RamDiskRoot', 'Ensure-RamDiskBaseLayout', 'Relink-ProjectJunctions', 'Get-CrbPsProp'
+            )) {
+                Assert-True (-not (Test-Path -LiteralPath "Alias:\$retiredAlias")) "Retired alias '$retiredAlias' must be removed"
+            }
 
-            $prepNoCache = Prepare-ProjectBuildEnv -ProjectPath $projRoot -NoCache
+            $prepNoCache = Initialize-ProjectBuildEnv -ProjectPath $projRoot -NoCache
             Assert-Equal $prepNoCache.EnvOverrides["CCACHE_DISABLE"] "1" "-NoCache must set CCACHE_DISABLE=1"
             Assert-True (-not $prepNoCache.EnvOverrides.Contains("PLATFORMIO_EXTRA_SCRIPTS")) "-NoCache must not inject PLATFORMIO_EXTRA_SCRIPTS"
         }
@@ -238,7 +212,7 @@ Write-Output 'PRIORITY_OK'
         }
     }
 
-    Assert-Test "2. PLATFORMIO_EXTRA_SCRIPTS newline merging & deduplication" {
+    Register-TestCase "2. PLATFORMIO_EXTRA_SCRIPTS newline merging & deduplication" {
         $pre = "pre:C:\Plugin\tools\pio_build_cache.py"
         Assert-Equal (Get-MergedPlatformIoExtraScripts -ExistingValue "" -PreScriptEntry $pre) $pre "Empty merge"
         $merged = Get-MergedPlatformIoExtraScripts -ExistingValue "post:a.py, post:b.py" -PreScriptEntry $pre
@@ -248,7 +222,7 @@ Write-Output 'PRIORITY_OK'
         Assert-Equal $lines.Count 2 "Case-insensitive duplicate should not be added twice"
     }
 
-    Assert-Test "3. pio_build_cache.py SCons adapter (prefixing, $ escaping, CCACHE_DISABLE, IsIntegrationDump, idempotency)" {
+    Register-TestCase "3. pio_build_cache.py SCons adapter (prefixing, $ escaping, CCACHE_DISABLE, IsIntegrationDump, idempotency)" {
         $fakeDir = Join-Path $testRoot 'fake$ccache'
         $harnessPath = Join-Path $testRoot "test_pio_adapter.py"
         try {
@@ -341,7 +315,7 @@ print("PY_ADAPTER_OK")
         }
     }
 
-    Assert-Test "9. Get-PioDepsFingerprint stderr noise resilience & corrupt JSON warning" {
+    Register-TestCase "9. Get-PioDepsFingerprint stderr noise resilience & corrupt JSON warning" {
         $fpProj = Join-Path $testRoot "fp_stderr_proj"
         $fpRamBuild = Join-Path $testRoot "fp_ram_build"
         $fpRamTemp = Join-Path $testRoot "fp_ram_temp"
@@ -382,7 +356,7 @@ print("PY_ADAPTER_OK")
         }
     }
 
-    Assert-Test "5. Lightweight command auto-skip (incl. flash-only, ctest/cmake -V & pio_hub4com_rfc2217.py)" {
+    Register-TestCase "5. Lightweight command auto-skip (incl. flash-only, ctest/cmake -V & pio_hub4com_rfc2217.py)" {
         $shouldSkip = @(
             @("pio", "--version"),
             @("cargo", "--help"),
@@ -458,7 +432,7 @@ print("PY_ADAPTER_OK")
         }
     }
 
-    Assert-Test "6. Hyper-V VM Dynamic Memory warm-up policy guards" {
+    Register-TestCase "6. Hyper-V VM Dynamic Memory warm-up policy guards" {
         $rOff = Invoke-VmMemoryWarmup -OverrideDynamicMemoryEnabled:$false -Quiet
         Assert-Equal $rOff.Triggered $false "DynamicMemoryDisabled Triggered"
         Assert-Equal $rOff.Reason "DynamicMemoryDisabled" "DynamicMemoryDisabled Reason"
@@ -497,12 +471,12 @@ print("PY_ADAPTER_OK")
         }
     }
 
-    Assert-Test "16. CrbConfig vmWarmupMinMB defaults, clamping & legacy vmWarmupTriggerMB migration" {
+    Register-TestCase "16. CrbConfig vmWarmupMinMB defaults, clamping & omission of retired vmWarmupTriggerMB" {
         try {
             $defCfg = Get-DefaultCrbConfig
             Assert-Equal $defCfg.build.vmWarmupMinMB 512 "Default vmWarmupMinMB must be 512"
             Assert-Equal $defCfg.build.vmWarmupTargetMB 2048 "Default vmWarmupTargetMB must be 2048"
-            Assert-True (-not $defCfg.build.Contains('vmWarmupTriggerMB')) "Default config must not emit legacy vmWarmupTriggerMB"
+            Assert-True (-not $defCfg.build.Contains('vmWarmupTriggerMB')) "Default config must not emit retired vmWarmupTriggerMB"
 
             $normValid = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
                 schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
@@ -524,37 +498,25 @@ print("PY_ADAPTER_OK")
             Assert-Equal $normFallback.build.vmWarmupMinMB 512 "Out-of-range vmWarmupMinMB must fall back to 512"
             Assert-Equal $normFallback.build.vmWarmupTargetMB 2048 "Non-integer vmWarmupTargetMB must fall back to 2048"
 
-            $normMig = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
+            $normLegacy = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
                 schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
                 build = [ordered]@{ vmWarmupTriggerMB = 1024; vmWarmupTargetMB = 2048 }
             })
-            Assert-Equal $normMig.build.vmWarmupMinMB 1024 "Legacy vmWarmupTriggerMB=1024 must migrate to vmWarmupMinMB=1024"
-            Assert-True (-not $normMig.build.Contains('vmWarmupTriggerMB')) "Migrated config must omit legacy vmWarmupTriggerMB"
-
-            $normMigFloor = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
-                schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
-                build = [ordered]@{ vmWarmupTriggerMB = 0; vmWarmupTargetMB = 2048 }
-            })
-            Assert-Equal $normMigFloor.build.vmWarmupMinMB 256 "Legacy vmWarmupTriggerMB=0 must clamp up to 256"
-
-            $normMigCeil = ConvertTo-NormalizedCrbConfig -RawConfig ([ordered]@{
-                schemaVersion = 1; state = 'active'; volume = [ordered]@{ driveLetter = $ramDrive }
-                build = [ordered]@{ vmWarmupTriggerMB = 3072; vmWarmupTargetMB = 2048 }
-            })
-            Assert-Equal $normMigCeil.build.vmWarmupMinMB 2048 "Legacy vmWarmupTriggerMB > target must clamp <= vmWarmupTargetMB"
+            Assert-Equal $normLegacy.build.vmWarmupMinMB 512 "Retired vmWarmupTriggerMB must not override default vmWarmupMinMB=512"
+            Assert-True (-not $normLegacy.build.Contains('vmWarmupTriggerMB')) "Normalized config must omit retired vmWarmupTriggerMB"
 
             $dataDir = Get-CrbDataDir
             [System.IO.Directory]::CreateDirectory($dataDir) | Out-Null
             $cfgPath = Join-Path $dataDir "config.json"
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            $legacyActive = [ordered]@{
+            $activeCfg = [ordered]@{
                 schemaVersion = 1; state = 'active'; ownershipMode = 'managed'; pendingJob = $null
                 volume = [ordered]@{ driveLetter = $ramDrive }
-                build = [ordered]@{ rootSubfolder = ''; vmWarmupTriggerMB = 768; vmWarmupTargetMB = 2048 }
+                build = [ordered]@{ rootSubfolder = ''; vmWarmupMinMB = 768; vmWarmupTargetMB = 2048 }
             }
-            [System.IO.File]::WriteAllText($cfgPath, (($legacyActive | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+            [System.IO.File]::WriteAllText($cfgPath, (($activeCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
             $resolvedCfg = Resolve-ActiveRamConfig
-            Assert-Equal $resolvedCfg.VmWarmupMinMB 768 "Resolve-ActiveRamConfig must expose migrated VmWarmupMinMB=768"
+            Assert-Equal $resolvedCfg.VmWarmupMinMB 768 "Resolve-ActiveRamConfig must expose VmWarmupMinMB=768"
             Assert-Equal $resolvedCfg.VmWarmupTargetMB 2048 "Resolve-ActiveRamConfig must expose VmWarmupTargetMB=2048"
         }
         finally {
@@ -562,7 +524,7 @@ print("PY_ADAPTER_OK")
         }
     }
 
-    Assert-Test "15. Manage-BuildRamDisk.ps1 -Status reports TestsMB & active test locks (read-only)" {
+    Register-TestCase "15. Manage-BuildRamDisk.ps1 -Status reports TestsMB & active test locks (read-only)" {
         $manageScript = Join-Path $toolsDir "Manage-BuildRamDisk.ps1"
         $sleeper = $null
         try {
@@ -574,7 +536,7 @@ print("PY_ADAPTER_OK")
             [System.IO.File]::WriteAllText($cfgPath, (($actCfg | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
 
             $locksDir = "${ramDrive}:\tests\.locks"
-            $userKey = Get-SanitizedCrbUserKey
+            $userKey = Get-AgyTestSanitizedUserKey
             $userTestsDir = "${ramDrive}:\tests\$userKey"
             $demoRunDir = Join-Path $userTestsDir "demo-status-run"
             $pinnedRunDir = Join-Path $userTestsDir "demo-pinned-run"
@@ -661,7 +623,7 @@ print("PY_ADAPTER_OK")
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'BuildEnvConfig'
+    Invoke-RegisteredTestCases -Salt 'BuildEnvConfig'
 }
 finally {
     foreach ($p in $spawnedBewProcs) {
@@ -678,4 +640,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "BuildEnv Config"
+Complete-TestSuite -SuiteName "BuildEnv Config"

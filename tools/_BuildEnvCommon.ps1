@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 # Thin backward-compatible facade loading _RamBuildCommon + build-env modules in deterministic order.
 if ((-not (Test-Path -LiteralPath "Variable:\script:CrbRamCommonLoaded")) -or
-    (-not (Test-Path -LiteralPath "Function:\Get-CrbJsonPropertyValue"))) {
+    (-not (Test-Path -LiteralPath "Function:\Get-CrbDataDir"))) {
     . (Join-Path $PSScriptRoot "_RamBuildCommon.ps1")
 }
 

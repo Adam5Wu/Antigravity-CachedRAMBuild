@@ -473,10 +473,10 @@ function Get-InstalledAimBinarySnapshot {
             throw "Unsafe installed AIM binary '$($fi.FullName)': ReparsePoint detected."
         }
         $key = $fi.Name.ToLowerInvariant()
-        $files[$key] = Get-FileSha256Hex -FilePath $fi.FullName
+        $files[$key] = Get-AgySha256Hex -FilePath $fi.FullName -UpperCase
     }
 
-    $files['driver:phdskmnt.sys'] = Get-FileSha256Hex -FilePath $resolvedDriver
+    $files['driver:phdskmnt.sys'] = Get-AgySha256Hex -FilePath $resolvedDriver -UpperCase
 
     $manifestSha256 = Get-CanonicalAimManifestSha256 -Files $files
 
@@ -915,10 +915,10 @@ function Get-AimTrustInstalledScan {
 
         $actualFiles = @{}
         foreach ($fi in $nonReparseAimFiles) {
-            $actualFiles[$fi.Name.ToLowerInvariant()] = Get-FileSha256Hex -FilePath $fi.FullName
+            $actualFiles[$fi.Name.ToLowerInvariant()] = Get-AgySha256Hex -FilePath $fi.FullName -UpperCase
         }
         if ($driverFileSafe) {
-            $actualFiles['driver:phdskmnt.sys'] = Get-FileSha256Hex -FilePath $resolvedDriver
+            $actualFiles['driver:phdskmnt.sys'] = Get-AgySha256Hex -FilePath $resolvedDriver -UpperCase
         }
 
         if ($actualFiles.Count -gt 0) {
@@ -1332,10 +1332,10 @@ function Invoke-InspectAimCab {
         foreach ($fi in $rootInfo.GetFiles('*', [System.IO.SearchOption]::TopDirectoryOnly)) {
             $ext = $fi.Extension.ToLowerInvariant()
             if ($ext -ne '.exe' -and $ext -ne '.dll') { continue }
-            $actualFiles[$fi.Name.ToLowerInvariant()] = Get-FileSha256Hex -FilePath $fi.FullName
+            $actualFiles[$fi.Name.ToLowerInvariant()] = Get-AgySha256Hex -FilePath $fi.FullName -UpperCase
         }
         if ([System.IO.File]::Exists($driverPath)) {
-            $actualFiles['driver:phdskmnt.sys'] = Get-FileSha256Hex -FilePath $driverPath
+            $actualFiles['driver:phdskmnt.sys'] = Get-AgySha256Hex -FilePath $driverPath -UpperCase
         }
 
         if ($actualFiles.Count -gt 0) {

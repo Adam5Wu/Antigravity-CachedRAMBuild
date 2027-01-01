@@ -720,12 +720,19 @@ export function createRenderController(state, dock, modals, settings) {
       }
       const delBtn = doc.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
+      delBtn.className = b.isOrphan === true ? 'btn secondary compact-btn' : 'btn secondary compact-btn agy-confirm-btn';
       delBtn.dataset.role = 'delete';
       delBtn.setAttribute('data-role', 'delete');
       delBtn.dataset.baseDisabled = b.locked ? '1' : '0';
       delBtn.disabled = b.locked || isViewLocked();
-      delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
+      if (b.isOrphan === true) {
+        delBtn.textContent = 'Delete';
+        delBtn.title = 'Delete orphaned build directory';
+      } else {
+        delBtn.setAttribute('data-arm-tone', 'warning');
+        delBtn.title = 'Delete cached build directory (click twice to confirm)';
+        delBtn.innerHTML = '<span class="agy-confirm-progress"></span><span class="agy-confirm-label" data-idle-label="Delete" data-confirm-label="Confirm">Delete</span>';
+      }
       delBtn.addEventListener('click', () => {
         const execDelete = () => {
           const buildLabel = b.worktreeId ? `${b.name} / ${b.worktreeId}` : b.name;
@@ -797,12 +804,14 @@ export function createRenderController(state, dock, modals, settings) {
       actions.className = 'item-actions';
       const delBtn = doc.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
+      delBtn.className = 'btn secondary compact-btn agy-confirm-btn';
+      delBtn.setAttribute('data-arm-tone', 'warning');
       delBtn.dataset.role = 'delete';
       delBtn.setAttribute('data-role', 'delete');
       delBtn.dataset.baseDisabled = p.locked ? '1' : '0';
       delBtn.disabled = p.locked || isViewLocked();
-      delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
+      delBtn.title = 'Delete plugin RAMDisk data (click twice to confirm)';
+      delBtn.innerHTML = '<span class="agy-confirm-progress"></span><span class="agy-confirm-label" data-idle-label="Delete" data-confirm-label="Confirm">Delete</span>';
       delBtn.addEventListener('click', () => {
         handleTwoClickConfirm(delBtn, 'delete-plugin', p.pluginName, () => {
           runOperation(
@@ -987,13 +996,15 @@ export function createRenderController(state, dock, modals, settings) {
 
           const delBtn = doc.createElement('button');
           delBtn.type = 'button';
-          delBtn.className = 'btn secondary compact-btn crb-confirm-btn';
+          delBtn.className = 'btn secondary compact-btn agy-confirm-btn';
+          delBtn.setAttribute('data-arm-tone', 'warning');
           delBtn.dataset.role = 'delete';
           delBtn.setAttribute('data-role', 'delete');
           const baseDisabled = Boolean(isRunning || !t.currentUser || scan.hasUnresolvedTestLocks || !t.runDir);
           delBtn.dataset.baseDisabled = baseDisabled ? '1' : '0';
           delBtn.disabled = baseDisabled || isViewLocked();
-          delBtn.innerHTML = '<span class="crb-confirm-progress"></span><span class="crb-confirm-label" data-idle-label="Delete">Delete</span>';
+          delBtn.title = 'Delete cached test run (click twice to confirm)';
+          delBtn.innerHTML = '<span class="agy-confirm-progress"></span><span class="agy-confirm-label" data-idle-label="Delete" data-confirm-label="Confirm">Delete</span>';
           delBtn.addEventListener('click', () => {
             if (!t.runDir) return;
             handleTwoClickConfirm(delBtn, 'delete-test-run', t.runDir, () => {

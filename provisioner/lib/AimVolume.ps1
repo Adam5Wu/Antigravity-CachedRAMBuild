@@ -40,152 +40,6 @@ $script:AimUnprefixedDiskValueNames = @(
 # Volume Data, Migration Staging, Robocopy & Commit Headroom Helpers
 # ==============================================================================
 
-function Get-CrbTestsRelPathFromTempRelPath {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$TempRelPath = ''
-    )
-
-    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
-    if ([string]::IsNullOrWhiteSpace($relTemp)) {
-        return 'tests'
-    }
-    $parentSeg = [System.IO.Path]::GetDirectoryName($relTemp)
-    if ([string]::IsNullOrWhiteSpace($parentSeg)) {
-        return 'tests'
-    }
-    return [System.IO.Path]::Combine($parentSeg, 'tests')
-}
-
-function Test-VolumeHasUserData {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$DriveLetter,
-
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$TempRelPath = ''
-    )
-
-    $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
-    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
-    $testsRelPath = Get-CrbTestsRelPathFromTempRelPath -TempRelPath $relTemp
-    $rootPath = "${upper}:\"
-    if (-not [System.IO.Directory]::Exists($rootPath)) {
-        return $false
-    }
-
-    $excludedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    [void]$excludedDirs.Add("${upper}:\System Volume Information")
-    [void]$excludedDirs.Add("${upper}:\`$RECYCLE.BIN")
-    if (-not [string]::IsNullOrWhiteSpace($relTemp)) {
-        [void]$excludedDirs.Add("${upper}:\${relTemp}")
-    }
-    [void]$excludedDirs.Add("${upper}:\${testsRelPath}")
-
-    $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
-    $stack.Push((New-Object System.IO.DirectoryInfo($rootPath)))
-
-    while ($stack.Count -gt 0) {
-        $dir = $stack.Pop()
-        $entries = $null
-        try {
-            $entries = $dir.GetFileSystemInfos()
-        }
-        catch {
-            continue
-        }
-
-        foreach ($item in @($entries)) {
-            if ($null -eq $item) { continue }
-            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                continue
-            }
-
-            if ($item -is [System.IO.DirectoryInfo]) {
-                $normDir = $item.FullName.TrimEnd('\')
-                if ($excludedDirs.Contains($normDir)) {
-                    continue
-                }
-                $stack.Push($item)
-            }
-            elseif ($item -is [System.IO.FileInfo]) {
-                return $true
-            }
-        }
-    }
-
-    return $false
-}
-
-function Get-SpareTempDriveLetter {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyCollection()]
-        [string[]]$ExcludeLetters = @()
-    )
-
-    Initialize-DosDeviceQueryType
-
-    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    [void]$used.Add('C')
-    foreach ($ex in @($ExcludeLetters)) {
-        if (-not [string]::IsNullOrWhiteSpace($ex) -and ($ex -match '\A[A-Za-z]\z')) {
-            [void]$used.Add($ex.ToUpperInvariant())
-        }
-    }
-    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
-        if ($null -ne $d -and $d.Name -match '\A([A-Za-z]):') {
-            [void]$used.Add($matches[1].ToUpperInvariant())
-        }
-    }
-    try {
-        if (Test-Path -LiteralPath 'HKCU:\Network') {
-            foreach ($nk in @(Get-ChildItem -LiteralPath 'HKCU:\Network' -ErrorAction SilentlyContinue)) {
-                if ($nk.PSChildName -match '\A[A-Za-z]\z') {
-                    [void]$used.Add($nk.PSChildName.ToUpperInvariant())
-                }
-            }
-        }
-    }
-    catch {}
-    try {
-        Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:AimRegSubKey -Callback {
-            param($baseKey, $aimKey)
-            if ($null -eq $aimKey) { return }
-            foreach ($vn in @($aimKey.GetValueNames())) {
-                if ($vn -match '\A([A-Za-z])_WantedDrive\z') {
-                    [void]$used.Add($matches[1].ToUpperInvariant())
-                }
-                elseif ($vn -eq 'WantedDrive') {
-                    $code = 0
-                    if ([int]::TryParse([string]$aimKey.GetValue($vn, ''), [ref]$code) -and $code -ge 65 -and $code -le 90) {
-                        [void]$used.Add(([char]$code).ToString().ToUpperInvariant())
-                    }
-                }
-            }
-        } | Out-Null
-    }
-    catch {}
-
-    $buf = New-Object char[] 512
-    for ($code = [int][char]'Z'; $code -ge [int][char]'A'; $code--) {
-        $cand = [string][char]$code
-        if ($used.Contains($cand)) { continue }
-        if ([CrbProvDosDeviceQuery]::QueryDosDeviceW("${cand}:", $buf, [uint32]$buf.Length) -eq 0) {
-            return $cand
-        }
-    }
-
-    throw 'No spare drive letter is available for temporary migration RAMDisk.'
-}
-
 function Assert-SafeOnDiskStagingDir {
     [CmdletBinding()]
     param(
@@ -2899,7 +2753,7 @@ function Invoke-AimActionRebuild {
     $preserveStagingOnExit = $false
 
     try {
-        $hasUserData = ($MigrationMode -ne 'None') -and [System.IO.Directory]::Exists("${oldUpper}:\") -and (Test-VolumeHasUserData -DriveLetter $oldUpper -TempRelPath $oldRelTemp)
+        $hasUserData = ($MigrationMode -ne 'None') -and [System.IO.Directory]::Exists("${oldUpper}:\") -and (Measure-VolumeUserData -DriveLetter $oldUpper -TempRelPath $oldRelTemp -StopAtFirstFile).HasUserData
         if ($MigrationMode -eq 'OnDisk' -and $hasUserData -and [string]::IsNullOrWhiteSpace($StagingDir)) {
             throw "-StagingDir is required when -MigrationMode OnDisk is used and user data exists on ${oldUpper}:\."
         }
@@ -3035,12 +2889,6 @@ function Invoke-AimActionApplyInPlaceSettings {
         [hashtable]$BoundParams = @{},
 
         [Parameter(Mandatory = $false)]
-        [switch]$ApplyLabel,
-
-        [Parameter(Mandatory = $false)]
-        [switch]$ApplyDefenderExclusion,
-
-        [Parameter(Mandatory = $false)]
         [AllowEmptyString()]
         [AllowNull()]
         [string]$TargetNewTempRelPath = $null,
@@ -3069,8 +2917,8 @@ function Invoke-AimActionApplyInPlaceSettings {
     $null = Assert-ValidUserSid -Sid $UserSid
 
     $hasBound = ($null -ne $BoundParams -and $BoundParams.Count -gt 0)
-    $doLabel = [bool]$ApplyLabel -or ($hasBound -and $BoundParams.ContainsKey('Label'))
-    $doDefender = [bool]$ApplyDefenderExclusion -or ($hasBound -and $BoundParams.ContainsKey('SetDefenderExclusion'))
+    $doLabel = ($hasBound -and $BoundParams.ContainsKey('Label'))
+    $doDefender = ($hasBound -and $BoundParams.ContainsKey('SetDefenderExclusion'))
     $oldRelTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
     $hasNewTarget = $PSBoundParameters.ContainsKey('TargetNewTempRelPath') -or
         ($hasBound -and $BoundParams.ContainsKey('NewTempRelPath')) -or
@@ -3203,7 +3051,7 @@ function Invoke-AimActionMoveDriveLetter {
         return 0
     }
 
-    if ([System.IO.Directory]::Exists("${oldUpper}:\") -and (Test-VolumeHasUserData -DriveLetter $oldUpper -TempRelPath $oldRelTemp)) {
+    if ([System.IO.Directory]::Exists("${oldUpper}:\") -and (Measure-VolumeUserData -DriveLetter $oldUpper -TempRelPath $oldRelTemp -StopAtFirstFile).HasUserData) {
         $xdArray = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $oldUpper -TempRelPath $oldRelTemp)
         try {
             Invoke-RobocopyMirror -SourceDir "${oldUpper}:\" -DestDir "${newUpper}:\" -ExcludeDirs $xdArray -CopySecurity | Out-Null

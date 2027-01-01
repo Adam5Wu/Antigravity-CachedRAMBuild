@@ -1,13 +1,13 @@
 import { apiFetch as sharedApiFetch, apiPostJson as sharedApiPostJson } from '../../../shared/ui/sidecarClient.js';
 import { syncThemeScheme as sharedSyncThemeScheme } from '../../../shared/ui/themeSync.js';
-import { TwoClickArmController } from '../../../shared/ui/twoClickArm.js';
+import { createTwoClickButtonManager as sharedCreateTwoClickButtonManager } from '../../../shared/ui/twoClickArm.js';
 
 /*
  * Cached RAM Build Side Pane — Shared State, API Helpers & Formatters.
  */
 
-export const CONFIRM_GUARD_MS = 250;
-export const CONFIRM_TIMEOUT_MS = 1500;
+const CONFIRM_GUARD_MS = 250;
+const CONFIRM_TIMEOUT_MS = 1500;
 export const DOCK_JOB_AUTOCLOSE_MS = 5000;
 export const COMPACT_SUCCESS_AUTOCLOSE_MS = 3600;
 export const DELAYED_PROGRESS_MS = 200;
@@ -79,16 +79,7 @@ export function formatBlockSizeShort(exp) {
   return `${bytes} B`;
 }
 
-function restoreConfirmButtonVisual(btn, origLabel) {
-  if (!btn) return;
-  btn.classList.remove('armed');
-  const lbl = btn.querySelector('.crb-confirm-label');
-  if (lbl && origLabel) {
-    lbl.textContent = origLabel;
-  }
-}
-
-export function createStateContext(env = globalThis) {
+export function createStateContext(env = globalThis, { createTwoClickButtonManager = sharedCreateTwoClickButtonManager } = {}) {
   const doc = env?.document;
   const $ = (id) => doc?.getElementById(id) ?? null;
 
@@ -125,82 +116,59 @@ export function createStateContext(env = globalThis) {
     type,
   }));
 
-  const confirmArm = new TwoClickArmController({
+  const confirmManager = createTwoClickButtonManager({
     ttlMs: CONFIRM_TIMEOUT_MS,
     guardMs: CONFIRM_GUARD_MS,
+    exclusive: true,
     now: typeof env?.now === 'function' ? env.now : () => (env?.Date ?? Date).now(),
+    isBusy: () => ui.actionBusy,
     onArm(slotKey, ctx) {
       const p = ctx?.payload || {};
-      const btn = p.btn;
-      if (!btn) return;
-      const lbl = btn.querySelector('.crb-confirm-label');
-      if (lbl) {
-        if (lbl.dataset && !lbl.dataset.idleLabel) lbl.dataset.idleLabel = p.origLabel;
-        lbl.textContent = 'Confirm';
-      }
-      btn.classList.remove('armed');
-      void btn.offsetWidth;
-      btn.classList.add('armed');
       ui.armedConfirm = {
-        el: btn,
+        el: p.btn,
         role: p.role,
         key: p.key,
         slotKey,
-        origLabel: p.origLabel,
         armedAt: ctx.armedAt,
       };
     },
-    onExpire(slotKey, ctx) {
-      const p = ctx?.payload || {};
-      restoreConfirmButtonVisual(p.btn, p.origLabel);
+    onExpire(slotKey) {
       if (ui.armedConfirm?.slotKey === slotKey) {
         ui.armedConfirm = null;
       }
     },
-    onCancel(slotKey, ctx) {
-      const p = ctx?.payload || {};
-      restoreConfirmButtonVisual(p.btn, p.origLabel);
+    onCancel(slotKey) {
       if (ui.armedConfirm?.slotKey === slotKey) {
         ui.armedConfirm = null;
       }
     },
-    onConfirm(slotKey, ctx) {
-      const p = ctx?.payload || {};
-      restoreConfirmButtonVisual(p.btn, p.origLabel);
+    onConfirm(slotKey) {
       if (ui.armedConfirm?.slotKey === slotKey) {
         ui.armedConfirm = null;
       }
-      p.onConfirmed?.();
     },
   });
 
   function disarmConfirm() {
     if (!ui.armedConfirm) return;
     const slotKey = ui.armedConfirm.slotKey;
+    ui.armedConfirm = null;
     if (slotKey) {
-      confirmArm.cancel(slotKey, 'disarm');
-    }
-    if (ui.armedConfirm) {
-      restoreConfirmButtonVisual(ui.armedConfirm.el, ui.armedConfirm.origLabel);
-      ui.armedConfirm = null;
+      confirmManager.disarm(slotKey, 'disarm');
+    } else {
+      confirmManager.disarmAll('disarm');
     }
   }
 
   function handleTwoClickConfirm(btn, role, key, onConfirmed) {
     if (!btn || btn.disabled || ui.actionBusy) return;
     const slotKey = `${role}\0${key}`;
-    if (ui.armedConfirm && ui.armedConfirm.slotKey !== slotKey) {
-      disarmConfirm();
-    }
-    const lbl = btn.querySelector('.crb-confirm-label');
-    const origLabel =
-      ui.armedConfirm && ui.armedConfirm.slotKey === slotKey
-        ? ui.armedConfirm.origLabel
-        : lbl
-          ? lbl.textContent
-          : btn.textContent;
-    confirmArm.trigger(slotKey, {
-      payload: { btn, role, key, origLabel, onConfirmed },
+    confirmManager.triggerButton(btn, slotKey, {
+      armedLabel: 'Confirm',
+      payload: { btn, role, key },
+      onConfirm: () => {
+        onConfirmed?.();
+      },
     });
   }
 
@@ -220,6 +188,6 @@ export function createStateContext(env = globalThis) {
     apiPostJson: (path, payload = {}, signal = undefined) => sharedApiPostJson(path, payload, signal, env),
     disarmConfirm,
     handleTwoClickConfirm,
-    destroy: () => confirmArm.destroy(),
+    destroy: () => confirmManager.destroy(),
   };
 }

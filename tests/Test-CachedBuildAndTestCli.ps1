@@ -16,10 +16,10 @@ $buildEnvScript = Join-Path $toolsDir "_BuildEnvCommon.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
 . (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -57,37 +57,10 @@ try {
     $csProbeExe = $probeInfo.Path
 
     function Reset-BewCaseState {
-        $dataDirLocal = Get-CrbDataDir
-        $cfgLocal = Join-Path $dataDirLocal "config.json"
-        $projJsonLocal = Get-CrbProjectsPath
-        foreach ($p in @($cfgLocal, $projJsonLocal)) {
-            if ([System.IO.File]::Exists($p)) {
-                [System.IO.File]::Delete($p)
-            }
-        }
-        if ([System.IO.Directory]::Exists($projRoot)) {
-            $di = New-Object System.IO.DirectoryInfo($projRoot)
-            foreach ($sub in $di.GetDirectories()) {
-                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    [System.IO.Directory]::Delete($sub.FullName, $false)
-                }
-            }
-            foreach ($subName in @("platformio.ini")) {
-                $sp = Join-Path $projRoot $subName
-                if ([System.IO.File]::Exists($sp)) {
-                    [System.IO.File]::Delete($sp)
-                }
-            }
-        }
-        foreach ($top in @("builds", "cache", "plugins", "temp", "tests")) {
-            $ramSub = "${ramDrive}:\$top"
-            if (Test-PathEntryExists -Path $ramSub) {
-                Remove-DirectoryTreeSafe -Path $ramSub
-            }
-        }
+        Reset-CrbTestCaseState -RamDrive $ramDrive -ProjectPaths @($projRoot) -CleanupFileNames @('platformio.ini')
     }
 
-    Assert-Test "10. Invoke-CachedBuild & Invoke-CachedTest MSVCRT args, Python/C# probes, TEMP redirection & LASTEXITCODE" {
+    Register-TestCase "10. Invoke-CachedBuild & Invoke-CachedTest MSVCRT args, Python/C# probes, TEMP redirection & LASTEXITCODE" {
         $buildProbePy = Join-Path $testRoot "argv_probe_10.py"
         $testProbePy = Join-Path $testRoot "ct_probe_14a.py"
         $fakeOrigTemp = Join-Path $testRoot "orig_temp_14a"
@@ -103,7 +76,7 @@ try {
             $cfgPath = Join-Path $dataDir "config.json"
             Write-TestConfig -ConfigPath $cfgPath -State "active" -DriveLetter $ramDrive -PioLibDepsPoolEnabled $false
             $locksDir = "${ramDrive}:\tests\.locks"
-            $userKey = Get-SanitizedCrbUserKey
+            $userKey = Get-AgyTestSanitizedUserKey
             $userTestsDir = "${ramDrive}:\tests\$userKey"
             [System.IO.Directory]::CreateDirectory($locksDir) | Out-Null
 
@@ -217,7 +190,7 @@ exit 0
         }
     }
 
-    Assert-Test "14b. Invoke-CachedTest.ps1 -NoRamTemp & re-entrancy" {
+    Register-TestCase "14b. Invoke-CachedTest.ps1 -NoRamTemp & re-entrancy" {
         $case14Root = Join-Path $testRoot ("cached_test_14b_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         $fakeOrigTemp = Join-Path $case14Root "orig_temp"
         $probePy = Join-Path $case14Root "probe_ct.py"
@@ -305,7 +278,7 @@ exit 0
             $pctJson = ($b3 -split "`r?`n" | Where-Object { $_.Trim() -match '^\{.*\}$' } | Select-Object -Last 1) | ConvertFrom-Json
             $diPct = New-Object System.IO.DriveInfo("${ramDrive}:\")
             $freePct = if ($diPct.TotalSize -gt 0) { (100.0 * [double]$diPct.AvailableFreeSpace) / [double]$diPct.TotalSize } else { 0.0 }
-            $userTestsDirPct = Join-Path "${ramDrive}:\tests" (Get-SanitizedCrbUserKey)
+            $userTestsDirPct = Join-Path "${ramDrive}:\tests" (Get-AgyTestSanitizedUserKey)
             if ($freePct -ge 5.0) {
                 Assert-True ($pctJson.TEMP.StartsWith("${userTestsDirPct}\CtPctDefault-", [System.StringComparison]::OrdinalIgnoreCase)) "Omitted -MinFreeMB must activate RAM scratch when freePct ($freePct) >= 5%: $($pctJson.TEMP)"
             } else {
@@ -332,18 +305,18 @@ exit 0
         }
     }
 
-    Assert-Test "14c. CLI parameter contracts (-MemWarmupMinMB / -MemWarmupTriggerMB alias & Invoke-CachedTest estimation flags)" {
+    Register-TestCase "14c. CLI parameter contracts (-MemWarmupMinMB & Invoke-CachedTest estimation flags)" {
         $invokeScript = Join-Path $toolsDir "Invoke-CachedBuild.ps1"
         $invokeTestScript = Join-Path $toolsDir "Invoke-CachedTest.ps1"
 
         $buildCmd = Get-Command $invokeScript
         Assert-True ($buildCmd.Parameters.ContainsKey('MemWarmupMinMB')) "Invoke-CachedBuild.ps1 must expose -MemWarmupMinMB"
-        Assert-True (-not $buildCmd.Parameters.ContainsKey('MemWarmupTriggerMB')) "Invoke-CachedBuild.ps1 must not expose -MemWarmupTriggerMB as a separate parameter"
-        Assert-True ($buildCmd.Parameters['MemWarmupMinMB'].Aliases -contains 'MemWarmupTriggerMB') "Invoke-CachedBuild.ps1 -MemWarmupMinMB must keep MemWarmupTriggerMB alias"
+        Assert-True (-not $buildCmd.Parameters.ContainsKey('MemWarmupTriggerMB')) "Invoke-CachedBuild.ps1 must not expose -MemWarmupTriggerMB"
+        Assert-True ($buildCmd.Parameters['MemWarmupMinMB'].Aliases -notcontains 'MemWarmupTriggerMB') "Invoke-CachedBuild.ps1 -MemWarmupMinMB must remove retired MemWarmupTriggerMB alias"
 
         $initCmd = Get-Command 'Initialize-ProjectBuildEnv'
         Assert-True ($initCmd.Parameters.ContainsKey('MemWarmupMinMB')) "Initialize-ProjectBuildEnv must expose -MemWarmupMinMB"
-        Assert-True ($initCmd.Parameters['MemWarmupMinMB'].Aliases -contains 'MemWarmupTriggerMB') "Initialize-ProjectBuildEnv -MemWarmupMinMB must keep MemWarmupTriggerMB alias"
+        Assert-True ($initCmd.Parameters['MemWarmupMinMB'].Aliases -notcontains 'MemWarmupTriggerMB') "Initialize-ProjectBuildEnv -MemWarmupMinMB must remove retired MemWarmupTriggerMB alias"
 
         $testCmd = Get-Command $invokeTestScript
         foreach ($pName in @('EstimatedRamDiskMB', 'AdditionalRamTargetMB', 'AdditionalRamMinMB', 'SkipMemWarmup', 'AlwaysClean')) {
@@ -361,13 +334,10 @@ exit 0
             $aliasRes = Invoke-InProcessPowerShell -ScriptText @"
 `$ErrorActionPreference = 'Stop'
 & '$invokeScript' -ProjectPath '$projRoot' -MemWarmupMinMB 512 -SkipMemWarmup -- '$pyExe' '$probePy' 'min'
-if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }
-& '$invokeScript' -ProjectPath '$projRoot' -MemWarmupTriggerMB 512 -SkipMemWarmup -- '$pyExe' '$probePy' 'trig'
 exit `$LASTEXITCODE
 "@
-            Assert-Equal $aliasRes.ExitCode 0 "Invoke-CachedBuild -MemWarmupMinMB / -MemWarmupTriggerMB alias invocation failed: $($aliasRes.Output)"
+            Assert-Equal $aliasRes.ExitCode 0 "Invoke-CachedBuild -MemWarmupMinMB invocation failed: $($aliasRes.Output)"
             Assert-True ($aliasRes.Output -match 'ALIAS_PROBE_min') "Missing ALIAS_PROBE_min output: $($aliasRes.Output)"
-            Assert-True ($aliasRes.Output -match 'ALIAS_PROBE_trig') "Missing ALIAS_PROBE_trig output: $($aliasRes.Output)"
         }
         finally {
             Remove-Item -LiteralPath $probePy -Force -ErrorAction SilentlyContinue
@@ -375,12 +345,12 @@ exit `$LASTEXITCODE
         }
     }
 
-    Assert-Test "14d. Invoke-CachedTest.ps1 default keep-on-failure retention vs AGY_TEST_ALWAYS_CLEAN=1" {
+    Register-TestCase "14d. Invoke-CachedTest.ps1 default keep-on-failure retention vs AGY_TEST_ALWAYS_CLEAN=1" {
         $invokeTestScript = Join-Path $toolsDir "Invoke-CachedTest.ps1"
         $dataDir = Get-CrbDataDir
         $cfgPath = Join-Path $dataDir "config.json"
         $locksDir = "${ramDrive}:\tests\.locks"
-        $userKey = Get-SanitizedCrbUserKey
+        $userKey = Get-AgyTestSanitizedUserKey
         $userTestsDir = "${ramDrive}:\tests\$userKey"
         $fakeOrigTemp = Join-Path $testRoot "orig_temp_14d"
         [System.IO.Directory]::CreateDirectory($fakeOrigTemp) | Out-Null
@@ -465,7 +435,7 @@ exit `$LASTEXITCODE
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'CachedBuildAndTestCli'
+    Invoke-RegisteredTestCases -Salt 'CachedBuildAndTestCli'
 }
 finally {
     if ($substMapped) {
@@ -485,4 +455,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "CachedBuild & CachedTest CLI"
+Complete-TestSuite -SuiteName "CachedBuild & CachedTest CLI"

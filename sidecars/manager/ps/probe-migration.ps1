@@ -15,6 +15,15 @@ if ([System.IO.File]::Exists($warmupPs)) {
 }
 
 $argsObj = Get-CrbPsArgs -Optional
+$readOnlyLibDir = [string](Get-AgyPropertyValue -Object $argsObj -Name 'readOnlyLibDir' -Default '' -TrimString)
+$resolved = Resolve-CrbReadOnlyProvisionerPaths -ReadOnlyLibDir $readOnlyLibDir
+
+$psPrimitivesPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\PsPrimitives.ps1'))
+if ((-not (Get-Command 'Get-AgySha256Hex' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($psPrimitivesPs)) {
+    . $psPrimitivesPs
+}
+. (Join-Path $resolved.ReadOnlyLibDir 'AimReadOnlyCommon.ps1')
+. (Join-Path $resolved.ReadOnlyLibDir 'AimDiscovery.ps1')
 
 if (-not ('CrbMigrationProbe' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -23,9 +32,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 public static class CrbMigrationProbe {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint QueryDosDeviceW(string lpDeviceName, StringBuilder lpTargetPath, uint ucchMax);
-
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern IntPtr CreateFileW(
         string lpFileName,
@@ -81,24 +87,24 @@ public static class CrbMigrationProbe {
 '@
 }
 
-$rawCurr = [string](Get-CrbPsProp -Object $argsObj -Name 'currentDriveLetter' -Default '')
+$rawCurr = [string](Get-AgyPropertyValue -Object $argsObj -Name 'currentDriveLetter' -Default '')
 $currentDriveUpper = if ($rawCurr.Trim() -match '^([A-Za-z])$') { $Matches[1].ToUpperInvariant() } else { '' }
 
-$rawTarget = [string](Get-CrbPsProp -Object $argsObj -Name 'targetDriveLetter' -Default '')
+$rawTarget = [string](Get-AgyPropertyValue -Object $argsObj -Name 'targetDriveLetter' -Default '')
 $targetDriveUpper = if ($rawTarget.Trim() -match '^([A-Za-z])$') { $Matches[1].ToUpperInvariant() } else { $currentDriveUpper }
 
 $newSizeGB = 4
-[void][int]::TryParse([string](Get-CrbPsProp -Object $argsObj -Name 'sizeGB' -Default 4), [ref]$newSizeGB)
+[void][int]::TryParse([string](Get-AgyPropertyValue -Object $argsObj -Name 'sizeGB' -Default 4), [ref]$newSizeGB)
 if ($newSizeGB -lt 1) { $newSizeGB = 1 }
 
-$dynRaw = Get-CrbPsProp -Object $argsObj -Name 'dynamic' -Default $true
+$dynRaw = Get-AgyPropertyValue -Object $argsObj -Name 'dynamic' -Default $true
 $dynamic = [bool]$dynRaw
 
-$isDriverUpgradeRaw = Get-CrbPsProp -Object $argsObj -Name 'isDriverUpgrade' -Default $false
+$isDriverUpgradeRaw = Get-AgyPropertyValue -Object $argsObj -Name 'isDriverUpgrade' -Default $false
 $isDriverUpgrade = [bool]$isDriverUpgradeRaw
 
 $minFreePct = 10
-$rawMinFreePct = Get-CrbPsProp -Object $argsObj -Name 'minFreePct' -Default $null
+$rawMinFreePct = Get-AgyPropertyValue -Object $argsObj -Name 'minFreePct' -Default $null
 if ($null -ne $rawMinFreePct -and -not ($rawMinFreePct -is [bool])) {
     $parsedMinFree = 0
     if ([int]::TryParse([string]$rawMinFreePct, [ref]$parsedMinFree) -and $parsedMinFree -ge 5 -and $parsedMinFree -le 20) {
@@ -106,65 +112,27 @@ if ($null -ne $rawMinFreePct -and -not ($rawMinFreePct -is [bool])) {
     }
 }
 
-$rootSubfolder = ([string](Get-CrbPsProp -Object $argsObj -Name 'rootSubfolder' -Default '')).Trim().Replace('/', '\').Trim('\')
-$tempRelArg = ([string](Get-CrbPsProp -Object $argsObj -Name 'tempRelPath' -Default '')).Trim().Replace('/', '\').Trim('\')
-$tempRelNorm = if (-not [string]::IsNullOrWhiteSpace($tempRelArg)) {
+$rootSubfolder = ([string](Get-AgyPropertyValue -Object $argsObj -Name 'rootSubfolder' -Default '')).Trim().Replace('/', '\').Trim('\')
+$tempRelArg = ([string](Get-AgyPropertyValue -Object $argsObj -Name 'tempRelPath' -Default '')).Trim().Replace('/', '\').Trim('\')
+$rawTempRel = if (-not [string]::IsNullOrWhiteSpace($tempRelArg)) {
     $tempRelArg
 } elseif (-not [string]::IsNullOrWhiteSpace($rootSubfolder)) {
     "$rootSubfolder\temp"
 } else {
     'temp'
 }
-$tempParent = if (-not [string]::IsNullOrWhiteSpace($tempRelNorm)) { [System.IO.Path]::GetDirectoryName($tempRelNorm) } else { '' }
-$testsRelNorm = if (-not [string]::IsNullOrWhiteSpace($tempParent)) {
-    "$tempParent\tests"
-} elseif (-not [string]::IsNullOrWhiteSpace($rootSubfolder)) {
-    "$rootSubfolder\tests"
-} else {
-    'tests'
+$tempRelNorm = Assert-SafeOptionalTempRelPath -TempRelPath $rawTempRel
+if ([string]::IsNullOrWhiteSpace($tempRelNorm)) {
+    $tempRelNorm = 'temp'
 }
 
 # 1. Unified hasUserData & userDataBytes measurement
 [int64]$userDataBytes = 0
 [int64]$userFileCount = 0
 if (-not [string]::IsNullOrWhiteSpace($currentDriveUpper)) {
-    $curRoot = "${currentDriveUpper}:\"
-    if ([System.IO.Directory]::Exists($curRoot)) {
-        $rootAttr = [System.IO.File]::GetAttributes($curRoot)
-        if (($rootAttr -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
-            $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
-            $stack.Push((New-Object System.IO.DirectoryInfo($curRoot)))
-            while ($stack.Count -gt 0) {
-                $dirInfo = $stack.Pop()
-                $entries = $null
-                try {
-                    $entries = $dirInfo.GetFileSystemInfos()
-                }
-                catch {
-                    continue
-                }
-                foreach ($ent in $entries) {
-                    if (($ent.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        continue
-                    }
-                    $relPath = $ent.FullName.Substring($curRoot.Length).TrimStart('\')
-                    if ($relPath.Equals('System Volume Information', [System.StringComparison]::OrdinalIgnoreCase) -or
-                        $relPath.Equals('$RECYCLE.BIN', [System.StringComparison]::OrdinalIgnoreCase) -or
-                        (-not [string]::IsNullOrEmpty($tempRelNorm) -and $relPath.Equals($tempRelNorm, [System.StringComparison]::OrdinalIgnoreCase)) -or
-                        (-not [string]::IsNullOrEmpty($testsRelNorm) -and $relPath.Equals($testsRelNorm, [System.StringComparison]::OrdinalIgnoreCase))) {
-                        continue
-                    }
-                    if ($ent -is [System.IO.DirectoryInfo]) {
-                        $stack.Push($ent)
-                    }
-                    elseif ($ent -is [System.IO.FileInfo]) {
-                        $userFileCount++
-                        $userDataBytes += [int64]$ent.Length
-                    }
-                }
-            }
-        }
-    }
+    $volUsage = Measure-VolumeUserData -DriveLetter $currentDriveUpper -TempRelPath $tempRelNorm
+    $userFileCount = [int64]$volUsage.FileCount
+    $userDataBytes = [int64]$volUsage.TotalBytes
 }
 
 $hasUserData = ($userFileCount -gt 0)
@@ -193,70 +161,15 @@ if ($vmDynamicMemoryEnabled) {
 }
 
 # 3. Spare tempRamDriveLetter scan (Z down to A)
-$occupied = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-[void]$occupied.Add('C')
-if (-not [string]::IsNullOrWhiteSpace($currentDriveUpper)) { [void]$occupied.Add($currentDriveUpper) }
-if (-not [string]::IsNullOrWhiteSpace($targetDriveUpper)) { [void]$occupied.Add($targetDriveUpper) }
-
-foreach ($ld in [System.Environment]::GetLogicalDrives()) {
-    if ($ld -match '^([A-Za-z]):') { [void]$occupied.Add($Matches[1].ToUpperInvariant()) }
-}
-try {
-    $netKey = Get-ChildItem 'HKCU:\Network' -ErrorAction SilentlyContinue
-    foreach ($nk in @($netKey)) {
-        $nName = [string]$nk.PSChildName
-        if ($nName -match '^([A-Za-z])$') { [void]$occupied.Add($Matches[1].ToUpperInvariant()) }
-    }
-} catch {}
-try {
-    $aimProps = Get-ItemProperty 'HKLM:\SOFTWARE\AIM-tk' -ErrorAction SilentlyContinue
-    if ($null -ne $aimProps) {
-        $wdProp = $aimProps.PSObject.Properties['WantedDrive']
-        if ($null -ne $wdProp -and $null -ne $wdProp.Value) {
-            $wdInt = 0
-            if ([int]::TryParse([string]$wdProp.Value, [ref]$wdInt) -and $wdInt -ge 65 -and $wdInt -le 90) {
-                [void]$occupied.Add(([string][char]$wdInt).ToUpperInvariant())
-            }
-        }
-        $rdProp = $aimProps.PSObject.Properties['RDMountPoint']
-        if ($null -ne $rdProp -and $null -ne $rdProp.Value -and ([string]$rdProp.Value -match '^([A-Za-z]):')) {
-            [void]$occupied.Add($Matches[1].ToUpperInvariant())
-        }
-        foreach ($prop in $aimProps.PSObject.Properties) {
-            if ($prop.Name -match '^([A-Za-z])_(?:WantedDrive|DriveSize)$') {
-                [void]$occupied.Add($Matches[1].ToUpperInvariant())
-            }
-        }
-    }
-} catch {}
-$dosSb = New-Object System.Text.StringBuilder 512
-foreach ($ch in ([char[]]'ABCDEFGHIJKLMNOPQRSTUVWXYZ')) {
-    if ([CrbMigrationProbe]::QueryDosDeviceW(($ch + ':'), $dosSb, 512) -gt 0) {
-        [void]$occupied.Add(([string]$ch).ToUpperInvariant())
-    }
-}
-
-$tempRamDriveLetter = $null
-foreach ($ch in ([char[]]'ZYXWVUTSRQPONMLKJIHGFEDCBA')) {
-    $candLtr = [string]$ch
-    if (-not $occupied.Contains($candLtr)) {
-        $tempRamDriveLetter = $candLtr
-        break
-    }
-}
+$excludeLetters = @($currentDriveUpper, $targetDriveUpper | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+$tempRamDriveLetter = Get-SpareTempDriveLetter -ExcludeLetters $excludeLetters -AllowNull
 
 # 4. Eligibility calculations
 $maxStaticSizeGB = 0
-[void][int]::TryParse([string](Get-CrbPsProp -Object $argsObj -Name 'maxStaticSizeGB' -Default 0), [ref]$maxStaticSizeGB)
+[void][int]::TryParse([string](Get-AgyPropertyValue -Object $argsObj -Name 'maxStaticSizeGB' -Default 0), [ref]$maxStaticSizeGB)
 if ($maxStaticSizeGB -le 0) {
-    try {
-        $osCim = Get-CimInstance -ClassName 'Win32_OperatingSystem' -ErrorAction SilentlyContinue
-        $freeVirtGB = if ($osCim -and $osCim.FreeVirtualMemory) { [math]::Floor(([int64]$osCim.FreeVirtualMemory * 1024) / 1GB) } else { [math]::Floor($freeCommitMB / 1024.0) }
-        $maxStaticSizeGB = [math]::Max(1, [int][math]::Floor($freeVirtGB * 0.75))
-    }
-    catch {
-        $maxStaticSizeGB = [math]::Max(1, [int][math]::Floor(($freeCommitMB / 1024.0) * 0.75))
-    }
+    $memSizing = Get-CrbSystemMemorySizing -FallbackFreeVirtGB ([math]::Floor($freeCommitMB / 1024.0))
+    $maxStaticSizeGB = [int]$memSizing.maxStaticSizeGB
 }
 
 $fitsStaticCap = $dynamic -or ($newSizeGB -le $maxStaticSizeGB)

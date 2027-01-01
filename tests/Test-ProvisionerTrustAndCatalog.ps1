@@ -16,9 +16,9 @@ $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $script:IsCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
@@ -35,7 +35,7 @@ $origEnvCwd = [System.Environment]::CurrentDirectory
 try {
     $script:cliRunspaceSess = New-TestRunspaceSession
 
-    Assert-Test "1. Trusted catalog 20260420 default contract, v1.3.0 parameter validation matrix & removal of legacy symbols" {
+    Register-TestCase "1. Trusted catalog 20260420 default contract, v1.3.0 parameter validation matrix & removal of legacy symbols" {
         $cat = Get-TrustedAimCatalog
         $defRel = $cat.releases[[string]$cat.defaultVersion]
         Assert-Equal $defRel.version '20260420' "Default catalog release must be 20260420"
@@ -52,7 +52,7 @@ try {
 
         $dummyPkg = Join-Path $testRoot "param_matrix_dummy.zip"
         [System.IO.File]::WriteAllText($dummyPkg, "dummy-pkg")
-        $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
+        $dummySha = Get-AgySha256Hex -FilePath $dummyPkg
         $otherDigest = ("a" * 64)
 
         $rUnpinNoPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-AllowUnpinnedInstaller")
@@ -103,7 +103,7 @@ Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
         Assert-True ($rUninstFalseRef.Output -match 'UNINSTALL_FALSE_REFRESH_REJECTED_OK') "Expected UNINSTALL_FALSE_REFRESH_REJECTED_OK"
     }
 
-    Assert-Test "2. Ancestor-aware Assert-AdminOnlyStagingBase, hash-after-stage TOCTOU, Assert-SafeExtractedTree & multi-version catalog zip->cab" {
+    Register-TestCase "2. Ancestor-aware Assert-AdminOnlyStagingBase, hash-after-stage TOCTOU, Assert-SafeExtractedTree & multi-version catalog zip->cab" {
         $userTempDir = Join-Path $testRoot "user_writable_stage"
         [System.IO.Directory]::CreateDirectory($userTempDir) | Out-Null
         Assert-Equal (Test-AdminOnlyDirectoryAcl -Path $userTempDir) $false "User-writable temp must fail Test-AdminOnlyDirectoryAcl"
@@ -264,17 +264,38 @@ Write-Output 'UNINSTALL_FALSE_REFRESH_REJECTED_OK'
         finally {
             $zipArch.Dispose()
         }
-        $synthSha = (Get-FileSha256Hex -FilePath $synthZip).ToLowerInvariant()
+        $synthSha = Get-AgySha256Hex -FilePath $synthZip
 
         $extractChild = Invoke-ProvisionerDotSourcedChild @"
 function Assert-AdminOnlyStagingBase { return '$testStageBase' }
 function Test-AimAuthenticodeSubject { param([string]`$FilePath, [string]`$ExpectedCommonName) }
 `$script:hashedPaths = New-Object System.Collections.Generic.List[string]
-`$origHashFn = (Get-Item Function:\Get-FileSha256Hex).ScriptBlock
-function Get-FileSha256Hex {
-    param([Parameter(Mandatory=`$true)][string]`$FilePath)
-    `$script:hashedPaths.Add(`$FilePath)
-    return (& `$origHashFn -FilePath `$FilePath)
+`$origHashFn = (Get-Item Function:\Get-AgySha256Hex).ScriptBlock
+function Get-AgySha256Hex {
+    [CmdletBinding(DefaultParameterSetName = 'Text')]
+    param(
+        [Parameter(Mandatory = `$true, ParameterSetName = 'Text', Position = 0)]
+        [AllowEmptyString()]
+        [string]`$Text,
+
+        [Parameter(Mandatory = `$true, ParameterSetName = 'Bytes')]
+        [AllowEmptyCollection()]
+        [byte[]]`$Bytes,
+
+        [Parameter(Mandatory = `$true, ParameterSetName = 'FilePath')]
+        [string]`$FilePath,
+
+        [Parameter(Mandatory = `$false)]
+        [ValidateRange(1, 64)]
+        [int]`$HexLength = 64,
+
+        [Parameter(Mandatory = `$false)]
+        [switch]`$UpperCase
+    )
+    if (`$PSCmdlet.ParameterSetName -eq 'FilePath') {
+        `$script:hashedPaths.Add(`$FilePath)
+    }
+    return (& `$origHashFn @PSBoundParameters)
 }
 
 `$failedUnpinned = `$false
@@ -340,7 +361,7 @@ Write-Output 'SYNTH_EXTRACT_OK'
         Assert-True ($extractChild.Output -match 'SYNTH_EXTRACT_OK') "Expected SYNTH_EXTRACT_OK"
     }
 
-    Assert-Test "3. Canonical manifest digest & HKCU TrustedAimDigests CRUD (TrustSource enum, Files subkey, Remove)" {
+    Register-TestCase "3. Canonical manifest digest & HKCU TrustedAimDigests CRUD (TrustSource enum, Files subkey, Remove)" {
         $aimFakeDir = Join-Path $testRoot "fake_aim_manifest"
         $drvDir = Join-Path $testRoot "fake_drivers_manifest"
         [System.IO.Directory]::CreateDirectory($aimFakeDir) | Out-Null
@@ -410,7 +431,7 @@ Write-Output 'SYNTH_EXTRACT_OK'
         }
     }
 
-    Assert-Test "4. Assert-InstalledAimTrusted (verified, unrecorded, drifted add/mod/del, digest mismatch, refresh, unbypassable signature_invalid)" {
+    Register-TestCase "4. Assert-InstalledAimTrusted (verified, unrecorded, drifted add/mod/del, digest mismatch, refresh, unbypassable signature_invalid)" {
         $aimInstDir = Join-Path $testRoot "fake_aim_trust"
         $drvInstDir = Join-Path $testRoot "fake_drivers_trust"
         [System.IO.Directory]::CreateDirectory($aimInstDir) | Out-Null
@@ -514,7 +535,7 @@ Write-Output 'ASSERT_TRUST_MATRIX_OK'
         }
     }
 
-    Assert-Test "5. Test-AimLlSigned signed-only escape hatch (Unmount / ApplyInPlaceSettings -SetDefenderExclusion / UninstallDriver:false under unsigned drift)" {
+    Register-TestCase "5. Test-AimLlSigned signed-only escape hatch (Unmount / ApplyInPlaceSettings -SetDefenderExclusion / UninstallDriver:false under unsigned drift)" {
         $aimEscDir = Join-Path $testRoot "fake_aim_escape"
         $drvEscDir = Join-Path $testRoot "fake_drivers_escape"
         [System.IO.Directory]::CreateDirectory($aimEscDir) | Out-Null
@@ -591,7 +612,7 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
         Assert-True ($escChild.Output -match 'SIGNED_ONLY_ESCAPE_OK') "Expected SIGNED_ONLY_ESCAPE_OK"
     }
 
-    Assert-Test "6. Multi-version catalog auto-seed (matched version/sha), post-install matched check, -CleanReinstall & staged teardown" {
+    Register-TestCase "6. Multi-version catalog auto-seed (matched version/sha), post-install matched check, -CleanReinstall & staged teardown" {
         $cat6 = Get-TrustedAimCatalog
         $defCatRel = $cat6.releases[[string]$cat6.defaultVersion]
         Assert-Equal $defCatRel.installedFiles.Count 10 "Default release installedFiles must have 10 entries"
@@ -628,7 +649,7 @@ Write-Output 'SIGNED_ONLY_ESCAPE_OK'
 
         $dummyPkg = Join-Path $testRoot "clean_reinstall_dummy.zip"
         [System.IO.File]::WriteAllText($dummyPkg, "dummy-clean-pkg")
-        $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
+        $dummySha = Get-AgySha256Hex -FilePath $dummyPkg
 
         $rCrNoPath = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-CleanReinstall")
         Assert-Equal $rCrNoPath.ExitCode 1 "-CleanReinstall without -InstallerPath must fail"
@@ -955,7 +976,7 @@ Write-Output 'RETRY_AND_FLAGS_OK'
         }
     }
 
-    Assert-Test "7. Get-AimTrustInspection & Invoke-InspectAimTrust non-empty AimInstallDir regression (not_installed, unrecorded, verified, drifted, signature_invalid)" {
+    Register-TestCase "7. Get-AimTrustInspection & Invoke-InspectAimTrust non-empty AimInstallDir regression (not_installed, unrecorded, verified, drifted, signature_invalid)" {
         $emptyInspDir = Join-Path $testRoot "insp_empty"
         [System.IO.Directory]::CreateDirectory($emptyInspDir) | Out-Null
         $resNotInst = Get-AimTrustInspection -AimInstallDir $emptyInspDir -SkipServiceCheck
@@ -1058,7 +1079,7 @@ Write-Output 'INSPECT_AIM_TRUST_ALL_OK'
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'ProvisionerTrustAndCatalog'
+    Invoke-RegisteredTestCases -Salt 'ProvisionerTrustAndCatalog'
 }
 finally {
     Close-TestRunspaceSession -Session $script:cliRunspaceSess
@@ -1067,4 +1088,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "Provisioner Trust & Catalog"
+Complete-TestSuite -SuiteName "Provisioner Trust & Catalog"

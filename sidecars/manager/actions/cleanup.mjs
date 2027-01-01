@@ -13,10 +13,12 @@ import {
   validateProjectKey,
 } from '../config.mjs';
 import {
+  deleteDirectorySafeSync,
+  emptyDirectoryReparseSafeSync,
+} from '../../../shared/js/fsSafeDelete.mjs';
+import {
   assertSafeAncestorChain,
   checkSafePathChain,
-  deleteDirectorySafe,
-  emptyDirectoryReparseSafe,
   ensureDirSync,
   isSafeNonSymlinkDir,
   isSafePathChain,
@@ -90,7 +92,7 @@ export function createCleanupActions({
       if (err?.code !== 'ENOENT') return;
     }
     try {
-      emptyDirectoryReparseSafe(targetDir, { excludeNames, ensureExists: true, deleteFile });
+      emptyDirectoryReparseSafeSync(targetDir, { excludeNames, ensureExists: true, deleteFile });
       return;
     } catch (err) {
       if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
@@ -114,7 +116,7 @@ export function createCleanupActions({
     for (const ent of entries) {
       if (excl.has(ent.toLowerCase())) continue;
       try {
-        deleteDirectorySafe(path.join(targetDir, ent));
+        deleteDirectorySafeSync(path.join(targetDir, ent));
       } catch (err) {
         if (err?.code !== 'EACCES' && err?.code !== 'EPERM') throw err;
       }
@@ -197,7 +199,7 @@ export function createCleanupActions({
           phase: 'deleting',
           message: 'Deleting build directory…',
         });
-        deleteDirectorySafe(ramBuildRoot);
+        deleteDirectorySafeSync(ramBuildRoot);
         rmdirIfEmpty(path.dirname(ramBuildRoot));
 
         if (sourcePath && fs.existsSync(sourcePath)) {
@@ -253,7 +255,7 @@ export function createCleanupActions({
           message: 'Deleting plugin data directory…',
         });
         const pluginDir = path.join(ramRoot, 'plugins', pluginName);
-        deleteDirectorySafe(pluginDir);
+        deleteDirectorySafeSync(pluginDir);
         return finalizeCleanupJob('DeletePluginData');
       }
     );
@@ -355,7 +357,7 @@ export function createCleanupActions({
           phase: 'deleting',
           message: `Deleting test run '${runDir}'…`,
         });
-        deleteDirectorySafe(targetPath);
+        deleteDirectorySafeSync(targetPath);
         for (const pl of ownPinLocks) {
           try {
             fs.rmSync(pl.filePath, { force: true });
@@ -654,7 +656,7 @@ export function createCleanupActions({
           break;
         }
         try {
-          if (deleteDirectorySafe(cand.fullPath)) {
+          if (deleteDirectorySafeSync(cand.fullPath)) {
             removed++;
           }
         } catch (err) {
@@ -734,7 +736,7 @@ export function createCleanupActions({
               } catch {}
             }
             if (!ccacheCleared) {
-              emptyDirectoryReparseSafe(ccacheDir, { excludeNames: ['ccache.conf'] });
+              emptyDirectoryReparseSafeSync(ccacheDir, { excludeNames: ['ccache.conf'] });
             }
             syncCcacheConf(ramRoot, prevCfg.build.ccacheMaxSizeMB);
           }
@@ -742,7 +744,7 @@ export function createCleanupActions({
           for (const sub of ['sccache', 'go-build']) {
             const subDir = path.join(cacheParentDir, sub);
             if (isSafeNonSymlinkDir(subDir, { allowMissing: true })) {
-              emptyDirectoryReparseSafe(subDir);
+              emptyDirectoryReparseSafeSync(subDir);
             }
           }
         }
@@ -813,7 +815,7 @@ export function createCleanupActions({
               const hasValidRetainedMeta = cand.isDirectory && readRetainedMetaSafe(cand.fullPath) !== null;
               if (!hasValidRetainedMeta && cand.mtimeMs >= cutoffMs) continue;
               try {
-                deleteDirectorySafe(cand.fullPath);
+                deleteDirectorySafeSync(cand.fullPath);
               } catch (err) {
                 if (err?.code !== 'EACCES' && err?.code !== 'EPERM' && err?.code !== 'EBUSY') throw err;
               }
@@ -857,7 +859,7 @@ export function createCleanupActions({
           message: 'Clearing pooled PlatformIO dependencies…',
         });
         const poolDir = path.join(ramRoot, 'cache', 'deps', 'pio-libdeps');
-        emptyDirectoryReparseSafe(poolDir);
+        emptyDirectoryReparseSafeSync(poolDir);
         assertSafeAncestorChain(loc.driveRoot, buildsAncestorSegs, { allowMissing: true });
         if (fs.existsSync(path.join(ramRoot, 'builds'))) {
           setJobProgress({
@@ -938,7 +940,7 @@ export function createCleanupActions({
           if (relSegs.length > 1) {
             assertSafeAncestorChain(loc.driveRoot, [...loc.subSegs, ...relSegs.slice(0, -1)], { allowMissing: true });
           }
-          if (deleteDirectorySafe(b.ramBuildRoot)) {
+          if (deleteDirectorySafeSync(b.ramBuildRoot)) {
             pruned++;
           }
           rmdirIfEmpty(path.dirname(b.ramBuildRoot));

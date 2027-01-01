@@ -27,11 +27,11 @@ function Get-ProjectDanglingRamJunctions {
     try {
         $entry = Get-CrbProjectEntry -ProjectKey $ProjectContext.ProjectKey
         if ($null -ne $entry) {
-            $r = Get-CrbJsonPropertyValue $entry "ramRoot" $null
+            $r = Get-AgyPropertyValue $entry "ramRoot" $null
             if (-not [string]::IsNullOrWhiteSpace([string]$r)) {
                 $extraRoots.Add([string]$r)
             }
-            $hist = @(Get-CrbJsonPropertyValue $entry "historicalRamRoots" @())
+            $hist = @(Get-AgyPropertyValue $entry "historicalRamRoots" @())
             foreach ($hr in $hist) {
                 if (-not [string]::IsNullOrWhiteSpace([string]$hr)) {
                     $extraRoots.Add([string]$hr)
@@ -292,7 +292,7 @@ function Write-ProjectManualBuildGuide {
         catch {}
     }
 
-    Write-TextFileAtomicUtf8NoBom -Path $guidePath -Content $content
+    Write-FileAtomicUtf8 -Path $guidePath -Content $content -EnsureParentDir
     return $true
 }
 
@@ -346,29 +346,6 @@ function Set-CrbEnvDictionary {
             Set-Item -LiteralPath "Env:\$kStr" -Value ([string]$kv.Value)
         }
     }
-}
-
-function Set-CrbEnvOverrides {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowNull()]
-        [System.Collections.IDictionary]$EnvOverrides = $null
-    )
-
-    Set-CrbEnvDictionary -Values $EnvOverrides
-}
-New-Alias -Name Apply-CrbEnvOverrides -Value Set-CrbEnvOverrides -Force
-
-function Restore-CrbEnvSnapshot {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowNull()]
-        [System.Collections.IDictionary]$SavedEnv = $null
-    )
-
-    Set-CrbEnvDictionary -Values $SavedEnv
 }
 
 function Get-NoCacheEnvOverrides {
@@ -523,7 +500,7 @@ function Resolve-CrbNonActiveBuildEnv {
         [Parameter(Mandatory = $true)][psobject]$StackInfo,
         [Parameter(Mandatory = $true)][psobject]$RamConfig,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowNull()][string[]]$CandidateDirs,
-        [Parameter(Mandatory = $true)][Alias('AllowSsdFallback')][bool]$AllowDiskFallback,
+        [Parameter(Mandatory = $true)][bool]$AllowDiskFallback,
         [Parameter(Mandatory = $true)][bool]$EffectiveNoCache,
         [Parameter(Mandatory = $true)][bool]$WarmupVmMemory,
         [Parameter(Mandatory = $true)][int]$MinMB,
@@ -560,7 +537,6 @@ function Initialize-ProjectBuildEnv {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [Alias('WorktreePath')]
         [string]$ProjectPath,
 
         [Parameter(Mandatory = $false)]
@@ -570,7 +546,6 @@ function Initialize-ProjectBuildEnv {
         [string[]]$BuildDirs = @(),
 
         [Parameter(Mandatory = $false)]
-        [Alias('AllowSsdFallback')]
         [switch]$AllowDiskFallback,
 
         [Parameter(Mandatory = $false)]
@@ -586,7 +561,6 @@ function Initialize-ProjectBuildEnv {
         [switch]$WarmupVmMemory,
 
         [Parameter(Mandatory = $false)]
-        [Alias('MemWarmupTriggerMB')]
         [Nullable[int]]$MemWarmupMinMB = $null,
 
         [Parameter(Mandatory = $false)]
@@ -709,4 +683,3 @@ function Initialize-ProjectBuildEnv {
         -EnvOverrides $envInfo.EnvOverrides -CcacheExe $envInfo.CcacheExe -CcacheEnabled (-not $effectiveNoCache) `
         -CcacheMaxSizeMB $effectiveCcacheMaxSizeMB -DepsPool $depsPool -MemWarmup $warmupRes -SlowDepsFetch $slowDepsFetch)
 }
-New-Alias -Name Prepare-ProjectBuildEnv -Value Initialize-ProjectBuildEnv -Force

@@ -22,7 +22,6 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $false)]
-    [Alias('WorktreePath')]
     [AllowEmptyString()]
     [AllowNull()]
     [string]$ProjectPath = "",
@@ -34,7 +33,6 @@ param(
     [string[]]$BuildDirs = @(),
 
     [Parameter(Mandatory = $false)]
-    [Alias('AllowSsdFallback')]
     [switch]$AllowDiskFallback,
 
     [Parameter(Mandatory = $false)]
@@ -53,7 +51,6 @@ param(
     [switch]$SkipMemWarmup,
 
     [Parameter(Mandatory = $false)]
-    [Alias('MemWarmupTriggerMB')]
     [Nullable[int]]$MemWarmupMinMB = $null,
 
     [Parameter(Mandatory = $false)]
@@ -130,11 +127,11 @@ if ($ramCfg.IsDormant) {
     $savedEnv = Save-CrbEnvSnapshot -EnvOverrides $prep.EnvOverrides
     $exitCode = 0
     try {
-        Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+        Set-CrbEnvDictionary -Values $prep.EnvOverrides
         Invoke-CrbTargetCommand -WorkingDir $ctx.ProjectRoot -Executable $exe -Arguments $cmdArgs -ExitCodeRef ([ref]$exitCode)
     }
     finally {
-        Restore-CrbEnvSnapshot -SavedEnv $savedEnv
+        Set-CrbEnvDictionary -Values $savedEnv
     }
     $global:LASTEXITCODE = $exitCode
     exit $exitCode
@@ -158,11 +155,11 @@ if (-not $ramCfg.IsActive) {
     $savedEnv = Save-CrbEnvSnapshot -EnvOverrides $prep.EnvOverrides
     $exitCode = 0
     try {
-        Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+        Set-CrbEnvDictionary -Values $prep.EnvOverrides
         Invoke-CrbTargetCommand -WorkingDir $ctx.ProjectRoot -Executable $exe -Arguments $cmdArgs -ExitCodeRef ([ref]$exitCode)
     }
     finally {
-        Restore-CrbEnvSnapshot -SavedEnv $savedEnv
+        Set-CrbEnvDictionary -Values $savedEnv
     }
     $global:LASTEXITCODE = $exitCode
     exit $exitCode
@@ -182,7 +179,7 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
     $prep = $null
 
     try {
-        # Acquire hard lock BEFORE Prepare-ProjectBuildEnv so junction/libdeps setup is protected
+        # Acquire hard lock BEFORE Initialize-ProjectBuildEnv so junction/libdeps setup is protected
         $lockHandle = Lock-RamBuildState `
             -RamBuildRoot $ramBuildRoot `
             -Kind "build" `
@@ -222,7 +219,7 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
 
         # Save existing env vars before applying subprocess-scoped overrides
         $savedEnv = Save-CrbEnvSnapshot -EnvOverrides $prep.EnvOverrides
-        Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+        Set-CrbEnvDictionary -Values $prep.EnvOverrides
 
         if ($prep.UsingRamDisk -and $prep.CcacheEnabled -and $prep.CcacheExe) {
             $beforeStats = Get-CcacheStatsMap -CcacheExe $prep.CcacheExe
@@ -263,7 +260,7 @@ Invoke-WithProjectBuildMutex -ProjectKey $ctx.ProjectKey -DisplayId $ctx.Display
         if ($pushed) {
             Pop-Location
         }
-        Restore-CrbEnvSnapshot -SavedEnv $savedEnv
+        Set-CrbEnvDictionary -Values $savedEnv
         if ($null -ne $lockHandle) {
             Unlock-RamBuildState -LockHandle $lockHandle | Out-Null
             Send-CrbIpcNotify -EventName "build-end" -Payload @{

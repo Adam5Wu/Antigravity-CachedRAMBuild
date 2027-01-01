@@ -11,7 +11,8 @@ import {
   spawnTestSleeper,
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
-import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { startManager } from '../sidecars/manager/main.mjs';
+import { deleteDirectorySafeSync as deleteDirectorySafe } from '../shared/js/fsSafeDelete.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { createConfigStore, getCrbUserTempDir, getCrbUserTestsDir } from '../sidecars/manager/config.mjs';
 import { createScanner } from '../sidecars/manager/scanner.mjs';
@@ -703,7 +704,7 @@ registerOrderedTests(test, [
           aimDisks: [{
             driveLetter: fx.ramDrive,
             mounted: true,
-            steadyStateAcl: { compliant: false, issues: ['ACL drift on R:\\temp', 'Shared dup'] },
+            steadyStateAcl: { compliant: false, reasons: ['ACL drift on R:\\temp', 'Shared dup'] },
             bootHook: { compliant: false, cimOnly: false, reasons: ['Shared dup', 'boot-R.cmd missing'] },
           }],
           defenderAvailable: false,

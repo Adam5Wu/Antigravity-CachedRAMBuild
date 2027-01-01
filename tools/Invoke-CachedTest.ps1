@@ -103,7 +103,7 @@ $effectiveSkipWarmup = [bool]$SkipMemWarmup -or (Test-LightweightTestCommand -Co
 $scratchHandle = $null
 $exitCode = 1
 try {
-    $scratchHandle = Enter-CrbTestRamScratch `
+    $scratchHandle = Enter-TestRamScratch `
         -ProjectName $ProjectName `
         -MinFreeMB $MinFreeMB `
         -NoRamTemp:$NoRamTemp `
@@ -116,7 +116,7 @@ try {
     Invoke-CrbTargetCommand -Executable $exe -Arguments $cmdArgs -ExitCodeRef ([ref]$exitCode) -NoPushLocation
 }
 finally {
-    Exit-CrbTestRamScratch `
+    Exit-TestRamScratch `
         -Handle $scratchHandle `
         -Failed:($exitCode -ne 0) `
         -ExitCode $exitCode `

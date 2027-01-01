@@ -53,7 +53,7 @@
         "freeBytes": 2179465216,
         "steadyStateAcl": {
           "compliant": true,
-          "issues": []
+          "reasons": []
         },
         "bootHook": {
           "compliant": true,

@@ -5,10 +5,12 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { startManager, deleteDirectorySafe } from '../../sidecars/manager/main.mjs';
+import { startManager } from '../../sidecars/manager/main.mjs';
 import { readJsonSafe, writeAtomicUtf8 } from '../../sidecars/manager/fsSafe.mjs';
 import { EXPECTED_PROVISIONER_FILES } from '../../sidecars/manager/provisionerCatalog.mjs';
 import { bootCrbUi } from '../../sidecars/manager/app.js';
+import { deleteDirectorySafeSync as deleteDirectorySafe } from '../../shared/js/fsSafeDelete.mjs';
+import { createDocumentWindowMock, makeElement } from '../../shared/test/domSandbox.mjs';
 import { createEnvGuard } from '../../shared/test/headlessBrowser.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -141,6 +143,60 @@ export function getFreeDriveLetters(excludeLetters = []) {
 
 export function getFreeDriveLetter(excludeLetters = []) {
   return getFreeDriveLetters(excludeLetters)[0];
+}
+
+export function makeBaseProbe(
+  aimDisks = [],
+  trust = { status: 'trusted', installedVersion: '2026.01', manifestSha256: 'ab'.repeat(32) },
+  version = '2026.01',
+) {
+  return {
+    aimToolkit: {
+      installed: true,
+      version,
+      rebootPending: false,
+      trust,
+    },
+    aimDisks,
+    defenderAvailable: true,
+    freeDriveLetters: ['R', 'S', 'T'],
+    recommendedDriveLetter: 'R',
+    recommendedSizeGB: 4,
+    maxStaticSizeGB: 8,
+    totalVisibleMemoryGB: 16,
+  };
+}
+
+export function writeTestConfig(dataDir, overrides = {}, defaultDriveLetter = getFreeDriveLetter()) {
+  const base = {
+    schemaVersion: 1,
+    state: 'unmounted',
+    ownershipMode: 'managed',
+    pendingJob: null,
+    pendingPostRebootMount: null,
+    volume: {
+      driveLetter: defaultDriveLetter,
+      sizeGB: 4,
+      dynamic: true,
+      blockSizeExp: 17,
+      fileSystem: 'NTFS',
+      label: 'RAMBUILD',
+      defenderExclusion: true,
+      aimVersion: '2026.01',
+    },
+    build: {
+      rootSubfolder: '',
+      ccacheEnabled: true,
+      ccacheMaxSizeMB: 2048,
+      ccachePath: '',
+      vmWarmupEnabled: true,
+      vmWarmupMinMB: 512,
+      vmWarmupTargetMB: 2048,
+      lowSpaceWarnPct: 10,
+      extraDefaultBuildDirs: [],
+    },
+  };
+  fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ ...base, ...overrides }, null, 2), 'utf8');
 }
 
 export function buildStoredZip(files) {
@@ -724,6 +780,8 @@ export function seedSyntheticProvisionerInstall(
     let srcPath = path.join(sourceProvisionerDir, ...rel.split('/'));
     if (rel === 'lib/SafeDelete.ps1' && !fs.existsSync(srcPath)) {
       srcPath = path.join(REPO_ROOT, 'shared', 'ps', 'SafeDelete.ps1');
+    } else if (rel === 'lib/PsPrimitives.ps1' && !fs.existsSync(srcPath)) {
+      srcPath = path.join(REPO_ROOT, 'shared', 'ps', 'PsPrimitives.ps1');
     }
     const dstPath = path.join(installDir, ...rel.split('/'));
     fs.mkdirSync(path.dirname(dstPath), { recursive: true });
@@ -1099,97 +1157,18 @@ export async function createAppJsHarness({
   embeddedAgy = false,
   fakeTimers = false,
 } = {}) {
-  const elements = new Map();
   const fieldRows = new Map();
-  const makeClassList = () => {
-    const s = new Set();
-    return {
-      add: (...c) => c.forEach((x) => s.add(x)),
-      remove: (...c) => c.forEach((x) => s.delete(x)),
-      toggle: (x, f) => (f === undefined ? (s.has(x) ? s.delete(x) : s.add(x)) : f ? s.add(x) : s.delete(x)),
-      contains: (x) => s.has(x),
-    };
-  };
   const makeEl = (id = '', tagName = 'DIV') => {
-    const listeners = new Map();
-    const children = [];
-    const attrs = {};
-    let _innerHtml = '';
-    const el = {
+    const el = makeElement({
       id,
       tagName,
-      type: tagName === 'INPUT' ? 'text' : '',
-      value: '',
-      checked: false,
-      disabled: false,
-      textContent: '',
-      scrollTop: 0,
-      scrollHeight: 120,
-      offsetWidth: 300,
-      get innerHTML() { return _innerHtml; },
-      set innerHTML(v) { _innerHtml = String(v ?? ''); if (_innerHtml === '') children.length = 0; },
-      style: { setProperty(k, v) { this[k] = v; } },
-      dataset: {},
-      attrs,
-      children,
-      classList: makeClassList(),
-      setAttribute: (k, v) => { attrs[String(k).toLowerCase()] = String(v); },
-      getAttribute: (k) => {
-        const key = String(k).toLowerCase();
-        return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
-      },
-      hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, String(k).toLowerCase()),
-      removeAttribute: (k) => { delete attrs[String(k).toLowerCase()]; },
-      appendChild: (c) => { children.push(c); return c; },
-      append: (...c) => children.push(...c),
-      remove: () => {},
-      contains: (other) => other === el || children.includes(other),
-      querySelector: (sel) => {
-        if (sel === '.crb-confirm-label') return el._lbl || null;
-        const matchNode = (node) => {
-          if (!node || typeof node !== 'object') return false;
-          if (sel === '.crb-confirm-label') return node.classList?.contains?.('crb-confirm-label');
-          const roleM = sel.match(/^\[data-role=["']([^"']+)["']\]$/);
-          if (roleM) {
-            return node.dataset?.role === roleM[1] || node.getAttribute?.('data-role') === roleM[1];
-          }
-          const roM = sel.match(/^\[data-readonly=["']([^"']+)["']\]$/);
-          if (roM) {
-            return node.dataset?.readonly === roM[1] || node.getAttribute?.('data-readonly') === roM[1];
-          }
-          if (sel.startsWith('.')) {
-            return node.classList?.contains?.(sel.slice(1));
-          }
-          return false;
-        };
-        const dfs = (cur) => {
-          for (const c of cur.children || []) {
-            if (matchNode(c)) return c;
-            const found = dfs(c);
-            if (found) return found;
-          }
-          return null;
-        };
-        return dfs(el);
-      },
-      addEventListener: (t, fn) => {
-        if (!listeners.has(t)) listeners.set(t, []);
-        listeners.get(t).push(fn);
-      },
-      removeEventListener: (t, fn) => {
-        const arr = listeners.get(t);
-        if (arr) listeners.set(t, arr.filter((f) => f !== fn));
-      },
-      dispatch: async (t, ev = {}) => {
-        for (const fn of listeners.get(t) || []) await fn({ preventDefault: () => {}, ...ev });
-      },
-      dispatchEvent: async (ev = {}) => {
-        const t = ev?.type;
-        if (!t) return true;
-        for (const fn of listeners.get(t) || []) await fn(ev);
-        return true;
-      },
-    };
+      textContentClearMode: 'none',
+      innerHTMLClearMode: 'empty',
+      clientWidth: 800,
+      clientHeight: 100,
+    });
+    el.scrollHeight = 120;
+    el.offsetWidth = 300;
     return el;
   };
   const checkboxIds = new Set([
@@ -1201,6 +1180,49 @@ export async function createAppJsHarness({
   const radioIds = new Set(['rebuild-mode-inram', 'rebuild-mode-ondisk']);
   const divIds = new Set(['rebuild-migration-mode-wrap', 'elev-compat-banner', 'tests-section', 'tests-list']);
   const spanIds = new Set(['rebuild-mode-inram-label', 'rebuild-mode-ondisk-label', 'tests-count-badge']);
+  const collectButtonsInTree = (node, out = []) => {
+    for (const c of node?.children || []) {
+      if (c.tagName === 'BUTTON') out.push(c);
+      collectButtonsInTree(c, out);
+    }
+    return out;
+  };
+  const dom = createDocumentWindowMock({
+    textContentClearMode: 'none',
+    innerHTMLClearMode: 'empty',
+    defaultClientWidth: 800,
+    defaultClientHeight: 600,
+    elementFactory: ({ id = '', tagName = 'DIV' }) => makeEl(id, tagName),
+    querySelectorImpl: (sel) => {
+      const m = sel.match(/\.field-row\[data-field="([^"]+)"\]/);
+      if (m) return fieldRows.get(m[1]) || null;
+      return undefined;
+    },
+    querySelectorAllImpl: (sel) => {
+      const lockSel =
+        '#builds-list button:not([data-readonly="1"]), #plugins-list button:not([data-readonly="1"]), #tests-list button:not([data-readonly="1"])';
+      const plainSel = '#builds-list button, #plugins-list button, #tests-list button';
+      if (sel === lockSel || sel === plainSel || sel === '#builds-list button, #plugins-list button') {
+        const excludeReadonly = sel === lockSel;
+        const listIds = sel.includes('#tests-list')
+          ? ['builds-list', 'plugins-list', 'tests-list']
+          : ['builds-list', 'plugins-list'];
+        const btns = [];
+        for (const listId of listIds) {
+          const listEl = getEl(listId);
+          for (const b of collectButtonsInTree(listEl)) {
+            if (excludeReadonly && (b.dataset?.readonly === '1' || b.getAttribute?.('data-readonly') === '1')) {
+              continue;
+            }
+            btns.push(b);
+          }
+        }
+        return btns;
+      }
+      return [];
+    },
+  });
+  const { elements, docListeners, winListeners } = dom;
   const getEl = (id) => {
     if (!elements.has(id)) {
       let tag = 'INPUT';
@@ -1220,10 +1242,15 @@ export async function createAppJsHarness({
       }
       if (id === 'inst-aim-source') el.value = 'pinned';
       elements.set(id, el);
-      if (id === 'btn-confirm-aim-trust') el._lbl = getEl('btn-confirm-aim-trust-label');
+      if (id === 'btn-confirm-aim-trust') {
+        const lbl = getEl('btn-confirm-aim-trust-label');
+        lbl.classList.add('agy-confirm-label');
+        el.appendChild(lbl);
+      }
     }
     return elements.get(id);
   };
+  dom.document.getElementById = getEl;
   for (const preId of [
     'rebuild-mode-inram', 'rebuild-mode-ondisk', 'rebuild-migration-mode-wrap',
     'rebuild-mode-inram-label', 'rebuild-mode-ondisk-label', 'elev-compat-banner',
@@ -1256,57 +1283,7 @@ export async function createAppJsHarness({
   const buildGuideRequests = [];
   const toggleAuxPaneCalls = [];
   let streamResolver = null;
-  const docListeners = new Map();
-  const winListeners = new Map();
-  const docEl = { dataset: {}, style: {}, clientWidth: 800, clientHeight: 600, appendChild: () => {} };
-  const collectButtonsInTree = (node, out = []) => {
-    for (const c of node?.children || []) {
-      if (c.tagName === 'BUTTON') out.push(c);
-      collectButtonsInTree(c, out);
-    }
-    return out;
-  };
-  const docObj = {
-    documentElement: docEl,
-    visibilityState: 'visible',
-    getElementById: getEl,
-    createElement: (tag) => makeEl('', tag.toUpperCase()),
-    querySelector: (sel) => {
-      const m = sel.match(/\.field-row\[data-field="([^"]+)"\]/);
-      return m ? fieldRows.get(m[1]) || null : null;
-    },
-    querySelectorAll: (sel) => {
-      const lockSel =
-        '#builds-list button:not([data-readonly="1"]), #plugins-list button:not([data-readonly="1"]), #tests-list button:not([data-readonly="1"])';
-      const plainSel = '#builds-list button, #plugins-list button, #tests-list button';
-      if (sel === lockSel || sel === plainSel || sel === '#builds-list button, #plugins-list button') {
-        const excludeReadonly = sel === lockSel;
-        const listIds = sel.includes('#tests-list')
-          ? ['builds-list', 'plugins-list', 'tests-list']
-          : ['builds-list', 'plugins-list'];
-        const btns = [];
-        for (const listId of listIds) {
-          const listEl = getEl(listId);
-          for (const b of collectButtonsInTree(listEl)) {
-            if (excludeReadonly && (b.dataset?.readonly === '1' || b.getAttribute?.('data-readonly') === '1')) {
-              continue;
-            }
-            btns.push(b);
-          }
-        }
-        return btns;
-      }
-      return [];
-    },
-    addEventListener: (t, fn) => {
-      if (!docListeners.has(t)) docListeners.set(t, []);
-      docListeners.get(t).push(fn);
-    },
-    removeEventListener: (t, fn) => {
-      const arr = docListeners.get(t);
-      if (arr) docListeners.set(t, arr.filter((f) => f !== fn));
-    },
-  };
+  const docObj = dom.document;
 
   let fakeNow = 0;
   let nextTimerId = 1;
@@ -1377,15 +1354,7 @@ export async function createAppJsHarness({
     fakeNow = target;
   };
 
-  const win = {
-    addEventListener: (t, fn) => {
-      if (!winListeners.has(t)) winListeners.set(t, []);
-      winListeners.get(t).push(fn);
-    },
-    removeEventListener: (t, fn) => {
-      const arr = winListeners.get(t);
-      if (arr) winListeners.set(t, arr.filter((f) => f !== fn));
-    },
+  const win = Object.assign(dom.window, {
     sidecar: {
       ui: {
         toggleAuxPane: (req) => {
@@ -1474,7 +1443,7 @@ export async function createAppJsHarness({
         return { ok: true, status: 200, json: async () => ({ ok: true }) };
       },
     },
-  };
+  });
 
   win.parent = embeddedAgy ? { isMockParent: true } : win;
 

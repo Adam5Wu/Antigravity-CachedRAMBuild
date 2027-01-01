@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getAntigravityAppDataDir, resolveCrbDataDir } from '../../shared/js/dataDir.mjs';
+import { getAntigravityAppDataDir, hardenDataDirAcls, resolveCrbDataDir } from '../../shared/js/dataDir.mjs';
 import {
   constructSidecarApp,
   createSidecarApp,
@@ -18,9 +18,7 @@ import {
   readSidecarVersion,
 } from '../../shared/js/sidecarBootstrap.mjs';
 import {
-  deleteDirectorySafe,
   ensureDirSync,
-  hardenDataDirAcls,
   readJsonSafe,
   runPowerShellJson,
   writeAtomicUtf8,
@@ -47,7 +45,7 @@ import { createPsWorker } from './psWorker.mjs';
 import { registerUiApi } from './uiApi.mjs';
 import { createActionDispatcher } from './actions/index.mjs';
 
-export { ensureDirSync, deleteDirectorySafe };
+export { ensureDirSync };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_VERSION = readSidecarVersion(__dirname, { prefix: '' }) || '3.0.0';
@@ -415,11 +413,7 @@ export async function startManager(options = {}) {
     );
     const aclIssues = [];
     if (aclDrifted) {
-      const steadyIssues = Array.isArray(activeAcl?.issues)
-        ? activeAcl.issues
-        : Array.isArray(activeAcl?.reasons)
-          ? activeAcl.reasons
-          : [];
+      const steadyIssues = Array.isArray(activeAcl?.reasons) ? activeAcl.reasons : [];
       const bootIssues = Array.isArray(activeBootHook?.reasons) ? activeBootHook.reasons : [];
       for (const item of [...steadyIssues, ...bootIssues]) {
         const msg = typeof item === 'string' ? item.trim() : String(item ?? '').trim();
@@ -692,6 +686,7 @@ export async function startManager(options = {}) {
     });
     const rootSubfolder = cfg.build.rootSubfolder || '';
     const tempRelPath = rootSubfolder ? `${rootSubfolder}\\temp` : 'temp';
+    const modPaths = provisionerCatalog.resolveReadOnlyModulePaths?.();
 
     const probeArgs = {
       currentDriveLetter,
@@ -703,6 +698,7 @@ export async function startManager(options = {}) {
       tempRelPath,
       isDriverUpgrade,
       minFreePct,
+      ...(modPaths ? { readOnlyLibDir: modPaths.readOnlyLibDir } : {}),
       ...(Number.isInteger(sys?.maxStaticSizeGB) && sys.maxStaticSizeGB > 0
         ? { maxStaticSizeGB: sys.maxStaticSizeGB }
         : {}),

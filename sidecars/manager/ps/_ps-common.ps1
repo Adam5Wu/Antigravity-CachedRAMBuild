@@ -2,6 +2,11 @@
 Set-StrictMode -Version Latest
 # Note: NEVER set $ErrorActionPreference in _ps-common.ps1; callers control their own policy.
 
+$script:PsPrimitivesLibPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\PsPrimitives.ps1'))
+if ((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($script:PsPrimitivesLibPath)) {
+    . $script:PsPrimitivesLibPath
+}
+
 $script:CrbCoreLibPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\tools\lib\CrbCore.ps1'))
 if (-not [System.IO.File]::Exists($script:CrbCoreLibPath)) {
     throw "Required shared PowerShell library not found: '$($script:CrbCoreLibPath)'."
@@ -34,6 +39,7 @@ function Get-CrbPsArgs {
     return $parsed
 }
 
+# SYNC-INVARIANT [SYNC-CRB-RO-RESOLVER]: Mirror of CRB/sidecars/manager/{fsSafe,provisionerCatalog}.mjs. Keep both implementations in sync.
 function Test-CrbNoReparseChain {
     param([string]$TargetPath)
     if ([string]::IsNullOrWhiteSpace($TargetPath)) { return $false }
@@ -122,7 +128,11 @@ function Resolve-CrbReadOnlyProvisionerPaths {
     }
 
     if ([string]::IsNullOrEmpty($resolvedLib) -or [string]::IsNullOrEmpty($resolvedCat)) {
-        $tier1Ok = (& $testLibDir $tier1Lib) -and (Test-CrbCatalogSchemaV1 -CatalogPath $tier1Cat)
+        $tier1PsPrimitives = [System.IO.Path]::Combine($tier1Lib, 'PsPrimitives.ps1')
+        $tier1Ok = (& $testLibDir $tier1Lib) -and
+                   [System.IO.File]::Exists($tier1PsPrimitives) -and
+                   (([System.IO.File]::GetAttributes($tier1PsPrimitives) -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) -and
+                   (Test-CrbCatalogSchemaV1 -CatalogPath $tier1Cat)
         if ($tier1Ok) {
             if ([string]::IsNullOrEmpty($resolvedLib)) { $resolvedLib = $tier1Lib }
             if ([string]::IsNullOrEmpty($resolvedCat)) { $resolvedCat = $tier1Cat }
@@ -149,3 +159,4 @@ function Resolve-CrbReadOnlyProvisionerPaths {
         AuthoritativeCatalogPath = $resolvedCat
     }
 }
+# END SYNC-INVARIANT [SYNC-CRB-RO-RESOLVER]

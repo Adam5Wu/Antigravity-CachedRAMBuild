@@ -6,9 +6,9 @@ import {
   sanitizeCrbUserKey,
   validateRootSubfolder as validateSharedRootSubfolder,
 } from '../../shared/js/dataDir.mjs';
+import { deleteDirectorySafeSync } from '../../shared/js/fsSafeDelete.mjs';
 import {
   assertSafeAncestorChain,
-  deleteDirectorySafe,
   ensureDirSync,
   queryCurrentUserSidSync,
   readJsonSafe,
@@ -25,16 +25,16 @@ export const DRIVE_LETTER_RE = /^[A-Za-z]$/;
 const LABEL_RE = /^[A-Za-z0-9 _-]{1,32}$/;
 export const USER_SID_RE = /^S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*$/;
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
-export const VALID_AIM_SOURCES = new Set(['pinned', 'latest', 'local']);
-export const VALID_MIGRATION_MODES = new Set(['', 'auto', 'in-ram', 'on-disk', 'wipe', 'none']);
-export const VALID_AIM_TRUST_RESOLUTIONS = new Set([
+const VALID_AIM_SOURCES = new Set(['pinned', 'latest', 'local']);
+const VALID_MIGRATION_MODES = new Set(['', 'auto', 'in-ram', 'on-disk', 'wipe', 'none']);
+const VALID_AIM_TRUST_RESOLUTIONS = new Set([
   '',
   'trust_current',
   'clean_reinstall_pinned',
   'clean_reinstall_latest',
   'clean_uninstall',
 ]);
-export const VALID_STATES = new Set(['dormant', 'provisioning', 'active', 'unmounted', 'rebuilding', 'reboot_required']);
+const VALID_STATES = new Set(['dormant', 'provisioning', 'active', 'unmounted', 'rebuilding', 'reboot_required']);
 
 export function badRequest(message) {
   const err = new Error(message);
@@ -57,6 +57,7 @@ function createSerialQueue() {
   };
 }
 
+// SYNC-INVARIANT [SYNC-CRB-CONFIG-PARITY]: Mirror of CRB/tools/lib/CrbConfig.ps1 & CrbCcache.ps1. Keep both implementations in sync.
 export function createDefaultConfig() {
   return {
     schemaVersion: 1,
@@ -166,16 +167,10 @@ export function normalizeConfig(raw) {
   const rawState = typeof raw.state === 'string' ? raw.state.trim() : '';
 
   const vmWarmupTargetMB = sanitizeBoundedInt(bld.vmWarmupTargetMB, 256, 65536, def.build.vmWarmupTargetMB);
-  let vmWarmupMinMB;
-  if (bld.vmWarmupMinMB !== undefined) {
-    vmWarmupMinMB = sanitizeBoundedInt(bld.vmWarmupMinMB, 256, 65536, def.build.vmWarmupMinMB);
-  } else if (bld.vmWarmupTriggerMB !== undefined) {
-    const legacyWarmup = sanitizeBoundedInt(bld.vmWarmupTriggerMB, 0, 65536, null);
-    vmWarmupMinMB = legacyWarmup !== null ? Math.max(256, legacyWarmup) : def.build.vmWarmupMinMB;
-  } else {
-    vmWarmupMinMB = def.build.vmWarmupMinMB;
-  }
-  vmWarmupMinMB = Math.min(vmWarmupMinMB, vmWarmupTargetMB);
+  const vmWarmupMinMB = Math.min(
+    sanitizeBoundedInt(bld.vmWarmupMinMB, 256, 65536, def.build.vmWarmupMinMB),
+    vmWarmupTargetMB
+  );
 
   return {
     schemaVersion: 1,
@@ -215,18 +210,10 @@ export function normalizeConfig(raw) {
 
 function normalizeProjectsStore(raw) {
   const projects = {};
-  if (raw && typeof raw === 'object' && raw.projects) {
-    if (Array.isArray(raw.projects)) {
-      for (const item of raw.projects) {
-        if (item && typeof item === 'object' && typeof item.projectKey === 'string' && item.projectKey.trim()) {
-          projects[item.projectKey.trim()] = item;
-        }
-      }
-    } else if (typeof raw.projects === 'object') {
-      for (const [k, v] of Object.entries(raw.projects)) {
-        if (v && typeof v === 'object') {
-          projects[k] = { ...v, projectKey: v.projectKey || k };
-        }
+  if (raw && typeof raw === 'object' && raw.projects && typeof raw.projects === 'object' && !Array.isArray(raw.projects)) {
+    for (const [k, v] of Object.entries(raw.projects)) {
+      if (v && typeof v === 'object') {
+        projects[k] = { ...v, projectKey: v.projectKey || k };
       }
     }
   }
@@ -697,7 +684,7 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
           throw err;
         } catch (statErr) {
           if (statErr?.code === 'ENOENT') {
-            deleteDirectorySafe(d);
+            deleteDirectorySafeSync(d);
           } else {
             throw statErr;
           }
@@ -720,6 +707,7 @@ export function ensureRamRootLayout(ramRoot, ccacheMaxSizeMB = 2048) {
   }
   syncCcacheConf(ramRoot, ccacheMaxSizeMB);
 }
+// END SYNC-INVARIANT [SYNC-CRB-CONFIG-PARITY]
 
 export function createConfigStore({ dataDir, psDir, useInProcessMutexOnly = false, psWorker = null }) {
   const configPath = path.join(dataDir, 'config.json');

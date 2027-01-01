@@ -15,44 +15,6 @@ Remove-Variable -Name _crbProcLivenessPath, _crbTestScratchPath -ErrorAction Sil
 # Win32 GetProcessTimes Process Identity & Fail-Closed Lock Liveness
 # ==============================================================================
 
-function Get-ProcessLivenessInfo {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [Nullable[int]]$ProcessId = $null
-    )
-
-    $targetPid = if ($null -eq $ProcessId) { [int]$PID } else { [int]$ProcessId }
-    $res = Get-AgyProcessLiveness -ProcessId $targetPid
-    return [pscustomobject]@{
-        ProcessId        = $targetPid
-        Exists           = [bool]$res.Exists
-        Alive            = [bool]$res.Alive
-        Unverified       = [bool]$res.Unverified
-        StartFileTimeUtc = $res.StartFileTimeUtc
-        Win32Error       = [int]$res.Win32Error
-    }
-}
-
-function Get-ProcessStartFileTimeUtc {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [Nullable[int]]$ProcessId = $null
-    )
-
-    try {
-        $info = Get-ProcessLivenessInfo -ProcessId $ProcessId
-        if (-not $info.Alive) {
-            return $null
-        }
-        return $info.StartFileTimeUtc
-    }
-    catch {
-        return $null
-    }
-}
-
 function Test-VerifiedProcessAlive {
     [CmdletBinding()]
     param(
@@ -72,7 +34,7 @@ function Test-VerifiedProcessAlive {
         return $false
     }
 
-    $info = Get-ProcessLivenessInfo -ProcessId $ProcessId
+    $info = Get-AgyProcessLiveness -ProcessId $ProcessId
     if (-not $info.Alive) {
         return $false
     }
@@ -126,7 +88,7 @@ function Write-ProjectRamMeta {
 
     $metaPath = Join-CrbPath $RamBuildRoot ".rambuild-meta.json"
     $json = $meta | ConvertTo-Json -Depth 6
-    Write-TextFileAtomicUtf8NoBom -Path $metaPath -Content ($json + "`n")
+    Write-FileAtomicUtf8 -Path $metaPath -Content ($json + "`n") -EnsureParentDir
     return $metaPath
 }
 
@@ -167,21 +129,21 @@ function Get-RamBuildLocks {
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
                 $obj = $raw | ConvertFrom-Json
                 if ($null -ne $obj) {
-                    $pVal = Get-CrbJsonPropertyValue $obj "pid" $null
-                    $ftVal = Get-CrbJsonPropertyValue $obj "startFileTimeUtc" $null
+                    $pVal = Get-AgyPropertyValue $obj "pid" $null
+                    $ftVal = Get-AgyPropertyValue $obj "startFileTimeUtc" $null
                     if (($null -ne $pVal) -and (-not [string]::IsNullOrWhiteSpace([string]$ftVal))) {
                         $lockPid = [int]$pVal
                         $lockStartFt = [string]$ftVal
-                        $kVal = Get-CrbJsonPropertyValue $obj "kind" "build"
+                        $kVal = Get-AgyPropertyValue $obj "kind" "build"
                         if (-not [string]::IsNullOrWhiteSpace([string]$kVal)) {
                             $lockKind = [string]$kVal
                         }
-                        $nVal = Get-CrbJsonPropertyValue $obj "nonce" $null
+                        $nVal = Get-AgyPropertyValue $obj "nonce" $null
                         if (-not [string]::IsNullOrWhiteSpace([string]$nVal)) {
                             $lockNonce = [string]$nVal
                         }
-                        $lockStartedAt = Get-CrbJsonPropertyValue $obj "startedAt" $null
-                        $cVal = Get-CrbJsonPropertyValue $obj "command" ""
+                        $lockStartedAt = Get-AgyPropertyValue $obj "startedAt" $null
+                        $cVal = Get-AgyPropertyValue $obj "command" ""
                         if ($null -ne $cVal) {
                             $lockCommand = [string]$cVal
                         }
@@ -194,7 +156,7 @@ function Get-RamBuildLocks {
             $parsedOk = $false
         }
 
-        # Fallback to filename (<pid>-<startFt>-<kind>-<nonce8>.json or legacy <pid>-<startFt>.json)
+        # Fallback to filename (<pid>-<startFt>-<kind>-<nonce8>.json)
         if (-not $parsedOk) {
             if ($file.Name -match '^(\d+)-(\d+)-(build|shell)-([0-9a-f]{8})\.json$') {
                 try {
@@ -202,15 +164,6 @@ function Get-RamBuildLocks {
                     $lockStartFt = [string]$Matches[2]
                     $lockKind = [string]$Matches[3]
                     $lockNonce = [string]$Matches[4]
-                }
-                catch {
-                    continue
-                }
-            }
-            elseif ($file.Name -match '^(\d+)-(\d+)\.json$') {
-                try {
-                    $lockPid = [int]$Matches[1]
-                    $lockStartFt = [string]$Matches[2]
                 }
                 catch {
                     continue
@@ -274,10 +227,11 @@ function Lock-RamBuildState {
     Get-RamBuildLocks -RamBuildRoot $RamBuildRoot -PruneDead | Out-Null
 
     $procPid = [int]$PID
-    $startFt = Get-ProcessStartFileTimeUtc
-    if ([string]::IsNullOrWhiteSpace($startFt)) {
+    $procInfo = Get-AgyProcessLiveness -ProcessId $PID
+    if ((-not $procInfo.Alive) -or $procInfo.Unverified -or [string]::IsNullOrWhiteSpace($procInfo.StartFileTimeUtc)) {
         throw "Failed to read current process StartTime FILETIME."
     }
+    $startFt = [string]$procInfo.StartFileTimeUtc
 
     $nonce = [Guid]::NewGuid().ToString("N").Substring(0, 8)
     $lockPath = Join-CrbPath $locksDir ("$procPid-$startFt-$Kind-$nonce.json")
@@ -291,23 +245,23 @@ function Lock-RamBuildState {
     }
 
     $json = $payload | ConvertTo-Json -Depth 4
-    Write-TextFileAtomicUtf8NoBom -Path $lockPath -Content ($json + "`n")
+    Write-FileAtomicUtf8 -Path $lockPath -Content ($json + "`n") -EnsureParentDir
 
     if ($CheckConfigActive -or (-not [string]::IsNullOrWhiteSpace($ExpectedRamRoot))) {
         try {
             $postCfg = Read-CrbConfig
             if (($postCfg.state -ne "active") -or ($null -ne $postCfg.pendingJob)) {
-                $action = if ($null -ne $postCfg.pendingJob) { Get-CrbJsonPropertyValue $postCfg.pendingJob "action" "job" } else { $postCfg.state }
+                $action = if ($null -ne $postCfg.pendingJob) { Get-AgyPropertyValue $postCfg.pendingJob "action" "job" } else { $postCfg.state }
                 throw "RAMDisk job '$action' in progress or RAMDisk no longer active (state: '$($postCfg.state)')."
             }
 
             if (-not [string]::IsNullOrWhiteSpace($ExpectedRamRoot)) {
                 $normExpected = Resolve-RamDiskRoot -RamDiskRoot $ExpectedRamRoot
-                $postLetter = [string](Get-CrbJsonPropertyValue $postCfg.volume "driveLetter" "")
+                $postLetter = [string](Get-AgyPropertyValue $postCfg.volume "driveLetter" "")
                 if ([string]::IsNullOrWhiteSpace($postLetter) -or ($postLetter -notmatch '^[A-Za-z]$') -or ($postLetter.ToUpperInvariant() -eq "C")) {
                     throw "RAMDisk driveLetter '$postLetter' became invalid during $Kind lock acquisition."
                 }
-                $postSub = Resolve-SafeRootSubfolder -RootSubfolder ([string](Get-CrbJsonPropertyValue $postCfg.build "rootSubfolder" ""))
+                $postSub = Resolve-AgyTestSafeRootSubfolder -RootSubfolder ([string](Get-AgyPropertyValue $postCfg.build "rootSubfolder" ""))
                 $postDrive = $postLetter.ToUpperInvariant() + ":\"
                 $postRamRoot = if ([string]::IsNullOrEmpty($postSub)) { $postDrive } else { Join-CrbPath $postDrive $postSub }
                 if (-not $postRamRoot.Equals($normExpected, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -334,7 +288,6 @@ function Lock-RamBuildState {
         Nonce            = $nonce
     }
 }
-New-Alias -Name Acquire-RamBuildLock -Value Lock-RamBuildState -Force
 
 function Unlock-RamBuildState {
     [CmdletBinding()]
@@ -351,7 +304,7 @@ function Unlock-RamBuildState {
         $LockHandle
     }
     else {
-        Get-CrbJsonPropertyValue $LockHandle "LockPath" $null
+        Get-AgyPropertyValue $LockHandle "LockPath" $null
     }
 
     if ([string]::IsNullOrWhiteSpace([string]$lockPath)) {
@@ -367,7 +320,6 @@ function Unlock-RamBuildState {
     catch {}
     return $false
 }
-New-Alias -Name Release-RamBuildLock -Value Unlock-RamBuildState -Force
 
 # ==============================================================================
 # Per-Project Build Serialization Mutex
@@ -380,7 +332,7 @@ function Get-ProjectBuildMutexName {
         [string]$ProjectKey
     )
 
-    $hash16 = Get-Sha256Hex16 -Text ($ProjectKey.ToLowerInvariant())
+    $hash16 = Get-AgySha256Hex -HexLength 16 -Text ($ProjectKey.ToLowerInvariant())
     return "${script:CrbBuildMutexPrefix}${hash16}"
 }
 
@@ -466,8 +418,8 @@ function Exit-ProjectBuildMutex {
         return
     }
 
-    $mutex = Get-CrbJsonPropertyValue $Handle "Mutex" $null
-    $acquired = [bool](Get-CrbJsonPropertyValue $Handle "Acquired" $false)
+    $mutex = Get-AgyPropertyValue $Handle "Mutex" $null
+    $acquired = [bool](Get-AgyPropertyValue $Handle "Acquired" $false)
     if ($acquired -and ($null -ne $mutex)) {
         try { $mutex.ReleaseMutex() } catch {}
     }

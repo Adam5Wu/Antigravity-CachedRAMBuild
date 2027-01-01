@@ -15,9 +15,9 @@ $provDir = Join-Path $repoRoot "provisioner"
 $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_sua_" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
@@ -45,7 +45,7 @@ try {
     Set-MockReleaseRoutes -Server $srv -Tag 'v3.0.1' -ZipBytes $zipV301 -CatalogBytes $catV2Bytes
     Set-MockReleaseRoutes -Server $srv -Tag 'v4.0.0' -ZipBytes $zipV400 -CatalogBytes $catV3Bytes
 
-    Assert-Test "1. SelfUpdate protocol alignment & same-protocol downgrade refusal" {
+    Register-TestCase "1. SelfUpdate protocol alignment & same-protocol downgrade refusal" {
         $invokeSelfUpCaptured = {
             param([string]$ScriptBlockArgs)
             $origOut = [Console]::Out
@@ -90,7 +90,7 @@ try {
         Assert-True ($resDown.Output -match 'Refusing same-protocol version downgrade') "Expected downgrade refusal: $($resDown.Output)"
     }
 
-    Assert-Test "2. SelfUpdate protocol floor + smart catalog-only adoption from higher release" {
+    Register-TestCase "2. SelfUpdate protocol floor + smart catalog-only adoption from higher release" {
         $instDir = Join-Path $testRoot "selfupdate_floor_inst"
         $src300Dir = Join-Path $testRoot "src_v300"
         New-SyntheticProvisionerDir -DestinationDir $src300Dir -MetaOverride @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' } -CatalogOverride ($utf8NoBom.GetString($catV1Bytes))
@@ -117,14 +117,14 @@ try {
         Assert-Equal $pjFloor.protocol 1 "Floor path must keep protocol=1"
         Assert-Equal $pjFloor.version '3.0.1' "Floor path must install TargetTag v3.0.1"
         Assert-Equal $pjFloor.catalogVersion 3 "Smart catalog-only must adopt catalogVersion=3"
-        $catFloorSha = Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")
+        $catFloorSha = Get-AgySha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json") -UpperCase
         Assert-Equal $pjFloor.files['trusted-aim-releases.json'] $catFloorSha "provisioner.json must update trusted-aim-releases.json hash"
         $instEntryPath = Join-Path $instDir 'Elevated-AimProvisioner.ps1'
         $rPostOut = (& $instEntryPath -Action InspectAimCab -CabPath 'C:\missing.cab' -AsJson -TestOnlyTrustSource 2>&1 | Out-String)
         Assert-Equal $LASTEXITCODE 0 "Self-check after smart catalog-only failed: $rPostOut"
     }
 
-    Invoke-RegisteredCrbTests -Salt 'ProvisionerSelfUpdateAlign'
+    Invoke-RegisteredTestCases -Salt 'ProvisionerSelfUpdateAlign'
 }
 finally {
     if ($null -ne $srv) { Stop-LoopbackMockGitHubServer -Server $srv }
@@ -133,4 +133,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "Provisioner SelfUpdate Align"
+Complete-TestSuite -SuiteName "Provisioner SelfUpdate Align"

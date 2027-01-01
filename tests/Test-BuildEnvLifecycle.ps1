@@ -19,9 +19,9 @@ $manageScript = Join-Path $toolsDir "Manage-BuildRamDisk.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -57,28 +57,7 @@ try {
     $nonGitDir = Join-Path $workRoot "Plain Folder (v2)"
 
     function Reset-PkjCaseState {
-        $projectsPath = Get-CrbProjectsPath
-        foreach ($p in @($configPath, $projectsPath)) {
-            if ([System.IO.File]::Exists($p)) {
-                [System.IO.File]::Delete($p)
-            }
-        }
-        foreach ($projPath in @($wtDir, $nonGitDir)) {
-            if (-not [string]::IsNullOrWhiteSpace($projPath) -and [System.IO.Directory]::Exists($projPath)) {
-                $di = New-Object System.IO.DirectoryInfo($projPath)
-                foreach ($sub in $di.GetDirectories()) {
-                    if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        [System.IO.Directory]::Delete($sub.FullName, $false)
-                    }
-                }
-            }
-        }
-        foreach ($top in @("builds", "cache", "plugins", "temp", "tests")) {
-            $ramSub = "${ramDrive}:\$top"
-            if (Test-PathEntryExists -Path $ramSub) {
-                Remove-DirectoryTreeSafe -Path $ramSub
-            }
-        }
+        Reset-CrbTestCaseState -RamDrive $ramDrive -ConfigPath $configPath -ProjectPaths @($wtDir, $nonGitDir)
     }
 
     [System.IO.Directory]::CreateDirectory($centralRepo) | Out-Null
@@ -95,7 +74,7 @@ try {
 
     $sessShared = New-TestRunspaceSession
 
-    Assert-Test "6a. Dormant pass-through, dangling junction warning & active-unmounted/intermediate fail-fast + AllowDiskFallback" {
+    Register-TestCase "6a. Dormant pass-through, dangling junction warning & active-unmounted/intermediate fail-fast + AllowDiskFallback" {
         $danglingBacking = Join-Path $testRoot ("dangling_backing_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         $danglingPath = Join-Path $nonGitDir "dangling_build"
         try {
@@ -142,9 +121,8 @@ try {
             Assert-Equal $fbRes.ExitCode 0 "AllowDiskFallback failed: $($fbRes.Output)"
             Assert-True ($fbRes.Output -match 'FALLBACK_OK') "Expected FALLBACK_OK output"
 
-            $fbAliasRes = & $invokeViaPs "& '$invokeScript' -ProjectPath '$nonGitDir' -AllowSsdFallback -- cmd /c 'echo ALIAS_FALLBACK_OK'"
-            Assert-Equal $fbAliasRes.ExitCode 0 "Legacy AllowSsdFallback alias failed: $($fbAliasRes.Output)"
-            Assert-True ($fbAliasRes.Output -match 'ALIAS_FALLBACK_OK') "Expected ALIAS_FALLBACK_OK output"
+            $invokeCmd = Get-Command $invokeScript
+            Assert-True ($invokeCmd.Parameters['AllowDiskFallback'].Aliases -notcontains 'AllowSsdFallback') "Retired AllowSsdFallback alias must be removed from Invoke-CachedBuild.ps1"
 
             Write-TestConfig -ConfigPath $configPath -State "dormant" -DriveLetter "" -RootSubfolder ""
             $dormantShellScript = @"
@@ -166,7 +144,7 @@ Write-Output ("PROMPT=`$p")
         }
     }
 
-    Assert-Test "6b. Enter-BuildEnv prompt/lock/cleanup & Manage-BuildRamDisk -Attach" {
+    Register-TestCase "6b. Enter-BuildEnv prompt/lock/cleanup & Manage-BuildRamDisk -Attach" {
         try {
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
 
@@ -203,7 +181,7 @@ Write-Output 'SHELL_OK'
         }
     }
 
-    Assert-Test "7. Non-FileSystem PSDrive (Env:\) guard" {
+    Register-TestCase "7. Non-FileSystem PSDrive (Env:\) guard" {
         Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
         Push-Location "Env:\"
         try {
@@ -229,7 +207,7 @@ Write-Output 'SHELL_OK'
         }
     }
 
-    Assert-Test "11. Enter-BuildEnv non-dot-source throw, zero global scope leakage & Exit-BuildEnv cleanup" {
+    Register-TestCase "11. Enter-BuildEnv non-dot-source throw, zero global scope leakage & Exit-BuildEnv cleanup" {
         $sess11 = New-TestRunspaceSession
         try {
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
@@ -246,34 +224,31 @@ if (`$ErrorActionPreference -ne 'Continue') {
 `$strictCheck = `$crb_nonexistent_var_probe_xyz
 if (`$null -ne `$strictCheck) { throw 'Unexpected probe value' }
 
-foreach (`$helper in @('Get-ProjectRamContext', 'Acquire-RamBuildLock', 'Prepare-ProjectBuildEnv', 'Save-CrbEnvSnapshot', 'Invoke-WithProjectBuildMutex')) {
+foreach (`$helper in @('Get-ProjectRamContext', 'Lock-RamBuildState', 'Initialize-ProjectBuildEnv', 'Save-CrbEnvSnapshot', 'Invoke-WithProjectBuildMutex')) {
     if (Test-Path -LiteralPath "Function:\`$helper") {
         throw "Enter-BuildEnv leaked helper function '`$helper' into caller scope!"
     }
 }
-`$retainedAliases = @(
+`$deadAliases = @(
     'Apply-CrbEnvOverrides', 'Prepare-ProjectBuildEnv', 'Normalize-RamDiskRoot',
     'Upsert-CrbProjectEntry', 'Ensure-RamDiskBaseLayout', 'Get-CrbPsProp',
     'Ensure-ProjectBuildJunctions', 'Relink-ProjectJunctions',
-    'Acquire-RamBuildLock', 'Release-RamBuildLock'
+    'Acquire-RamBuildLock', 'Release-RamBuildLock',
+    'Ensure-GitExcludePattern', 'Heal-ProjectDanglingJunctions'
 )
-`$deadAliases = @('Ensure-GitExcludePattern', 'Heal-ProjectDanglingJunctions')
-foreach (`$al in (`$retainedAliases + `$deadAliases)) {
+foreach (`$al in `$deadAliases) {
     if (Test-Path -LiteralPath "Alias:\`$al") {
         throw "Enter-BuildEnv leaked alias '`$al' into caller Alias:\ scope!"
     }
 }
-# Verify inside an isolated child scriptblock that dot-sourcing _RamBuildCommon.ps1 defines all 10 retained aliases and omits the 2 dead aliases
+# Verify inside an isolated child scriptblock that dot-sourcing _RamBuildCommon.ps1 omits all retired aliases
 & {
-    param(`$commonPs, `$ret, `$dead)
+    param(`$commonPs, `$dead)
     . `$commonPs
-    foreach (`$a in `$ret) {
-        if (-not (Test-Path -LiteralPath "Alias:\`$a")) { throw "Expected retained alias '`$a' in _RamBuildCommon.ps1 scope" }
-    }
     foreach (`$d in `$dead) {
-        if (Test-Path -LiteralPath "Alias:\`$d") { throw "Dead alias '`$d' must be removed from _RamBuildCommon.ps1 scope" }
+        if (Test-Path -LiteralPath "Alias:\`$d") { throw "Retired alias '`$d' must be removed from _RamBuildCommon.ps1 scope" }
     }
-} '$commonScript' `$retainedAliases `$deadAliases
+} '$commonScript' `$deadAliases
 if (-not (Test-Path -LiteralPath 'Function:\global:Invoke-VmMemoryWarmup')) {
     throw 'Invoke-VmMemoryWarmup not exported globally'
 }
@@ -331,7 +306,7 @@ Write-Output 'CATCHABLE_THROW_OK'
         }
     }
 
-    Assert-Test "6. Manage-BuildRamDisk -Attach / -Prune (lock protection) / -Detach (active fail, dormant succeed)" {
+    Register-TestCase "6. Manage-BuildRamDisk -Attach / -Prune (lock protection) / -Detach (active fail, dormant succeed)" {
         $lockSleeper = $null
         try {
             $invokeViaPs = {
@@ -363,7 +338,7 @@ Write-Output 'CATCHABLE_THROW_OK'
             $lFt = $lockSleeper.StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)
             $orphanLockDir = Join-Path $lockedOrphanDir ".build-locks"
             [System.IO.Directory]::CreateDirectory($orphanLockDir) | Out-Null
-            [System.IO.File]::WriteAllText((Join-Path $orphanLockDir "$($lockSleeper.Id)-$lFt.json"), "{`"pid`":$($lockSleeper.Id),`"startFileTimeUtc`":`"$lFt`",`"kind`":`"build`"}")
+            [System.IO.File]::WriteAllText((Join-Path $orphanLockDir "$($lockSleeper.Id)-$lFt-build-a1b2c3d4.json"), "{`"pid`":$($lockSleeper.Id),`"startFileTimeUtc`":`"$lFt`",`"kind`":`"build`"}")
 
             $pruneRes = Invoke-InRunspaceSession -Session $sessShared -WorkingDirectory $wtDir -ScriptText "& '$manageScript' -Prune"
             Assert-Equal $pruneRes.ExitCode 0 "Manage-BuildRamDisk -Prune failed: $($pruneRes.Output)"
@@ -374,7 +349,7 @@ Write-Output 'CATCHABLE_THROW_OK'
 
             $wtLockDir = Join-Path $ramWtRoot ".build-locks"
             [System.IO.Directory]::CreateDirectory($wtLockDir) | Out-Null
-            $wtLockFile = Join-Path $wtLockDir "$($lockSleeper.Id)-$lFt.json"
+            $wtLockFile = Join-Path $wtLockDir "$($lockSleeper.Id)-$lFt-build-a1b2c3d4.json"
             [System.IO.File]::WriteAllText($wtLockFile, "{`"pid`":$($lockSleeper.Id),`"startFileTimeUtc`":`"$lFt`",`"kind`":`"build`"}")
             $detachRes = & $invokeViaPs "& '$manageScript' -Detach -ProjectPath '$wtDir'"
             Assert-True ($detachRes.ExitCode -ne 0) "Manage-BuildRamDisk -Detach -ProjectPath must fail when locked: $($detachRes.Output)"
@@ -394,7 +369,7 @@ Write-Output 'CATCHABLE_THROW_OK'
             [System.IO.Directory]::CreateDirectory($wtLockDir) | Out-Null
             $lockSleeper2 = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\ping.exe") -ArgumentList @("-n", "61", "127.0.0.1") -WindowStyle Hidden -PassThru
             $lFt2 = $lockSleeper2.StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)
-            $wtLockFile2 = Join-Path $wtLockDir "$($lockSleeper2.Id)-$lFt2.json"
+            $wtLockFile2 = Join-Path $wtLockDir "$($lockSleeper2.Id)-$lFt2-build-b2c3d4e5.json"
             [System.IO.File]::WriteAllText($wtLockFile2, "{`"pid`":$($lockSleeper2.Id),`"startFileTimeUtc`":`"$lFt2`",`"kind`":`"build`"}")
             try {
                 $attachLocked = & $invokeViaPs "& '$manageScript' -Attach -Migrate -ProjectPath '$wtDir'"
@@ -423,7 +398,7 @@ Write-Output 'CATCHABLE_THROW_OK'
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'BuildEnvLifecycle'
+    Invoke-RegisteredTestCases -Salt 'BuildEnvLifecycle'
 }
 finally {
     if ($null -ne $sessShared) { Close-TestRunspaceSession -Session $sessShared }
@@ -436,4 +411,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "BuildEnv Lifecycle"
+Complete-TestSuite -SuiteName "BuildEnv Lifecycle"

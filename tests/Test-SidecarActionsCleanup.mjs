@@ -11,7 +11,8 @@ import {
   nodeProjectJunctionHelper,
   makeRelocateElevHandler,
 } from './lib/sidecarFixture.mjs';
-import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { startManager } from '../sidecars/manager/main.mjs';
+import { deleteDirectorySafeSync as deleteDirectorySafe } from '../shared/js/fsSafeDelete.mjs';
 import { createActionDispatcher } from '../sidecars/manager/actions/index.mjs';
 import { getCrbUserTempDir, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
 import { pruneDeadLocks } from '../sidecars/manager/locks.mjs';
@@ -449,8 +450,8 @@ registerOrderedTests(test, [
 
         // Trigger pruneDeadLocks onVerifyPids with a live lock on current PID (for UnitRepo\wt1)
         fs.writeFileSync(
-          path.join(unitRam, 'builds', 'UnitRepo', 'wt1', '.build-locks', `${process.pid}-${myFt}.json`),
-          JSON.stringify({ pid: process.pid, startFileTimeUtc: myFt, kind: 'build' })
+          path.join(unitRam, 'builds', 'UnitRepo', 'wt1', '.build-locks', `${process.pid}-${myFt}-build-aabbccdd.json`),
+          JSON.stringify({ pid: process.pid, startFileTimeUtc: myFt, kind: 'build', nonce: 'aabbccdd' })
         );
         let verifyPidsCalled = 0;
         await pruneDeadLocks(unitRam, {

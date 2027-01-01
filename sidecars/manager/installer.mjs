@@ -17,13 +17,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_VERSION = readSidecarVersion(__dirname, { prefix: '' }) || '3.0.0';
 const USER_AGENT = `cached-ram-build/${PKG_VERSION}`;
 
-export const SOURCEFORGE_BEST_RELEASE_URL = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
-export const CCACHE_LATEST_RELEASE_URL = 'https://api.github.com/repos/ccache/ccache/releases/latest';
+const SOURCEFORGE_BEST_RELEASE_URL = 'https://sourceforge.net/projects/aim-toolkit/best_release.json';
+const CCACHE_LATEST_RELEASE_URL = 'https://api.github.com/repos/ccache/ccache/releases/latest';
 
 const DOWNLOAD_PROGRESS_THROTTLE_MS = 150;
 const UPSTREAM_VERIFY_CACHE_TTL_MS = 10 * 60 * 1000;
 
-export function diffManifestFiles(expectedFiles, actualFiles) {
+function diffManifestFiles(expectedFiles, actualFiles) {
   const exp = {};
   for (const [k, v] of Object.entries(expectedFiles || {})) {
     exp[String(k).toLowerCase()] = String(v).trim().toUpperCase();
@@ -50,7 +50,7 @@ export function diffManifestFiles(expectedFiles, actualFiles) {
   return diff;
 }
 
-export function parseZipEntries(zipBuffer) {
+function parseZipEntries(zipBuffer) {
   if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 22) {
     throw new Error('Archive is too small to be a valid ZIP file.');
   }
@@ -116,7 +116,7 @@ export function parseZipEntries(zipBuffer) {
   return entries;
 }
 
-export function extractZipEntryBuffer(zipBuffer, entry) {
+function extractZipEntryBuffer(zipBuffer, entry) {
   const off = entry.localHeaderOffset;
   if (off + 30 > zipBuffer.length || zipBuffer.readUInt32LE(off) !== 0x04034b50) {
     throw new Error(`Invalid ZIP local file header for '${entry.name}'.`);
@@ -324,26 +324,23 @@ export function createInstaller({
   }
 
   async function acquireAimInstaller(options = {}) {
-    let aimSource;
-    let localInstallerPath = '';
-    let allowUnpinnedConsent = false;
-    let authoritativeOnly = false;
-    if (typeof options === 'string') {
-      localInstallerPath = options.trim();
-      aimSource = localInstallerPath ? 'local' : 'pinned';
-    } else {
-      localInstallerPath =
-        options?.localInstallerPath !== undefined && options?.localInstallerPath !== null
-          ? String(options.localInstallerPath).trim()
-          : '';
-      if (options?.aimSource !== undefined && options?.aimSource !== null) {
-        aimSource = String(options.aimSource).trim();
-      } else {
-        aimSource = localInstallerPath ? 'local' : 'pinned';
-      }
-      allowUnpinnedConsent = Boolean(options?.allowUnpinned ?? options?.allowUnpinnedInstaller);
-      authoritativeOnly = Boolean(options?.authoritativeOnly);
+    if (options !== undefined && options !== null && (typeof options !== 'object' || Array.isArray(options))) {
+      const err = new Error('acquireAimInstaller options must be an object.');
+      err.httpStatus = 400;
+      throw err;
     }
+    const localInstallerPath =
+      options?.localInstallerPath !== undefined && options?.localInstallerPath !== null
+        ? String(options.localInstallerPath).trim()
+        : '';
+    const aimSource =
+      options?.aimSource !== undefined && options?.aimSource !== null
+        ? String(options.aimSource).trim()
+        : localInstallerPath
+          ? 'local'
+          : 'pinned';
+    const allowUnpinnedConsent = Boolean(options?.allowUnpinned);
+    const authoritativeOnly = Boolean(options?.authoritativeOnly);
 
     if (aimSource !== 'pinned' && aimSource !== 'latest' && aimSource !== 'local') {
       const err = new Error(`Invalid aimSource '${aimSource}'. Must be 'pinned', 'latest', or 'local'.`);

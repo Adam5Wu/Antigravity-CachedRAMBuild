@@ -11,29 +11,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$agentToolingDir = $null
-foreach ($cand in @(
-    $env:AGENT_TOOLING_DIR,
-    (Join-Path (Split-Path -Parent $repoRoot) "AgentTooling"),
-    (Join-Path $env:USERPROFILE "Documents\AgentTooling")
-)) {
-    if (-not [string]::IsNullOrWhiteSpace($cand) -and [System.IO.File]::Exists((Join-Path $cand "New-RepoProject.ps1"))) {
-        $agentToolingDir = $cand
-        break
-    }
-}
-if ([string]::IsNullOrWhiteSpace($agentToolingDir)) {
-    $agentToolingDir = Join-Path $env:USERPROFILE "Documents\AgentTooling"
-}
+
+. (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-TestSuiteState
+
+$agentToolingDir = Resolve-AgentToolingDir -RepoRoot $repoRoot -ProbeFile "New-RepoProject.ps1"
 $newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
 $removeScript = Join-Path $agentToolingDir "Remove-RepoProject.ps1"
 $protectScript = Join-Path $agentToolingDir "Set-GitHubRepoProtection.ps1"
 $installShimsScript = Join-Path $agentToolingDir "Install-BuildAgentShims.ps1"
-
-. (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
-. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_atw_reuse_" + [Guid]::NewGuid().ToString("N"))
@@ -47,7 +36,7 @@ try {
         }
     }
 
-    Assert-Test "1. New-RepoProject.ps1 -UseExistingBranch re-attaches existing branch" {
+    Register-TestCase "1. New-RepoProject.ps1 -UseExistingBranch re-attaches existing branch" {
         $nRoot = Join-Path $testRoot "reuse_suite"
         $originBare = Join-Path $nRoot "origin.git"
         $centralRoot = Join-Path $nRoot "central"
@@ -80,7 +69,7 @@ try {
         & $removeScript -WorktreePath $wt1 | Out-Null
     }
 
-    Assert-Test "2. Set-GitHubRepoProtection.ps1: non-GitHub rejection, mocked-gh -CheckOnly, -WhatIf & UTF-8 no-BOM Apply" {
+    Register-TestCase "2. Set-GitHubRepoProtection.ps1: non-GitHub rejection, mocked-gh -CheckOnly, -WhatIf & UTF-8 no-BOM Apply" {
         $pRoot = Join-Path $testRoot "protect_suite"
         $localBare = Join-Path $pRoot "local.git"
         [System.IO.Directory]::CreateDirectory($pRoot) | Out-Null
@@ -212,7 +201,7 @@ try {
         Assert-True (@($rulesetJson.rules | ForEach-Object { $_.type }) -contains "required_signatures") "Missing required_signatures rule"
     }
 
-    Assert-Test "3. Install-BuildAgentShims.ps1: isolated -AgentToolingDir generates Invoke-ProjectTest.ps1 skipping Assert-CrbShimNotCanonicalRepo" {
+    Register-TestCase "3. Install-BuildAgentShims.ps1: isolated -AgentToolingDir generates Invoke-ProjectTest.ps1 skipping Assert-CrbShimNotCanonicalRepo" {
         $shimRoot = Join-Path $testRoot "shim_suite"
         $isoShimDir = Join-Path $shimRoot "agent_tooling"
         [System.IO.Directory]::CreateDirectory($isoShimDir) | Out-Null
@@ -283,7 +272,6 @@ exit 42
 param(
     [string]$ProjectPath = "",
     [string[]]$BuildDirs = @(),
-    [Alias('AllowSsdFallback')]
     [switch]$AllowDiskFallback,
     [switch]$NoCache,
     [switch]$RefreshDeps,
@@ -330,10 +318,10 @@ Set-StrictMode -Version Latest
         Assert-True ($fwdAlwaysCleanRes.Output -match 'MOCK_TEST_OUT:ProjectName=demo-proj;MinFreeMB=1024;NoRamTemp=False;RamDiskRoot=;AlwaysClean=True;Command=--\|pytest\|-k\|smoke') "Invoke-ProjectTest.ps1 failed to forward -AlwaysClean at runtime: $($fwdAlwaysCleanRes.Output)"
     }
 
-    Invoke-RegisteredCrbTests -Salt 'AgentToolingBranchReuse'
+    Invoke-RegisteredTestCases -Salt 'AgentToolingBranchReuse'
 }
 finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "AgentTooling BranchReuse"
+Complete-TestSuite -SuiteName "AgentTooling BranchReuse"

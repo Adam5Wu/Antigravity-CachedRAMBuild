@@ -13,11 +13,15 @@ $ProgressPreference = 'SilentlyContinue'
 
 $argsObj = Get-CrbPsArgs -Optional
 if ([string]::IsNullOrWhiteSpace($CabPath)) {
-    $CabPath = [string](Get-CrbPsProp -Object $argsObj -Name 'cabPath' -Default '')
+    $CabPath = [string](Get-AgyPropertyValue -Object $argsObj -Name 'cabPath' -Default '')
 }
-$readOnlyLibDir = [string](Get-CrbPsProp -Object $argsObj -Name 'readOnlyLibDir' -Default '' -TrimString)
+$readOnlyLibDir = [string](Get-AgyPropertyValue -Object $argsObj -Name 'readOnlyLibDir' -Default '' -TrimString)
 $resolved = Resolve-CrbReadOnlyProvisionerPaths -ReadOnlyLibDir $readOnlyLibDir
 
+$psPrimitivesPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\PsPrimitives.ps1'))
+if ((-not (Get-Command 'Get-AgySha256Hex' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($psPrimitivesPs)) {
+    . $psPrimitivesPs
+}
 . (Join-Path $resolved.ReadOnlyLibDir 'AimReadOnlyCommon.ps1')
 . (Join-Path $resolved.ReadOnlyLibDir 'AimTrust.ps1')
 

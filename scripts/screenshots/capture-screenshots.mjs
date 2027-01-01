@@ -15,14 +15,13 @@ import {
   composeSideBySidePng,
   parseScreenshotArgs,
 } from '../../shared/test/screenshotHarness.mjs';
+import { readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { startManager } from '../../sidecars/manager/main.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const MOCK_DATA_PATH = path.join(import.meta.dirname, 'mock-data.json');
-const MANIFEST_VERSION = JSON.parse(
-  fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8'),
-).version;
-const EXPECTED_PANEL_VERSION = `v${MANIFEST_VERSION}`;
+const EXPECTED_PANEL_VERSION = readSidecarVersion(path.join(REPO_ROOT, 'sidecars', 'manager'));
+assert.match(EXPECTED_PANEL_VERSION, /^v\d+\.\d+\.\d+/);
 
 async function main() {
   const args = parseScreenshotArgs(process.argv.slice(2));

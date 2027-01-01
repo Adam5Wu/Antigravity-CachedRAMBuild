@@ -17,9 +17,9 @@ $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_su_" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
@@ -31,7 +31,7 @@ $sharedSrv = $null
 
 try {
     $sharedSrv = Start-LoopbackMockGitHubServer
-    Assert-Test "1. AimSelfUpdate.ps1 locked-down HTTPS allowlist, redirects, tag regex, SHA256SUMS.txt & admin-only probe staging base" {
+    Register-TestCase "1. AimSelfUpdate.ps1 locked-down HTTPS allowlist, redirects, tag regex, SHA256SUMS.txt & admin-only probe staging base" {
         foreach ($okUri in @(
             'https://github.com/Adam5Wu/Antigravity-CachedRAMBuild/releases/latest',
             'https://objects.githubusercontent.com/github-production-release-asset/123',
@@ -186,7 +186,7 @@ Write-Output 'PROBE_ADMIN_STAGING_OK'
         }
     }
 
-    Assert-Test "2. InstallSelf (-ReleaseTag parity, ZipSlip/10-file/-LocalSourcePath, :Zone.Identifier stripping, ACL+DATA copy, CWD unlock) & Remove-InstalledProvisionerDir" {
+    Register-TestCase "2. InstallSelf (-ReleaseTag parity, ZipSlip/12-file/-LocalSourcePath, :Zone.Identifier stripping, ACL+DATA copy, CWD unlock) & Remove-InstalledProvisionerDir" {
         $caseOrigPsLoc = (Get-Location).ProviderPath
         $caseOrigEnvCwd = [System.Environment]::CurrentDirectory
         try {
@@ -226,11 +226,11 @@ Write-Output 'PROBE_ADMIN_STAGING_OK'
 
             $zipExtra = Join-Path $testRoot "prov_extra.zip"
             [System.IO.File]::WriteAllBytes($zipExtra, (New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' } -ExtraEntryName 'extra.ps1'))
-            Assert-Throws { Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipExtra -TestOnlyTrustSource } "unexpected entry" "Extra 11th file in zip must throw"
+            Assert-Throws { Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipExtra -TestOnlyTrustSource } "unexpected entry" "Extra 13th file in zip must throw"
 
             $zipMissing = Join-Path $testRoot "prov_missing.zip"
             [System.IO.File]::WriteAllBytes($zipMissing, (New-SyntheticProvisionerZipBytes -Meta @{ protocol = 1; version = '3.0.0'; releaseTag = 'v3.0.0' } -OmitFiles @('lib/AimSelfUpdate.ps1')))
-            Assert-Throws { Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipMissing -TestOnlyTrustSource } "missing required file" "Missing 10th file in zip must throw"
+            Assert-Throws { Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $zipMissing -TestOnlyTrustSource } "missing required file" "Missing 12th file in zip must throw"
 
             $airGapDir = Join-Path $testRoot "airgap_downloads_dir"
             New-SyntheticProvisionerDir -DestinationDir $airGapDir -MetaOverride @{ protocol = 1; version = '3.0.1'; releaseTag = 'v3.0.1' }
@@ -318,7 +318,7 @@ Write-Output 'PROBE_ADMIN_STAGING_OK'
         }
     }
 
-    Assert-Test "3. SelfUpdate fast-path CLI upgrade (v3.0.0 -> v3.0.1)" {
+    Register-TestCase "3. SelfUpdate fast-path CLI upgrade (v3.0.0 -> v3.0.1)" {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $baseCatObj = ([System.IO.File]::ReadAllText((Join-Path $provDir "trusted-aim-releases.json"), $utf8NoBom)) | ConvertFrom-Json
         $makeCatBytes = {
@@ -350,8 +350,13 @@ Write-Output 'PROBE_ADMIN_STAGING_OK'
         $prevGhBase = [System.Environment]::GetEnvironmentVariable('CRB_TEST_GITHUB_BASE_URL', 'Process')
         try {
             [System.Environment]::SetEnvironmentVariable('CRB_TEST_GITHUB_BASE_URL', $sharedSrv.BaseUrl, 'Process')
-            $cliPsOut = (& $instEntry -Action SelfUpdate -MaxProtocol 1 -BestEffort -InstallDir $instDir -TestOnlyTrustSource 2>&1 | Out-String)
-            $cliEc = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+            $cliRes = Invoke-WithProvisionerMutexTestLock {
+                $out = (& $instEntry -Action SelfUpdate -MaxProtocol 1 -BestEffort -InstallDir $instDir -TestOnlyTrustSource 2>&1 | Out-String)
+                $ec = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+                return [pscustomobject]@{ Output = $out; ExitCode = $ec }
+            }
+            $cliPsOut = $cliRes.Output
+            $cliEc = $cliRes.ExitCode
         }
         finally {
             [System.Environment]::SetEnvironmentVariable('CRB_TEST_GITHUB_BASE_URL', $prevGhBase, 'Process')
@@ -366,7 +371,7 @@ Write-Output 'PROBE_ADMIN_STAGING_OK'
         Assert-Equal $pj1.catalogVersion 2 "Fast-path must update catalogVersion to 2"
     }
 
-    Assert-Test "4. SelfUpdate incompatible schemaVersion handling (-BestEffort skip & mandatory fail-closed)" {
+    Register-TestCase "4. SelfUpdate incompatible schemaVersion handling (-BestEffort skip & mandatory fail-closed)" {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $baseCatObj = ([System.IO.File]::ReadAllText((Join-Path $provDir "trusted-aim-releases.json"), $utf8NoBom)) | ConvertFrom-Json
         $makeCatBytes = {
@@ -403,17 +408,17 @@ Write-Output 'PROBE_ADMIN_STAGING_OK'
             $swCap.Dispose()
             return [pscustomobject]@{ ExitCode = [int]$capEc; Output = $outTxt }
         }
-        $beforeCatSha = Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")
+        $beforeCatSha = Get-AgySha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json") -UpperCase
         $resBadSchemaBest = & $invokeSelfUpCap { Invoke-AimActionSelfUpdate -MaxProtocol 1 -BestEffort -InstallDir $instDir -TestOnlyTrustSource -MockGitHubBaseUrl $sharedSrv.BaseUrl }
         Assert-Equal $resBadSchemaBest.ExitCode 0 "-BestEffort incompatible schema must exit 0: $($resBadSchemaBest.Output)"
         Assert-True ($resBadSchemaBest.Output -match 'STATUS=SYNC_SKIPPED_INCOMPATIBLE_SCHEMA') "Expected SYNC_SKIPPED_INCOMPATIBLE_SCHEMA: $($resBadSchemaBest.Output)"
-        Assert-Equal (Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")) $beforeCatSha "Disk must remain untouched on incompatible schema"
+        Assert-Equal (Get-AgySha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json") -UpperCase) $beforeCatSha "Disk must remain untouched on incompatible schema"
 
         $resBadSchemaMand = & $invokeSelfUpCap { Invoke-AimActionSelfUpdate -MaxProtocol 1 -InstallDir $instDir -TestOnlyTrustSource -MockGitHubBaseUrl $sharedSrv.BaseUrl }
         Assert-Equal $resBadSchemaMand.ExitCode 1 "Mandatory incompatible schema must fail closed"
     }
 
-    Invoke-RegisteredCrbTests -Salt 'ProvisionerSelfUpdate'
+    Invoke-RegisteredTestCases -Salt 'ProvisionerSelfUpdate'
 }
 finally {
     if ($null -ne $sharedSrv) { Stop-LoopbackMockGitHubServer -Server $sharedSrv }
@@ -422,4 +427,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "Provisioner SelfUpdate"
+Complete-TestSuite -SuiteName "Provisioner SelfUpdate"

@@ -70,7 +70,7 @@ Registration options:
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `-PluginRoot` (`-PluginDir`) | `$HOME\.gemini\config\plugins\cached-ram-build` | Target Antigravity plugin installation directory. |
+| `-PluginRoot` | `$HOME\.gemini\config\plugins\cached-ram-build` | Target Antigravity plugin installation directory. |
 | `-LinkSource` | Off | Points sidecar manifest at repo source, prunes stale sidecar copies, and junctions tools and shared folders. |
 | `-TestOnlyTrustSource` | Off | Requires `-LinkSource` and a `-PluginRoot` distinct from the source repository; activates isolated test provisioner mode targeting `%LOCALAPPDATA%\CachedRamBuild-Test\` with a Click-1 warning banner. |
 | `-Force` | Off | Overrides non-empty target directory safety check outside the default plugins folder. |
@@ -107,9 +107,9 @@ $tools = "$HOME\.gemini\config\plugins\cached-ram-build\tools"
 
 | Script | Key Flags | Purpose |
 |---|---|---|
-| `Invoke-CachedBuild.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowDiskFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-Stats`, `-SkipMemWarmup`, `-MemWarmupMinMB`, `-MemWarmupTargetMB`, `-RamDiskRoot`, `-BuildLockTimeoutSec`, `-- <cmd>` | Runs a command inside the RAMDisk build environment, managing build junctions, per-project mutexes, per-user temp directories, pooled ccache, versioned PlatformIO libdeps, and eager `<RamBuildRoot>\Manual-Build-Guide.md` creation. |
+| `Invoke-CachedBuild.ps1` | `-ProjectPath`, `-BuildDirs`, `-AllowDiskFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-Stats`, `-SkipMemWarmup`, `-MemWarmupMinMB`, `-MemWarmupTargetMB`, `-RamDiskRoot`, `-BuildLockTimeoutSec`, `-- <cmd>` | Runs a command inside the RAMDisk build environment, managing build junctions, per-project mutexes, per-user temp directories, pooled ccache, versioned PlatformIO libdeps, and eager `<RamBuildRoot>\Manual-Build-Guide.md` creation. |
 | `Invoke-CachedTest.ps1` | `-ProjectName`, `-MinFreeMB` (`0` default syncs with `build.lowSpaceWarnPct`), `-EstimatedRamDiskMB`, `-AdditionalRamTargetMB`, `-AdditionalRamMinMB`, `-SkipMemWarmup`, `-AlwaysClean`, `-RamDiskRoot`, `-- <cmd>` | Runs any test command inside an isolated `<RamRoot>\tests\` scratch directory with proportional VM memory warm-up, per-process lock protection, 10-minute retention on failure (pass `-AlwaysClean` or set `AGY_TEST_ALWAYS_CLEAN=1` to wipe immediately), and fixed-disk temp preservation. |
-| `Enter-BuildEnv.ps1` | `-ProjectPath` (`-WorktreePath`), `-BuildDirs`, `-AllowDiskFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-RamDiskRoot`, `-BuildLockTimeoutSec` (must be dot-sourced) | Enters an isolated interactive shell session with `Exit-BuildEnv` and a `[RAM:<displayId>]` prompt without leaking StrictMode or helpers globally. |
+| `Enter-BuildEnv.ps1` | `-ProjectPath`, `-BuildDirs`, `-AllowDiskFallback`, `-NoCache`, `-RefreshDeps`, `-IsolatedDeps`, `-RamDiskRoot`, `-BuildLockTimeoutSec` (must be dot-sourced) | Enters an isolated interactive shell session with `Exit-BuildEnv` and a `[RAM:<displayId>]` prompt without leaking StrictMode or helpers globally. |
 | `Manage-BuildRamDisk.ps1` | `-Status` (default), `-Attach`, `-Migrate`, `-Prune`, `-Detach`, `-ProjectPath`, `-BuildDirs`, `-RamDiskRoot`, `-SearchRoots`, `-PassThru` | Read-only status inspection by default (reporting builds, cache, worktrees, plugins, temp, `TestsMB`, total `TestLocks`, and `PinnedTestLocks`); attaches/heals junctions and eagerly writes `Manual-Build-Guide.md`, migrates disk build folders, prunes unlocked orphans, or safely detaches junctions. |
 
 Projects are keyed at depth 2: linked Git worktrees map to `<safeRepo>\<safeWtId>` (`-hash8` suffix on collisions), while standard Git clones and plain folders map to `_projects\<name>-<hash8>`.
@@ -132,7 +132,7 @@ State files reside under the Antigravity app data root (defaulting to `$HOME\.ge
 | `AGY_TEST_FIXED_TEMP_DIR`, `AGY_TEST_RAM_SCRATCH_ACTIVE`, `AGY_TEST_ALWAYS_CLEAN` | Preserved fixed-disk temp root, re-entrancy guard, and immediate failure-cleanup opt-out (`=1`) during active RAMDisk test scratch runs. |
 | `CCACHE_DIR`, `CCACHE_MAXSIZE`, `CRB_CCACHE_EXE`, `SCCACHE_DIR`, `GOCACHE`, `RUSTC_WRAPPER`, `PLATFORMIO_EXTRA_SCRIPTS` | Build cache environment overrides injected automatically unless `-NoCache` is passed or ccache is disabled. |
 
-External plugins and wrappers integrate against [Consumer Contract](docs/CONSUMER_CONTRACT.md) (check-after-publish plugin lock files, `/ipc/notify` notifications, and `_RamBuildCommon.ps1` aliases).
+External plugins and wrappers integrate against [Consumer Contract](docs/CONSUMER_CONTRACT.md) (check-after-publish plugin lock files and `/ipc/notify` notifications).
 
 ---
 
@@ -147,8 +147,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Programmatic
 | Runner Flag | Purpose |
 |---|---|
 | `-Only <name[]>` | Run only named sub-suites or groups (including `BrowserUi`, `ScreenshotCheck`, `EncodingAndSyntax`, `SidecarUi`, `ProvisionerContract`). |
-| `-MaxWorkers <int>` | Cap concurrent worker suites (`0` auto-tunes to CPU and drive quota; alias `-MaxParallel`). |
-| `-Sequential` (`-Serial`) | Reserved strictly for failure triage or reproduction; routine runs execute in parallel. |
+| `-MaxWorkers <int>` | Cap concurrent worker suites (`0` auto-tunes to CPU and drive quota). |
+| `-Sequential` | Reserved strictly for failure triage or reproduction; routine runs execute in parallel. |
 | `-Order <mode>` | Parallel test order mode: `shuffle` (default), `reverse`, or `canonical`. |
 | `-OrderSeed <int>` | Positive Int32 seed for deterministic `shuffle` order replay. |
 | `-NoRamTemp` | Skip `<RamRoot>\tests\` RAM scratch and keep temporary files on fixed disk. |

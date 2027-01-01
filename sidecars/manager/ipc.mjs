@@ -1,9 +1,9 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 
-export const MAX_IPC_BODY_BYTES = 256 * 1024;
-export const IPC_COALESCE_DEBOUNCE_MS = 150;
-export const VALID_IPC_EVENTS = new Set([
+const MAX_IPC_BODY_BYTES = 256 * 1024;
+const IPC_COALESCE_DEBOUNCE_MS = 150;
+const VALID_IPC_EVENTS = new Set([
   'build-start',
   'build-end',
   'shell-start',

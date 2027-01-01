@@ -190,12 +190,8 @@ function Test-WorktreeEntryCollides {
         return $false
     }
 
-    # Legacy pre-v1.2.0 entries lacking gitCommonDir: fall back to sourcePath-only matching
-    if (-not [string]::IsNullOrWhiteSpace($normStoredSrc)) {
-        return (-not $normStoredSrc.Equals($CurrentProjectRoot, [System.StringComparison]::OrdinalIgnoreCase))
-    }
-
-    return $false
+    # Fail closed: entries lacking gitCommonDir cannot prove worktree identity
+    return $true
 }
 
 function Resolve-WorktreeProjectKey {
@@ -221,7 +217,7 @@ function Resolve-WorktreeProjectKey {
 
     $baseKey = [System.IO.Path]::Combine($SafeRepo, $SafeWorktreeId)
     $disambigPrefix = "$baseKey-"
-    $disambigHash = Get-Sha256Hex8 -Text ("$GitCommonDir|$ProjectRoot".ToLowerInvariant())
+    $disambigHash = Get-AgySha256Hex -HexLength 8 -Text ("$GitCommonDir|$ProjectRoot".ToLowerInvariant())
     $disambigKey = [System.IO.Path]::Combine($SafeRepo, "$SafeWorktreeId-$disambigHash")
 
     $effectiveRamRoot = ""
@@ -265,8 +261,8 @@ function Resolve-WorktreeProjectKey {
                 continue
             }
             $entry = $projectsMap[$pkStr]
-            $eSrc = [string](Get-CrbJsonPropertyValue $entry "sourcePath" "")
-            $eCommon = [string](Get-CrbJsonPropertyValue $entry "gitCommonDir" "")
+            $eSrc = [string](Get-AgyPropertyValue $entry "sourcePath" "")
+            $eCommon = [string](Get-AgyPropertyValue $entry "gitCommonDir" "")
             if ([string]::IsNullOrWhiteSpace($eSrc)) {
                 continue
             }
@@ -293,8 +289,8 @@ function Resolve-WorktreeProjectKey {
     $collidingSource = $null
     if (($null -ne $projectsMap) -and $projectsMap.Contains($baseKey)) {
         $baseEntry = $projectsMap[$baseKey]
-        $bSrc = [string](Get-CrbJsonPropertyValue $baseEntry "sourcePath" "")
-        $bCommon = [string](Get-CrbJsonPropertyValue $baseEntry "gitCommonDir" "")
+        $bSrc = [string](Get-AgyPropertyValue $baseEntry "sourcePath" "")
+        $bCommon = [string](Get-AgyPropertyValue $baseEntry "gitCommonDir" "")
         if (Test-WorktreeEntryCollides -StoredSourcePath $bSrc -StoredGitCommonDir $bCommon -CurrentProjectRoot $ProjectRoot -CurrentGitCommonDir $GitCommonDir) {
             $collidingSource = if (-not [string]::IsNullOrWhiteSpace($bSrc)) { $bSrc } else { $bCommon }
         }
@@ -311,8 +307,8 @@ function Resolve-WorktreeProjectKey {
                 if (-not [string]::IsNullOrWhiteSpace($metaRaw)) {
                     $metaObj = $metaRaw | ConvertFrom-Json
                     if ($null -ne $metaObj) {
-                        $mSrc = [string](Get-CrbJsonPropertyValue $metaObj "sourcePath" "")
-                        $mCommon = [string](Get-CrbJsonPropertyValue $metaObj "gitCommonDir" "")
+                        $mSrc = [string](Get-AgyPropertyValue $metaObj "sourcePath" "")
+                        $mCommon = [string](Get-AgyPropertyValue $metaObj "gitCommonDir" "")
                         if (Test-WorktreeEntryCollides -StoredSourcePath $mSrc -StoredGitCommonDir $mCommon -CurrentProjectRoot $ProjectRoot -CurrentGitCommonDir $GitCommonDir) {
                             $collidingSource = if (-not [string]::IsNullOrWhiteSpace($mSrc)) { $mSrc } else { $mCommon }
                         }
@@ -426,7 +422,7 @@ function Resolve-GitProjectContext {
             WorktreeId      = $wtIdLeaf
             SafeRepo        = $safeRepo
             SafeWorktreeId  = $safeWorktreeId
-            SafePoolProject = if ($wtKeyRes.Disambiguated) { "$safeRepo-" + (Get-Sha256Hex8 -Text ($gitCommonDir.ToLowerInvariant())) } else { $safeRepo }
+            SafePoolProject = if ($wtKeyRes.Disambiguated) { "$safeRepo-" + (Get-AgySha256Hex -HexLength 8 -Text ($gitCommonDir.ToLowerInvariant())) } else { $safeRepo }
             ProjectKey      = $wtKeyRes.ProjectKey
             DisplayId       = if ($wtKeyRes.Disambiguated) { "$safeWorktreeId$($wtKeyRes.DisplaySuffix)" } else { $safeWorktreeId }
         }
@@ -435,7 +431,7 @@ function Resolve-GitProjectContext {
     $repoName = [System.IO.Path]::GetFileName($projectRoot)
     if ([string]::IsNullOrWhiteSpace($repoName)) { $repoName = "repo" }
     $safeRepo = ConvertTo-SafeRamSegment -Name $repoName -Fallback "repo"
-    $hash8 = Get-Sha256Hex8 -Text ($projectRoot.ToLowerInvariant())
+    $hash8 = Get-AgySha256Hex -HexLength 8 -Text ($projectRoot.ToLowerInvariant())
     return [pscustomobject]@{
         Kind            = "git-repo"
         IsCentral       = $true
@@ -498,7 +494,7 @@ function Get-ProjectRamContext {
         $safeRepo = $safeName
         $worktreeId = $null
         $safeWorktreeId = $null
-        $hash8 = Get-Sha256Hex8 -Text ($resolvedInput.ToLowerInvariant())
+        $hash8 = Get-AgySha256Hex -HexLength 8 -Text ($resolvedInput.ToLowerInvariant())
         $projectKey = [System.IO.Path]::Combine("_projects", ("$safeName-$hash8"))
         $safePoolProject = "$safeName-$hash8"
         $displayId = $safeName
@@ -516,11 +512,9 @@ function Get-ProjectRamContext {
         IsGit              = $isGit
         IsCentral          = $isCentral
         ProjectRoot        = $projectRoot
-        WorktreeRoot       = $projectRoot
         CentralPath        = $centralPath
         GitCommonDir       = $gitCommonDir
         Name               = $repoName
-        RepoName           = $repoName
         WorktreeId         = $worktreeId
         SafeRepo           = $safeRepo
         SafeWorktreeId     = $safeWorktreeId

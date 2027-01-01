@@ -43,6 +43,7 @@ function Get-CrbCcachePath {
     return $null
 }
 
+# SYNC-INVARIANT [SYNC-CRB-CONFIG-PARITY]: Mirror of CRB/sidecars/manager/config.mjs:syncCcacheConf. Keep both implementations in sync.
 function Sync-CcacheConfig {
     [CmdletBinding()]
     param(
@@ -130,7 +131,7 @@ function Sync-CcacheConfig {
     }
 
     try {
-        Write-TextFileAtomicUtf8NoBom -Path $confPath -Content $newContent
+        Write-FileAtomicUtf8 -Path $confPath -Content $newContent -EnsureParentDir
     }
     catch {
         if (& $isAccessOrIoErr $_) {
@@ -141,6 +142,7 @@ function Sync-CcacheConfig {
     }
     return $confPath
 }
+# END SYNC-INVARIANT [SYNC-CRB-CONFIG-PARITY]
 
 function Get-CcacheStatsMap {
     [CmdletBinding()]

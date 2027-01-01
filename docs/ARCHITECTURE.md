@@ -12,9 +12,9 @@ Cached RAM Build pairs a Medium-IL Antigravity Sidecar Manager (`sidecars/manage
 
 | File | Responsibility |
 |---|---|
-| _RamBuildCommon.ps1 | Facade loading CrbCore, CrbConfig, CrbProjectKey, CrbJunctions, CrbLocks, CrbCcache, CrbBuildEnv, and CrbTestEnv. |
+| _RamBuildCommon.ps1 | Facade loading `shared/ps/{PsPrimitives,FileAtomic,ProcessLiveness,VmMemoryWarmup,TestRamScratch}.ps1` and `tools/lib/` (`CrbCore` through `CrbBuildEnv`). |
 | _BuildEnvCommon.ps1 | Facade loading _RamBuildCommon plus CrbPioDeps and CrbVmWarmup for build entrypoints. |
-| lib/CrbCore.ps1 | Path helpers, atomic UTF-8 writes (via `shared/ps/FileAtomic.ps1`), mutex helpers, native runner (`Invoke-CrbTargetCommand`), user keys, and Git runners. |
+| lib/CrbCore.ps1 | Path helpers, atomic UTF-8 writes (`shared/ps/FileAtomic.ps1`), SHA-256/native quoting (`shared/ps/PsPrimitives.ps1`), mutex helpers, native runner (`Invoke-CrbTargetCommand`), user keys, and Git runners. |
 | lib/CrbConfig.ps1 | Config/project normalization, mutex RMW, active RAM config resolution, writable probe, and subfolder validation. |
 | lib/CrbProjectKey.ps1 | Build stack detection, cached Git build dirs, depth-2 ProjectKey computation, and worktree disambiguation. |
 | lib/CrbJunctions.ps1 | Reparse-safe deletion (`shared/ps/SafeDelete.ps1`), NTFS junctions, dangling-junction healing, and volume relinking. |
@@ -23,10 +23,9 @@ Cached RAM Build pairs a Medium-IL Antigravity Sidecar Manager (`sidecars/manage
 | lib/CrbPioDeps.ps1 | PlatformIO dependency fingerprinting, atomic versioned libdeps pooling, and unreferenced pool GC. |
 | lib/CrbVmWarmup.ps1 | CRB minimum-floor policy wrapper over `shared/ps/VmMemoryWarmup.ps1` and lightweight build or test command classification. |
 | lib/CrbBuildEnv.ps1 | Build env setup (`Initialize-ProjectBuildEnv`), per-user temp overrides, and purely eager `<RamBuildRoot>\Manual-Build-Guide.md` generation for Git and non-Git folders (zero `.git/info/exclude` writes). |
-| lib/CrbTestEnv.ps1 | Wrapper over `shared/ps/TestRamScratch.ps1` for ephemeral test scratch, proportional VM commit warm-up, keep-on-failure retention (`-AlwaysClean`, `AGY_TEST_ALWAYS_CLEAN`), and PID-aware plus pinned test lock inspection (`-UserTestsDir`). |
 | pio_build_cache.py | PlatformIO extra script wiring pooled ccache and compiler wrapper flags during RAMDisk builds. |
 | Invoke-CachedBuild.ps1 | Subprocess-scoped build runner enforcing project serialization, env overrides, and MSVCRT quoting. |
-| Invoke-CachedTest.ps1 | Generic test runner acquiring RAMRoot tests scratch (`-MinFreeMB 0` syncs with `build.lowSpaceWarnPct`) with memory estimation, lightweight skip flags, 10-minute keep-on-failure retention, and `-AlwaysClean` immediate cleanup. |
+| Invoke-CachedTest.ps1 | Generic test runner directly acquiring `shared/ps/TestRamScratch.ps1` scratch (`-MinFreeMB 0` syncs with `build.lowSpaceWarnPct`) with memory estimation, lightweight skip flags, 10-minute keep-on-failure retention, and `-AlwaysClean` immediate cleanup. |
 | Enter-BuildEnv.ps1 | Dot-sourced interactive shell wrapper using module closure to avoid global StrictMode/helper leakage. |
 | Manage-BuildRamDisk.ps1 | CLI for status (`WorktreesMB`, `TestsMB`, `TestLocks`, `PinnedTestLocks`), attach (with eager `Manual-Build-Guide.md`), migration, orphan pruning, and safe detach. |
 | lib-readonly/ | Installed-bundle-only folder holding the 4 read-only fallback files (`AimReadOnlyCommon.ps1`, `AimDiscovery.ps1`, `AimTrust.ps1`, `trusted-aim-releases.json`). |
@@ -47,6 +46,7 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 | lib/AimInstaller.ps1 | High-IL | Admin-only staging fallback, copy-to-hash package verification, CAB extraction, DriverStore OEM INF teardown, and driver-change checks. |
 | lib/AimVolume.ps1 | High-IL | TempRamDisk/OnDisk migration staging, ProgramData root boundary ACLs, admin-only mount and restore, 4-role/3-boundary steady-state ACLs, boot-hook registration/cleanup, InitVolumeAcl, subfolder relocation, ApplyInPlaceSettings, Defender exclusions, and dismount. |
 | lib/AimSelfUpdate.ps1 | High-IL | Locked GitHub HTTPS downloader, redirect allowlist, multi-entry checksum parser, self-update state machine, and atomic InstallSelf. |
+| lib/PsPrimitives.ps1 | Dual-Mode | Flattened by release packaging from `shared/ps/PsPrimitives.ps1` for SHA-256 hex hashing, property lookup, and native argument quoting. |
 | lib/SafeDelete.ps1 | Dual-Mode | Flattened by release packaging from `shared/ps/SafeDelete.ps1` for reparse-safe tree removal. |
 
 ### Sidecar Manager ESM Backend & Frontend
@@ -63,16 +63,16 @@ Installed into admin-protected `C:\Program Files\CachedRamBuild\` via GitHub boo
 | installer.mjs | Catalog-backed AIM installer download, CAB inspection bridge, ZipSlip-safe ZIP reader, and ccache installer. |
 | elevatedClient.mjs | `inspectElevatedRuntime` client, secret stripping, `@p` trampolines (retiring `SetVolumeLabel`/`SetDefenderExclusion` for `ApplyInPlaceSettings`), ProgramData ACLs, and reconciliation. |
 | ipc.mjs | Authenticated loopback `/ipc/notify` HTTP server with bounded body parsing, timing-safe auth, and coalesced state scans. |
-| uiApi.mjs | HTML hydration, `registerClassicUiRoutes` bundling (`/app.js`, `/styles.css` with `shared/ui/themeTokens.css` prepended), POST-only state/stream/action routes, logical-ID `/api/open-folder`, and `/api/build-guide`. |
+| uiApi.mjs | HTML hydration, `registerClassicUiRoutes` bundling (`/app.js`, `/styles.css` with `shared/ui/themeTokens.css` and `shared/ui/components.css` prepended), POST-only state/stream/action routes, logical-ID `/api/open-folder`, and `/api/build-guide`. |
 | actions/*.mjs | Action router (`actionInFlight` lock, fail-closed `hasUnresolvedTestLocks` on primary and secondary roots), trust plans, adopt, install, 3-tier settings, `repair-volume-acl`, `pinTestRun`/`unpinTestRun`/`sweepExpiredTestRuns`, `deleteTestRun` (direct own-pin delete), non-blocking `allowNetwork: false` finalizers, and uninstall. |
 | app.js & ui/*.js | Frontend bootstrap (`classicUiBundle.mjs`, `__CRB_UI__`) and UI modules rendering `#panel-version`, `#elev-compat-banner`, Worktrees and Test Runs usage bars, clickable build/source/plugin/test Explorer links (`data-readonly="1"` view-lock override), 1s in-place test countdown/Pin ticker, and Guide button (`toggleAuxPane` `fileView` with Explorer reveal fallback). |
-| ps/*.ps1 | Persistent `sidecar-worker.ps1` (`OpenStandardInput`/`OpenStandardOutput` UTF-8 streams) plus thin scripts over `_ps-common.ps1` / `CrbCore.ps1` for discovery, locks, migration probes (`fitsInNewSize`), eager `Manual-Build-Guide.md` relinks, and RMW stores. |
+| ps/*.ps1 | Persistent `sidecar-worker.ps1` (`_worker-handlers.ps1`, `OpenStandardInput`/`OpenStandardOutput` UTF-8 streams) plus thin scripts over `_ps-common.ps1` / `CrbCore.ps1` for discovery, locks, migration probes (`fitsInNewSize`), eager `Manual-Build-Guide.md` relinks, and RMW stores. |
 
 ### Release Packaging & Plugin Distribution
 
-- `scripts/Build-ProvisionerRelease.ps1`: Verifies manifest version parity, validates the AIM catalog, flattens `SafeDelete.ps1`, and builds 3-asset releases with `SHA256SUMS.txt`.
-- `.github/workflows/ci.yml` and `.github/workflows/release.yml` invoke `Antigravity-PluginCommon` for linting, docs hygiene, `-CiOnly` CI checks, and release publishing (`shared_include` for `ps/TestRamScratch.ps1` and `ps/VmMemoryWarmup.ps1`). Routine local checks run in parallel via `Run-ProgrammaticChecks.ps1` under shared runner budgets (`TESTING_STANDARDS.md`), reserving `-Sequential` for failure triage.
-- `Register-Plugin.ps1`: Mirrors the self-contained bundle (including `LICENSE`, `sidecars/manager/psWorker.mjs`, `sidecars/manager/ps/sidecar-worker.ps1`, `shared/ps/VmMemoryWarmup.ps1`, `shared/ps/TestRamScratch.ps1`, and `shared/ui/themeTokens.css` while excluding `scripts/`, PNG screenshots, `shared/test`, and High-IL scripts) or configures `-LinkSource` development mode.
+- `scripts/Build-ProvisionerRelease.ps1`: Verifies manifest version parity, validates the AIM catalog, flattens `PsPrimitives.ps1` and `SafeDelete.ps1`, and builds 3-asset releases with `SHA256SUMS.txt`.
+- `.github/workflows/ci.yml` and `.github/workflows/release.yml` invoke `Antigravity-PluginCommon` for linting, docs hygiene, `-CiOnly` CI checks, and release publishing (`shared_include` for `ps/PsPrimitives.ps1`, `ps/TestRamScratch.ps1`, and `ps/VmMemoryWarmup.ps1`, plus `ui/components.css` and `js/fsSafeDelete.mjs`). Routine local checks run in parallel via `Run-ProgrammaticChecks.ps1` under shared runner budgets (`TESTING_STANDARDS.md`), reserving `-Sequential` for failure triage.
+- `Register-Plugin.ps1`: Mirrors the self-contained bundle (including `LICENSE`, `sidecars/manager/psWorker.mjs`, `sidecars/manager/ps/sidecar-worker.ps1`, `sidecars/manager/ps/_worker-handlers.ps1`, `shared/ps/PsPrimitives.ps1`, `shared/ps/VmMemoryWarmup.ps1`, `shared/ps/TestRamScratch.ps1`, `shared/ui/themeTokens.css`, and `shared/ui/components.css` while excluding `scripts/`, PNG screenshots, `shared/test`, and High-IL scripts) or configures `-LinkSource` development mode.
 
 ---
 
@@ -168,6 +168,7 @@ Generated strictly at install or self-update time inside `C:\Program Files\Cache
     "lib/AimInstaller.ps1": "<UPPERCASE_SHA256>",
     "lib/AimVolume.ps1": "<UPPERCASE_SHA256>",
     "lib/AimSelfUpdate.ps1": "<UPPERCASE_SHA256>",
+    "lib/PsPrimitives.ps1": "<UPPERCASE_SHA256>",
     "lib/SafeDelete.ps1": "<UPPERCASE_SHA256>"
   }
 }

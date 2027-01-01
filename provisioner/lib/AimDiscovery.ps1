@@ -1085,7 +1085,6 @@ function Test-RamDiskSteadyStateAcl {
     return [ordered]@{
         compliant    = ($reasonArr.Count -eq 0)
         reasons      = $reasonArr
-        issues       = $reasonArr
         checkedPaths = @($checked.ToArray())
     }
 }
@@ -1431,12 +1430,205 @@ function Get-FreeDriveLetters {
     return @($freeLetters.ToArray())
 }
 
+function Get-CrbTestsRelPathFromTempRelPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = ''
+    )
+
+    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    if ([string]::IsNullOrWhiteSpace($relTemp)) {
+        return 'tests'
+    }
+    $parentSeg = [System.IO.Path]::GetDirectoryName($relTemp)
+    if ([string]::IsNullOrWhiteSpace($parentSeg)) {
+        return 'tests'
+    }
+    return [System.IO.Path]::Combine($parentSeg, 'tests')
+}
+
+function Measure-VolumeUserData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$DriveLetter,
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$StopAtFirstFile
+    )
+
+    $upper = Assert-ValidDriveLetter -Letter $DriveLetter -ParameterName 'DriveLetter'
+    $relTemp = Assert-SafeOptionalTempRelPath -TempRelPath $TempRelPath
+    $testsRelPath = Get-CrbTestsRelPathFromTempRelPath -TempRelPath $relTemp
+    $rootPath = "${upper}:\"
+    [int64]$fileCount = 0
+    [int64]$totalBytes = 0
+
+    if (-not [System.IO.Directory]::Exists($rootPath)) {
+        return [pscustomobject]@{
+            HasUserData = $false
+            FileCount   = $fileCount
+            TotalBytes  = $totalBytes
+        }
+    }
+
+    $rootAttr = [System.IO.File]::GetAttributes($rootPath)
+    if (($rootAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return [pscustomobject]@{
+            HasUserData = $false
+            FileCount   = $fileCount
+            TotalBytes  = $totalBytes
+        }
+    }
+
+    $excludedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$excludedDirs.Add("${upper}:\System Volume Information")
+    [void]$excludedDirs.Add("${upper}:\`$RECYCLE.BIN")
+    if (-not [string]::IsNullOrWhiteSpace($relTemp)) {
+        [void]$excludedDirs.Add("${upper}:\${relTemp}")
+    }
+    [void]$excludedDirs.Add("${upper}:\${testsRelPath}")
+
+    $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $stack.Push((New-Object System.IO.DirectoryInfo($rootPath)))
+
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $entries = $null
+        try {
+            $entries = $dir.GetFileSystemInfos()
+        }
+        catch {
+            continue
+        }
+
+        foreach ($item in @($entries)) {
+            if ($null -eq $item) { continue }
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                continue
+            }
+
+            if ($item -is [System.IO.DirectoryInfo]) {
+                $normDir = $item.FullName.TrimEnd('\')
+                if ($excludedDirs.Contains($normDir)) {
+                    continue
+                }
+                $stack.Push($item)
+            }
+            elseif ($item -is [System.IO.FileInfo]) {
+                $fileCount++
+                $totalBytes += [int64]$item.Length
+                if ($StopAtFirstFile) {
+                    return [pscustomobject]@{
+                        HasUserData = $true
+                        FileCount   = $fileCount
+                        TotalBytes  = $totalBytes
+                    }
+                }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        HasUserData = ($fileCount -gt 0)
+        FileCount   = $fileCount
+        TotalBytes  = $totalBytes
+    }
+}
+
+function Get-SpareTempDriveLetter {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [string[]]$ExcludeLetters = @(),
+
+        [Parameter(Mandatory = $false)]
+        [switch]$AllowNull
+    )
+
+    Initialize-DosDeviceQueryType
+
+    $used = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$used.Add('C')
+    foreach ($ex in @($ExcludeLetters)) {
+        if (-not [string]::IsNullOrWhiteSpace($ex) -and ($ex -match '\A[A-Za-z]\z')) {
+            [void]$used.Add($ex.ToUpperInvariant())
+        }
+    }
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        if ($null -ne $d -and $d.Name -match '\A([A-Za-z]):') {
+            [void]$used.Add($matches[1].ToUpperInvariant())
+        }
+    }
+    try {
+        if (Test-Path -LiteralPath 'HKCU:\Network') {
+            foreach ($nk in @(Get-ChildItem -LiteralPath 'HKCU:\Network' -ErrorAction SilentlyContinue)) {
+                if ($nk.PSChildName -match '\A[A-Za-z]\z') {
+                    [void]$used.Add($nk.PSChildName.ToUpperInvariant())
+                }
+            }
+        }
+    }
+    catch {}
+    try {
+        Invoke-WithRegistry64Key -RegistryHive LocalMachine -SubKey $script:AimRegSubKey -Callback {
+            param($baseKey, $aimKey)
+            if ($null -eq $aimKey) { return }
+            foreach ($vn in @($aimKey.GetValueNames())) {
+                if ($vn -match '\A([A-Za-z])_(?:WantedDrive|DriveSize)\z') {
+                    [void]$used.Add($matches[1].ToUpperInvariant())
+                }
+                elseif ($vn -eq 'WantedDrive') {
+                    $code = 0
+                    if ([int]::TryParse([string]$aimKey.GetValue($vn, ''), [ref]$code) -and $code -ge 65 -and $code -le 90) {
+                        [void]$used.Add(([char]$code).ToString().ToUpperInvariant())
+                    }
+                }
+                elseif ($vn -eq 'RDMountPoint') {
+                    $rdVal = [string]$aimKey.GetValue($vn, '')
+                    if ($rdVal -match '\A([A-Za-z]):') {
+                        [void]$used.Add($matches[1].ToUpperInvariant())
+                    }
+                }
+            }
+        } | Out-Null
+    }
+    catch {}
+
+    $buf = New-Object char[] 512
+    for ($code = [int][char]'Z'; $code -ge [int][char]'A'; $code--) {
+        $cand = [string][char]$code
+        if ($used.Contains($cand)) { continue }
+        if ([CrbProvDosDeviceQuery]::QueryDosDeviceW("${cand}:", $buf, [uint32]$buf.Length) -eq 0) {
+            return $cand
+        }
+    }
+
+    if ($AllowNull) {
+        return $null
+    }
+
+    throw 'No spare drive letter is available for temporary migration RAMDisk.'
+}
+
 function Get-CrbSystemMemorySizing {
     [CmdletBinding()]
-    param()
+    param(
+        [Parameter(Mandatory = $false)]
+        [double]$FallbackFreeVirtGB = 8
+    )
 
-    $osCim = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
-    $freeVirtGB = if ($osCim -and $osCim.FreeVirtualMemory) { [math]::Floor(([int64]$osCim.FreeVirtualMemory * 1024) / 1GB) } else { 8 }
+    $osCim = try { Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue } catch { $null }
+    $freeVirtGB = if ($osCim -and $osCim.FreeVirtualMemory) { [math]::Floor(([int64]$osCim.FreeVirtualMemory * 1024) / 1GB) } else { $FallbackFreeVirtGB }
     $totalVisGB = if ($osCim -and $osCim.TotalVisibleMemorySize) { [math]::Round(([int64]$osCim.TotalVisibleMemorySize * 1024) / 1GB, 1) } else { 8 }
     $recDynamicGB = [math]::Min(8, [math]::Max(4, [int][math]::Floor($totalVisGB / 2)))
     $maxStaticGB = [math]::Max(1, [int][math]::Floor($freeVirtGB * 0.75))

@@ -55,7 +55,6 @@ param(
     [switch]$Detach,
 
     [Parameter(Mandatory = $false)]
-    [Alias('WorktreePath')]
     [AllowEmptyString()]
     [AllowNull()]
     [string]$ProjectPath = "",
@@ -72,7 +71,6 @@ param(
     [string]$RamDiskRoot = "",
 
     [Parameter(Mandatory = $false)]
-    [Alias('CentralRoot')]
     [AllowEmptyCollection()]
     [AllowEmptyString()]
     [AllowNull()]
@@ -225,8 +223,8 @@ function Get-ManagedProjectTargets {
             $entryHist = [string[]]@()
             if ($inJson) {
                 $je = $ProjectsMap[$ctx.ProjectKey]
-                $entryRam = Get-CrbJsonPropertyValue $je "ramRoot" $null
-                $entryHist = [string[]]@(foreach ($hr in @(Get-CrbJsonPropertyValue $je "historicalRamRoots" @())) { if (-not [string]::IsNullOrWhiteSpace([string]$hr)) { [string]$hr } })
+                $entryRam = Get-AgyPropertyValue $je "ramRoot" $null
+                $entryHist = [string[]]@(foreach ($hr in @(Get-AgyPropertyValue $je "historicalRamRoots" @())) { if (-not [string]::IsNullOrWhiteSpace([string]$hr)) { [string]$hr } })
             }
             $byKey[$ctx.ProjectKey] = [pscustomobject]@{
                 ProjectKey = $ctx.ProjectKey; ProjectRoot = $ctx.ProjectRoot; Kind = $ctx.Kind; Name = $ctx.Name
@@ -245,10 +243,10 @@ function Get-ManagedProjectTargets {
     $gitExe = Get-GitCommandPath
     foreach ($pk in $ProjectsMap.Keys) {
         $je = $ProjectsMap[$pk]
-        $src = [string](Get-CrbJsonPropertyValue $je "sourcePath" "")
-        $kind = [string](Get-CrbJsonPropertyValue $je "kind" "folder")
-        $entryRam = Get-CrbJsonPropertyValue $je "ramRoot" $null
-        $entryHist = [string[]]@(foreach ($hr in @(Get-CrbJsonPropertyValue $je "historicalRamRoots" @())) { if (-not [string]::IsNullOrWhiteSpace([string]$hr)) { [string]$hr } })
+        $src = [string](Get-AgyPropertyValue $je "sourcePath" "")
+        $kind = [string](Get-AgyPropertyValue $je "kind" "folder")
+        $entryRam = Get-AgyPropertyValue $je "ramRoot" $null
+        $entryHist = [string[]]@(foreach ($hr in @(Get-AgyPropertyValue $je "historicalRamRoots" @())) { if (-not [string]::IsNullOrWhiteSpace([string]$hr)) { [string]$hr } })
         if ((-not [string]::IsNullOrWhiteSpace($src)) -and [System.IO.Directory]::Exists($src)) {
             & $addResolvedProject $src $false
             if ($kind -in @("git-worktree", "git-repo")) {
@@ -257,9 +255,9 @@ function Get-ManagedProjectTargets {
         }
         elseif (-not $byKey.ContainsKey([string]$pk)) {
             $byKey[[string]$pk] = [pscustomobject]@{
-                ProjectKey = [string]$pk; ProjectRoot = $src; Kind = $kind; Name = [string](Get-CrbJsonPropertyValue $je "name" "")
-                WorktreeId = Get-CrbJsonPropertyValue $je "worktreeId" $null; Exists = $false; Context = $null
-                Stack = [string](Get-CrbJsonPropertyValue $je "stack" "Generic"); InProjectsJson = $true
+                ProjectKey = [string]$pk; ProjectRoot = $src; Kind = $kind; Name = [string](Get-AgyPropertyValue $je "name" "")
+                WorktreeId = Get-AgyPropertyValue $je "worktreeId" $null; Exists = $false; Context = $null
+                Stack = [string](Get-AgyPropertyValue $je "stack" "Generic"); InProjectsJson = $true
                 RamRoot = if ($null -ne $entryRam) { [string]$entryRam } else { $null }; HistoricalRamRoots = $entryHist
             }
         }
@@ -296,7 +294,7 @@ function Get-ManagedProjectTargets {
                     $metaFile = Join-CrbPath $lvl2.FullName ".rambuild-meta.json"
                     if ([System.IO.File]::Exists($metaFile)) {
                         try {
-                            $src = [string](Get-CrbJsonPropertyValue ([System.IO.File]::ReadAllText($metaFile, $utf8NoBom) | ConvertFrom-Json) "sourcePath" "")
+                            $src = [string](Get-AgyPropertyValue ([System.IO.File]::ReadAllText($metaFile, $utf8NoBom) | ConvertFrom-Json) "sourcePath" "")
                             if ((-not [string]::IsNullOrWhiteSpace($src)) -and [System.IO.Directory]::Exists($src)) { & $addResolvedProject $src $true }
                         }
                         catch {}
@@ -418,10 +416,11 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
         $pluginsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path (Join-CrbPath $targetRamRoot "plugins")) / 1MB, 1)
         $tempUserPath = Get-CrbUserTempDir -RamDiskRoot $targetRamRoot
         $tempMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path $tempUserPath) / 1MB, 1)
-        $testsUserPath = Get-CrbUserTestsDir -RamDiskRoot $targetRamRoot
+        $testsUserPath = Get-AgyTestUserTestsDir -RamDiskRoot $targetRamRoot
         $testsMB = [math]::Round((Get-DirectoryTreeBytesSafe -Path $testsUserPath) / 1MB, 1)
         # Strictly read-only: NEVER prune during Status
-        $testLocks = @(Get-CrbTestLocks -RamDiskRoot $targetRamRoot)
+        $testLocksSnap = Get-AgyTestLocksSnapshot -LocksDir (Get-AgyTestLocksDir -RamDiskRoot $targetRamRoot) -UserTestsDir $testsUserPath
+        $testLocks = @($testLocksSnap.LiveLocks)
         $testLocksCount = $testLocks.Count
         $pinnedTestLocksCount = @($testLocks | Where-Object { $_.Pinned }).Count
     }
@@ -540,7 +539,7 @@ if ((-not $Attach) -and (-not $Prune) -and (-not $Detach)) {
 # ==============================================================================
 if ($Detach) {
     if ((-not $ramCfg.IsOverride) -and ($null -ne $ramCfg.PendingJob)) {
-        $jobAction = Get-CrbJsonPropertyValue $ramCfg.PendingJob "action" "unknown"
+        $jobAction = Get-AgyPropertyValue $ramCfg.PendingJob "action" "unknown"
         throw "Cannot -Detach while RAMDisk job '$jobAction' is in progress."
     }
 
@@ -775,8 +774,8 @@ if ($Prune) {
 
         if ($pruneProjectsMap.Contains($o.ProjectKey)) {
             $pe = $pruneProjectsMap[$o.ProjectKey]
-            $peSrc = [string](Get-CrbJsonPropertyValue $pe "sourcePath" "")
-            $peRam = [string](Get-CrbJsonPropertyValue $pe "ramRoot" "")
+            $peSrc = [string](Get-AgyPropertyValue $pe "sourcePath" "")
+            $peRam = [string](Get-AgyPropertyValue $pe "ramRoot" "")
             $srcMissing = [string]::IsNullOrWhiteSpace($peSrc) -or (-not [System.IO.Directory]::Exists($peSrc))
             $ramMatches = $false
             if (-not [string]::IsNullOrWhiteSpace($peRam)) {

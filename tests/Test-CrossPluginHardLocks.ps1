@@ -17,10 +17,10 @@ $commonScript = Join-Path $toolsDir "_RamBuildCommon.ps1"
 $buildEnvScript = Join-Path $toolsDir "_BuildEnvCommon.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
 . (Join-Path $PSScriptRoot "lib\TestSynergyHelpers.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $espRoot = Resolve-EspRemoteSerialRoot
 $py = Resolve-PyserialPython
@@ -78,119 +78,7 @@ try {
     $crbDataDir = Get-CrbDataDir
     $crbConfigPath = Join-Path $crbDataDir "config.json"
     Write-SynergyConfig -ConfigPath $crbConfigPath -DriveLetter $ramDrive
-    Ensure-RamDiskBaseLayout -RamDiskRoot "${ramDrive}:\" -CcacheMaxSizeMB 1024 | Out-Null
-
-    $mockServerScript = @'
-import socket, sys, threading
-class MockTcpSerialServer:
-    def __init__(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(8)
-        self.host, self.port = self.sock.getsockname()
-        self._stop = threading.Event()
-        self._conns = []
-        threading.Thread(target=self._accept_loop, daemon=True).start()
-    def _serve(self, conn):
-        IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
-        buf = bytearray()
-        conn.settimeout(0.1)
-        while not self._stop.is_set():
-            try:
-                data = conn.recv(4096)
-                if not data: break
-                buf.extend(data)
-                while buf:
-                    if buf[0] != IAC:
-                        idx = buf.find(bytes([IAC]))
-                        if idx == -1: buf.clear(); break
-                        del buf[:idx]
-                    if len(buf) < 2: break
-                    cmd = buf[1]
-                    if cmd in (WILL, WONT, DO, DONT):
-                        if len(buf) < 3: break
-                        opt = buf[2]; del buf[:3]
-                        if cmd == WILL: conn.sendall(bytes([IAC, DO, opt]))
-                        elif cmd == DO: conn.sendall(bytes([IAC, WILL, opt]))
-                    elif cmd == SB:
-                        se = buf.find(bytes([IAC, SE]), 2)
-                        if se == -1: break
-                        payload = bytes(buf[2:se]); del buf[:se+2]
-                        if len(payload) >= 2 and payload[0] == 44 and 1 <= payload[1] <= 20:
-                            conn.sendall(bytes([IAC, SB, 44, payload[1] + 100]) + payload[2:] + bytes([IAC, SE]))
-                    else:
-                        del buf[:2]
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-    def _accept_loop(self):
-        self.sock.settimeout(0.1)
-        while not self._stop.is_set():
-            try:
-                conn, _ = self.sock.accept()
-                self._conns.append(conn)
-                threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-    def close(self):
-        self._stop.set()
-        try: self.sock.close()
-        except OSError: pass
-        for c in self._conns:
-            try: c.close()
-            except OSError: pass
-
-srv = MockTcpSerialServer()
-print(f"PORT_URL=rfc2217://{srv.host}:{srv.port}?ign_set_control", flush=True)
-try:
-    sys.stdin.readline()
-finally:
-    srv.close()
-'@
-    $mockServerPy = Join-Path $testRoot "mock_rfc2217_server.py"
-    [System.IO.File]::WriteAllText($mockServerPy, $mockServerScript)
-
-    function Start-MockRfc2217Server {
-        $psiMock = New-Object System.Diagnostics.ProcessStartInfo
-        $psiMock.FileName = $py
-        $psiMock.Arguments = "-B `"$mockServerPy`""
-        $psiMock.UseShellExecute = $false
-        $psiMock.RedirectStandardOutput = $true
-        $psiMock.RedirectStandardInput = $true
-        $psiMock.CreateNoWindow = $true
-        $proc = [System.Diagnostics.Process]::Start($psiMock)
-        $portLine = $proc.StandardOutput.ReadLine()
-        if (-not $portLine -or $portLine -notmatch '^PORT_URL=(.+)$') {
-            try { if (-not $proc.HasExited) { $proc.Kill() }; $proc.Dispose() } catch {}
-            throw "MockTcpSerialServer failed to start: '$portLine'"
-        }
-        return [pscustomobject]@{
-            Process = $proc
-            PortUrl = $Matches[1].Trim()
-        }
-    }
-
-    function Stop-MockRfc2217Server {
-        param([object]$Server)
-        if ($null -eq $Server -or $null -eq $Server.Process) {
-            return
-        }
-        $proc = $Server.Process
-        if (-not $proc.HasExited) {
-            try { $proc.StandardInput.Close() } catch {}
-            if (-not $proc.WaitForExit(2000)) {
-                try {
-                    $proc.Kill()
-                    [void]$proc.WaitForExit(2000)
-                }
-                catch {}
-            }
-        }
-        try { $proc.Dispose() } catch {}
-    }
+    Initialize-RamDiskBaseLayout -RamDiskRoot "${ramDrive}:\" -CcacheMaxSizeMB 1024 | Out-Null
 
     $mgrRunnerPath = Join-Path $testRoot "run_mgr.mjs"
     $mgrRunnerCode = @"
@@ -253,33 +141,33 @@ process.stdin.on('end', async () => {
     }
     $webPort = [int]$mgrInfo.webPort
 
-    $srv = Start-MockRfc2217Server
+    $srv = Start-MockRfc2217Server -PythonExe $py -WorkDir $testRoot
     $casePortUrl = $srv.PortUrl
     $monOut = (& $py -B $serialMonitorPy ensure --port $casePortUrl --idle-timeout 120 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) { throw "serial_monitor.py ensure failed: $monOut" }
 
-    Assert-Test "1. Hard-lock blocking of rootSubfolder Move" {
+    Register-TestCase "1. Hard-lock blocking of rootSubfolder Move" {
         $rMove = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; build = @{ rootSubfolder = "sub1" } }
         Assert-Equal $rMove.Status 409 "rootSubfolder move must return 409 when locked: $($rMove.Text)"
         $cfg1 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
         Assert-Equal $cfg1.pendingJob $null "pendingJob must be null after rootSubfolder 409 rollback"
     }
 
-    Assert-Test "2. Hard-lock blocking of Rebuild" {
+    Register-TestCase "2. Hard-lock blocking of Rebuild" {
         $rReb = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "apply-settings"; volume = @{ sizeGB = 8; label = "NEWLBL" }; confirmRebuild = $true }
         Assert-Equal $rReb.Status 409 "Rebuild must return 409 when locked: $($rReb.Text)"
         $cfg2 = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
         Assert-Equal $cfg2.pendingJob $null "pendingJob must be null after Rebuild 409 rollback"
     }
 
-    Assert-Test "3. Hard-lock blocking of Uninstall" {
+    Register-TestCase "3. Hard-lock blocking of Uninstall" {
         $rUni = Invoke-CrbApi -Port $webPort -Path "/api/action" -Body @{ action = "uninstall" }
         Assert-Equal $rUni.Status 409 "Uninstall must return 409 when locked: $($rUni.Text)"
         $cfgU = [System.IO.File]::ReadAllText($crbConfigPath) | ConvertFrom-Json
         Assert-Equal $cfgU.pendingJob $null "pendingJob must be null after Uninstall 409 rollback"
     }
 
-    Assert-Test "4. Runtime failover (RAM -> Disk) on RAMDisk dismount (subst /d)" {
+    Register-TestCase "4. Runtime failover (RAM -> Disk) on RAMDisk dismount (subst /d)" {
         $case7Root = Join-Path $testRoot ("case7_failover_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         $c7AppData = Join-Path $case7Root "appData"
         $c7RamBacking = Join-Path $case7Root "ramBacking"
@@ -299,9 +187,9 @@ process.stdin.on('end', async () => {
 
             $c7ConfigPath = Join-Path (Get-CrbDataDir) "config.json"
             Write-SynergyConfig -ConfigPath $c7ConfigPath -DriveLetter $c7Drive
-            Ensure-RamDiskBaseLayout -RamDiskRoot "${c7Drive}:\" -CcacheMaxSizeMB 1024 | Out-Null
+            Initialize-RamDiskBaseLayout -RamDiskRoot "${c7Drive}:\" -CcacheMaxSizeMB 1024 | Out-Null
 
-            $c7Srv = Start-MockRfc2217Server
+            $c7Srv = Start-MockRfc2217Server -PythonExe $py -WorkDir $testRoot
             $c7PortUrl = $c7Srv.PortUrl
             $c7MonOut = (& $py -B $serialMonitorPy ensure --port $c7PortUrl --idle-timeout 120 2>&1 | Out-String)
             Assert-Equal $LASTEXITCODE 0 "Case 7 broker ensure failed: $c7MonOut"
@@ -374,7 +262,7 @@ process.exit(0);
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'CrossPluginHardLocks'
+    Invoke-RegisteredTestCases -Salt 'CrossPluginHardLocks'
 }
 finally {
     if (-not [string]::IsNullOrWhiteSpace($casePortUrl)) {
@@ -413,4 +301,4 @@ finally {
     }
 }
 
-Complete-CrbTestSuite -SuiteName "Cross-Plugin Hard Locks & Failover"
+Complete-TestSuite -SuiteName "Cross-Plugin Hard Locks & Failover"

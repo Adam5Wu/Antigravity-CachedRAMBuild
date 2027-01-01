@@ -11,8 +11,10 @@ import {
 } from './fsSafe.mjs';
 import { getCurrentCrbUserKey, PLUGIN_NAME_RE } from './config.mjs';
 
+// SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]: Mirror of PluginCommon/ps/TestRamScratch.ps1, ESPRS/tools/_serial_monitor/{daemon,ramdisk}.py, and ESPRS/sidecars/monitor/brokerIpc.mjs. Keep both implementations in sync.
 const NEW_LOCK_NAME_RE = /^(\d+)-(\d+)-(build|shell|test)-([0-9a-f]{8})\.json$/i;
-const LEGACY_LOCK_NAME_RE = /^(\d+)-(\d+)\.json$/;
+const PLUGIN_LOCK_NAME_RE = /^(\d+)-(\d+)-([a-z][a-z0-9-]{0,31})-([0-9a-f]{8})\.json$/;
+// END SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]
 const PIN_LOCK_NAME_RE = /^pin-([a-z0-9._-]+)-([0-9a-f]{8})\.json$/;
 
 export function isPidAliveBasic(pid) {
@@ -96,7 +98,8 @@ export function extractLockMetadataFromFile(filePath, fileName, { scope = null }
   let runDir = null;
   let parsedOk = false;
 
-  const fnNewMatch = fileName.match(NEW_LOCK_NAME_RE);
+  const nameRe = scope === 'plugin' ? PLUGIN_LOCK_NAME_RE : NEW_LOCK_NAME_RE;
+  const fnNewMatch = fileName.match(nameRe);
   if (fnNewMatch) {
     kind = fnNewMatch[3].toLowerCase();
     nonce = fnNewMatch[4].toLowerCase();
@@ -136,12 +139,11 @@ export function extractLockMetadataFromFile(filePath, fileName, { scope = null }
   }
 
   if (!parsedOk) {
-    const m = fnNewMatch || fileName.match(LEGACY_LOCK_NAME_RE);
-    if (!m) {
+    if (!fnNewMatch) {
       return { parseable: false, filePath, fileName };
     }
-    pid = Number(m[1]);
-    startFileTimeUtc = m[2];
+    pid = Number(fnNewMatch[1]);
+    startFileTimeUtc = fnNewMatch[2];
     if (!Number.isInteger(pid) || pid <= 0) {
       return { parseable: false, filePath, fileName };
     }

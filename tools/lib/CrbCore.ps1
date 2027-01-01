@@ -1,6 +1,10 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+$_crbPsPrimitivesPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\PsPrimitives.ps1"))
+if ((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbPsPrimitivesPath)) {
+    . $_crbPsPrimitivesPath
+}
 $_crbFileAtomicPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\FileAtomic.ps1"))
 if ((-not (Get-Command 'Write-FileAtomicUtf8' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbFileAtomicPath)) {
     . $_crbFileAtomicPath
@@ -9,7 +13,7 @@ $_crbTestScratchPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".
 if ((-not (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbTestScratchPath)) {
     . $_crbTestScratchPath
 }
-Remove-Variable -Name _crbFileAtomicPath, _crbTestScratchPath -ErrorAction SilentlyContinue
+Remove-Variable -Name _crbPsPrimitivesPath, _crbFileAtomicPath, _crbTestScratchPath -ErrorAction SilentlyContinue
 
 $script:CrbProjectsMutexName = "Local\Crb-ProjectsJson"
 $script:CrbConfigMutexName = "Local\Crb-ConfigJson"
@@ -18,126 +22,8 @@ $script:CrbPioDepsMutexPrefix = "Local\Crb-PioDeps-"
 $script:ManualBuildGuideName = "Manual-Build-Guide.md"
 
 # ==============================================================================
-# Internal Helpers (StrictMode-Safe JSON, Native Argument Quoting & Process Runner)
+# Internal Helpers (Process Runner & Line Splitter)
 # ==============================================================================
-
-function Get-CrbJsonPropertyValue {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false, Position = 0)]
-        [object]$Object,
-
-        [Parameter(Mandatory = $true, Position = 1)]
-        [string]$Name,
-
-        [Parameter(Mandatory = $false, Position = 2)]
-        [object]$Default = $null,
-
-        [Parameter(Mandatory = $false)]
-        [switch]$TrimString
-    )
-
-    $val = $Default
-    if ($null -ne $Object) {
-        if ($Object -is [System.Collections.IDictionary]) {
-            if ($Object.Contains($Name)) {
-                $raw = $Object[$Name]
-                if ($null -ne $raw) {
-                    $val = $raw
-                }
-            }
-        }
-        else {
-            $prop = $Object.PSObject.Properties[$Name]
-            if ($null -ne $prop -and $null -ne $prop.Value) {
-                $val = $prop.Value
-            }
-        }
-    }
-
-    if ($TrimString) {
-        if ($null -eq $val) {
-            return $Default
-        }
-        $str = [string]$val
-        if ([string]::IsNullOrWhiteSpace($str)) {
-            return $Default
-        }
-        return $str.Trim()
-    }
-
-    return $val
-}
-New-Alias -Name Get-CrbPsProp -Value Get-CrbJsonPropertyValue -Force
-
-function Format-CrbNativeArgument {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [AllowEmptyString()]
-        [string]$Argument
-    )
-
-    if ($Argument.Length -eq 0) {
-        return '""'
-    }
-    if ($Argument -notmatch '[\s"]') {
-        return $Argument
-    }
-
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('"')
-    $backslashCount = 0
-
-    foreach ($ch in $Argument.ToCharArray()) {
-        if ($ch -eq '\') {
-            $backslashCount++
-        }
-        elseif ($ch -eq '"') {
-            if ($backslashCount -gt 0) {
-                [void]$sb.Append('\', $backslashCount * 2)
-                $backslashCount = 0
-            }
-            [void]$sb.Append('\"')
-        }
-        else {
-            if ($backslashCount -gt 0) {
-                [void]$sb.Append('\', $backslashCount)
-                $backslashCount = 0
-            }
-            [void]$sb.Append($ch)
-        }
-    }
-
-    if ($backslashCount -gt 0) {
-        [void]$sb.Append('\', $backslashCount * 2)
-    }
-    [void]$sb.Append('"')
-
-    return $sb.ToString()
-}
-
-function Format-CrbNativeArguments {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyCollection()]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string[]]$Arguments = @()
-    )
-
-    if ($null -eq $Arguments -or $Arguments.Count -eq 0) {
-        return ''
-    }
-
-    $quoted = New-Object System.Collections.Generic.List[string]
-    foreach ($arg in $Arguments) {
-        $safeArg = if ($null -eq $arg) { '' } else { [string]$arg }
-        $quoted.Add((Format-CrbNativeArgument -Argument $safeArg))
-    }
-    return ($quoted.ToArray() -join ' ')
-}
 
 function Split-CrbTextLines {
     [CmdletBinding()]
@@ -196,7 +82,7 @@ function Invoke-CrbProcess {
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
-    $psi.Arguments = Format-CrbNativeArguments -Arguments $safeArgs
+    $psi.Arguments = Join-NativeCommandArgs -Arguments $safeArgs
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -566,7 +452,7 @@ function Invoke-CrbTargetCommand {
                 try {
                     $psi = New-Object System.Diagnostics.ProcessStartInfo
                     $psi.FileName = $resolvedCmd.Source
-                    $psi.Arguments = Format-CrbNativeArguments -Arguments $safeArgs
+                    $psi.Arguments = Join-NativeCommandArgs -Arguments $safeArgs
                     $psi.UseShellExecute = $false
                     if (-not [string]::IsNullOrWhiteSpace($effectiveWorkingDir)) {
                         $psi.WorkingDirectory = $effectiveWorkingDir
@@ -807,30 +693,58 @@ function Get-CrbProjectsPath {
     return (Join-CrbPath (Get-CrbDataDir) "projects.json")
 }
 
-function Get-CrbRuntimePath {
-    [CmdletBinding()]
-    param()
-
-    return (Join-CrbPath (Get-CrbDataDir) "runtime.json")
-}
-
-# ==============================================================================
-# Atomic File I/O, Named Mutex, Hashing & Sanitization
-# ==============================================================================
-
-function Write-TextFileAtomicUtf8NoBom {
+function Read-CrbProjectsUnlocked {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-
-        [Parameter(Mandatory = $true)]
-        [AllowEmptyString()]
-        [string]$Content
+        [Parameter(Mandatory = $false)]
+        [string]$Path = ""
     )
 
-    Write-FileAtomicUtf8 -Path $Path -Content $Content -EnsureParentDir
+    $projectsPath = if ([string]::IsNullOrWhiteSpace($Path)) { Get-CrbProjectsPath } else { $Path }
+    $empty = [ordered]@{
+        schemaVersion = 1
+        projects      = [ordered]@{}
+    }
+
+    if (-not [System.IO.File]::Exists($projectsPath)) {
+        return $empty
+    }
+
+    $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+    $rawText = [System.IO.File]::ReadAllText($projectsPath, $utf8Strict)
+    if ([string]::IsNullOrWhiteSpace($rawText)) {
+        return $empty
+    }
+
+    $parsed = $rawText | ConvertFrom-Json
+    if ($null -eq $parsed) {
+        return $empty
+    }
+
+    $resultProjects = [ordered]@{}
+    $rawProjects = Get-AgyPropertyValue $parsed "projects" $null
+    if ($null -ne $rawProjects -and (-not ($rawProjects -is [System.Array]))) {
+        if ($rawProjects -is [System.Collections.IDictionary]) {
+            foreach ($key in $rawProjects.Keys) {
+                $resultProjects[[string]$key] = $rawProjects[$key]
+            }
+        }
+        else {
+            foreach ($prop in $rawProjects.PSObject.Properties) {
+                $resultProjects[$prop.Name] = $prop.Value
+            }
+        }
+    }
+
+    return [ordered]@{
+        schemaVersion = 1
+        projects      = $resultProjects
+    }
 }
+
+# ==============================================================================
+# Named Mutex, Segment Sanitization & Git Command Discovery
+# ==============================================================================
 
 function Invoke-WithCrbMutex {
     [CmdletBinding()]
@@ -878,57 +792,6 @@ function Invoke-WithCrbMutex {
     }
 }
 
-function Get-Sha256HexPrefix {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Text,
-
-        [Parameter(Mandatory = $true)]
-        [ValidateRange(1, 64)]
-        [int]$HexLength
-    )
-
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
-        $hash = $sha.ComputeHash($bytes)
-        $byteCount = [int][math]::Ceiling($HexLength / 2.0)
-        $sb = New-Object System.Text.StringBuilder
-        for ($i = 0; $i -lt $byteCount; $i++) {
-            [void]$sb.Append($hash[$i].ToString("x2", [System.Globalization.CultureInfo]::InvariantCulture))
-        }
-        $hex = $sb.ToString()
-        if ($hex.Length -gt $HexLength) {
-            return $hex.Substring(0, $HexLength)
-        }
-        return $hex
-    }
-    finally {
-        $sha.Dispose()
-    }
-}
-
-function Get-Sha256Hex8 {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Text
-    )
-
-    return (Get-Sha256HexPrefix -Text $Text -HexLength 8)
-}
-
-function Get-Sha256Hex16 {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Text
-    )
-
-    return (Get-Sha256HexPrefix -Text $Text -HexLength 16)
-}
-
 function ConvertTo-SafeRamSegment {
     [CmdletBinding()]
     param(
@@ -974,26 +837,6 @@ function Get-GitCommandPath {
     return $null
 }
 
-function Get-SanitizedCrbUserKey {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$Username = '',
-
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$UserSid = ''
-    )
-
-    $fwd = @{}
-    if ($PSBoundParameters.ContainsKey('Username')) { $fwd['Username'] = $Username }
-    if ($PSBoundParameters.ContainsKey('UserSid')) { $fwd['UserSid'] = $UserSid }
-    return (Get-AgyTestSanitizedUserKey @fwd)
-}
-
 function Get-CrbUserTempDir {
     [CmdletBinding()]
     param(
@@ -1015,6 +858,6 @@ function Get-CrbUserTempDir {
     $keyParams = @{}
     if ($PSBoundParameters.ContainsKey('Username')) { $keyParams['Username'] = $Username }
     if ($PSBoundParameters.ContainsKey('UserSid')) { $keyParams['UserSid'] = $UserSid }
-    $userKey = Get-SanitizedCrbUserKey @keyParams
+    $userKey = Get-AgyTestSanitizedUserKey @keyParams
     return (Join-CrbPath (Join-CrbPath $normRam "temp") $userKey)
 }

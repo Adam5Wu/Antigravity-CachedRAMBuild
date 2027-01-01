@@ -50,6 +50,7 @@ function Resolve-EspRemoteSerialRoot {
     return $null
 }
 
+# SYNC-INVARIANT [SYNC-PIO-PYTHON]: Mirror of Antigravity-ESPRemoteSerial/tests/lib/Resolve-SerialPython.ps1. Keep both implementations in sync.
 function Resolve-PyserialPython {
     [CmdletBinding()]
     param()
@@ -73,6 +74,29 @@ function Resolve-PyserialPython {
         -ExtraCandidates ([string[]]@($pioCandidates.ToArray())) `
         -RequireModule 'serial' `
         -Optional)
+}
+# END SYNC-INVARIANT [SYNC-PIO-PYTHON]
+
+function Resolve-AgentToolingDir {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
+
+        [Parameter(Mandatory = $false)]
+        [string]$ProbeFile = 'New-RepoProject.ps1'
+    )
+
+    foreach ($cand in @(
+        $env:AGENT_TOOLING_DIR,
+        (Join-Path (Split-Path -Parent $RepoRoot) 'AgentTooling'),
+        (Join-Path $env:USERPROFILE 'Documents\AgentTooling')
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($cand) -and [System.IO.File]::Exists((Join-Path $cand $ProbeFile))) {
+            return $cand
+        }
+    }
+    return (Join-Path $env:USERPROFILE 'Documents\AgentTooling')
 }
 
 $script:CrbArgProbeSource = @'

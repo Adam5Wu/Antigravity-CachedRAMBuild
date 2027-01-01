@@ -10,21 +10,8 @@ if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) 
     . $procLivenessPs
 }
 
+. (Join-Path $PSScriptRoot '_worker-handlers.ps1')
+
 $argsObj = Get-CrbPsArgs -Optional
-
-$out = @{}
-$pidsRaw = Get-CrbPsProp -Object $argsObj -Name 'pids' -Default @()
-foreach ($pRaw in @($pidsRaw)) {
-    $pidVal = 0
-    if ([int]::TryParse([string]$pRaw, [ref]$pidVal) -and $pidVal -gt 0) {
-        $info = Get-AgyProcessLiveness -ProcessId $pidVal
-        $out[[string]$pidVal] = [ordered]@{
-            alive            = [bool]$info.Alive
-            unverified       = [bool]$info.Unverified
-            startFileTimeUtc = $info.StartFileTimeUtc
-        }
-    }
-}
-
-$out | ConvertTo-Json -Depth 4 -Compress
+(Invoke-WorkerQueryLocks -ArgsObj $argsObj) | ConvertTo-Json -Depth 4 -Compress
 exit 0

@@ -7,7 +7,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $argsObj = Get-CrbPsArgs
 
-$toolsDir = [string](Get-CrbPsProp -Object $argsObj -Name 'toolsDir' -Default '')
+$toolsDir = [string](Get-AgyPropertyValue -Object $argsObj -Name 'toolsDir' -Default '')
 if ([string]::IsNullOrWhiteSpace($toolsDir)) {
     [ordered]@{ ok = $true; skipped = $true; warnings = @() } | ConvertTo-Json -Depth 4 -Compress
     exit 0
@@ -20,14 +20,14 @@ if (-not [System.IO.File]::Exists($commonPs)) {
 }
 . $commonPs
 
-$defaultRam = [string](Get-CrbPsProp -Object $argsObj -Name 'ramRoot' -Default '')
+$defaultRam = [string](Get-AgyPropertyValue -Object $argsObj -Name 'ramRoot' -Default '')
 
-$rawEntries = Get-CrbPsProp -Object $argsObj -Name 'entries' -Default $null
+$rawEntries = Get-AgyPropertyValue -Object $argsObj -Name 'entries' -Default $null
 if ($null -ne $rawEntries) {
     $entries = @($rawEntries)
 }
 else {
-    $singleSrc = [string](Get-CrbPsProp -Object $argsObj -Name 'sourcePath' -Default '')
+    $singleSrc = [string](Get-AgyPropertyValue -Object $argsObj -Name 'sourcePath' -Default '')
     if ([string]::IsNullOrWhiteSpace($singleSrc) -or (-not [System.IO.Directory]::Exists($singleSrc))) {
         [ordered]@{ ok = $true; skipped = $true; warnings = @() } | ConvertTo-Json -Depth 4 -Compress
         exit 0
@@ -39,17 +39,17 @@ $warnings = New-Object System.Collections.Generic.List[string]
 
 foreach ($ent in $entries) {
     if ($null -eq $ent) { continue }
-    $src = [string](Get-CrbPsProp -Object $ent -Name 'sourcePath' -Default '')
+    $src = [string](Get-AgyPropertyValue -Object $ent -Name 'sourcePath' -Default '')
     if ([string]::IsNullOrWhiteSpace($src) -or (-not [System.IO.Directory]::Exists($src))) { continue }
 
     try {
-        $ram = [string](Get-CrbPsProp -Object $ent -Name 'ramRoot' -Default $defaultRam)
+        $ram = [string](Get-AgyPropertyValue -Object $ent -Name 'ramRoot' -Default $defaultRam)
         if ([string]::IsNullOrWhiteSpace($ram)) { $ram = $defaultRam }
 
-        $histRaw = Get-CrbPsProp -Object $ent -Name 'historicalRamRoots' -Default @()
+        $histRaw = Get-AgyPropertyValue -Object $ent -Name 'historicalRamRoots' -Default @()
         $hist = [string[]]@(@($histRaw) | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
-        $dirsRaw = Get-CrbPsProp -Object $ent -Name 'junctionedDirs' -Default @()
+        $dirsRaw = Get-AgyPropertyValue -Object $ent -Name 'junctionedDirs' -Default @()
         $dirs = [string[]]@(@($dirsRaw) | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
         $ctx = Get-ProjectRamContext -Path $src

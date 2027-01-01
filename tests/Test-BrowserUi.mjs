@@ -14,6 +14,7 @@ import {
   waitUntil,
 } from '../shared/test/headlessBrowser.mjs';
 import { startManager } from '../sidecars/manager/main.mjs';
+import { readSidecarVersion } from '../shared/js/sidecarBootstrap.mjs';
 import {
   buildPinnedUnavailablePlan,
   buildTrustResolutionPlan,
@@ -22,11 +23,17 @@ import {
   getDefaultTrustedRelease,
   normalizeCatalog,
 } from '../sidecars/manager/provisionerCatalog.mjs';
-import { buildStoredZip, createIsolatedFixture, getFreeDriveLetter } from './lib/sidecarFixture.mjs';
+import {
+  buildStoredZip,
+  createIsolatedFixture,
+  getFreeDriveLetter,
+  makeBaseProbe,
+  writeTestConfig,
+} from './lib/sidecarFixture.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
-const MANIFEST_VERSION = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8')).version;
-const EXPECTED_PANEL_VERSION = `v${MANIFEST_VERSION}`;
+const EXPECTED_PANEL_VERSION = readSidecarVersion(path.join(REPO_ROOT, 'sidecars', 'manager'));
+assert.match(EXPECTED_PANEL_VERSION, /^v\d+\.\d+\.\d+/);
 const CANONICAL_CATALOG = normalizeCatalog(
   JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'provisioner', 'trusted-aim-releases.json'), 'utf8')),
 );
@@ -74,56 +81,6 @@ const MOUNTED_OTHER_DISK = {
   totalBytes: 2 * 1024 * 1024 * 1024,
   freeBytes: 1024 * 1024 * 1024,
 };
-
-function makeBaseProbe(aimDisks = [], trust = { status: 'trusted', installedVersion: '2026.01', manifestSha256: 'ab'.repeat(32) }, version = '2026.01') {
-  return {
-    aimToolkit: {
-      installed: true,
-      version,
-      rebootPending: false,
-      trust,
-    },
-    aimDisks,
-    defenderAvailable: true,
-    freeDriveLetters: ['R', 'S', 'T'],
-    recommendedDriveLetter: 'R',
-    recommendedSizeGB: 4,
-    maxStaticSizeGB: 8,
-    totalVisibleMemoryGB: 16,
-  };
-}
-
-function writeTestConfig(dataDir, overrides = {}, defaultDriveLetter = getFreeDriveLetter()) {
-  const base = {
-    schemaVersion: 1,
-    state: 'unmounted',
-    ownershipMode: 'managed',
-    pendingJob: null,
-    pendingPostRebootMount: null,
-    volume: {
-      driveLetter: defaultDriveLetter,
-      sizeGB: 4,
-      dynamic: true,
-      blockSizeExp: 17,
-      fileSystem: 'NTFS',
-      label: 'RAMBUILD',
-      defenderExclusion: true,
-      aimVersion: '2026.01',
-    },
-    build: {
-      rootSubfolder: '',
-      ccacheEnabled: true,
-      ccacheMaxSizeMB: 2048,
-      ccachePath: '',
-      vmWarmupEnabled: true,
-      vmWarmupMinMB: 512,
-      vmWarmupTargetMB: 2048,
-      lowSpaceWarnPct: 10,
-      extraDefaultBuildDirs: [],
-    },
-  };
-  fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ ...base, ...overrides }, null, 2), 'utf8');
-}
 
 async function createAndBootManager(opts) {
   const token = 'crb-browser-tok';
@@ -1327,7 +1284,7 @@ registerOrderedTests(test, [
                 sizeGB: 4,
                 dynamic: true,
                 blockSizeExp: 17,
-                steadyStateAcl: driftedState ? { compliant: false, issues: ['Missing AD ACE on temp'] } : { compliant: true, issues: [] },
+                steadyStateAcl: driftedState ? { compliant: false, reasons: ['Missing AD ACE on temp'] } : { compliant: true, reasons: [] },
                 bootHook: emitCimOnly
                   ? { compliant: false, cimOnly: true, reasons: ['AIM registry persistence missing'] }
                   : { compliant: true, cimOnly: false, reasons: [] },

@@ -7,7 +7,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $argsObj = Get-CrbPsArgs
 
-$toolsDir = [string](Get-CrbPsProp -Object $argsObj -Name 'toolsDir' -Default '')
+$toolsDir = [string](Get-AgyPropertyValue -Object $argsObj -Name 'toolsDir' -Default '')
 if ([string]::IsNullOrWhiteSpace($toolsDir)) {
     [ordered]@{ ok = $true; skipped = $true } | ConvertTo-Json -Compress
     exit 0
@@ -19,7 +19,7 @@ if (-not [System.IO.File]::Exists($commonPs)) {
 }
 . $commonPs
 
-$ramRoot = [string](Get-CrbPsProp -Object $argsObj -Name 'ramRoot' -Default '')
+$ramRoot = [string](Get-AgyPropertyValue -Object $argsObj -Name 'ramRoot' -Default '')
 $buildsDir = [System.IO.Path]::Combine($ramRoot, 'builds')
 if ([System.IO.Directory]::Exists($buildsDir)) {
     foreach ($d1 in @(Get-ChildItem -LiteralPath $buildsDir -Directory -ErrorAction SilentlyContinue)) {

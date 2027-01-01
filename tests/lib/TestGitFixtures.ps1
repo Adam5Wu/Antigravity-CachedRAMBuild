@@ -158,3 +158,64 @@ if (-not (Get-Command 'Test-IsSubPath' -ErrorAction SilentlyContinue)) {
         return $normChild.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
     }
 }
+
+function Reset-CrbTestCaseState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RamDrive,
+
+        [Parameter(Mandatory = $false)]
+        [string]$ConfigPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ProjectsPath = '',
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ProjectPaths = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$CleanupFileNames = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$RamSubdirs = @('builds', 'cache', 'plugins', 'temp', 'tests')
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ConfigPath) -and (Get-Command 'Get-CrbDataDir' -ErrorAction SilentlyContinue)) {
+        $ConfigPath = Join-Path (Get-CrbDataDir) 'config.json'
+    }
+    if ([string]::IsNullOrWhiteSpace($ProjectsPath) -and (Get-Command 'Get-CrbProjectsPath' -ErrorAction SilentlyContinue)) {
+        $ProjectsPath = Get-CrbProjectsPath
+    }
+    foreach ($p in @($ConfigPath, $ProjectsPath)) {
+        if (-not [string]::IsNullOrWhiteSpace($p) -and [System.IO.File]::Exists($p)) {
+            [System.IO.File]::Delete($p)
+        }
+    }
+    foreach ($projPath in @($ProjectPaths)) {
+        if (-not [string]::IsNullOrWhiteSpace($projPath) -and [System.IO.Directory]::Exists($projPath)) {
+            $di = New-Object System.IO.DirectoryInfo($projPath)
+            foreach ($sub in $di.GetDirectories()) {
+                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    [System.IO.Directory]::Delete($sub.FullName, $false)
+                }
+            }
+            foreach ($fn in @($CleanupFileNames)) {
+                if (-not [string]::IsNullOrWhiteSpace($fn)) {
+                    $fp = Join-Path $projPath $fn
+                    if ([System.IO.File]::Exists($fp)) {
+                        [System.IO.File]::Delete($fp)
+                    }
+                }
+            }
+        }
+    }
+    foreach ($top in @($RamSubdirs)) {
+        if (-not [string]::IsNullOrWhiteSpace($top)) {
+            $ramSub = "${RamDrive}:\$top"
+            if (Test-PathEntryExists -Path $ramSub) {
+                Remove-DirectoryTreeSafe -Path $ramSub
+            }
+        }
+    }
+}

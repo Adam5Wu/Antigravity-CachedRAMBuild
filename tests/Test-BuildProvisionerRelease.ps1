@@ -13,26 +13,15 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $buildScript = Join-Path $repoRoot "scripts\Build-ProvisionerRelease.ps1"
 
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
-Initialize-CrbTestCounters
+. (Join-Path $repoRoot "shared\ps\PsPrimitives.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
+Initialize-TestSuiteState
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_rel_" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
-
-function Get-BytesSha256Hex {
-    param([byte[]]$Bytes)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $hash = $sha.ComputeHash($Bytes)
-        return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
-    }
-    finally {
-        $sha.Dispose()
-    }
-}
 
 function Assert-HasUtf8Bom {
     param([byte[]]$Bytes, [string]$Label)
@@ -59,9 +48,16 @@ try {
         throw "Build-ProvisionerRelease.ps1 preamble run exited with $LASTEXITCODE"
     }
 
-    Assert-Test "1. Version parity across plugin.json, package.json, and provisioner/manifest-meta.json" {
+    Register-TestCase "1. CRB manifest contracts and version parity across plugin.json, sidecar.json, package.json, and manifest-meta.json" {
         $pluginJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "plugin.json"), $utf8Strict)) | ConvertFrom-Json
+        Assert-Equal ([string]$pluginJson.name) "cached-ram-build" "plugin.json.name must be cached-ram-build"
+
+        $sidecarJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "sidecars\manager\sidecar.json"), $utf8Strict)) | ConvertFrom-Json
+        Assert-Equal ([string]$sidecarJson.ui_config.views[0].entrypoint) "SIDECAR_UI_ENTRYPOINT_AUX_PANE" "sidecar.json entrypoint must be SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+
         $pkgJson = ([System.IO.File]::ReadAllText((Join-Path $repoRoot "sidecars\manager\package.json"), $utf8Strict)) | ConvertFrom-Json
+        Assert-True ($null -ne $pkgJson.PSObject.Properties['private'] -and $pkgJson.private -eq $true) "sidecars/manager/package.json.private must be true"
+
         $metaPath = Join-Path $repoRoot "provisioner\manifest-meta.json"
         Assert-True ([System.IO.File]::Exists($metaPath)) "Missing provisioner/manifest-meta.json"
         $metaJson = ([System.IO.File]::ReadAllText($metaPath, $utf8Strict)) | ConvertFrom-Json
@@ -74,7 +70,7 @@ try {
         Assert-True ($null -ne $metaJson.protocol -and [int]$metaJson.protocol -ge 1) "manifest-meta.json.protocol must be >= 1"
     }
 
-    Assert-Test "2. Build-ProvisionerRelease.ps1 produces exact artifacts and deterministic output" {
+    Register-TestCase "2. Build-ProvisionerRelease.ps1 produces exact artifacts and deterministic output" {
         if (Test-Path -LiteralPath $outDir2) {
             Remove-Item -LiteralPath $outDir2 -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -93,11 +89,11 @@ try {
         foreach ($name in $expectedArtifacts) {
             $b1 = [System.IO.File]::ReadAllBytes((Join-Path $outDir1 $name))
             $b2 = [System.IO.File]::ReadAllBytes((Join-Path $outDir2 $name))
-            Assert-Equal (Get-BytesSha256Hex $b1) (Get-BytesSha256Hex $b2) "Artifact '$name' must be byte-for-byte deterministic across runs"
+            Assert-Equal (Get-AgySha256Hex -Bytes $b1) (Get-AgySha256Hex -Bytes $b2) "Artifact '$name' must be byte-for-byte deterministic across runs"
         }
     }
 
-    Assert-Test "3. CRB-Provisioner.zip exact sorted 11-entry inventory, normalized timestamps & encodings" {
+    Register-TestCase "3. CRB-Provisioner.zip exact sorted 12-entry inventory, normalized timestamps & encodings" {
         $zipPath = Join-Path $outDir1 "CRB-Provisioner.zip"
         $expectedEntries = @(
             "Elevated-AimProvisioner.ps1",
@@ -108,6 +104,7 @@ try {
             "lib/AimSelfUpdate.ps1",
             "lib/AimTrust.ps1",
             "lib/AimVolume.ps1",
+            "lib/PsPrimitives.ps1",
             "lib/SafeDelete.ps1",
             "manifest-meta.json",
             "trusted-aim-releases.json"
@@ -116,7 +113,7 @@ try {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
         try {
             $actualEntries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-            Assert-Equal $actualEntries.Count 11 "CRB-Provisioner.zip must contain exactly 11 entries"
+            Assert-Equal $actualEntries.Count 12 "CRB-Provisioner.zip must contain exactly 12 entries"
             Assert-Equal ($actualEntries -join "|") ($expectedEntries -join "|") "CRB-Provisioner.zip entries must be exact and sorted"
 
             $firstTs = $zip.Entries[0].LastWriteTime.UtcDateTime
@@ -140,11 +137,14 @@ try {
                     $srcFilePath = if ($normName -eq "lib/SafeDelete.ps1") {
                         Join-Path $repoRoot "shared\ps\SafeDelete.ps1"
                     }
+                    elseif ($normName -eq "lib/PsPrimitives.ps1") {
+                        Join-Path $repoRoot "shared\ps\PsPrimitives.ps1"
+                    }
                     else {
                         Join-Path $repoRoot ("provisioner\" + ($normName -replace '/', '\'))
                     }
                     $srcBytes = [System.IO.File]::ReadAllBytes($srcFilePath)
-                    Assert-Equal (Get-BytesSha256Hex $entryBytes) (Get-BytesSha256Hex $srcBytes) "zip:$normName must match $srcFilePath"
+                    Assert-Equal (Get-AgySha256Hex -Bytes $entryBytes) (Get-AgySha256Hex -Bytes $srcBytes) "zip:$normName must match $srcFilePath"
                 }
                 else {
                     Assert-NoUtf8Bom -Bytes $entryBytes -Label "zip:$normName"
@@ -158,13 +158,13 @@ try {
         }
     }
 
-    Assert-Test "4. Standalone trusted-aim-releases.json & SHA256SUMS.txt formatting and digest verification" {
+    Register-TestCase "4. Standalone trusted-aim-releases.json & SHA256SUMS.txt formatting and digest verification" {
         $catPath = Join-Path $outDir1 "trusted-aim-releases.json"
         $catBytes = [System.IO.File]::ReadAllBytes($catPath)
         Assert-NoUtf8Bom -Bytes $catBytes -Label "output trusted-aim-releases.json"
 
         $srcCatBytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot "provisioner\trusted-aim-releases.json"))
-        Assert-Equal (Get-BytesSha256Hex $catBytes) (Get-BytesSha256Hex $srcCatBytes) "Standalone trusted-aim-releases.json must match provisioner/trusted-aim-releases.json"
+        Assert-Equal (Get-AgySha256Hex -Bytes $catBytes) (Get-AgySha256Hex -Bytes $srcCatBytes) "Standalone trusted-aim-releases.json must match provisioner/trusted-aim-releases.json"
 
         $catJson = ($utf8Strict.GetString($catBytes)) | ConvertFrom-Json
         Assert-Equal ([int]$catJson.schemaVersion) 1 "trusted-aim-releases.json schemaVersion must be 1"
@@ -186,14 +186,14 @@ try {
             Assert-True ($line -cmatch '^([0-9a-f]{64})  (CRB-Provisioner\.zip|trusted-aim-releases\.json)$') "Malformed SHA256SUMS.txt line: '$line'"
             $expectedHash = $Matches[1]
             $fileName = $Matches[2]
-            $actualHash = Get-BytesSha256Hex ([System.IO.File]::ReadAllBytes((Join-Path $outDir1 $fileName)))
+            $actualHash = Get-AgySha256Hex -Bytes ([System.IO.File]::ReadAllBytes((Join-Path $outDir1 $fileName)))
             Assert-Equal $actualHash $expectedHash "SHA256SUMS.txt digest mismatch for '$fileName'"
             $seenFiles[$fileName] = $true
         }
         Assert-True ($seenFiles.ContainsKey("CRB-Provisioner.zip") -and $seenFiles.ContainsKey("trusted-aim-releases.json")) "SHA256SUMS.txt must list both CRB-Provisioner.zip and trusted-aim-releases.json"
     }
 
-    Invoke-RegisteredCrbTests -Salt 'BuildProvisionerRelease'
+    Invoke-RegisteredTestCases -Salt 'BuildProvisionerRelease'
 }
 finally {
     if (Test-Path -LiteralPath $testRoot) {
@@ -201,4 +201,4 @@ finally {
     }
 }
 
-Complete-CrbTestSuite -SuiteName "BuildProvisionerRelease"
+Complete-TestSuite -SuiteName "BuildProvisionerRelease"

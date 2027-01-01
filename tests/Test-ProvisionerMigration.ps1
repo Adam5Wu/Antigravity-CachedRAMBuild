@@ -16,9 +16,9 @@ $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_mig_" + [Guid]::NewGuid().ToString("N"))
 $testStageBase = Join-Path $testRoot "test_stage_base"
@@ -48,7 +48,7 @@ try {
     $script:substDrive = New-TestSubstDrive -BackingPath $script:substBacking
     $script:substMapped = $true
 
-    Assert-Test "1. M5 reconciled provisioner guards (-UpdateOnly, Rebuild pre-dismount, UninstallAll)" {
+    Register-TestCase "1. M5 reconciled provisioner guards (-UpdateOnly, Rebuild pre-dismount, UninstallAll)" {
         $substDrive = $script:substDrive
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
@@ -172,7 +172,7 @@ Write-Output 'UNINSTALL_GUARD_OK'
         }
     }
 
-    Assert-Test "2. R2 Clean Uninstall pnputil fallback (localized), sc delete phdskmnt, empty dir cleanup & *.old PFRO filter" {
+    Register-TestCase "2. R2 Clean Uninstall pnputil fallback (localized), sc delete phdskmnt, empty dir cleanup & *.old PFRO filter" {
         $zhPnputilOut = @"
 Microsoft PnP 工具
 
@@ -281,7 +281,7 @@ Write-Output 'R2_CLEAN_UNINSTALL_OK'
         }
     }
 
-    Assert-Test "3. R3 Provisioner MoveDriveLetter (REBOOT_REQUIRED guard, robocopy, dismount rollback)" {
+    Register-TestCase "3. R3 Provisioner MoveDriveLetter (REBOOT_REQUIRED guard, robocopy, dismount rollback)" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
             $rMoveSame = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "MoveDriveLetter", "-DriveLetter", "W", "-OldDriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3")
@@ -369,7 +369,7 @@ function Invoke-MountAimVolume {
     return 0
 }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$true }
-function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$true }
+function Measure-VolumeUserData { param([string]`$DriveLetter, [string]`$TempRelPath='', [switch]`$StopAtFirstFile) return [pscustomobject]@{ HasUserData = `$true; FileCount = 1; TotalBytes = 0 } }
 function Invoke-RobocopyMirror { param([string]`$SourceDir, [string]`$DestDir, [string[]]`$ExcludeDirs=@(), [switch]`$CopySecurity) `$script:robocopyCalls.Add("`$SourceDir->`$DestDir") }
 function Invoke-DismountAimVolume {
     param([string]`$DriveLetter, [switch]`$Force, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='')
@@ -440,7 +440,7 @@ if (-not `$threwRc -or (`$script:dismountCalls -notcontains `$newTargetDrive) -o
 Write-AimDriveRegistryKeys -DriveLetter `$oldSubstDrive -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'OLDM' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
 Set-CrbVolumeBootHook -DriveLetter `$oldSubstDrive -TempRelPath 'sub\temp' -RegistryHive `$hive -RegistrySubKey `$aimTkSub -BootDir `$r3BootDir -ProvisionerInstallDir '$($provDir.Replace("'", "''"))' -TestOnlyTrustSource | Out-Null
 Write-AimDriveRegistryKeys -DriveLetter `$newTargetDrive -SizeGB 4 -Dynamic 1 -BlockSizeExp 17 -Label 'MOVED' -RegistryHive `$hive -RegistrySubKey `$aimTkSub | Out-Null
-function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$false }
+function Measure-VolumeUserData { param([string]`$DriveLetter, [string]`$TempRelPath='', [switch]`$StopAtFirstFile) return [pscustomobject]@{ HasUserData = `$false; FileCount = 0; TotalBytes = 0 } }
 function Invoke-DismountAimVolume {
     param([string]`$DriveLetter, [switch]`$Force, `$RegistryHive=`$null, [string]`$RegistrySubKey='', [string]`$BootDir='')
     `$script:dismountCalls.Add(`$DriveLetter)
@@ -489,7 +489,7 @@ Write-Output 'R3_PROVISIONER_OK'
         }
     }
 
-    Assert-Test "4. R4 Unified Migration (Assert-SafeOptionalTempRelPath, Test-VolumeHasUserData, Assert-SafeOnDiskStagingDir, TempRelPath acceptance, TempRamDisk/OnDisk & STAGED_DATA_PRESERVED)" {
+    Register-TestCase "4. R4 Unified Migration (Assert-SafeOptionalTempRelPath, Measure-VolumeUserData, Assert-SafeOnDiskStagingDir, TempRelPath acceptance, TempRamDisk/OnDisk & STAGED_DATA_PRESERVED)" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
             Assert-Equal (Assert-SafeOptionalTempRelPath -TempRelPath '') '' "Empty TempRelPath"
@@ -505,11 +505,11 @@ Write-Output 'R3_PROVISIONER_OK'
             [System.IO.Directory]::CreateDirectory($subTmp) | Out-Null
             [System.IO.Directory]::CreateDirectory($subBuilds) | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $subTmp "junk.tmp"), "ignored-temp")
-            Assert-Equal (Test-VolumeHasUserData -DriveLetter $script:substDrive -TempRelPath 'rambuild\temp') $false "Files strictly inside TempRelPath + empty skeleton dirs must yield false"
+            Assert-Equal (Measure-VolumeUserData -DriveLetter $script:substDrive -TempRelPath 'rambuild\temp' -StopAtFirstFile).HasUserData $false "Files strictly inside TempRelPath + empty skeleton dirs must yield false"
 
             $userFile = Join-Path $subBuilds "user.txt"
             [System.IO.File]::WriteAllText($userFile, "")
-            Assert-Equal (Test-VolumeHasUserData -DriveLetter $script:substDrive -TempRelPath 'rambuild\temp') $true "Even 0-byte user file outside TempRelPath must yield true"
+            Assert-Equal (Measure-VolumeUserData -DriveLetter $script:substDrive -TempRelPath 'rambuild\temp' -StopAtFirstFile).HasUserData $true "Even 0-byte user file outside TempRelPath must yield true"
             Remove-Item -LiteralPath $userFile -Force
 
             $validLeaf = Join-Path $fixedTestRoot "nonexistent_leaf\staging"
@@ -536,7 +536,7 @@ Write-Output 'R3_PROVISIONER_OK'
 
             $dummyPkg = Join-Path $testRoot "r4_dummy.zip"
             [System.IO.File]::WriteAllText($dummyPkg, "zip")
-            $dummySha = (Get-FileSha256Hex -FilePath $dummyPkg).ToLowerInvariant()
+            $dummySha = Get-AgySha256Hex -FilePath $dummyPkg
             $rTmpWithInst = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Rebuild", "-DriveLetter", "W", "-UserSid", "S-1-5-21-1-2-3", "-MigrationMode", "TempRamDisk", "-InstallerPath", $dummyPkg, "-ExpectedSha256", $dummySha)
             Assert-Equal $rTmpWithInst.ExitCode 1 "TempRamDisk with -InstallerPath must fail"
             Assert-True ($rTmpWithInst.Output -match 'TempRamDisk cannot be used when -InstallerPath') "Unexpected TempRamDisk error: $($rTmpWithInst.Output)"
@@ -551,7 +551,9 @@ Write-Output 'R3_PROVISIONER_OK'
                 Assert-True ($rBadTmpAct.Output -match '-TempRelPath can only be used with -Action') "Expected -TempRelPath action restriction error for $badTmpAct`: $($rBadTmpAct.Output)"
             }
 
-            $rTmpAcceptedCli = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", $script:substDrive, "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "rambuild\temp")
+            $rTmpAcceptedCli = Invoke-WithProvisionerMutexTestLock {
+                Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Mount", "-DriveLetter", $script:substDrive, "-UserSid", "S-1-5-21-1-2-3", "-TempRelPath", "rambuild\temp")
+            }
             Assert-True ($rTmpAcceptedCli.Output -notmatch '-TempRelPath can only be used with -Action') "-TempRelPath must be accepted on Mount (not rejected by action gate): $($rTmpAcceptedCli.Output)"
 
             $rTmpFwdChild = Invoke-WithProvisionerMutexTestLock {
@@ -807,7 +809,7 @@ Write-Output 'R4_MIGRATION_OK'
         }
     }
 
-    Assert-Test "5. R5 Driver Upgrade Orchestration (Test-AimDriverBinaryChanged, zero-unit/zero-RamDyn, user-mode vs driver-change, REBOOT_REQUIRED cleanup)" {
+    Register-TestCase "5. R5 Driver Upgrade Orchestration (Test-AimDriverBinaryChanged, zero-unit/zero-RamDyn, user-mode vs driver-change, REBOOT_REQUIRED cleanup)" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
             $drvA = Join-Path $testRoot "r5_installed.sys"
@@ -931,7 +933,7 @@ Write-Output 'R5_UPGRADE_OK'
         }
     }
 
-    Assert-Test "6. probe-migration.ps1 unified minFreePct, fitsInNewSize (In-RAM & On-Disk) & Item 8 driver-upgrade reason" {
+    Register-TestCase "6. probe-migration.ps1 unified minFreePct, fitsInNewSize (In-RAM & On-Disk) & Item 8 driver-upgrade reason" {
         $substDrive = $script:substDrive
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
@@ -998,7 +1000,7 @@ Write-Output 'R5_UPGRADE_OK'
         }
     }
 
-    Assert-Test "7. MoveDriveLetter dismounts newUpper and removes boot-<New>.cmd on Set-CrbVolumeBootHook failure, leaving oldUpper intact" {
+    Register-TestCase "7. MoveDriveLetter dismounts newUpper and removes boot-<New>.cmd on Set-CrbVolumeBootHook failure, leaving oldUpper intact" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         $hookFailBacking = Join-Path $testRoot "hook_fail_subst"
         [System.IO.Directory]::CreateDirectory($hookFailBacking) | Out-Null
@@ -1037,7 +1039,7 @@ function Invoke-MountAimVolume {
     return 0
 }
 function Test-AimRebootRequired { param([switch]`$MountSucceeded) return `$false }
-function Test-VolumeHasUserData { param([string]`$DriveLetter, [string]`$TempRelPath='') return `$false }
+function Measure-VolumeUserData { param([string]`$DriveLetter, [string]`$TempRelPath='', [switch]`$StopAtFirstFile) return [pscustomobject]@{ HasUserData = `$false; FileCount = 0; TotalBytes = 0 } }
 function Set-RamDiskSteadyStateAcl { param([string]`$DriveLetter, [string]`$TempRelPath='') }
 function Test-RamDiskSteadyStateAcl { param([string]`$RootPath, [string]`$TempRelPath='', [switch]`$RequireLayoutDirs, [switch]`$SkipOwnerCheck) return [ordered]@{ compliant = `$true; reasons = @(); checkedPaths = @() } }
 function Invoke-DismountAimVolume {
@@ -1102,7 +1104,7 @@ Write-Output 'MOVE_BOOTHOOK_ROLLBACK_OK'
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'ProvisionerMigration'
+    Invoke-RegisteredTestCases -Salt 'ProvisionerMigration'
 }
 finally {
     Close-TestRunspaceSession -Session $script:cliRunspaceSess
@@ -1115,4 +1117,4 @@ finally {
     Remove-Item -LiteralPath $fixedTestRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "Provisioner Migration & Rebuild"
+Complete-TestSuite -SuiteName "Provisioner Migration & Rebuild"

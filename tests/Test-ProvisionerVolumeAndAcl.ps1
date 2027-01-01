@@ -18,9 +18,9 @@ $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 . (Join-Path $repoRoot "shared\ps\SafeDelete.ps1")
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $script:IsCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
@@ -51,7 +51,7 @@ try {
     $script:substDrive = New-TestSubstDrive -BackingPath $script:substBacking
     $script:substMapped = $true
 
-    Assert-Test "1. Complete <Letter>_* registry schema (24 entries) & scoped cleanup names" {
+    Register-TestCase "1. Complete <Letter>_* registry schema (24 entries) & scoped cleanup names" {
         $spec = New-AimDriveRegistrySpec -DriveLetter 'r' -SizeGB 8 -Dynamic 1 -BlockSizeExp 17 -Label 'TEST_RAM'
         Assert-Equal $spec.DriveLetter 'R' "Spec DriveLetter"
         Assert-Equal $spec.Entries.Count 24 "Expected 24 R_* entries"
@@ -109,7 +109,7 @@ try {
         Assert-True ($cleanS -notcontains 'DriveSize') "S cleanup must preserve unprefixed DriveSize"
     }
 
-    Assert-Test "2. Multi-disk guard (Get-OtherAimDisks), Test-CommandLineMatchesDrive & Test-AimRebootRequired" {
+    Register-TestCase "2. Multi-disk guard (Get-OtherAimDisks), Test-CommandLineMatchesDrive & Test-AimRebootRequired" {
         $zeroDisks = @(Get-OtherAimDisks -ExcludeDriveLetter 'R' -RegistrySnapshot @{ R_WantedDrive = 82; WantedDrive = 82 } -AimListOutput "Mounted at R:\" -CimVirtualDisks @() -RamDynCommandLines @())
         Assert-Equal $zeroDisks.Count 0 "Exclude R with only R entries must yield 0 findings"
 
@@ -194,7 +194,7 @@ Write-Output 'TWO_STEP_AIMLL_OK'
         Assert-True (Test-AimRebootRequired -MountSucceeded:$false -PendingFileRenameOperations @() -PhdskmntStatus 'Running' -PhdskmntPnpErrorCodes @(14)) "PnP error 14 on failed mount triggers reboot"
     }
 
-    Assert-Test "3. Defender drive check, ShellHWDetection start-type preservation, Format-NativeProcessArgument, HKCU reg CRUD & Provisioner mutex" {
+    Register-TestCase "3. Defender drive check, ShellHWDetection start-type preservation, Format-NativeCommandArgument, HKCU reg CRUD & Provisioner mutex" {
         $defChild = Invoke-ProvisionerDotSourcedChild @"
 function Test-ActiveAimVolume { param([string]`$DriveLetter) return `$false }
 function Test-ManagedAimDriveRegistry { param([string]`$DriveLetter) return `$false }
@@ -210,13 +210,13 @@ Write-Output 'DEFENDER_GUARD_OK'
         Assert-Equal $defChild.ExitCode 0 "Defender guard child failed: $($defChild.Output)"
         Assert-True ($defChild.Output -match 'DEFENDER_GUARD_OK') "Expected DEFENDER_GUARD_OK"
 
-        Assert-Equal (Format-NativeProcessArgument -Argument "") '""' "Empty arg quoting"
-        Assert-Equal (Format-NativeProcessArgument -Argument "plain") "plain" "Plain arg"
-        Assert-Equal (Format-NativeProcessArgument -Argument "hello world") '"hello world"' "Space arg"
-        Assert-Equal (Format-NativeProcessArgument -Argument 'a"b') '"a\"b"' "Embedded quote"
-        Assert-Equal (Format-NativeProcessArgument -Argument 'C:\my dir\') '"C:\my dir\\"' "Trailing backslash with space"
-        Assert-Equal (Format-NativeProcessArgument -Argument 'a\"b') '"a\\\"b"' "Backslash before quote"
-        Assert-Equal (Format-NativeProcessArguments -Arguments @("p", "", "a b")) 'p "" "a b"' "Joined args"
+        Assert-Equal (Format-NativeCommandArgument -Argument "") '""' "Empty arg quoting"
+        Assert-Equal (Format-NativeCommandArgument -Argument "plain") "plain" "Plain arg"
+        Assert-Equal (Format-NativeCommandArgument -Argument "hello world") '"hello world"' "Space arg"
+        Assert-Equal (Format-NativeCommandArgument -Argument 'a"b') '"a\"b"' "Embedded quote"
+        Assert-Equal (Format-NativeCommandArgument -Argument 'C:\my dir\') '"C:\my dir\\"' "Trailing backslash with space"
+        Assert-Equal (Format-NativeCommandArgument -Argument 'a\"b') '"a\\\"b"' "Backslash before quote"
+        Assert-Equal (Join-NativeCommandArgs -Arguments @("p", "", "a b")) 'p "" "a b"' "Joined args"
 
         $hkcuBase = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
         $hkcuAimSub = "$hkcuBase\AIM-tk"
@@ -331,7 +331,7 @@ Write-Output 'TEST_MUTEX_BUSY_OK'
         }
     }
 
-    Assert-Test "4a. Multi-entry SHA256SUMS.txt & OnDisk staging admin-only ACL + recovery grant" {
+    Register-TestCase "4a. Multi-entry SHA256SUMS.txt & OnDisk staging admin-only ACL + recovery grant" {
         $am4aDir = Join-Path $testRoot "amendments_4a"
         [System.IO.Directory]::CreateDirectory($am4aDir) | Out-Null
         try {
@@ -366,7 +366,7 @@ Write-Output 'TEST_MUTEX_BUSY_OK'
         }
     }
 
-    Assert-Test "4b. 4-role steady-state ACL matrix, drift detection, icacls (GW)/(GA), lock inheritance, elevated SetOwner & hardening order" {
+    Register-TestCase "4b. 4-role steady-state ACL matrix, drift detection, icacls (GW)/(GA), lock inheritance, elevated SetOwner & hardening order" {
         $am4bDir = Join-Path $testRoot "amendments_4b"
         [System.IO.Directory]::CreateDirectory($am4bDir) | Out-Null
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
@@ -403,7 +403,7 @@ Write-Output 'TEST_MUTEX_BUSY_OK'
 
             $chkOk = Test-RamDiskSteadyStateAcl -RootPath $aclRoot -RequireLayoutDirs -SkipOwnerCheck
             Assert-True $chkOk.compliant ("Expected compliant steady-state ACL, got: " + ($chkOk.reasons -join '; '))
-            Assert-True ($chkOk.issues.Count -eq 0 -and $chkOk.reasons.Count -eq 0) "Expected zero issues and zero reasons on compliant ACL"
+            Assert-True ($chkOk.reasons.Count -eq 0) "Expected zero reasons on compliant ACL"
             foreach ($expectedChecked in @("${aclRoot}\", (Join-Path $aclRoot 'builds'), (Join-Path $aclRoot 'cache'), (Join-Path $aclRoot 'plugins'), $tp, $testsDir, $testsLocksDir)) {
                 Assert-True ($chkOk.checkedPaths -contains $expectedChecked) "checkedPaths missing '$expectedChecked'"
             }
@@ -592,7 +592,7 @@ Write-Output 'HARDEN_ORDER_OK'
             [System.IO.Directory]::SetAccessControl($aclRoot, $driftedSec)
             $chkDrift1 = Test-RamDiskSteadyStateAcl -RootPath $aclRoot -RequireLayoutDirs -SkipOwnerCheck
             Assert-True (-not $chkDrift1.compliant) "Expected drift when non-admin SID granted FullControl on root"
-            Assert-True ($chkDrift1.issues.Count -gt 0 -and ($chkDrift1.issues -join '|') -eq ($chkDrift1.reasons -join '|')) "Test-RamDiskSteadyStateAcl must populate matching reasons and issues arrays"
+            Assert-True ($chkDrift1.reasons.Count -gt 0) "Test-RamDiskSteadyStateAcl must populate reasons array on drift"
 
             $cfgTmpPath = Join-Path $am4bDir 'cfg_temprel.json'
             [System.IO.File]::WriteAllText($cfgTmpPath, '{"schemaVersion":1,"volume":{"driveLetter":"r"},"build":{"rootSubfolder":"crb/sub"}}', $utf8)
@@ -612,7 +612,7 @@ Write-Output 'HARDEN_ORDER_OK'
         }
     }
 
-    Assert-Test "4c. Get-CrbAimDiskInventory -RequireLayoutDirs active vs foreign AIM disk" {
+    Register-TestCase "4c. Get-CrbAimDiskInventory -RequireLayoutDirs active vs foreign AIM disk" {
         $am4cDir = Join-Path $testRoot "amendments_4c"
         $invForeignBacking = Join-Path $am4cDir "inv_foreign_subst"
         $invForeignMapped = $false
@@ -718,7 +718,7 @@ Write-Output 'INVENTORY_REQUIRE_LAYOUT_OK'
         }
     }
 
-    Assert-Test "4d. Get-VolumeMigrationExcludeDirs & Test-VolumeHasUserData across subfoldered, root, and empty TempRelPath" {
+    Register-TestCase "4d. Get-VolumeMigrationExcludeDirs & Measure-VolumeUserData across subfoldered, root, and empty TempRelPath" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
             $actDrive = $script:substDrive
@@ -737,9 +737,9 @@ Write-Output 'INVENTORY_REQUIRE_LAYOUT_OK'
             [System.IO.File]::WriteAllText((Join-Path $subTempDir "junk.tmp"), "ignored-temp")
             [System.IO.File]::WriteAllText((Join-Path $subLocks "123-456-test-deadbeef.json"), "{}")
             [System.IO.File]::WriteAllText((Join-Path $subRun "scratch.tmp"), "ignored-tests")
-            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath 'rambuild\temp') $false "Subfoldered files strictly in temp and tests must yield false"
+            Assert-Equal (Measure-VolumeUserData -DriveLetter $actDrive -TempRelPath 'rambuild\temp' -StopAtFirstFile).HasUserData $false "Subfoldered files strictly in temp and tests must yield false"
             [System.IO.File]::WriteAllText((Join-Path $subBuildsDir "real.txt"), "user-data")
-            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath 'rambuild\temp') $true "Subfoldered file in builds must yield true"
+            Assert-Equal (Measure-VolumeUserData -DriveLetter $actDrive -TempRelPath 'rambuild\temp' -StopAtFirstFile).HasUserData $true "Subfoldered file in builds must yield true"
 
             Reset-TestSubstBackingDir -BackingPath $script:substBacking
             $xdRootTemp = @(Get-VolumeMigrationExcludeDirs -OldDriveUpper $actDrive -TempRelPath 'temp')
@@ -759,19 +759,19 @@ Write-Output 'INVENTORY_REQUIRE_LAYOUT_OK'
             [System.IO.File]::WriteAllText((Join-Path $rootTempDir "junk.tmp"), "ignored-temp")
             [System.IO.File]::WriteAllText((Join-Path $rootLocks "789-012-test-cafebabe.json"), "{}")
             [System.IO.File]::WriteAllText((Join-Path $rootRun "scratch.tmp"), "ignored-tests")
-            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath 'temp') $false "Root layout files strictly in temp and tests must yield false"
+            Assert-Equal (Measure-VolumeUserData -DriveLetter $actDrive -TempRelPath 'temp' -StopAtFirstFile).HasUserData $false "Root layout files strictly in temp and tests must yield false"
             Remove-Item -LiteralPath $rootTempDir -Recurse -Force
-            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath '') $false "Empty TempRelPath with files strictly in tests must yield false"
+            Assert-Equal (Measure-VolumeUserData -DriveLetter $actDrive -TempRelPath '' -StopAtFirstFile).HasUserData $false "Empty TempRelPath with files strictly in tests must yield false"
             [System.IO.File]::WriteAllText((Join-Path $rootBuildsDir "real.txt"), "user-data")
-            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath 'temp') $true "Root layout file in builds with TempRelPath='temp' must yield true"
-            Assert-Equal (Test-VolumeHasUserData -DriveLetter $actDrive -TempRelPath '') $true "Root layout file in builds with empty TempRelPath must yield true"
+            Assert-Equal (Measure-VolumeUserData -DriveLetter $actDrive -TempRelPath 'temp' -StopAtFirstFile).HasUserData $true "Root layout file in builds with TempRelPath='temp' must yield true"
+            Assert-Equal (Measure-VolumeUserData -DriveLetter $actDrive -TempRelPath '' -StopAtFirstFile).HasUserData $true "Root layout file in builds with empty TempRelPath must yield true"
         }
         finally {
             Reset-TestSubstBackingDir -BackingPath $script:substBacking
         }
     }
 
-    Assert-Test "5. Multi-segment ancestor ACL hardening & verification (Set-RamDiskSteadyStateAcl & Test-RamDiskSteadyStateAcl on work\crb\temp)" {
+    Register-TestCase "5. Multi-segment ancestor ACL hardening & verification (Set-RamDiskSteadyStateAcl & Test-RamDiskSteadyStateAcl on work\crb\temp)" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         try {
             $d = $script:substDrive
@@ -838,7 +838,7 @@ Write-Output 'INVENTORY_REQUIRE_LAYOUT_OK'
         }
     }
 
-    Assert-Test "6. High-IL ApplyInPlaceSettings (1-UAC combined Label + 5-dir subfolder relocation + Defender) & Invoke-CrbRelocateSubfolder rollback" {
+    Register-TestCase "6. High-IL ApplyInPlaceSettings (1-UAC combined Label + 5-dir subfolder relocation + Defender) & Invoke-CrbRelocateSubfolder rollback" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         $hkcuAip = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
         try {
@@ -850,7 +850,9 @@ Write-Output 'INVENTORY_REQUIRE_LAYOUT_OK'
                 Assert-True ($rBadNewTmp.Output -match '-NewTempRelPath can only be used with -Action') "Unexpected msg on $badAct`: $($rBadNewTmp.Output)"
             }
 
-            $rNoChange = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "ApplyInPlaceSettings", "-DriveLetter", $d, "-UserSid", "S-1-5-21-1-2-3")
+            $rNoChange = Invoke-WithProvisionerMutexTestLock {
+                Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "ApplyInPlaceSettings", "-DriveLetter", $d, "-UserSid", "S-1-5-21-1-2-3")
+            }
             Assert-Equal $rNoChange.ExitCode 1 "ApplyInPlaceSettings without any setting change must fail"
             Assert-True ($rNoChange.Output -match 'requires at least one setting change') "Unexpected no-change error: $($rNoChange.Output)"
 
@@ -998,7 +1000,7 @@ Write-Output 'AIP_COMBINED_OK'
         }
     }
 
-    Assert-Test "7. MoveDriveLetter & Rebuild -NewTempRelPath subfolder relocation + real steady-state ACL verification" {
+    Register-TestCase "7. MoveDriveLetter & Rebuild -NewTempRelPath subfolder relocation + real steady-state ACL verification" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         $newDriveBacking = Join-Path $testRoot "subst_new_target"
         [System.IO.Directory]::CreateDirectory($newDriveBacking) | Out-Null
@@ -1160,7 +1162,7 @@ Write-Output 'REBUILD_RELOCATE_OK'
         }
     }
 
-    Assert-Test "8. InitVolumeAcl action (-TempRelPathB64 validation, -RegisterBootHook opt-in, CIM_ONLY skip, signed-only aim_ll, boot EventLog & -WaitTimeoutMs mutex)" {
+    Register-TestCase "8. InitVolumeAcl action (-TempRelPathB64 validation, -RegisterBootHook opt-in, CIM_ONLY skip, signed-only aim_ll, boot EventLog & -WaitTimeoutMs mutex)" {
         Reset-TestSubstBackingDir -BackingPath $script:substBacking
         $hkcuInit = "Software\CachedRamBuildTest_" + [Guid]::NewGuid().ToString("N")
         try {
@@ -1353,7 +1355,7 @@ Write-Output 'INIT_VOLUME_ACL_OK'
         }
     }
 
-    Assert-Test "9. Boot-hook lifecycle (Set/Remove/Test-CrbVolumeBootHook, Set-CrbProgramDataRootAcl, HKLM LPE guard, file ACL/ADS/reparse/BOM & Dismount cleanup)" {
+    Register-TestCase "9. Boot-hook lifecycle (Set/Remove/Test-CrbVolumeBootHook, Set-CrbProgramDataRootAcl, HKLM LPE guard, file ACL/ADS/reparse/BOM & Dismount cleanup)" {
         $bhRoot = Join-Path $testRoot "boot_hook_suite"
         $bhBootDir = Join-Path $bhRoot "boot"
         $bhBootAclDir = Join-Path $bhRoot "boot_acl_check"
@@ -1590,7 +1592,7 @@ Write-Output 'BOOT_HOOK_LIFECYCLE_OK'
         }
     }
 
-    Assert-Test "10. Test-CrbSteadyStateAclRuleSet validates NTFS split (I)(F) + (I)(OI)(CI)(IO)(F) ACE pairs" {
+    Register-TestCase "10. Test-CrbSteadyStateAclRuleSet validates NTFS split (I)(F) + (I)(OI)(CI)(IO)(F) ACE pairs" {
         $inhOiCi = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
         $inhNone = [System.Security.AccessControl.InheritanceFlags]::None
         $propNone = [System.Security.AccessControl.PropagationFlags]::None
@@ -1674,7 +1676,7 @@ Write-Output 'BOOT_HOOK_LIFECYCLE_OK'
         Assert-True (($rNp -join '; ') -match 'Missing Administrators:\(OI\)\(CI\)F') ("(I)(F) + (I)(OI)(CI)(NP)(IO)(F) must fail; got: " + ($rNp -join '; '))
     }
 
-    Assert-Test "11. Negative -LinkSource -TestOnlyTrustSource boot-hook isolation (never defaults to Program Files or writes HKLM RunObject)" {
+    Register-TestCase "11. Negative -LinkSource -TestOnlyTrustSource boot-hook isolation (never defaults to Program Files or writes HKLM RunObject)" {
         $isoChild = Invoke-WithProvisionerMutexTestLock {
             Invoke-ProvisionerDotSourcedChild @"
 `$script:capturedMountProvDir = ''
@@ -1721,7 +1723,7 @@ Write-Output 'BOOT_HOOK_ISOLATION_OK'
         Assert-True ($isoChild.Output -match 'BOOT_HOOK_ISOLATION_OK') "Expected BOOT_HOOK_ISOLATION_OK"
     }
 
-    Invoke-RegisteredCrbTests -Salt 'ProvisionerVolumeAndAcl'
+    Invoke-RegisteredTestCases -Salt 'ProvisionerVolumeAndAcl'
 }
 finally {
     Close-TestRunspaceSession -Session $script:cliRunspaceSess
@@ -1740,4 +1742,4 @@ finally {
     }
 }
 
-Complete-CrbTestSuite -SuiteName "Provisioner Volume & ACL"
+Complete-TestSuite -SuiteName "Provisioner Volume & ACL"

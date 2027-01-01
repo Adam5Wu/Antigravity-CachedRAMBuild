@@ -3,37 +3,17 @@
  * Consumes shared --agy-* tokens prepended from shared/ui/themeTokens.css.
  */
 :root {
-  --crb-bg: var(--agy-bg);
-  --crb-surface: var(--agy-surface);
-  --crb-fg: var(--agy-fg);
-  --crb-fg-2: var(--agy-fg-2);
-  --crb-fg-muted: var(--agy-fg-muted);
-  --crb-fg-faint: var(--agy-fg-faint);
-  --crb-border: var(--agy-border);
-  --crb-primary: var(--agy-primary);
-  --crb-primary-fg: var(--agy-primary-fg);
-  --crb-error: var(--agy-error);
-  --crb-success: var(--agy-success);
-  --crb-warning: var(--agy-warning);
-  --crb-info: var(--agy-info);
   --crb-purple: #7c3aed;
   --crb-teal: #0d9488;
   --crb-worktrees: #16a34a;
   --crb-tests: #db2777;
 
-  --crb-hover: var(--agy-hover);
-  --crb-field: var(--agy-field);
-  --crb-badge-bg: var(--agy-badge-bg);
-  --crb-ring: var(--agy-ring);
-  --crb-float-bg: color-mix(in srgb, var(--crb-surface) 95%, transparent);
-  --crb-float-border: color-mix(in srgb, var(--crb-fg) 20%, var(--crb-border));
+  --crb-float-bg: color-mix(in srgb, var(--agy-surface) 95%, transparent);
+  --crb-float-border: color-mix(in srgb, var(--agy-fg) 20%, var(--agy-border));
   --crb-float-shadow:
     0 -4px 16px rgba(15, 23, 42, 0.10),
     0 6px 20px rgba(15, 23, 42, 0.16),
-    0 0 0 1px color-mix(in srgb, var(--crb-primary) 16%, transparent);
-
-  --crb-font: var(--agy-font);
-  --crb-mono: var(--agy-mono);
+    0 0 0 1px color-mix(in srgb, var(--agy-primary) 16%, transparent);
 }
 
 :root[data-theme="dark"] {
@@ -41,55 +21,18 @@
   --crb-teal: #2dd4bf;
   --crb-worktrees: #4ade80;
   --crb-tests: #f472b6;
-  --crb-float-bg: color-mix(in srgb, var(--crb-surface) 92%, #ffffff 4%);
-  --crb-float-border: color-mix(in srgb, var(--crb-fg) 24%, var(--crb-border));
+  --crb-float-bg: color-mix(in srgb, var(--agy-surface) 92%, #ffffff 4%);
+  --crb-float-border: color-mix(in srgb, var(--agy-fg) 24%, var(--agy-border));
   --crb-float-shadow:
     0 -6px 20px rgba(0, 0, 0, 0.55),
     0 8px 26px rgba(0, 0, 0, 0.65),
-    0 0 14px color-mix(in srgb, var(--crb-primary) 20%, transparent),
+    0 0 14px color-mix(in srgb, var(--agy-primary) 20%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
-* {
-  box-sizing: border-box;
-}
-
 html, body {
-  margin: 0;
-  padding: 0;
   height: 100%;
   overflow: hidden;
-  background: var(--crb-bg);
-  color: var(--crb-fg);
-  font-family: var(--crb-font);
-  font-size: 12.5px;
-  line-height: 1.4;
-  -webkit-font-smoothing: antialiased;
-}
-
-button, input, select {
-  font: inherit;
-  color: inherit;
-}
-
-button {
-  cursor: pointer;
-}
-
-button:disabled,
-input:disabled,
-select:disabled {
-  cursor: default;
-  opacity: 0.52;
-}
-
-:focus-visible {
-  outline: 1.5px solid var(--crb-ring);
-  outline-offset: 1px;
-}
-
-code, pre, .mono {
-  font-family: var(--crb-mono);
 }
 
 .app {
@@ -104,44 +47,8 @@ code, pre, .mono {
 .header {
   flex-shrink: 0;
   padding: 9px 11px;
-  background: var(--crb-surface);
-  border-bottom: 1px solid var(--crb-border);
-}
-
-.title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.title-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.header-logo {
-  flex-shrink: 0;
-  border-radius: 4px;
-}
-
-.title {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-}
-
-.title-version {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--crb-fg-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
+  background: var(--agy-surface);
+  border-bottom: 1px solid var(--agy-border);
 }
 
 .header-actions {
@@ -161,13 +68,13 @@ code, pre, .mono {
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
 }
 
 .icon-btn:hover:not(:disabled),
 .icon-btn[aria-expanded="true"] {
-  background: var(--crb-hover);
-  color: var(--crb-fg);
+  background: var(--agy-hover);
+  color: var(--agy-fg);
 }
 
 #btn-settings {
@@ -181,8 +88,8 @@ code, pre, .mono {
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: var(--crb-warning);
-  box-shadow: 0 0 0 1.5px var(--crb-surface);
+  background: var(--agy-warning);
+  box-shadow: 0 0 0 1.5px var(--agy-surface);
   pointer-events: none;
 }
 
@@ -195,8 +102,8 @@ code, pre, .mono {
   font-weight: 500;
   padding: 1px 7px;
   border-radius: 999px;
-  background: var(--crb-badge-bg);
-  color: var(--crb-fg-muted);
+  background: var(--agy-badge-bg);
+  color: var(--agy-fg-muted);
   white-space: nowrap;
 }
 
@@ -208,23 +115,23 @@ code, pre, .mono {
 }
 
 .summary-badge.live {
-  background: color-mix(in srgb, var(--crb-success) 18%, transparent);
-  color: var(--crb-success);
+  background: color-mix(in srgb, var(--agy-success) 18%, transparent);
+  color: var(--agy-success);
 }
 
 .summary-badge.warn {
-  background: color-mix(in srgb, var(--crb-warning) 18%, transparent);
-  color: var(--crb-warning);
+  background: color-mix(in srgb, var(--agy-warning) 18%, transparent);
+  color: var(--agy-warning);
 }
 
 .summary-badge.info {
-  background: color-mix(in srgb, var(--crb-info) 18%, transparent);
-  color: var(--crb-info);
+  background: color-mix(in srgb, var(--agy-info) 18%, transparent);
+  color: var(--agy-info);
 }
 
 .summary-badge.error {
-  background: color-mix(in srgb, var(--crb-error) 18%, transparent);
-  color: var(--crb-error);
+  background: color-mix(in srgb, var(--agy-error) 18%, transparent);
+  color: var(--agy-error);
 }
 
 /* ---------- Layout & Cards ---------- */
@@ -244,8 +151,8 @@ code, pre, .mono {
 }
 
 .card {
-  background: var(--crb-surface);
-  border: 1px solid var(--crb-border);
+  background: var(--agy-surface);
+  border: 1px solid var(--agy-border);
   border-radius: var(--r-lg);
   padding: 10px;
   display: flex;
@@ -254,12 +161,12 @@ code, pre, .mono {
 }
 
 .accent-card {
-  border-color: color-mix(in srgb, var(--crb-success) 45%, var(--crb-border));
+  border-color: color-mix(in srgb, var(--agy-success) 45%, var(--agy-border));
 }
 
 .danger-card {
-  border-color: color-mix(in srgb, var(--crb-error) 55%, var(--crb-border));
-  background: color-mix(in srgb, var(--crb-error) 5%, var(--crb-surface));
+  border-color: color-mix(in srgb, var(--agy-error) 55%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-error) 5%, var(--agy-surface));
 }
 
 .card-header {
@@ -295,24 +202,24 @@ code, pre, .mono {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
   margin-top: 2px;
 }
 
 .muted-note {
   font-size: 11.5px;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
   margin: 0;
 }
 
 .muted-inline {
   font-size: 11px;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
 }
 
 .hint {
   font-weight: 400;
-  color: var(--crb-fg-faint);
+  color: var(--agy-fg-faint);
 }
 
 /* ---------- Forms & Dirty Tracking ---------- */
@@ -340,7 +247,7 @@ code, pre, .mono {
   justify-content: flex-start;
   gap: 5px;
   font-size: 11.5px;
-  color: var(--crb-fg-2);
+  color: var(--agy-fg-2);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -373,7 +280,7 @@ code, pre, .mono {
 .setting-group {
   margin: 2px 0 0;
   padding: 4px 6px 6px;
-  border: 1px solid var(--crb-border);
+  border: 1px solid var(--agy-border);
   border-radius: var(--r-md);
   background: transparent;
   min-width: 0;
@@ -397,7 +304,7 @@ code, pre, .mono {
   gap: 6px;
   font-size: 11.5px;
   font-weight: 500;
-  color: var(--crb-fg);
+  color: var(--agy-fg);
 }
 
 .setting-group-legend .check-row input[type="checkbox"] {
@@ -410,7 +317,7 @@ code, pre, .mono {
 
 .setting-group.is-group-disabled {
   border-style: dashed;
-  border-color: color-mix(in srgb, var(--crb-border) 75%, transparent);
+  border-color: color-mix(in srgb, var(--agy-border) 75%, transparent);
 }
 
 .setting-group.is-group-disabled .setting-group-body {
@@ -418,7 +325,7 @@ code, pre, .mono {
 }
 
 .setting-group.is-group-disabled .setting-group-body label {
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
   cursor: default;
 }
 
@@ -427,10 +334,10 @@ code, pre, .mono {
 .field-row select {
   width: 100%;
   padding: 5px 7px;
-  border: 1px solid var(--crb-border);
+  border: 1px solid var(--agy-border);
   border-radius: var(--r-sm);
-  background: var(--crb-field);
-  color: var(--crb-fg);
+  background: var(--agy-field);
+  color: var(--agy-fg);
 }
 
 .input-with-btn {
@@ -450,8 +357,8 @@ code, pre, .mono {
 }
 
 .field-row select option {
-  background: var(--crb-surface);
-  color: var(--crb-fg);
+  background: var(--agy-surface);
+  color: var(--agy-fg);
 }
 
 .mod-pill {
@@ -462,13 +369,13 @@ code, pre, .mono {
   font-weight: 600;
   padding: 0 5px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--crb-warning) 20%, transparent);
-  color: var(--crb-warning);
+  background: color-mix(in srgb, var(--agy-warning) 20%, transparent);
+  color: var(--agy-warning);
 }
 
 .field-row.is-dirty {
-  border-left-color: var(--crb-warning);
-  background: color-mix(in srgb, var(--crb-warning) 8%, transparent);
+  border-left-color: var(--agy-warning);
+  background: color-mix(in srgb, var(--agy-warning) 8%, transparent);
 }
 
 .field-row.is-dirty .mod-pill {
@@ -493,7 +400,7 @@ code, pre, .mono {
 }
 
 .advanced-details {
-  border-top: 1px solid var(--crb-border);
+  border-top: 1px solid var(--agy-border);
   padding-top: 6px;
   display: flex;
   flex-direction: column;
@@ -503,7 +410,7 @@ code, pre, .mono {
 .advanced-details summary {
   cursor: pointer;
   font-size: 11.5px;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
   user-select: none;
 }
 
@@ -532,58 +439,57 @@ code, pre, .mono {
   gap: 5px;
   padding: 5px 10px;
   border-radius: var(--r-sm);
-  border: 1px solid var(--crb-border);
-  background: var(--crb-field);
+  border: 1px solid var(--agy-border);
+  background: var(--agy-field);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   transition: background-color 110ms ease, border-color 110ms ease;
 }
 
-.btn:hover:not(:disabled) {
-  background: var(--crb-hover);
+.btn:hover:not(:disabled):not(.armed) {
+  background: var(--agy-hover);
 }
 
-.btn.primary {
-  background: color-mix(in srgb, var(--crb-primary) 80%, #000000);
-  border-color: color-mix(in srgb, var(--crb-primary) 80%, #000000);
-  color: var(--crb-primary-fg);
+.btn.primary:not(.armed) {
+  background: var(--agy-primary-solid);
+  border-color: var(--agy-primary-solid);
+  color: var(--agy-primary-fg);
+  --agy-cue-color: color-mix(in srgb, currentColor 68%, transparent);
 }
 
-.btn.primary:hover:not(:disabled) {
-  background: var(--crb-primary);
-  border-color: var(--crb-primary);
+.btn.primary:hover:not(:disabled):not(.armed) {
+  background: var(--agy-primary);
+  border-color: var(--agy-primary);
 }
 
-.btn.secondary {
-  background: var(--crb-field);
+.btn.secondary:not(.armed) {
+  background: var(--agy-field);
 }
 
-.btn.warn {
-  background: color-mix(in srgb, var(--crb-warning) 74%, #000000);
-  border-color: color-mix(in srgb, var(--crb-warning) 74%, #000000);
-  color: #ffffff;
+.btn.warn:not(.armed) {
+  background: var(--agy-warn-solid);
+  border-color: var(--agy-warn-solid);
+  color: var(--agy-warn-solid-fg);
   font-weight: 600;
+  --agy-cue-color: color-mix(in srgb, currentColor 68%, transparent);
 }
 
-:root[data-theme="dark"] .btn.warn {
-  color: #111827;
+.btn.warn:hover:not(:disabled):not(.armed) {
+  background: var(--agy-warning);
+  border-color: var(--agy-warning);
 }
 
-.btn.warn:hover:not(:disabled) {
-  background: var(--crb-warning);
-  border-color: var(--crb-warning);
+.btn.danger:not(.armed) {
+  background: var(--agy-danger-solid);
+  border-color: var(--agy-danger-solid);
+  color: var(--agy-danger-solid-fg);
+  --agy-cue-color: color-mix(in srgb, currentColor 68%, transparent);
 }
 
-.btn.danger {
-  background: color-mix(in srgb, var(--crb-error) 72%, #000000);
-  border-color: color-mix(in srgb, var(--crb-error) 72%, #000000);
-  color: #ffffff;
-}
-
-.btn.danger:hover:not(:disabled) {
-  background: var(--crb-error);
-  border-color: var(--crb-error);
+.btn.danger:hover:not(:disabled):not(.armed) {
+  background: var(--agy-error);
+  border-color: var(--agy-error);
 }
 
 .btn.full-width {
@@ -595,85 +501,9 @@ code, pre, .mono {
   font-size: 11.5px;
 }
 
-/* ---------- 2-Click 1.5s Receding Bar ---------- */
-.crb-confirm-btn {
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.agy-confirm-btn {
   flex-shrink: 0;
   min-width: 64px;
-}
-
-.crb-confirm-btn .uac-shield {
-  position: relative;
-  z-index: 1;
-}
-
-.crb-confirm-label {
-  position: relative;
-  z-index: 1;
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.crb-confirm-label::before {
-  content: attr(data-idle-label);
-  font-weight: 500;
-  height: 0;
-  overflow: hidden;
-  visibility: hidden;
-  pointer-events: none;
-  user-select: none;
-}
-
-.crb-confirm-label::after {
-  content: "Confirm";
-  font-weight: 600;
-  height: 0;
-  overflow: hidden;
-  visibility: hidden;
-  pointer-events: none;
-  user-select: none;
-}
-
-.crb-confirm-progress {
-  position: absolute;
-  inset: 0;
-  background: color-mix(in srgb, var(--crb-error) 28%, transparent);
-  transform-origin: left center;
-  transform: scaleX(0);
-  opacity: 0;
-  pointer-events: none;
-  z-index: 0;
-}
-
-.crb-confirm-btn.armed {
-  border-color: color-mix(in srgb, var(--crb-error) 75%, transparent);
-  background: color-mix(in srgb, var(--crb-error) 12%, var(--crb-field));
-  color: var(--crb-error);
-  font-weight: 600;
-}
-
-.btn.crb-confirm-btn.armed:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--crb-error) 18%, var(--crb-field));
-}
-
-.crb-confirm-btn.armed .crb-confirm-progress {
-  opacity: 1;
-  animation: crb-recede 1500ms linear forwards;
-}
-
-@keyframes crb-recede {
-  from {
-    transform: scaleX(1);
-  }
-  to {
-    transform: scaleX(0);
-  }
 }
 
 /* ---------- Callouts & Prereqs ---------- */
@@ -681,26 +511,26 @@ code, pre, .mono {
   padding: 7px 9px;
   border-radius: var(--r-md);
   font-size: 11.5px;
-  border: 1px solid var(--crb-border);
+  border: 1px solid var(--agy-border);
   display: flex;
   flex-direction: column;
   gap: 5px;
 }
 
 .callout.warn {
-  background: color-mix(in srgb, var(--crb-warning) 12%, transparent);
-  border-color: color-mix(in srgb, var(--crb-warning) 45%, transparent);
+  background: color-mix(in srgb, var(--agy-warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--agy-warning) 45%, transparent);
 }
 
 .callout.error {
-  background: color-mix(in srgb, var(--crb-error) 12%, transparent);
-  border-color: color-mix(in srgb, var(--crb-error) 45%, transparent);
-  color: var(--crb-error);
+  background: color-mix(in srgb, var(--agy-error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--agy-error) 45%, transparent);
+  color: var(--agy-error);
 }
 
 .callout.info {
-  background: color-mix(in srgb, var(--crb-info) 11%, transparent);
-  border-color: color-mix(in srgb, var(--crb-info) 40%, transparent);
+  background: color-mix(in srgb, var(--agy-info) 11%, transparent);
+  border-color: color-mix(in srgb, var(--agy-info) 40%, transparent);
 }
 
 .plugin-update-banner {
@@ -709,15 +539,15 @@ code, pre, .mono {
 }
 
 .plugin-update-banner.is-compatible {
-  background: color-mix(in srgb, var(--crb-info) 11%, transparent);
-  border-color: color-mix(in srgb, var(--crb-info) 42%, transparent);
-  color: var(--crb-fg);
+  background: color-mix(in srgb, var(--agy-info) 11%, transparent);
+  border-color: color-mix(in srgb, var(--agy-info) 42%, transparent);
+  color: var(--agy-fg);
 }
 
 .plugin-update-banner.is-incompatible-schema {
-  background: color-mix(in srgb, var(--crb-warning) 15%, transparent);
-  border-color: color-mix(in srgb, var(--crb-warning) 55%, transparent);
-  color: var(--crb-fg);
+  background: color-mix(in srgb, var(--agy-warning) 15%, transparent);
+  border-color: color-mix(in srgb, var(--agy-warning) 55%, transparent);
+  color: var(--agy-fg);
   font-weight: 500;
 }
 
@@ -737,7 +567,7 @@ code, pre, .mono {
 }
 
 .prereq-divider {
-  border-top: 1px solid var(--crb-border);
+  border-top: 1px solid var(--agy-border);
   padding-top: 6px;
   margin-top: 2px;
   display: flex;
@@ -746,7 +576,7 @@ code, pre, .mono {
 }
 
 .inline-link {
-  color: var(--crb-info);
+  color: var(--agy-info);
   text-decoration: underline;
   text-underline-offset: 2px;
   font-weight: 500;
@@ -763,8 +593,8 @@ code, pre, .mono {
   height: 11px;
   border-radius: 999px;
   overflow: hidden;
-  background: var(--crb-field);
-  border: 1px solid var(--crb-border);
+  background: var(--agy-field);
+  border: 1px solid var(--agy-border);
 }
 
 .usage-seg {
@@ -773,12 +603,12 @@ code, pre, .mono {
   transition: width 180ms ease;
 }
 
-.usage-seg.builds { background: var(--crb-primary); }
+.usage-seg.builds { background: var(--agy-primary); }
 .usage-seg.caches { background: var(--crb-teal); }
 .usage-seg.worktrees { background: var(--crb-worktrees); min-width: 4px; }
 .usage-seg.plugins { background: var(--crb-purple); min-width: 4px; }
 .usage-seg.tests { background: var(--crb-tests); min-width: 4px; }
-.usage-seg.other { background: var(--crb-warning); }
+.usage-seg.other { background: var(--agy-warning); }
 .usage-seg.free { background: transparent; flex: 1 1 auto; }
 
 .usage-legend {
@@ -786,7 +616,7 @@ code, pre, .mono {
   flex-wrap: wrap;
   gap: 8px 12px;
   font-size: 11px;
-  color: var(--crb-fg-2);
+  color: var(--agy-fg-2);
 }
 
 .legend-item {
@@ -802,17 +632,17 @@ code, pre, .mono {
   flex-shrink: 0;
 }
 
-.legend-dot.builds { background: var(--crb-primary); }
+.legend-dot.builds { background: var(--agy-primary); }
 .legend-dot.caches { background: var(--crb-teal); }
 .legend-dot.worktrees { background: var(--crb-worktrees); }
 .legend-dot.plugins { background: var(--crb-purple); }
 .legend-dot.tests { background: var(--crb-tests); }
-.legend-dot.other { background: var(--crb-warning); }
-.legend-dot.free { background: var(--crb-border); }
+.legend-dot.other { background: var(--agy-warning); }
+.legend-dot.free { background: var(--agy-border); }
 
 .stats-line {
   font-size: 11px;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
 }
 
 /* ---------- Lists (Builds & Plugins) ---------- */
@@ -828,9 +658,9 @@ code, pre, .mono {
   justify-content: space-between;
   gap: 8px;
   padding: 7px 8px;
-  border: 1px solid var(--crb-border);
+  border: 1px solid var(--agy-border);
   border-radius: var(--r-md);
-  background: var(--crb-field);
+  background: var(--agy-field);
 }
 
 .item-main {
@@ -867,14 +697,14 @@ code, pre, .mono {
 
 .item-name-link:hover,
 .item-name-link:focus-visible {
-  color: var(--crb-info);
+  color: var(--agy-info);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
 .item-sub {
   font-size: 11px;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
   word-break: break-all;
 }
 
@@ -890,7 +720,7 @@ code, pre, .mono {
 
 .item-sub-link:hover,
 .item-sub-link:focus-visible {
-  color: var(--crb-info);
+  color: var(--agy-info);
   text-decoration-color: currentColor;
 }
 
@@ -902,8 +732,8 @@ code, pre, .mono {
 }
 
 .summary-badge.is-pinned {
-  background: color-mix(in srgb, var(--crb-primary) 18%, transparent);
-  color: var(--crb-primary);
+  background: color-mix(in srgb, var(--agy-primary) 18%, transparent);
+  color: var(--agy-primary);
 }
 
 .test-pin-btn {
@@ -921,7 +751,7 @@ code, pre, .mono {
 .test-pin-progress {
   position: absolute;
   inset: 0;
-  background: color-mix(in srgb, var(--crb-info) 24%, transparent);
+  background: color-mix(in srgb, var(--agy-info) 24%, transparent);
   transform-origin: left center;
   transform: scaleX(var(--pin-progress, 0));
   pointer-events: none;
@@ -930,17 +760,17 @@ code, pre, .mono {
 }
 
 .test-pin-btn.is-pinned {
-  border-color: color-mix(in srgb, var(--crb-primary) 55%, var(--crb-border));
-  background: color-mix(in srgb, var(--crb-primary) 14%, var(--crb-field));
-  color: var(--crb-primary);
+  border-color: color-mix(in srgb, var(--agy-primary) 55%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-primary) 14%, var(--agy-field));
+  color: var(--agy-primary);
   font-weight: 600;
 }
 
 .btn.test-pin-btn.is-pinned:hover:not(:disabled),
 .btn.test-pin-btn.is-pinned:focus-visible:not(:disabled) {
-  border-color: color-mix(in srgb, var(--crb-warning) 65%, var(--crb-border));
-  background: color-mix(in srgb, var(--crb-warning) 14%, var(--crb-field));
-  color: var(--crb-warning);
+  border-color: color-mix(in srgb, var(--agy-warning) 65%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-warning) 14%, var(--agy-field));
+  color: var(--agy-warning);
 }
 
 .test-pin-btn.is-pinned .test-pin-progress {
@@ -978,8 +808,8 @@ code, pre, .mono {
   font-size: 10px;
   padding: 1px 5px;
   border-radius: var(--r-sm);
-  background: var(--crb-badge-bg);
-  color: var(--crb-fg-2);
+  background: var(--agy-badge-bg);
+  color: var(--agy-fg-2);
 }
 
 /* ---------- Job Progress & Settings Footer ---------- */
@@ -993,7 +823,7 @@ code, pre, .mono {
 .dock-job-close {
   width: 22px;
   height: 22px;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
 }
 
 .job-log {
@@ -1005,8 +835,8 @@ code, pre, .mono {
   overflow-y: auto;
   overflow-x: hidden;
   border-radius: var(--r-sm);
-  background: var(--crb-field);
-  border: 1px solid var(--crb-border);
+  background: var(--agy-field);
+  border: 1px solid var(--agy-border);
   font-size: 11px;
   line-height: 1.45;
   white-space: pre-wrap;
@@ -1023,7 +853,7 @@ code, pre, .mono {
   height: 3px;
   width: auto;
   border-radius: 0;
-  background: color-mix(in srgb, var(--crb-fg) 12%, transparent);
+  background: color-mix(in srgb, var(--agy-fg) 12%, transparent);
   overflow: hidden;
   pointer-events: none;
 }
@@ -1032,7 +862,7 @@ code, pre, .mono {
   height: 100%;
   width: 100%;
   border-radius: inherit;
-  background: var(--crb-success);
+  background: var(--agy-success);
   transform-origin: left center;
   transform: scaleX(1);
 }
@@ -1049,16 +879,16 @@ code, pre, .mono {
   justify-content: space-between;
   gap: 10px;
   padding-top: 6px;
-  border-top: 1px solid var(--crb-border);
+  border-top: 1px solid var(--agy-border);
 }
 
 .card.is-card-disabled {
   border-style: dashed;
-  border-color: color-mix(in srgb, var(--crb-border) 75%, transparent);
+  border-color: color-mix(in srgb, var(--agy-border) 75%, transparent);
 }
 
 .card.is-card-disabled .card-title {
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
 }
 
 .card.is-card-disabled .maintenance-row {
@@ -1072,7 +902,7 @@ code, pre, .mono {
 
 .card.is-card-locked {
   border-style: dashed;
-  border-color: color-mix(in srgb, var(--crb-border) 75%, transparent);
+  border-color: color-mix(in srgb, var(--agy-border) 75%, transparent);
 }
 
 .card.is-card-locked > * {
@@ -1086,7 +916,7 @@ code, pre, .mono {
 
 .main-scroll.is-view-locked .card {
   border-style: dashed;
-  border-color: color-mix(in srgb, var(--crb-border) 75%, transparent);
+  border-color: color-mix(in srgb, var(--agy-border) 75%, transparent);
 }
 
 .main-scroll.is-view-locked .card > * {
@@ -1159,20 +989,20 @@ code, pre, .mono {
   flex-shrink: 0;
   position: relative;
   overflow: hidden;
-  background: color-mix(in srgb, var(--crb-info) 8%, var(--crb-surface));
-  border: 1px solid color-mix(in srgb, var(--crb-info) 60%, var(--crb-border));
+  background: color-mix(in srgb, var(--agy-info) 8%, var(--agy-surface));
+  border: 1px solid color-mix(in srgb, var(--agy-info) 60%, var(--agy-border));
   box-shadow:
     0 -6px 22px rgba(15, 23, 42, 0.16),
     0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-info) 22%, transparent);
+    0 0 16px color-mix(in srgb, var(--agy-info) 22%, transparent);
 }
 
 :root[data-theme="dark"] .dock-job-popover {
-  background: color-mix(in srgb, var(--crb-info) 12%, var(--crb-surface));
+  background: color-mix(in srgb, var(--agy-info) 12%, var(--agy-surface));
   box-shadow:
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-info) 28%, transparent),
+    0 0 18px color-mix(in srgb, var(--agy-info) 28%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
@@ -1187,113 +1017,113 @@ code, pre, .mono {
 }
 
 .dock-job-popover.is-awaiting {
-  background: color-mix(in srgb, var(--crb-warning) 9%, var(--crb-surface));
-  border-color: color-mix(in srgb, var(--crb-warning) 62%, var(--crb-border));
+  background: color-mix(in srgb, var(--agy-warning) 9%, var(--agy-surface));
+  border-color: color-mix(in srgb, var(--agy-warning) 62%, var(--agy-border));
   box-shadow:
     0 -6px 22px rgba(15, 23, 42, 0.16),
     0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent);
+    0 0 16px color-mix(in srgb, var(--agy-warning) 22%, transparent);
 }
 
 :root[data-theme="dark"] .dock-job-popover.is-awaiting {
-  background: color-mix(in srgb, var(--crb-warning) 13%, var(--crb-surface));
+  background: color-mix(in srgb, var(--agy-warning) 13%, var(--agy-surface));
   box-shadow:
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-warning) 26%, transparent),
+    0 0 18px color-mix(in srgb, var(--agy-warning) 26%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .dock-job-popover.is-complete {
-  background: color-mix(in srgb, var(--crb-success) 8%, var(--crb-surface));
-  border-color: color-mix(in srgb, var(--crb-success) 60%, var(--crb-border));
+  background: color-mix(in srgb, var(--agy-success) 8%, var(--agy-surface));
+  border-color: color-mix(in srgb, var(--agy-success) 60%, var(--agy-border));
   box-shadow:
     0 -6px 22px rgba(15, 23, 42, 0.16),
     0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-success) 20%, transparent);
+    0 0 16px color-mix(in srgb, var(--agy-success) 20%, transparent);
 }
 
 :root[data-theme="dark"] .dock-job-popover.is-complete {
-  background: color-mix(in srgb, var(--crb-success) 12%, var(--crb-surface));
+  background: color-mix(in srgb, var(--agy-success) 12%, var(--agy-surface));
   box-shadow:
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-success) 26%, transparent),
+    0 0 18px color-mix(in srgb, var(--agy-success) 26%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .dock-job-popover.is-complete.is-reboot {
-  background: color-mix(in srgb, var(--crb-warning) 9%, var(--crb-surface));
-  border-color: color-mix(in srgb, var(--crb-warning) 62%, var(--crb-border));
+  background: color-mix(in srgb, var(--agy-warning) 9%, var(--agy-surface));
+  border-color: color-mix(in srgb, var(--agy-warning) 62%, var(--agy-border));
   box-shadow:
     0 -6px 22px rgba(15, 23, 42, 0.16),
     0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent);
+    0 0 16px color-mix(in srgb, var(--agy-warning) 22%, transparent);
 }
 
 :root[data-theme="dark"] .dock-job-popover.is-complete.is-reboot {
-  background: color-mix(in srgb, var(--crb-warning) 13%, var(--crb-surface));
+  background: color-mix(in srgb, var(--agy-warning) 13%, var(--agy-surface));
   box-shadow:
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-warning) 26%, transparent),
+    0 0 18px color-mix(in srgb, var(--agy-warning) 26%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .dock-job-popover.is-reboot .dock-job-autoclose-bar {
-  background: var(--crb-warning);
+  background: var(--agy-warning);
 }
 
 .dock-job-popover.is-complete.is-cancelled {
-  background: color-mix(in srgb, var(--crb-fg-muted) 8%, var(--crb-surface));
-  border-color: color-mix(in srgb, var(--crb-warning) 52%, var(--crb-border));
+  background: color-mix(in srgb, var(--agy-fg-muted) 8%, var(--agy-surface));
+  border-color: color-mix(in srgb, var(--agy-warning) 52%, var(--agy-border));
   box-shadow:
     0 -6px 22px rgba(15, 23, 42, 0.16),
     0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 14px color-mix(in srgb, var(--crb-warning) 18%, transparent);
+    0 0 14px color-mix(in srgb, var(--agy-warning) 18%, transparent);
 }
 
 :root[data-theme="dark"] .dock-job-popover.is-complete.is-cancelled {
-  background: color-mix(in srgb, var(--crb-fg-muted) 12%, var(--crb-surface));
+  background: color-mix(in srgb, var(--agy-fg-muted) 12%, var(--agy-surface));
   box-shadow:
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 16px color-mix(in srgb, var(--crb-warning) 22%, transparent),
+    0 0 16px color-mix(in srgb, var(--agy-warning) 22%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .dock-job-popover.is-cancelled .dock-job-autoclose-bar {
-  background: var(--crb-warning);
+  background: var(--agy-warning);
 }
 
 .dock-job-popover.is-error {
-  background: color-mix(in srgb, var(--crb-error) 10%, var(--crb-surface));
-  border-color: color-mix(in srgb, var(--crb-error) 70%, var(--crb-border));
+  background: color-mix(in srgb, var(--agy-error) 10%, var(--agy-surface));
+  border-color: color-mix(in srgb, var(--agy-error) 70%, var(--agy-border));
   box-shadow:
     0 -6px 22px rgba(15, 23, 42, 0.16),
     0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-error) 24%, transparent);
+    0 0 16px color-mix(in srgb, var(--agy-error) 24%, transparent);
 }
 
 :root[data-theme="dark"] .dock-job-popover.is-error {
-  background: color-mix(in srgb, var(--crb-error) 14%, var(--crb-surface));
+  background: color-mix(in srgb, var(--agy-error) 14%, var(--agy-surface));
   box-shadow:
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-error) 30%, transparent),
+    0 0 18px color-mix(in srgb, var(--agy-error) 30%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .dock-job-popover.is-error .card-title {
-  color: var(--crb-error);
+  color: var(--agy-error);
 }
 
 .dock-job-popover.is-error .dock-job-autoclose-bar {
-  background: var(--crb-error);
+  background: var(--agy-error);
 }
 
 .dock-job-popover.is-autoclose-running .dock-job-autoclose-bar {
-  animation: crb-recede var(--crb-job-autoclose-ms, 5000ms) linear forwards;
+  animation: agy-recede var(--crb-job-autoclose-ms, 5000ms) linear forwards;
 }
 
 .dock-job-popover.is-autoclose-paused .dock-job-autoclose-bar {
@@ -1307,20 +1137,20 @@ code, pre, .mono {
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
-  background: color-mix(in srgb, var(--crb-error) 8%, var(--crb-surface));
-  border: 1px solid color-mix(in srgb, var(--crb-error) 65%, var(--crb-border));
+  background: color-mix(in srgb, var(--agy-error) 8%, var(--agy-surface));
+  border: 1px solid color-mix(in srgb, var(--agy-error) 65%, var(--agy-border));
   box-shadow:
     0 -6px 22px rgba(15, 23, 42, 0.16),
     0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-error) 22%, transparent);
+    0 0 16px color-mix(in srgb, var(--agy-error) 22%, transparent);
 }
 
 :root[data-theme="dark"] .rebuild-popover {
-  background: color-mix(in srgb, var(--crb-error) 12%, var(--crb-surface));
+  background: color-mix(in srgb, var(--agy-error) 12%, var(--agy-surface));
   box-shadow:
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-error) 28%, transparent),
+    0 0 18px color-mix(in srgb, var(--agy-error) 28%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
@@ -1333,7 +1163,7 @@ code, pre, .mono {
 }
 
 .rebuild-diff-sep {
-  color: var(--crb-fg-faint);
+  color: var(--agy-fg-faint);
   user-select: none;
 }
 
@@ -1342,9 +1172,9 @@ code, pre, .mono {
   padding: 0 5px;
   border-radius: var(--r-sm);
   font-weight: 600;
-  color: var(--crb-warning);
-  background: color-mix(in srgb, var(--crb-warning) 18%, transparent);
-  border: 1px solid color-mix(in srgb, var(--crb-warning) 42%, transparent);
+  color: var(--agy-warning);
+  background: color-mix(in srgb, var(--agy-warning) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--agy-warning) 42%, transparent);
 }
 
 .rebuild-option-block {
@@ -1352,9 +1182,9 @@ code, pre, .mono {
   flex-direction: column;
   gap: 4px;
   padding: 6px 8px;
-  border: 1px solid var(--crb-border);
+  border: 1px solid var(--agy-border);
   border-radius: var(--r-md);
-  background: var(--crb-field);
+  background: var(--agy-field);
 }
 
 .rebuild-option-block .muted-note {
@@ -1374,20 +1204,20 @@ code, pre, .mono {
 }
 
 .rebuild-popover.is-safe-migration {
-  background: color-mix(in srgb, var(--crb-info) 6%, var(--crb-surface));
-  border-color: color-mix(in srgb, var(--crb-info) 55%, var(--crb-border));
+  background: color-mix(in srgb, var(--agy-info) 6%, var(--agy-surface));
+  border-color: color-mix(in srgb, var(--agy-info) 55%, var(--agy-border));
   box-shadow:
     0 -6px 22px rgba(15, 23, 42, 0.16),
     0 10px 28px rgba(15, 23, 42, 0.22),
-    0 0 16px color-mix(in srgb, var(--crb-info) 18%, transparent);
+    0 0 16px color-mix(in srgb, var(--agy-info) 18%, transparent);
 }
 
 :root[data-theme="dark"] .rebuild-popover.is-safe-migration {
-  background: color-mix(in srgb, var(--crb-info) 10%, var(--crb-surface));
+  background: color-mix(in srgb, var(--agy-info) 10%, var(--agy-surface));
   box-shadow:
     0 -8px 24px rgba(0, 0, 0, 0.62),
     0 12px 30px rgba(0, 0, 0, 0.72),
-    0 0 18px color-mix(in srgb, var(--crb-info) 24%, transparent),
+    0 0 18px color-mix(in srgb, var(--agy-info) 24%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
@@ -1398,9 +1228,9 @@ code, pre, .mono {
   max-height: 120px;
   overflow-y: auto;
   padding: 5px 7px;
-  border: 1px solid var(--crb-border);
+  border: 1px solid var(--agy-border);
   border-radius: var(--r-sm);
-  background: var(--crb-field);
+  background: var(--agy-field);
 }
 
 .trust-diff-row {
@@ -1412,7 +1242,7 @@ code, pre, .mono {
 }
 
 .trust-diff-name {
-  font-family: var(--crb-mono);
+  font-family: var(--agy-mono);
   word-break: break-all;
 }
 
@@ -1423,22 +1253,22 @@ code, pre, .mono {
   text-transform: uppercase;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--crb-badge-bg);
+  background: var(--agy-badge-bg);
 }
 
 .trust-diff-kind.modified {
-  background: color-mix(in srgb, var(--crb-warning) 20%, transparent);
-  color: var(--crb-warning);
+  background: color-mix(in srgb, var(--agy-warning) 20%, transparent);
+  color: var(--agy-warning);
 }
 
 .trust-diff-kind.added {
-  background: color-mix(in srgb, var(--crb-info) 20%, transparent);
-  color: var(--crb-info);
+  background: color-mix(in srgb, var(--agy-info) 20%, transparent);
+  color: var(--agy-info);
 }
 
 .trust-diff-kind.removed {
-  background: color-mix(in srgb, var(--crb-error) 20%, transparent);
-  color: var(--crb-error);
+  background: color-mix(in srgb, var(--agy-error) 20%, transparent);
+  color: var(--agy-error);
 }
 
 .trust-options-list {
@@ -1452,29 +1282,29 @@ code, pre, .mono {
   align-items: flex-start;
   gap: 7px;
   padding: 6px 8px;
-  border: 1px solid var(--crb-border);
+  border: 1px solid var(--agy-border);
   border-radius: var(--r-md);
-  background: var(--crb-field);
+  background: var(--agy-field);
   cursor: pointer;
   transition: border-color 110ms ease, background-color 110ms ease;
 }
 
 .trust-option-card:hover {
-  background: var(--crb-hover);
+  background: var(--agy-hover);
 }
 
 .trust-option-card.is-selected {
-  border-color: color-mix(in srgb, var(--crb-primary) 65%, var(--crb-border));
-  background: color-mix(in srgb, var(--crb-primary) 10%, var(--crb-field));
+  border-color: color-mix(in srgb, var(--agy-primary) 65%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-primary) 10%, var(--agy-field));
 }
 
 .trust-option-card.is-discouraged {
-  border-color: color-mix(in srgb, var(--crb-error) 45%, var(--crb-border));
+  border-color: color-mix(in srgb, var(--agy-error) 45%, var(--agy-border));
 }
 
 .trust-option-card.is-discouraged.is-selected {
-  border-color: color-mix(in srgb, var(--crb-error) 75%, var(--crb-border));
-  background: color-mix(in srgb, var(--crb-error) 10%, var(--crb-field));
+  border-color: color-mix(in srgb, var(--agy-error) 75%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-error) 10%, var(--agy-field));
 }
 
 .trust-option-card input[type="radio"] {
@@ -1492,12 +1322,12 @@ code, pre, .mono {
 .trust-option-header {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--crb-fg);
+  color: var(--agy-fg);
 }
 
 .trust-option-desc {
   font-size: 11px;
-  color: var(--crb-fg-muted);
+  color: var(--agy-fg-muted);
 }
 
 .trust-disk-item {
@@ -1520,7 +1350,7 @@ code, pre, .mono {
 }
 
 .sticky-settings-footer.is-dirty {
-  border-color: color-mix(in srgb, var(--crb-primary) 50%, var(--crb-float-border));
+  border-color: color-mix(in srgb, var(--agy-primary) 50%, var(--crb-float-border));
 }
 
 .sticky-settings-footer.is-locked {
@@ -1528,17 +1358,17 @@ code, pre, .mono {
 }
 
 .sticky-settings-footer.is-rebuild {
-  border-color: color-mix(in srgb, var(--crb-warning) 60%, var(--crb-float-border));
+  border-color: color-mix(in srgb, var(--agy-warning) 60%, var(--crb-float-border));
   box-shadow:
     0 -6px 20px rgba(15, 23, 42, 0.14),
     0 8px 24px rgba(15, 23, 42, 0.20),
-    0 0 16px color-mix(in srgb, var(--crb-warning) 28%, transparent);
+    0 0 16px color-mix(in srgb, var(--agy-warning) 28%, transparent);
 }
 
 :root[data-theme="dark"] .sticky-settings-footer.is-rebuild {
   box-shadow:
     0 -6px 22px rgba(0, 0, 0, 0.60),
     0 8px 26px rgba(0, 0, 0, 0.70),
-    0 0 18px color-mix(in srgb, var(--crb-warning) 30%, transparent),
+    0 0 18px color-mix(in srgb, var(--agy-warning) 30%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.09);
 }

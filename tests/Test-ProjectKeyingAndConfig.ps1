@@ -19,9 +19,9 @@ $manageScript = Join-Path $toolsDir "Manage-BuildRamDisk.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -63,34 +63,7 @@ try {
     $nonGitDir = Join-Path $workRoot "Plain Folder (v2)"
 
     function Reset-PkjCaseState {
-        $projectsPath = Get-CrbProjectsPath
-        foreach ($p in @($configPath, $projectsPath)) {
-            if ([System.IO.File]::Exists($p)) {
-                [System.IO.File]::Delete($p)
-            }
-        }
-        foreach ($projPath in @($wtDir, $cloneRepo, $nonGitDir)) {
-            if (-not [string]::IsNullOrWhiteSpace($projPath) -and [System.IO.Directory]::Exists($projPath)) {
-                $di = New-Object System.IO.DirectoryInfo($projPath)
-                foreach ($sub in $di.GetDirectories()) {
-                    if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        [System.IO.Directory]::Delete($sub.FullName, $false)
-                    }
-                }
-                foreach ($legacyName in @("!! Manual Build Readme !!.md", "Manual-Build-Guide.md")) {
-                    $legacyP = Join-Path $projPath $legacyName
-                    if ([System.IO.File]::Exists($legacyP)) {
-                        [System.IO.File]::Delete($legacyP)
-                    }
-                }
-            }
-        }
-        foreach ($top in @("builds", "cache", "plugins", "temp", "tests", "worktrees", "sub_a")) {
-            $ramSub = "${ramDrive}:\$top"
-            if (Test-PathEntryExists -Path $ramSub) {
-                Remove-DirectoryTreeSafe -Path $ramSub
-            }
-        }
+        Reset-CrbTestCaseState -RamDrive $ramDrive -ConfigPath $configPath -ProjectPaths @($wtDir, $cloneRepo, $nonGitDir) -CleanupFileNames @('!! Manual Build Readme !!.md', 'Manual-Build-Guide.md') -RamSubdirs @('builds', 'cache', 'plugins', 'temp', 'tests', 'worktrees', 'sub_a')
     }
 
     [System.IO.Directory]::CreateDirectory($centralRepo) | Out-Null
@@ -113,7 +86,7 @@ try {
     [System.IO.Directory]::CreateDirectory($nonGitBuildDir) | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $nonGitBuildDir "existing.txt"), "keep-me")
 
-    Assert-Test "1. Independent DATA_DIR isolation ignores ANTIGRAVITY_EXECUTABLE_DATA_DIR" {
+    Register-TestCase "1. Independent DATA_DIR isolation ignores ANTIGRAVITY_EXECUTABLE_DATA_DIR" {
         $expected = Join-Path $appData "sidecar_data\cached-ram-build\manager\data"
         $env:ANTIGRAVITY_EXECUTABLE_DATA_DIR = Join-Path $testRoot "sibling_exec_data"
         try {
@@ -128,7 +101,7 @@ try {
         }
     }
 
-    Assert-Test "2. Standalone zero-gh / zero-git execution fallback" {
+    Register-TestCase "2. Standalone zero-gh / zero-git execution fallback" {
         $nonGitSub = Join-Path $workRoot ("NoGit Tool Check_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         try {
             $psScripts = Get-ChildItem -LiteralPath $toolsDir -Filter "*.ps1" -File
@@ -164,7 +137,7 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
         }
     }
 
-    Assert-Test "3. Uniform depth-2 keying, space sanitization & non-Git directory safety" {
+    Register-TestCase "3. Uniform depth-2 keying, space sanitization & non-Git directory safety" {
         try {
             $wtCtx = Get-ProjectRamContext -Path $wtDir
             Assert-Equal $wtCtx.Kind "git-worktree" "Linked worktree Kind"
@@ -184,12 +157,12 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
             Assert-Equal (ConvertTo-SafeRamSegment -Name "CON") "CON-dir" "Reserved name CON"
             Assert-Equal (ConvertTo-SafeRamSegment -Name "a b..c") "a-b..c" "Segment sanitization"
 
-            $resNoMig = Ensure-ProjectBuildJunctions -ProjectContext $folderCtx -RamDiskRoot "${ramDrive}:\" -Quiet
+            $resNoMig = Initialize-ProjectBuildJunctions -ProjectContext $folderCtx -RamDiskRoot "${ramDrive}:\" -Quiet
             Assert-True ($resNoMig.SkippedDirs -contains "build") "Expected build in SkippedDirs without -Migrate"
             Assert-True (-not (Test-IsDirectoryJunction -Path $nonGitBuildDir)) "build should remain a regular dir without -Migrate"
             Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $nonGitBuildDir "existing.txt"))) "keep-me" "existing.txt altered"
 
-            $resMig = Ensure-ProjectBuildJunctions -ProjectContext $folderCtx -RamDiskRoot "${ramDrive}:\" -Migrate -Quiet
+            $resMig = Initialize-ProjectBuildJunctions -ProjectContext $folderCtx -RamDiskRoot "${ramDrive}:\" -Migrate -Quiet
             Assert-True ($resMig.JunctionedDirs -contains "build") "Expected build in JunctionedDirs with -Migrate"
             Assert-True (Test-IsDirectoryJunction -Path $nonGitBuildDir) "build should become a junction with -Migrate"
             Assert-Equal ([System.IO.File]::ReadAllText("${ramDrive}:\builds\$($folderCtx.ProjectKey)\build\existing.txt")) "keep-me" "existing.txt not migrated to RAM"
@@ -205,7 +178,7 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
         }
     }
 
-    Assert-Test "14. Worktree key collision disambiguation (-hash8), legacy sourcePath fallback & sticky removal transition" {
+    Register-TestCase "14. Worktree key collision disambiguation (-hash8), fail-closed missing gitCommonDir & sticky removal transition" {
         Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
         $colRoot = Join-Path $testRoot "collision_suite"
         $repoA = Join-Path $colRoot "dirA\SameApp"
@@ -229,12 +202,12 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
             Assert-Equal $ctxA.ProjectKey "SameApp\feat-x" "First worktree gets canonical key"
             $ramBuildA = Get-ProjectRamBuildRoot -ProjectKey $ctxA.ProjectKey -RamDiskRoot "${ramDrive}:\"
             Write-ProjectRamMeta -ProjectContext $ctxA -RamBuildRoot $ramBuildA -Stack "Generic" | Out-Null
-            Upsert-CrbProjectEntry -ProjectContext $ctxA -RamRoot "${ramDrive}:\" -JunctionedDirs @() -Stack "Generic" | Out-Null
+            Set-CrbProjectEntry -ProjectContext $ctxA -RamRoot "${ramDrive}:\" -JunctionedDirs @() -Stack "Generic" | Out-Null
 
             $ctxB = Get-ProjectRamContext -Path $wtB -RamDiskRoot "${ramDrive}:\"
             Assert-True ($ctxB.ProjectKey -match '^SameApp\\feat-x-[0-9a-f]{8}$') "Colliding worktree must disambiguate with -hash8: $($ctxB.ProjectKey)"
             Assert-True ($ctxB.SafePoolProject -match '^SameApp-[0-9a-f]{8}$') "Colliding pool project must disambiguate: $($ctxB.SafePoolProject)"
-            Upsert-CrbProjectEntry -ProjectContext $ctxB -RamRoot "${ramDrive}:\" -JunctionedDirs @() -Stack "Generic" | Out-Null
+            Set-CrbProjectEntry -ProjectContext $ctxB -RamRoot "${ramDrive}:\" -JunctionedDirs @() -Stack "Generic" | Out-Null
 
             Remove-CrbProjectEntry -ProjectKey $ctxA.ProjectKey | Out-Null
             Remove-DirectoryTreeSafe -Path $ramBuildA
@@ -251,14 +224,14 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
                         kind       = "git-worktree"
                         name       = "SameApp"
                         worktreeId = "feat-x"
-                        sourcePath = $wtA
+                        sourcePath = $wtB
                         ramRoot    = "${ramDrive}:\"
                     }
                 }
             }
-            Write-TextFileAtomicUtf8NoBom -Path $projectsPath -Content (($legacyStore | ConvertTo-Json -Depth 6) + "`n")
+            Write-FileAtomicUtf8 -Path $projectsPath -Content (($legacyStore | ConvertTo-Json -Depth 6) + "`n") -EnsureParentDir
             $ctxBLegacyCol = Get-ProjectRamContext -Path $wtB -RamDiskRoot "${ramDrive}:\"
-            Assert-Equal $ctxBLegacyCol.ProjectKey $ctxB.ProjectKey "Legacy sourcePath-only entry without gitCommonDir must still trigger disambiguation"
+            Assert-Equal $ctxBLegacyCol.ProjectKey $ctxB.ProjectKey "Entry without gitCommonDir must fail closed as collision even when sourcePath matches"
             Remove-CrbProjectEntry -ProjectKey "SameApp\feat-x" | Out-Null
         }
         finally {
@@ -267,7 +240,7 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
         }
     }
 
-    Assert-Test "15. ConvertTo-NormalizedCrbConfig pendingPostRebootMount round-trip & driveLetter validation" {
+    Register-TestCase "15. ConvertTo-NormalizedCrbConfig pendingPostRebootMount round-trip & driveLetter validation" {
         try {
             $rawValid = [ordered]@{
                 schemaVersion          = 1
@@ -332,10 +305,10 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
         }
     }
 
-    Assert-Test "16. Cross-language Resolve-SafeRootSubfolder & Get-SanitizedCrbUserKey parity" {
+    Register-TestCase "16. Cross-language Resolve-AgyTestSafeRootSubfolder & Get-AgyTestSanitizedUserKey parity" {
         try {
-            Assert-Equal (Resolve-SafeRootSubfolder -RootSubfolder "") "" "Empty rootSubfolder must return empty"
-            Assert-Equal (Resolve-SafeRootSubfolder -RootSubfolder "my/sub_dir") "my\sub_dir" "Forward slashes must normalize to backslash"
+            Assert-Equal (Resolve-AgyTestSafeRootSubfolder -RootSubfolder "") "" "Empty rootSubfolder must return empty"
+            Assert-Equal (Resolve-AgyTestSafeRootSubfolder -RootSubfolder "my/sub_dir") "my\sub_dir" "Forward slashes must normalize to backslash"
 
             foreach ($badSub in @(
                 "builds", "CACHE", "Temp", "plugins", "builds\sub",
@@ -343,21 +316,21 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
                 "\leading", "/leading", "trailing\", "trailing/", "\\unc\share",
                 "a\\b", "C:\sub", "with space", ".", "..", "sub\..\x", "a.", "con", "nul.txt", "sub\LPT1"
             )) {
-                Assert-Throws { Resolve-SafeRootSubfolder -RootSubfolder $badSub } "Invalid rootSubfolder" "Resolve-SafeRootSubfolder must reject '$badSub'"
+                Assert-Throws { Resolve-AgyTestSafeRootSubfolder -RootSubfolder $badSub } "Invalid rootSubfolder" "Resolve-AgyTestSafeRootSubfolder must reject '$badSub'"
             }
 
-            Assert-Equal (Get-SanitizedCrbUserKey -Username "Alice.Smith" -UserSid "S-1-5-21-1-2-3-1001") "alice.smith_1001" "Standard user key mismatch"
-            Assert-Equal (Get-SanitizedCrbUserKey -Username "DOMAIN\alice" -UserSid "S-1-5-21-1-2-3-500") "domain_alice_500" "DOMAIN\\user must keep normalized domain prefix"
-            Assert-Equal (Get-SanitizedCrbUserKey -Username "con" -UserSid "S-1-5-21-1-2-3-1002") "u_con_1002" "Reserved name con mismatch"
-            Assert-Equal (Get-SanitizedCrbUserKey -Username "nul.txt" -UserSid "S-1-5-21-1-2-3-1001") "u_nul.txt_1001" "Reserved device stem nul.txt mismatch"
-            Assert-Equal (Get-SanitizedCrbUserKey -Username "  ..  " -UserSid "") "user_0" "Blank/dot username fallback mismatch"
+            Assert-Equal (Get-AgyTestSanitizedUserKey -Username "Alice.Smith" -UserSid "S-1-5-21-1-2-3-1001") "alice.smith_1001" "Standard user key mismatch"
+            Assert-Equal (Get-AgyTestSanitizedUserKey -Username "DOMAIN\alice" -UserSid "S-1-5-21-1-2-3-500") "domain_alice_500" "DOMAIN\\user must keep normalized domain prefix"
+            Assert-Equal (Get-AgyTestSanitizedUserKey -Username "con" -UserSid "S-1-5-21-1-2-3-1002") "u_con_1002" "Reserved name con mismatch"
+            Assert-Equal (Get-AgyTestSanitizedUserKey -Username "nul.txt" -UserSid "S-1-5-21-1-2-3-1001") "u_nul.txt_1001" "Reserved device stem nul.txt mismatch"
+            Assert-Equal (Get-AgyTestSanitizedUserKey -Username "  ..  " -UserSid "") "user_0" "Blank/dot username fallback mismatch"
         }
         finally {
             Reset-PkjCaseState
         }
     }
 
-    Assert-Test "4. Junction creation, unlinking, relinking (incl. .pio\libdeps) & eager RAMDisk Manual-Build-Guide.md" {
+    Register-TestCase "4. Junction creation, unlinking, relinking (incl. .pio\libdeps) & eager RAMDisk Manual-Build-Guide.md" {
         $subA = "${ramDrive}:\sub_a"
         try {
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
@@ -365,7 +338,7 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
             $cloneCtx = Get-ProjectRamContext -Path $cloneRepo
             $folderCtx = Get-ProjectRamContext -Path $nonGitDir
 
-            $jRes = Ensure-ProjectBuildJunctions -ProjectContext $wtCtx -RamDiskRoot "${ramDrive}:\" -Quiet
+            $jRes = Initialize-ProjectBuildJunctions -ProjectContext $wtCtx -RamDiskRoot "${ramDrive}:\" -Quiet
             $pioLink = Join-Path $wtDir ".pio"
             Assert-True (Test-IsDirectoryJunction -Path $pioLink) ".pio should be a junction"
             Assert-Equal (Get-JunctionTarget -Path $pioLink) "${ramDrive}:\builds\My-Repo\feat-1\.pio" ".pio target mismatch"
@@ -464,7 +437,7 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
                     [System.IO.Directory]::Move("${ramDrive}:\$top", (Join-Path $subA $top))
                 }
             }
-            $relink = Relink-ProjectJunctions -ProjectContext $wtCtx -OldRamRoot "${ramDrive}:\" -NewRamRoot $subA
+            $relink = Reset-ProjectJunctions -ProjectContext $wtCtx -OldRamRoot "${ramDrive}:\" -NewRamRoot $subA
             Assert-Equal (Get-JunctionTarget -Path $pioLink) "${ramDrive}:\sub_a\builds\My-Repo\feat-1\.pio" "Relinked .pio target"
             Assert-Equal $relink.RelinkedLibDeps 1 "RelinkedLibDeps count"
             Assert-Equal $relink.RemovedDanglingLibDeps 1 "RemovedDanglingLibDeps count"
@@ -508,7 +481,7 @@ Write-Output ("KIND=" + `$ctx.Kind + "|ISGIT=" + `$ctx.IsGit + "|KEY=" + `$ctx.P
         }
     }
 
-    Assert-Test "8. Registered plugin bundle (lib-readonly, shared/, base-junction Push-Location, Env:\ guard, LASTEXITCODE)" {
+    Register-TestCase "8. Registered plugin bundle (lib-readonly, shared/, base-junction Push-Location, Env:\ guard, LASTEXITCODE)" {
         $regScript = Join-Path $repoRoot "Register-Plugin.ps1"
         $regSrc = [System.IO.File]::ReadAllText($regScript)
         Assert-True ($regSrc -notmatch "Add\(['""]tools\\Elevated-AimProvisioner\.ps1") "Register-Plugin.ps1 must not require removed tools\Elevated-AimProvisioner.ps1"
@@ -619,7 +592,7 @@ Write-Output 'BUNDLE_SYNERGY_OK'
         }
     }
 
-    Assert-Test "9c. Dormant git config .git rejection & stale projects.json tolerance" {
+    Register-TestCase "9c. Dormant git config .git rejection & stale projects.json tolerance" {
         $cloneCtx = Get-ProjectRamContext -Path $cloneRepo
         $wtCtx = Get-ProjectRamContext -Path $wtDir
         $cloneHeadPath = Join-Path $cloneRepo ".git\HEAD"
@@ -666,7 +639,7 @@ Write-Output 'BUNDLE_SYNERGY_OK'
             $staleProjDir = Join-Path $testRoot "stale_deleted_proj"
             [System.IO.Directory]::CreateDirectory($staleProjDir) | Out-Null
             $staleCtx = Get-ProjectRamContext -Path $staleProjDir
-            Upsert-CrbProjectEntry -ProjectContext $staleCtx -RamRoot "${ramDrive}:\" -JunctionedDirs @("build") -Stack "Generic" | Out-Null
+            Set-CrbProjectEntry -ProjectContext $staleCtx -RamRoot "${ramDrive}:\" -JunctionedDirs @("build") -Stack "Generic" | Out-Null
             Remove-Item -LiteralPath $staleProjDir -Recurse -Force
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
             $resStaleStatus = & $invokeViaPsPkj "Set-Location '$nonGitDir'; & '$manageScript'"
@@ -686,7 +659,7 @@ Write-Output 'BUNDLE_SYNERGY_OK'
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'ProjectKeyingAndConfig'
+    Invoke-RegisteredTestCases -Salt 'ProjectKeyingAndConfig'
 }
 finally {
     if ($null -ne $sessPkj) { Close-TestRunspaceSession -Session $sessPkj }
@@ -699,4 +672,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "ProjectKeying & Config"
+Complete-TestSuite -SuiteName "ProjectKeying & Config"

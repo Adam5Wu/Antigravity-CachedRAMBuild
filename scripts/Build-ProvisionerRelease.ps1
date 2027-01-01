@@ -41,7 +41,8 @@ if ([string]$metaJson.releaseTag -notmatch '\Av\d+\.\d+\.\d+(?:-rc\.\d+)?\z') {
     throw "manifest-meta.json releaseTag '$($metaJson.releaseTag)' is invalid."
 }
 
-# 2. Validate trusted-aim-releases.json schema via AimReadOnlyCommon + AimTrust
+# 2. Validate trusted-aim-releases.json schema via PsPrimitives + AimReadOnlyCommon + AimTrust
+. (Join-Path $repoRoot 'shared\ps\PsPrimitives.ps1')
 . (Join-Path $provDir 'lib\AimReadOnlyCommon.ps1')
 . (Join-Path $provDir 'lib\AimTrust.ps1')
 
@@ -52,7 +53,8 @@ if ($srcCatalogBytes.Length -ge 3 -and $srcCatalogBytes[0] -eq 0xEF -and $srcCat
 }
 $null = Read-TrustedAimCatalog -CatalogPath $srcCatalogPath
 
-# 3. Verify all 11 expected files (10 under provisioner/ + shared/ps/SafeDelete.ps1 -> lib/SafeDelete.ps1) and encodings
+# 3. Verify all 12 expected files (10 under provisioner/ + shared/ps/{PsPrimitives,SafeDelete}.ps1 -> lib/{PsPrimitives,SafeDelete}.ps1) and encodings
+# SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]: Mirror of CRB/provisioner/Elevated-AimProvisioner.ps1:$expectedCoreFiles, CRB/provisioner/lib/AimReadOnlyCommon.ps1:$ProvisionerExpectedFiles, CRB/sidecars/manager/provisionerCatalog.mjs:EXPECTED_PROVISIONER_FILES, and CRB/sidecars/manager/elevatedClient.mjs:$expectedFiles. Keep both implementations in sync.
 $sourceFileMap = [ordered]@{
     'Elevated-AimProvisioner.ps1' = (Join-Path $provDir 'Elevated-AimProvisioner.ps1')
     'lib/AimReadOnlyCommon.ps1'   = (Join-Path $provDir 'lib\AimReadOnlyCommon.ps1')
@@ -62,10 +64,12 @@ $sourceFileMap = [ordered]@{
     'lib/AimInstaller.ps1'        = (Join-Path $provDir 'lib\AimInstaller.ps1')
     'lib/AimVolume.ps1'           = (Join-Path $provDir 'lib\AimVolume.ps1')
     'lib/AimSelfUpdate.ps1'       = (Join-Path $provDir 'lib\AimSelfUpdate.ps1')
+    'lib/PsPrimitives.ps1'        = (Join-Path $repoRoot 'shared\ps\PsPrimitives.ps1')
     'lib/SafeDelete.ps1'          = (Join-Path $repoRoot 'shared\ps\SafeDelete.ps1')
     'manifest-meta.json'          = (Join-Path $provDir 'manifest-meta.json')
     'trusted-aim-releases.json'   = (Join-Path $provDir 'trusted-aim-releases.json')
 }
+# END SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]
 $ps1RelFiles = @($sourceFileMap.Keys | Where-Object { $_.EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase) })
 $jsonRelFiles = @($sourceFileMap.Keys | Where-Object { $_.EndsWith('.json', [System.StringComparison]::OrdinalIgnoreCase) })
 $allRelFiles = @($sourceFileMap.Keys | Sort-Object)
@@ -146,8 +150,8 @@ finally {
 
 [System.IO.File]::WriteAllBytes($catOutPath, $srcCatalogBytes)
 
-$zipShaLower = (Get-FileSha256Hex -FilePath $zipOutPath).ToLowerInvariant()
-$catShaLower = (Get-FileSha256Hex -FilePath $catOutPath).ToLowerInvariant()
+$zipShaLower = Get-AgySha256Hex -FilePath $zipOutPath
+$catShaLower = Get-AgySha256Hex -FilePath $catOutPath
 
 $sumsContent = "${zipShaLower}  CRB-Provisioner.zip`n${catShaLower}  trusted-aim-releases.json`n"
 [System.IO.File]::WriteAllText($sumsOutPath, $sumsContent, $utf8NoBomStrict)

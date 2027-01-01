@@ -13,6 +13,7 @@ import {
 import { createConfigStore, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
 import { createScanner } from '../sidecars/manager/scanner.mjs';
 import { computeJobLogLines } from '../sidecars/manager/ui/dock.js';
+import { readSidecarVersion } from '../shared/js/sidecarBootstrap.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 const MANAGER_UI_SCRIPTS = [
@@ -23,8 +24,8 @@ const MANAGER_UI_SCRIPTS = [
   'ui/render.js',
   'ui/events.js',
 ];
-const MANIFEST_VERSION = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8')).version;
-const EXPECTED_PANEL_VERSION = `v${MANIFEST_VERSION}`;
+const EXPECTED_PANEL_VERSION = readSidecarVersion(path.join(REPO_ROOT, 'sidecars', 'manager'));
+assert.match(EXPECTED_PANEL_VERSION, /^v\d+\.\d+\.\d+/);
 
 registerOrderedTests(test, [
   {
@@ -115,7 +116,8 @@ registerOrderedTests(test, [
   assert.equal(dom.getById('rebuild-trust-section'), null, 'Legacy inline #rebuild-trust-section must be unified into #aim-trust-modal');
   assert.equal(dom.getById('aim-trust-confirm-check'), null, '#aim-trust-confirm-check must be replaced by two-click proceed button');
   assert.equal(dom.getById('aim-trust-confirm-label'), null, '#aim-trust-confirm-label must be removed');
-  assert.equal(dom.getById('btn-confirm-aim-trust').classes.has('crb-confirm-btn'), true, '#btn-confirm-aim-trust must use two-click .crb-confirm-btn');
+  assert.equal(dom.getById('btn-confirm-aim-trust').classes.has('agy-confirm-btn'), true, '#btn-confirm-aim-trust must use two-click .agy-confirm-btn');
+  assert.equal(dom.getById('btn-confirm-aim-trust-label').classes.has('agy-confirm-label'), true, '#btn-confirm-aim-trust-label must use .agy-confirm-label');
   assert.equal(indexHtml.includes('<summary>Advanced</summary>'), true, 'Advanced details summary must not repeat AIM Toolkit Source');
   assert.equal(indexHtml.includes('Advanced (AIM Toolkit Source)'), false, 'Legacy redundant Advanced summary must be removed');
   assert.equal(dom.getById('aim-trust-modal-title').innerHtml().trim(), 'Verify AIM Toolkit');
@@ -1432,7 +1434,8 @@ registerOrderedTests(test, [
   assert.equal(rows.length, 2);
   const orphanDelBtn = rows[0].querySelector('[data-role="delete"]');
 
-  // Single click on orphan build triggers delete-build immediately without .armed
+  // Single click on orphan build triggers delete-build immediately without .agy-confirm-btn / .armed
+  assert.equal(orphanDelBtn.classList.contains('agy-confirm-btn'), false, 'Orphan delete button must omit .agy-confirm-btn');
   await orphanDelBtn.dispatch('click');
   assert.equal(orphanDelBtn.classList.contains('armed'), false, 'Orphan delete button must never enter .armed state');
   await new Promise((r) => setTimeout(r, 15));
@@ -1441,6 +1444,7 @@ registerOrderedTests(test, [
 
   // Single click on non-orphan build arms two-click confirmation without posting
   const liveDelBtn = h.getEl('builds-list').children[1].querySelector('[data-role="delete"]');
+  assert.equal(liveDelBtn.classList.contains('agy-confirm-btn'), true, 'Non-orphan delete button must use .agy-confirm-btn');
   await liveDelBtn.dispatch('click');
   assert.equal(liveDelBtn.classList.contains('armed'), true, 'Non-orphan delete button must arm first');
   assert.equal(h.postedActions.length, 1);

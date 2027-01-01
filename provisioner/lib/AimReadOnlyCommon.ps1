@@ -24,20 +24,12 @@ $script:DefaultProvisionerInstallDir = [System.IO.Path]::Combine([System.Environ
 $script:AimCoreBinaries = @('aim_ll.exe', 'aimapi.dll', 'RamDiskUI.exe', 'RamDyn.exe', 'config.exe')
 $script:TrustedGitHubRepo = 'Adam5Wu/Antigravity-CachedRAMBuild'
 $script:TrustedGitHubHosts = @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')
-$script:ProvisionerExpectedLibFiles = @(
-    'AimReadOnlyCommon.ps1',
-    'AimDiscovery.ps1',
-    'AimTrust.ps1',
-    'AimCommon.ps1',
-    'AimInstaller.ps1',
-    'AimVolume.ps1',
-    'AimSelfUpdate.ps1',
-    'SafeDelete.ps1'
-)
+# SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]: Mirror of provisioner/Elevated-AimProvisioner.ps1:$expectedCoreFiles, scripts/Build-ProvisionerRelease.ps1, sidecars/manager/provisionerCatalog.mjs:EXPECTED_PROVISIONER_FILES, and sidecars/manager/elevatedClient.mjs:$expectedFiles. Keep both implementations in sync.
 $script:ProvisionerExpectedFiles = @(
     'Elevated-AimProvisioner.ps1',
     'manifest-meta.json',
     'trusted-aim-releases.json',
+    'lib/PsPrimitives.ps1',
     'lib/AimReadOnlyCommon.ps1',
     'lib/AimDiscovery.ps1',
     'lib/AimTrust.ps1',
@@ -47,6 +39,7 @@ $script:ProvisionerExpectedFiles = @(
     'lib/AimSelfUpdate.ps1',
     'lib/SafeDelete.ps1'
 )
+# END SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]
 
 # ==============================================================================
 # System Binary & Registry64 Helpers
@@ -135,73 +128,6 @@ function Assert-ValidDriveLetter {
 # Native Process Execution ([System.Diagnostics.Process], Deadlock-Free Async)
 # ==============================================================================
 
-function Format-NativeProcessArgument {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [AllowEmptyString()]
-        [string]$Argument
-    )
-
-    if ($Argument.Length -eq 0) {
-        return '""'
-    }
-    if ($Argument -notmatch '[\s"]') {
-        return $Argument
-    }
-
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('"')
-    $backslashCount = 0
-
-    foreach ($ch in $Argument.ToCharArray()) {
-        if ($ch -eq '\') {
-            $backslashCount++
-        }
-        elseif ($ch -eq '"') {
-            if ($backslashCount -gt 0) {
-                [void]$sb.Append('\', $backslashCount * 2)
-                $backslashCount = 0
-            }
-            [void]$sb.Append('\"')
-        }
-        else {
-            if ($backslashCount -gt 0) {
-                [void]$sb.Append('\', $backslashCount)
-                $backslashCount = 0
-            }
-            [void]$sb.Append($ch)
-        }
-    }
-
-    if ($backslashCount -gt 0) {
-        [void]$sb.Append('\', $backslashCount * 2)
-    }
-    [void]$sb.Append('"')
-
-    return $sb.ToString()
-}
-
-function Format-NativeProcessArguments {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyCollection()]
-        [string[]]$Arguments = @()
-    )
-
-    if ($null -eq $Arguments -or $Arguments.Count -eq 0) {
-        return ''
-    }
-
-    $quoted = New-Object System.Collections.Generic.List[string]
-    foreach ($arg in $Arguments) {
-        $safeArg = if ($null -eq $arg) { '' } else { [string]$arg }
-        $quoted.Add((Format-NativeProcessArgument -Argument $safeArg))
-    }
-    return ($quoted.ToArray() -join ' ')
-}
-
 function Invoke-NativeProcess {
     [CmdletBinding()]
     param(
@@ -219,7 +145,7 @@ function Invoke-NativeProcess {
         [int]$TimeoutMs = 120000
     )
 
-    $argString = Format-NativeProcessArguments -Arguments $Arguments
+    $argString = Join-NativeCommandArgs -Arguments $Arguments
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
@@ -291,30 +217,7 @@ function Invoke-NativeProcess {
 # Hashing, Reparse-Point, Authenticode & ACL Verification Helpers
 # ==============================================================================
 
-function Get-FileSha256Hex {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$FilePath
-    )
-
-    if (-not [System.IO.File]::Exists($FilePath)) {
-        throw "Cannot compute SHA-256: file '${FilePath}' does not exist."
-    }
-
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $fs = $null
-    try {
-        $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-        $hashBytes = $sha.ComputeHash($fs)
-        return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
-    }
-    finally {
-        if ($null -ne $fs) { $fs.Dispose() }
-        $sha.Dispose()
-    }
-}
-
+# SYNC-INVARIANT [SYNC-CRB-PRELUDE]: Mirror of provisioner/Elevated-AimProvisioner.ps1 prelude reparse-point & ACL checks. Keep both implementations in sync.
 function Test-PathHierarchyNoReparsePoint {
     [CmdletBinding()]
     param(
@@ -360,6 +263,7 @@ function Test-PathHierarchyNoReparsePoint {
         return $false
     }
 }
+# END SYNC-INVARIANT [SYNC-CRB-PRELUDE]
 
 function Assert-PathNotReparsePoint {
     [CmdletBinding()]
@@ -448,6 +352,43 @@ function Get-CrbRamLayoutDescriptor {
         TempDir         = $tempTarget
         AncestorDirs    = @($ancestorDirs.ToArray())
     }
+}
+
+function Assert-SafeOptionalTempRelPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$TempRelPath = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($TempRelPath)) {
+        return ''
+    }
+
+    if ($TempRelPath -match '[\x00-\x1F<>:"|?*]') {
+        throw "Invalid -TempRelPath '${TempRelPath}': contains forbidden control or path characters."
+    }
+    if ($TempRelPath.StartsWith('\') -or $TempRelPath.StartsWith('/') -or $TempRelPath.EndsWith('\') -or $TempRelPath.EndsWith('/')) {
+        throw "Invalid -TempRelPath '${TempRelPath}': leading or trailing slashes are forbidden."
+    }
+    if ($TempRelPath.StartsWith('-')) {
+        throw "Invalid -TempRelPath '${TempRelPath}': leading '-' is forbidden."
+    }
+
+    $norm = $TempRelPath -replace '/', '\'
+    $segments = $norm.Split([char[]]@('\'), [System.StringSplitOptions]::None)
+    foreach ($seg in $segments) {
+        if ([string]::IsNullOrWhiteSpace($seg) -or $seg -eq '.' -or $seg -eq '..') {
+            throw "Invalid -TempRelPath '${TempRelPath}': empty, '.' or '..' path segments are forbidden."
+        }
+        if ($seg.StartsWith('-')) {
+            throw "Invalid -TempRelPath '${TempRelPath}': segment '${seg}' must not start with '-'."
+        }
+    }
+
+    return $norm
 }
 
 function Get-CrbProgramDataRootPath {

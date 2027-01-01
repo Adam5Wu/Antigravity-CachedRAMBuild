@@ -26,7 +26,7 @@
     {
       "name": "Plugin Registration, AgentTooling, Synergy & Runner",
       "implementation": ["Register-Plugin.ps1", "eslint.config.mjs", ".github/workflows/*.yml"],
-      "tests": ["tests/Run-ProgrammaticChecks.ps1", "tests/Test-Registration.ps1", "tests/Test-EncodingAndSyntax.ps1", "tests/Test-AgentTooling*.ps1", "tests/Test-CrossPlugin*.ps1", "tests/lib/TestAssertions.ps1", "tests/lib/TestConcurrency.ps1", "tests/lib/TestGitFixtures.ps1", "tests/lib/TestResolvers.ps1", "tests/lib/TestRunspace.ps1", "tests/lib/TestSynergyHelpers.ps1"]
+      "tests": ["tests/Run-ProgrammaticChecks.ps1", "tests/Test-Registration.ps1", "tests/Test-AgentTooling*.ps1", "tests/Test-CrossPlugin*.ps1", "tests/lib/TestConcurrency.ps1", "tests/lib/TestGitFixtures.ps1", "tests/lib/TestResolvers.ps1", "tests/lib/TestRunspace.ps1", "tests/lib/TestSynergyHelpers.ps1"]
     }
   ]
 }

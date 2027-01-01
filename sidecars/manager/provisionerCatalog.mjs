@@ -7,11 +7,13 @@ import { readJsonSafe, stripBom, writeAtomicUtf8 } from './fsSafe.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const DEFAULT_PROVISIONER_INSTALL_DIR = 'C:\\Program Files\\CachedRamBuild';
+const DEFAULT_PROVISIONER_INSTALL_DIR = 'C:\\Program Files\\CachedRamBuild';
+// SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]: Mirror of CRB/provisioner/Elevated-AimProvisioner.ps1:$expectedCoreFiles & AimReadOnlyCommon.ps1:$ProvisionerExpectedFiles. Keep both implementations in sync.
 export const EXPECTED_PROVISIONER_FILES = Object.freeze([
   'Elevated-AimProvisioner.ps1',
   'manifest-meta.json',
   'trusted-aim-releases.json',
+  'lib/PsPrimitives.ps1',
   'lib/AimReadOnlyCommon.ps1',
   'lib/AimDiscovery.ps1',
   'lib/AimTrust.ps1',
@@ -21,7 +23,8 @@ export const EXPECTED_PROVISIONER_FILES = Object.freeze([
   'lib/AimSelfUpdate.ps1',
   'lib/SafeDelete.ps1',
 ]);
-export const REQUIRED_AIM_INSTALLED_FILES = Object.freeze([
+// END SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]
+const REQUIRED_AIM_INSTALLED_FILES = Object.freeze([
   'aim_ll.exe',
   'aim_cli.exe',
   'aimapi.dll',
@@ -30,9 +33,9 @@ export const REQUIRED_AIM_INSTALLED_FILES = Object.freeze([
   'ramdyn.exe',
   'driver:phdskmnt.sys',
 ]);
-export const GITHUB_REPO = 'Adam5Wu/Antigravity-CachedRAMBuild';
-export const GITHUB_RELEASES_LATEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
-export const TRUSTED_GITHUB_HOSTS = new Set([
+const GITHUB_REPO = 'Adam5Wu/Antigravity-CachedRAMBuild';
+const GITHUB_RELEASES_LATEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
+const TRUSTED_GITHUB_HOSTS = new Set([
   'github.com',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
@@ -639,15 +642,17 @@ export function createProvisionerCatalog({
     return meta;
   }
 
+  // SYNC-INVARIANT [SYNC-CRB-RO-RESOLVER]: Mirror of CRB/sidecars/manager/ps/_ps-common.ps1:Resolve-CrbReadOnlyProvisionerPaths. Keep both implementations in sync.
   function resolveReadOnlyModulePaths() {
     const requiredMods = ['AimReadOnlyCommon.ps1', 'AimDiscovery.ps1', 'AimTrust.ps1'];
 
-    // Tier 1: Installed dir (only when non-reparse, modules exist, and catalog has schemaVersion === 1)
+    // Tier 1: Installed dir (only when non-reparse, modules + lib/PsPrimitives.ps1 exist, and catalog has schemaVersion === 1)
     const tier1LibDir = path.join(effectiveInstallDir, 'lib');
     const tier1CatPath = path.join(effectiveInstallDir, 'trusted-aim-releases.json');
     if (
       isPathHierarchyNonReparse(effectiveInstallDir, { expectDirectory: true }) &&
       isPathHierarchyNonReparse(tier1LibDir, { expectDirectory: true }) &&
+      isPathHierarchyNonReparse(path.join(tier1LibDir, 'PsPrimitives.ps1'), { expectDirectory: false }) &&
       requiredMods.every((m) => isPathHierarchyNonReparse(path.join(tier1LibDir, m), { expectDirectory: false })) &&
       readCatalogFileSafe(tier1CatPath)
     ) {
@@ -701,6 +706,7 @@ export function createProvisionerCatalog({
 
     return null;
   }
+  // END SYNC-INVARIANT [SYNC-CRB-RO-RESOLVER]
 
   function loadAuthoritativeCatalog() {
     const tier1Cat = readCatalogFileSafe(path.join(effectiveInstallDir, 'trusted-aim-releases.json'));

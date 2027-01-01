@@ -17,9 +17,9 @@ $invokeScript = Join-Path $toolsDir "Invoke-CachedBuild.ps1"
 $manageScript = Join-Path $toolsDir "Manage-BuildRamDisk.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -50,21 +50,10 @@ try {
     $configPath = Join-Path $dataDir "config.json"
 
     function Reset-PkjCaseState {
-        $projectsPath = Get-CrbProjectsPath
-        foreach ($p in @($configPath, $projectsPath)) {
-            if ([System.IO.File]::Exists($p)) {
-                [System.IO.File]::Delete($p)
-            }
-        }
-        foreach ($top in @("builds", "cache", "plugins", "temp", "tests")) {
-            $ramSub = "${ramDrive}:\$top"
-            if (Test-PathEntryExists -Path $ramSub) {
-                Remove-DirectoryTreeSafe -Path $ramSub
-            }
-        }
+        Reset-CrbTestCaseState -RamDrive $ramDrive -ConfigPath $configPath
     }
 
-    Assert-Test "10. CP936 redirected ProcessStartInfo with non-ASCII Git worktree: Manage-BuildRamDisk Status/-Attach/-Detach, Invoke-CrbGit helpers & Invoke-CachedBuild" {
+    Register-TestCase "10. CP936 redirected ProcessStartInfo with non-ASCII Git worktree: Manage-BuildRamDisk Status/-Attach/-Detach, Invoke-CrbGit helpers & Invoke-CachedBuild" {
         $utf8Tag = ([char]0x03B1) + ([char]0x03B2) + " " + ([char]0x6D4B) + ([char]0x8BD5)
         $utf8Central = Join-Path $workRoot ("$utf8Tag Repo")
         $utf8WtParent = Join-Path $workRoot ("wt_$utf8Tag")
@@ -281,7 +270,7 @@ Write-Output "CP936_GIT_HELPERS_OK"
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'EncodingAndBuildMutex'
+    Invoke-RegisteredTestCases -Salt 'EncodingAndBuildMutex'
 }
 finally {
     if ($substMapped) {
@@ -293,4 +282,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "Encoding & BuildMutex"
+Complete-TestSuite -SuiteName "Encoding & BuildMutex"

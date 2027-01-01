@@ -205,9 +205,9 @@
           <div id="low-space-warn" class="callout warn hidden"></div>
           <div id="ccache-stats-line" class="stats-line mono"></div>
           <div class="btn-row wrap-row">
-            <button id="btn-clear-caches" type="button" class="btn secondary crb-confirm-btn" data-confirm-role="clear-caches">
-              <span class="crb-confirm-progress"></span>
-              <span class="crb-confirm-label" data-idle-label="Clear Caches">Clear Caches</span>
+            <button id="btn-clear-caches" type="button" class="btn secondary agy-confirm-btn" data-confirm-role="clear-caches" data-arm-tone="warning" title="Clear compiler, temp, and unlocked test caches (click twice to confirm)">
+              <span class="agy-confirm-progress"></span>
+              <span class="agy-confirm-label" data-idle-label="Clear Caches" data-confirm-label="Confirm">Clear Caches</span>
             </button>
             <button id="btn-prune-orphans" type="button" class="btn secondary hidden">Prune Orphans</button>
           </div>
@@ -430,9 +430,9 @@
               <div class="row-title">Pooled PlatformIO Dependencies</div>
               <div class="muted-note">Clears <code>cache\deps\pio-libdeps</code> and unlinks dangling <code>.pio\libdeps</code> junctions. Active PlatformIO projects will re-download libraries on next build.</div>
             </div>
-            <button id="btn-clear-pooled-deps" type="button" class="btn secondary crb-confirm-btn" data-confirm-role="clear-pooled-deps">
-              <span class="crb-confirm-progress"></span>
-              <span class="crb-confirm-label" data-idle-label="Clear Deps">Clear Deps</span>
+            <button id="btn-clear-pooled-deps" type="button" class="btn secondary agy-confirm-btn" data-confirm-role="clear-pooled-deps" data-arm-tone="warning" title="Clear pooled PlatformIO dependencies (click twice to confirm)">
+              <span class="agy-confirm-progress"></span>
+              <span class="agy-confirm-label" data-idle-label="Clear Deps" data-confirm-label="Confirm">Clear Deps</span>
             </button>
           </div>
 
@@ -464,10 +464,10 @@
               </label>
               <div id="uninstall-driver-guard-note" class="muted-note hidden"></div>
             </div>
-            <button id="btn-uninstall" type="button" class="btn danger crb-confirm-btn" data-confirm-role="uninstall">
-              <span class="crb-confirm-progress"></span>
+            <button id="btn-uninstall" type="button" class="btn danger agy-confirm-btn" data-confirm-role="uninstall" title="Remove RAMDisk and return to dormant (click twice to confirm)">
+              <span class="agy-confirm-progress"></span>
               <svg id="btn-uninstall-shield" class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
-              <span class="crb-confirm-label" id="btn-uninstall-label" data-idle-label="Remove">Remove</span>
+              <span class="agy-confirm-label" id="btn-uninstall-label" data-idle-label="Remove" data-confirm-label="Confirm">Remove</span>
             </button>
           </div>
         </div>
@@ -537,10 +537,10 @@
           <span>Force unmount if files are still open</span>
         </label>
         <div class="btn-row">
-          <button id="btn-confirm-aim-trust" type="button" class="btn warn crb-confirm-btn" data-confirm-role="aim-trust-confirm">
-            <span class="crb-confirm-progress"></span>
+          <button id="btn-confirm-aim-trust" type="button" class="btn warn agy-confirm-btn" data-confirm-role="aim-trust-confirm" data-arm-tone="warning" title="Proceed with selected AIM Toolkit resolution (click twice to confirm)">
+            <span class="agy-confirm-progress"></span>
             <svg class="uac-shield" width="13" height="14" aria-hidden="true"><use href="#icon-uac-shield" /></svg>
-            <span class="crb-confirm-label" id="btn-confirm-aim-trust-label" data-idle-label="Trust &amp; Continue">Trust &amp; Continue</span>
+            <span class="agy-confirm-label" id="btn-confirm-aim-trust-label" data-idle-label="Trust &amp; Continue" data-confirm-label="Confirm">Trust &amp; Continue</span>
           </button>
           <button id="btn-cancel-aim-trust" type="button" class="btn secondary">Cancel</button>
         </div>

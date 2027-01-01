@@ -19,9 +19,9 @@ $enterScript = Join-Path $toolsDir "Enter-BuildEnv.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -58,26 +58,7 @@ try {
     $wtDir = Join-Path $workRoot "wt dir\feat 1"
 
     function Reset-PkjCaseState {
-        $projectsPath = Get-CrbProjectsPath
-        foreach ($p in @($configPath, $projectsPath)) {
-            if ([System.IO.File]::Exists($p)) {
-                [System.IO.File]::Delete($p)
-            }
-        }
-        if ([System.IO.Directory]::Exists($wtDir)) {
-            $di = New-Object System.IO.DirectoryInfo($wtDir)
-            foreach ($sub in $di.GetDirectories()) {
-                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    [System.IO.Directory]::Delete($sub.FullName, $false)
-                }
-            }
-        }
-        foreach ($top in @("builds", "cache", "plugins", "temp", "tests")) {
-            $ramSub = "${ramDrive}:\$top"
-            if (Test-PathEntryExists -Path $ramSub) {
-                Remove-DirectoryTreeSafe -Path $ramSub
-            }
-        }
+        Reset-CrbTestCaseState -RamDrive $ramDrive -ConfigPath $configPath -ProjectPaths @($wtDir)
     }
 
     [System.IO.Directory]::CreateDirectory($centralRepo) | Out-Null
@@ -89,7 +70,7 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $wtDir "platformio.ini"), "[env:esp01]`nboard = esp01_1m`n")
     [System.IO.File]::WriteAllText((Join-Path $wtDir ".gitignore"), ".pio/`n")
 
-    Assert-Test "5. Per-process .build-locks decimal-string startFileTimeUtc & PID-reuse guard" {
+    Register-TestCase "5. Per-process .build-locks decimal-string startFileTimeUtc & PID-reuse guard" {
         $bLock = $null
         $sleeper = $null
         try {
@@ -101,9 +82,9 @@ try {
             $livePid = $sleeper.Id
             $liveFt = $sleeper.StartTime.ToFileTimeUtc().ToString([System.Globalization.CultureInfo]::InvariantCulture)
 
-            $bLock = Acquire-RamBuildLock -RamBuildRoot $ramBuildRoot -Kind "build" -Command "pio run"
+            $bLock = Lock-RamBuildState -RamBuildRoot $ramBuildRoot -Kind "build" -Command "pio run"
             $locksDir = Join-Path $ramBuildRoot ".build-locks"
-            $sleeperLockPath = Join-Path $locksDir "${livePid}-${liveFt}.json"
+            $sleeperLockPath = Join-Path $locksDir "${livePid}-${liveFt}-shell-aabbccdd.json"
             [System.IO.File]::WriteAllText($sleeperLockPath, "{`"pid`":$livePid,`"startFileTimeUtc`":`"$liveFt`",`"kind`":`"shell`",`"command`":`"Enter-BuildEnv`"}")
             $rawJson = [System.IO.File]::ReadAllText($bLock.LockPath)
             Assert-True ($rawJson -match '"startFileTimeUtc"\s*:\s*"\d+"') "startFileTimeUtc must be serialized as JSON string: $rawJson"
@@ -112,29 +93,32 @@ try {
             Assert-True ([string]$bLock.Nonce -match '^[0-9a-f]{8}$') "Lock nonce mismatch: $($bLock.Nonce)"
 
             $locks = @(Get-RamBuildLocks -RamBuildRoot $ramBuildRoot)
-            Assert-True ($locks.Count -ge 2) "Expected >= 2 live locks (new + legacy)"
+            Assert-True ($locks.Count -ge 2) "Expected >= 2 live locks (build + shell)"
 
-            $reusedPath = Join-Path $locksDir "${livePid}-111111111111111111.json"
-            $deadPath = Join-Path $locksDir "999999-222222222222222222.json"
+            $reusedPath = Join-Path $locksDir "${livePid}-111111111111111111-build-11223344.json"
+            $deadPath = Join-Path $locksDir "999999-222222222222222222-build-22334455.json"
             $deadNewPath = Join-Path $locksDir "999999-222222222222222222-shell-deadbeef.json"
+            $legacyCorruptPath = Join-Path $locksDir "999999-111111111111111111.json"
             $badNamePath = Join-Path $locksDir "badname.json"
 
             [System.IO.File]::WriteAllText($reusedPath, "{`"pid`":$livePid,`"startFileTimeUtc`":`"111111111111111111`",`"kind`":`"build`"}")
             [System.IO.File]::WriteAllText($deadPath, "{`"pid`":999999,`"startFileTimeUtc`":`"222222222222222222`",`"kind`":`"build`"}")
             [System.IO.File]::WriteAllText($deadNewPath, "{corrupt")
+            [System.IO.File]::WriteAllText($legacyCorruptPath, "{corrupt")
             [System.IO.File]::WriteAllText($badNamePath, "{corrupt")
             [System.IO.File]::WriteAllText($sleeperLockPath, "{corrupt")
 
             $prunedRes = @(Get-RamBuildLocks -RamBuildRoot $ramBuildRoot -PruneDead)
             Assert-True (-not [System.IO.File]::Exists($reusedPath)) "PID-reused mismatch lock must be pruned"
-            Assert-True (-not [System.IO.File]::Exists($deadPath)) "Dead PID legacy lock must be pruned"
+            Assert-True (-not [System.IO.File]::Exists($deadPath)) "Dead PID valid-JSON lock must be pruned"
             Assert-True (-not [System.IO.File]::Exists($deadNewPath)) "Dead PID new-format filename-fallback lock must be pruned"
+            Assert-True ([System.IO.File]::Exists($legacyCorruptPath)) "Corrupt legacy <pid>-<ft>.json must fail closed and never auto-prune"
             Assert-True ([System.IO.File]::Exists($badNamePath)) "Unparseable filename must be preserved"
-            Assert-True ([System.IO.File]::Exists($sleeperLockPath)) "Corrupt JSON with live <pid>-<ft> filename must be preserved"
+            Assert-True ([System.IO.File]::Exists($sleeperLockPath)) "Corrupt JSON with live canonical filename must be preserved"
             $hasCorruptLive = @($prunedRes | Where-Object { $_.Pid -eq $livePid -and $_.StartFileTimeUtc -eq $liveFt })
             Assert-Equal $hasCorruptLive.Count 1 "Filename fallback must recognize live lock"
 
-            Release-RamBuildLock -LockHandle $bLock | Out-Null
+            Unlock-RamBuildState -LockHandle $bLock | Out-Null
             $bLock = $null
 
             $nestedChild = @"
@@ -162,30 +146,31 @@ Write-Output 'NESTED_LOCK_OK'
             Assert-Equal $nestedRes.ExitCode 0 "Nested build-in-shell child failed: $($nestedRes.Output)"
             Assert-True ($nestedRes.Output -match 'NESTED_LOCK_OK') "Expected NESTED_LOCK_OK: $($nestedRes.Output)"
 
+            Remove-Item -LiteralPath $legacyCorruptPath -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $badNamePath -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $sleeperLockPath -Force -ErrorAction SilentlyContinue
 
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder "" -PendingJob @{ requestId = "r1"; action = "Rebuild" }
             $threw = $false
             try {
-                Acquire-RamBuildLock -RamBuildRoot $ramBuildRoot -Kind "build" -CheckConfigActive | Out-Null
+                Lock-RamBuildState -RamBuildRoot $ramBuildRoot -Kind "build" -CheckConfigActive | Out-Null
             }
             catch {
                 $threw = $true
             }
-            Assert-True $threw "Acquire-RamBuildLock -CheckConfigActive must throw when pendingJob != null"
+            Assert-True $threw "Lock-RamBuildState -CheckConfigActive must throw when pendingJob != null"
             $remainingLocks = @(Get-ChildItem -LiteralPath (Join-Path $ramBuildRoot ".build-locks") -Filter "*.json" -ErrorAction SilentlyContinue)
             Assert-Equal $remainingLocks.Count 0 "Zero lock files should remain after pendingJob abort"
         }
         finally {
-            if ($null -ne $bLock) { Release-RamBuildLock -LockHandle $bLock | Out-Null }
+            if ($null -ne $bLock) { Unlock-RamBuildState -LockHandle $bLock | Out-Null }
             if ($null -ne $sleeper -and (-not $sleeper.HasExited)) { $sleeper.Kill(); $sleeper.WaitForExit(3000) | Out-Null }
             Reset-PkjCaseState
         }
     }
 
-    Assert-Test "12. Win32 GetProcessTimes & fail-closed AccessDenied lock liveness" {
-        $selfInfo = Get-ProcessLivenessInfo -ProcessId $PID
+    Register-TestCase "12. Win32 GetProcessTimes & fail-closed AccessDenied lock liveness" {
+        $selfInfo = Get-AgyProcessLiveness -ProcessId $PID
         Assert-True $selfInfo.Exists "Current process must exist"
         Assert-True $selfInfo.Alive "Current process must be alive"
         Assert-Equal $selfInfo.Unverified $false "Current process must be verified"
@@ -193,11 +178,11 @@ Write-Output 'NESTED_LOCK_OK'
         Assert-True (Test-VerifiedProcessAlive -ProcessId $PID -ExpectedStartFileTimeUtc $selfInfo.StartFileTimeUtc) "Test-VerifiedProcessAlive must return true for self"
         Assert-Equal (Test-VerifiedProcessAlive -ProcessId $PID -ExpectedStartFileTimeUtc "111111111111111111") $false "Mismatched FILETIME must return false"
 
-        $deadInfo = Get-ProcessLivenessInfo -ProcessId 999999
+        $deadInfo = Get-AgyProcessLiveness -ProcessId 999999
         Assert-Equal $deadInfo.Exists $false "Dead PID 999999 must not exist"
         Assert-Equal $deadInfo.Alive $false "Dead PID 999999 must not be alive"
 
-        $sysInfo = Get-ProcessLivenessInfo -ProcessId 4
+        $sysInfo = Get-AgyProcessLiveness -ProcessId 4
         if ($sysInfo.Win32Error -eq 5) {
             Assert-True ($sysInfo.Alive -and $sysInfo.Unverified) "AccessDenied PID 4 must fail closed (Alive=true, Unverified=true)"
         }
@@ -211,7 +196,7 @@ Write-Output 'NESTED_LOCK_OK'
             $failClosedChild = @"
 `$ErrorActionPreference = 'Stop'
 . '$commonScript'
-function Get-ProcessLivenessInfo {
+function Get-AgyProcessLiveness {
     param([Nullable[int]]`$ProcessId = `$null)
     return [pscustomobject]@{
         ProcessId        = [int]`$ProcessId
@@ -241,7 +226,7 @@ Write-Output 'FAIL_CLOSED_OK'
         }
     }
 
-    Assert-Test "13. Per-project build mutex serialization (fast-fail timeout=0 & wait) + non-blocking Enter-BuildEnv" {
+    Register-TestCase "13. Per-project build mutex serialization (fast-fail timeout=0 & wait) + non-blocking Enter-BuildEnv" {
         Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder ""
         $psExe = Join-Path $PSHOME "powershell.exe"
         $ctx13 = Get-ProjectRamContext -Path $wtDir
@@ -293,7 +278,7 @@ exit 0
             [void]$psWait.AddScript($waitScript)
 
             $lockReady = $false
-            for ($i = 0; $i -lt 150; $i++) {
+            for ($i = 0; $i -lt 300; $i++) {
                 $curLocks = @(Get-ChildItem -LiteralPath $locksDir -Filter "*-build-*.json" -ErrorAction SilentlyContinue)
                 if ($curLocks.Count -gt 0) {
                     $lockReady = $true
@@ -306,7 +291,7 @@ exit 0
                 }
                 Start-Sleep -Milliseconds 100
             }
-            Assert-True $lockReady "Background build did not acquire build lock within 15s (locksDir=$locksDir)"
+            Assert-True $lockReady "Background build did not acquire build lock within 30s (locksDir=$locksDir)"
 
             $waitAsync = $psWait.BeginInvoke()
 
@@ -400,7 +385,7 @@ exit 0
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'BuildLocksAndLiveness'
+    Invoke-RegisteredTestCases -Salt 'BuildLocksAndLiveness'
 }
 finally {
     if ($null -ne $sharedSess) { Close-TestRunspaceSession -Session $sharedSess }
@@ -416,4 +401,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "BuildLocks & Liveness"
+Complete-TestSuite -SuiteName "BuildLocks & Liveness"

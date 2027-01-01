@@ -8,9 +8,9 @@ $ProgressPreference = 'SilentlyContinue'
 
 $argsObj = Get-CrbPsArgs -Optional
 
-$title = [string](Get-CrbPsProp -Object $argsObj -Name 'title' -Default 'Select AIM Toolkit Package' -TrimString)
-$filter = [string](Get-CrbPsProp -Object $argsObj -Name 'filter' -Default 'AIM Toolkit Package (*.zip;*.cab)|*.zip;*.cab|All files (*.*)|*.*' -TrimString)
-$rawInitial = [string](Get-CrbPsProp -Object $argsObj -Name 'initialDir' -Default '' -TrimString)
+$title = [string](Get-AgyPropertyValue -Object $argsObj -Name 'title' -Default 'Select AIM Toolkit Package' -TrimString)
+$filter = [string](Get-AgyPropertyValue -Object $argsObj -Name 'filter' -Default 'AIM Toolkit Package (*.zip;*.cab)|*.zip;*.cab|All files (*.*)|*.*' -TrimString)
+$rawInitial = [string](Get-AgyPropertyValue -Object $argsObj -Name 'initialDir' -Default '' -TrimString)
 
 $resolvedInitialDir = ''
 if (-not [string]::IsNullOrWhiteSpace($rawInitial)) {

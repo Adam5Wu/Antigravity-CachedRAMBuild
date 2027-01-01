@@ -19,9 +19,9 @@ $manageScript = Join-Path $toolsDir "Manage-BuildRamDisk.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $savedAppData = $env:ANTIGRAVITY_APP_DATA_DIR
 $savedCrbData = $env:CACHED_RAM_BUILD_DATA_DIR
@@ -58,28 +58,7 @@ try {
     $nonGitDir = Join-Path $workRoot "Plain Folder (v2)"
 
     function Reset-PkjCaseState {
-        $projectsPath = Get-CrbProjectsPath
-        foreach ($p in @($configPath, $projectsPath)) {
-            if ([System.IO.File]::Exists($p)) {
-                [System.IO.File]::Delete($p)
-            }
-        }
-        foreach ($projPath in @($wtDir, $cloneRepo, $nonGitDir)) {
-            if (-not [string]::IsNullOrWhiteSpace($projPath) -and [System.IO.Directory]::Exists($projPath)) {
-                $di = New-Object System.IO.DirectoryInfo($projPath)
-                foreach ($sub in $di.GetDirectories()) {
-                    if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        [System.IO.Directory]::Delete($sub.FullName, $false)
-                    }
-                }
-            }
-        }
-        foreach ($top in @("builds", "cache", "plugins", "temp", "tests")) {
-            $ramSub = "${ramDrive}:\$top"
-            if (Test-PathEntryExists -Path $ramSub) {
-                Remove-DirectoryTreeSafe -Path $ramSub
-            }
-        }
+        Reset-CrbTestCaseState -RamDrive $ramDrive -ConfigPath $configPath -ProjectPaths @($wtDir, $cloneRepo, $nonGitDir)
     }
 
     [System.IO.Directory]::CreateDirectory($centralRepo) | Out-Null
@@ -107,7 +86,7 @@ try {
         return [pscustomobject]@{ ExitCode = $res.ExitCode; Output = $res.Output.Trim() }
     }
 
-    Assert-Test "9a. Direct Resolve-SafeRelativeBuildDir & -BuildDirs CLI .git segment rejection" {
+    Register-TestCase "9a. Direct Resolve-SafeRelativeBuildDir & -BuildDirs CLI .git segment rejection" {
 
         foreach ($badRel in @('.git', '.GIT', ' .git ', '.git/', '.git\', './.git', '.\.git', '.git\objects', '.git/hooks', 'sub/.git', 'sub\.git\foo', 'sub/ .git', '.git.')) {
             $threwBad = $false
@@ -197,7 +176,7 @@ try {
         }
     }
 
-    Assert-Test "9b. Git config rambuild.buildDir / worktree.buildDir .git rejection across Active CLI entrypoints" {
+    Register-TestCase "9b. Git config rambuild.buildDir / worktree.buildDir .git rejection across Active CLI entrypoints" {
         $cloneCtx = Get-ProjectRamContext -Path $cloneRepo
         $wtCtx = Get-ProjectRamContext -Path $wtDir
         $cloneHeadPath = Join-Path $cloneRepo ".git\HEAD"
@@ -251,7 +230,7 @@ try {
         }
     }
 
-    Assert-Test "9d. Config extraDefaultBuildDirs, Dormant CLI & AllowDiskFallback .git rejection" {
+    Register-TestCase "9d. Config extraDefaultBuildDirs, Dormant CLI & AllowDiskFallback .git rejection" {
         try {
             Write-TestConfig -ConfigPath $configPath -State "active" -DriveLetter $ramDrive -RootSubfolder "" -ExtraDefaultBuildDirs @('.git')
             $resExtraDef = & $invokeViaPs9 "& '$invokeScript' -ProjectPath '$cloneRepo' -- cmd /c 'echo SHOULD_FAIL'"
@@ -305,7 +284,7 @@ try {
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'BuildDirGitGuard'
+    Invoke-RegisteredTestCases -Salt 'BuildDirGitGuard'
 }
 finally {
     if ($null -ne $sess9) { Close-TestRunspaceSession -Session $sess9 }
@@ -318,4 +297,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "BuildDir Git Guard"
+Complete-TestSuite -SuiteName "BuildDir Git Guard"

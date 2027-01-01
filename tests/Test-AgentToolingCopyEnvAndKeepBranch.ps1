@@ -11,26 +11,15 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$agentToolingDir = $null
-foreach ($cand in @(
-    $env:AGENT_TOOLING_DIR,
-    (Join-Path (Split-Path -Parent $repoRoot) "AgentTooling"),
-    (Join-Path $env:USERPROFILE "Documents\AgentTooling")
-)) {
-    if (-not [string]::IsNullOrWhiteSpace($cand) -and [System.IO.File]::Exists((Join-Path $cand "New-RepoProject.ps1"))) {
-        $agentToolingDir = $cand
-        break
-    }
-}
-if ([string]::IsNullOrWhiteSpace($agentToolingDir)) {
-    $agentToolingDir = Join-Path $env:USERPROFILE "Documents\AgentTooling"
-}
+
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-TestSuiteState
+
+$agentToolingDir = Resolve-AgentToolingDir -RepoRoot $repoRoot -ProbeFile "New-RepoProject.ps1"
 $newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
 $removeScript = Join-Path $agentToolingDir "Remove-RepoProject.ps1"
-
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
-. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_atw_cpkeep_" + [Guid]::NewGuid().ToString("N"))
@@ -44,7 +33,7 @@ try {
         }
     }
 
-    Assert-Test "1. New-RepoProject.ps1 -CopyEnv & Remove-RepoProject.ps1 -KeepBranch" {
+    Register-TestCase "1. New-RepoProject.ps1 -CopyEnv & Remove-RepoProject.ps1 -KeepBranch" {
         $nRoot = Join-Path $testRoot "cpkeep_suite"
         $originBare = Join-Path $nRoot "origin.git"
         $centralRoot = Join-Path $nRoot "central"
@@ -84,7 +73,7 @@ try {
         Assert-Throws { & $newScript -Repo $originBare -Project "wt-keep" -ProjectPath $wt1 -CentralRoot $centralRoot -NoRamDisk } "already exists.*-UseExistingBranch" "Existing branch without -UseExistingBranch must fail"
     }
 
-    Assert-Test "2. New-RepoProject.ps1: -CreateBaseBranch required & creates central dev" {
+    Register-TestCase "2. New-RepoProject.ps1: -CreateBaseBranch required & creates central dev" {
         $nRootNew = Join-Path $testRoot "new_suite"
         $originBareNew = Join-Path $nRootNew "origin.git"
         $seedCloneNew = Join-Path $nRootNew "seed"
@@ -112,10 +101,10 @@ try {
         & $removeScript -WorktreePath $wtOne | Out-Null
     }
 
-    Invoke-RegisteredCrbTests -Salt 'AgentToolingCopyEnvAndKeepBranch'
+    Invoke-RegisteredTestCases -Salt 'AgentToolingCopyEnvAndKeepBranch'
 }
 finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "AgentTooling CopyEnvAndKeepBranch"
+Complete-TestSuite -SuiteName "AgentTooling CopyEnvAndKeepBranch"

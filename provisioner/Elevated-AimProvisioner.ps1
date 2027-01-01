@@ -68,7 +68,6 @@ param(
     [int]$WaitTimeoutSec = 30,
 
     [Parameter(Mandatory = $false)]
-    [Alias('DefenderExclusion')]
     [ValidateRange(0, 1)]
     [int]$SetDefenderExclusion = 1,
 
@@ -185,6 +184,7 @@ $ErrorActionPreference = 'Stop'
 # ==============================================================================
 # Self-Verification Prelude (Executed BEFORE dot-sourcing lib\*.ps1)
 # ==============================================================================
+# SYNC-INVARIANT [SYNC-CRB-PRELUDE]: Mirror of provisioner/lib/AimReadOnlyCommon.ps1 & shared/ps/SafeDelete.ps1. Keep both implementations in sync.
 
 function Test-PreludeProgramFilesPath {
     param([string]$Candidate)
@@ -377,10 +377,12 @@ function Invoke-ProvisionerSelfCheckPrelude {
     $rootFull = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
     $libDir = Assert-PreludeAncestryAndLibSafe -RootFull $rootFull
 
+    # SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]: Mirror of provisioner/lib/AimReadOnlyCommon.ps1:$ProvisionerExpectedFiles, scripts/Build-ProvisionerRelease.ps1, sidecars/manager/provisionerCatalog.mjs:EXPECTED_PROVISIONER_FILES, and sidecars/manager/elevatedClient.mjs:$expectedFiles. Keep both implementations in sync.
     $expectedCoreFiles = @(
         'Elevated-AimProvisioner.ps1',
         'manifest-meta.json',
         'trusted-aim-releases.json',
+        'lib/PsPrimitives.ps1',
         'lib/AimReadOnlyCommon.ps1',
         'lib/AimDiscovery.ps1',
         'lib/AimTrust.ps1',
@@ -390,24 +392,40 @@ function Invoke-ProvisionerSelfCheckPrelude {
         'lib/AimSelfUpdate.ps1',
         'lib/SafeDelete.ps1'
     )
+    # END SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]
 
     $sharedSafeDeletePath = ''
+    $sharedPsPrimitivesPath = ''
     $libSafeDeletePath = [System.IO.Path]::Combine($libDir, 'SafeDelete.ps1')
+    $libPsPrimitivesPath = [System.IO.Path]::Combine($libDir, 'PsPrimitives.ps1')
     $provJsonPath = [System.IO.Path]::Combine($rootFull, 'provisioner.json')
     $provJsonExists = [System.IO.File]::Exists($provJsonPath)
-    if ($IsTestOnly -and (-not $provJsonExists) -and (-not [System.IO.File]::Exists($libSafeDeletePath))) {
+    if ($IsTestOnly -and (-not $provJsonExists)) {
         $repoParent = [System.IO.Path]::GetDirectoryName($rootFull)
         if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
             $candSharedDir = [System.IO.Path]::Combine($repoParent, 'shared')
             $candSharedPs = [System.IO.Path]::Combine($candSharedDir, 'ps')
-            $candSharedSd = [System.IO.Path]::Combine($candSharedPs, 'SafeDelete.ps1')
-            if ([System.IO.File]::Exists($candSharedSd)) {
-                foreach ($sp in @($candSharedDir, $candSharedPs, $candSharedSd)) {
-                    if (([System.IO.File]::GetAttributes($sp) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        throw "Unsafe shared SafeDelete path '${sp}': ReparsePoint detected."
+            if (-not [System.IO.File]::Exists($libSafeDeletePath)) {
+                $candSharedSd = [System.IO.Path]::Combine($candSharedPs, 'SafeDelete.ps1')
+                if ([System.IO.File]::Exists($candSharedSd)) {
+                    foreach ($sp in @($candSharedDir, $candSharedPs, $candSharedSd)) {
+                        if (([System.IO.File]::GetAttributes($sp) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                            throw "Unsafe shared SafeDelete path '${sp}': ReparsePoint detected."
+                        }
                     }
+                    $sharedSafeDeletePath = $candSharedSd
                 }
-                $sharedSafeDeletePath = $candSharedSd
+            }
+            if (-not [System.IO.File]::Exists($libPsPrimitivesPath)) {
+                $candSharedPrim = [System.IO.Path]::Combine($candSharedPs, 'PsPrimitives.ps1')
+                if ([System.IO.File]::Exists($candSharedPrim)) {
+                    foreach ($sp in @($candSharedDir, $candSharedPs, $candSharedPrim)) {
+                        if (([System.IO.File]::GetAttributes($sp) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                            throw "Unsafe shared PsPrimitives path '${sp}': ReparsePoint detected."
+                        }
+                    }
+                    $sharedPsPrimitivesPath = $candSharedPrim
+                }
             }
         }
     }
@@ -461,6 +479,10 @@ function Invoke-ProvisionerSelfCheckPrelude {
         [void]$seenRel.Add('lib/SafeDelete.ps1')
         Assert-PreludePathStreams -TargetPath $sharedSafeDeletePath -Label 'shared/ps/SafeDelete.ps1' -AllowZoneId $allowZoneId
     }
+    if (-not [string]::IsNullOrEmpty($sharedPsPrimitivesPath)) {
+        [void]$seenRel.Add('lib/PsPrimitives.ps1')
+        Assert-PreludePathStreams -TargetPath $sharedPsPrimitivesPath -Label 'shared/ps/PsPrimitives.ps1' -AllowZoneId $allowZoneId
+    }
 
     foreach ($ef in $expectedCoreFiles) {
         if (-not $seenRel.Contains($ef)) {
@@ -485,12 +507,24 @@ Invoke-ProvisionerSelfCheckPrelude `
     -IsTestOnly:([bool]$TestOnlyTrustSource) `
     -TargetInstallDir $InstallDir `
     -LocalSrcPath $LocalSourcePath
+# END SYNC-INVARIANT [SYNC-CRB-PRELUDE]
 
 # ==============================================================================
 # Dot-Source Verified Modules
 # ==============================================================================
 
 $script:ProvisionerLibDir = [System.IO.Path]::Combine($PSScriptRoot, 'lib')
+$psPrimitivesModulePath = [System.IO.Path]::Combine($script:ProvisionerLibDir, 'PsPrimitives.ps1')
+if ((-not [System.IO.File]::Exists($psPrimitivesModulePath)) -and $TestOnlyTrustSource) {
+    $repoParent = [System.IO.Path]::GetDirectoryName($PSScriptRoot)
+    if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
+        $candSharedPrim = [System.IO.Path]::Combine($repoParent, 'shared', 'ps', 'PsPrimitives.ps1')
+        if ([System.IO.File]::Exists($candSharedPrim)) {
+            $psPrimitivesModulePath = $candSharedPrim
+        }
+    }
+}
+. $psPrimitivesModulePath
 . ([System.IO.Path]::Combine($script:ProvisionerLibDir, 'AimReadOnlyCommon.ps1'))
 . ([System.IO.Path]::Combine($script:ProvisionerLibDir, 'AimDiscovery.ps1'))
 . ([System.IO.Path]::Combine($script:ProvisionerLibDir, 'AimTrust.ps1'))

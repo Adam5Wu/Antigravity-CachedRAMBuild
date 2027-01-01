@@ -11,27 +11,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$agentToolingDir = $null
-foreach ($cand in @(
-    $env:AGENT_TOOLING_DIR,
-    (Join-Path (Split-Path -Parent $repoRoot) "AgentTooling"),
-    (Join-Path $env:USERPROFILE "Documents\AgentTooling")
-)) {
-    if (-not [string]::IsNullOrWhiteSpace($cand) -and [System.IO.File]::Exists((Join-Path $cand "Sync-RepoProject.ps1"))) {
-        $agentToolingDir = $cand
-        break
-    }
-}
-if ([string]::IsNullOrWhiteSpace($agentToolingDir)) {
-    $agentToolingDir = Join-Path $env:USERPROFILE "Documents\AgentTooling"
-}
+
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
+. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-TestSuiteState
+
+$agentToolingDir = Resolve-AgentToolingDir -RepoRoot $repoRoot -ProbeFile "Sync-RepoProject.ps1"
 $syncScript = Join-Path $agentToolingDir "Sync-RepoProject.ps1"
 $newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
 $removeScript = Join-Path $agentToolingDir "Remove-RepoProject.ps1"
-
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
-. (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_atw_sync_" + [Guid]::NewGuid().ToString("N"))
@@ -45,7 +34,7 @@ try {
         }
     }
 
-    Assert-Test "1. Sync-RepoProject.ps1: happy-path rebase, dirty refusal, detached-HEAD refusal & conflict pause" {
+    Register-TestCase "1. Sync-RepoProject.ps1: happy-path rebase, dirty refusal, detached-HEAD refusal & conflict pause" {
         $sRoot = Join-Path $testRoot "sync_suite"
         $originBare = Join-Path $sRoot "origin.git"
         $seedClone = Join-Path $sRoot "seed"
@@ -88,7 +77,7 @@ try {
         & $removeScript -WorktreePath $wtPath | Out-Null
     }
 
-    Assert-Test "2. Sync-RepoProject.ps1: detached-HEAD refusal & conflict pause" {
+    Register-TestCase "2. Sync-RepoProject.ps1: detached-HEAD refusal & conflict pause" {
         $sRootC = Join-Path $testRoot "sync_conflict_suite"
         $originBareC = Join-Path $sRootC "origin.git"
         $seedCloneC = Join-Path $sRootC "seed"
@@ -128,10 +117,10 @@ try {
         & $removeScript -WorktreePath $wtPathC | Out-Null
     }
 
-    Invoke-RegisteredCrbTests -Salt 'AgentToolingSync'
+    Invoke-RegisteredTestCases -Salt 'AgentToolingSync'
 }
 finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "AgentTooling Sync"
+Complete-TestSuite -SuiteName "AgentTooling Sync"

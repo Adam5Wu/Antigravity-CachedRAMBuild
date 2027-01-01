@@ -17,9 +17,9 @@ $psExe = Join-Path $PSHOME "powershell.exe"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $script:IsCurrentAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
@@ -60,7 +60,7 @@ $origAssertAdminOnlyStagingBase = (Get-Item -LiteralPath "Function:\Assert-Admin
 try {
     $script:cliRunspaceSess = New-TestRunspaceSession
 
-    Assert-Test "1. Modular High-IL contract (zero [bool] params, -Switch=true @p splatting, zero Add-Type in SelfUpdate, zero -AllowDowngrade, expand.exe)" {
+    Register-TestCase "1. Modular High-IL contract (zero [bool] params, -Switch=true @p splatting, zero Add-Type in SelfUpdate, zero -AllowDowngrade, expand.exe)" {
         $allProvPs1 = @($provPath) + @(Get-ChildItem -LiteralPath (Join-Path $provDir "lib") -Filter "*.ps1" -File | ForEach-Object { $_.FullName })
         Assert-Equal $allProvPs1.Count 8 "Expected Elevated-AimProvisioner.ps1 + 7 lib/*.ps1 files"
 
@@ -156,7 +156,7 @@ Write-Output '---TR2_END---'
         Assert-True ($trLeadOut -match 'system drive C: is strictly forbidden') "Expected C: error (not arg parse failure): $trLeadOut"
     }
 
-    Assert-Test "1b. Self-verification prelude (admin-gated positive, negative ACL/ADS/tamper/extra/reparse/dot-source/%ProgramFiles%)" {
+    Register-TestCase "1b. Self-verification prelude (admin-gated positive, negative ACL/ADS/tamper/extra/reparse/dot-source/%ProgramFiles%)" {
         if ($script:IsCurrentAdmin) {
             $adminDir = Join-Path $testRoot "admin_selfcheck_ok"
             New-SyntheticProvisionerDir -DestinationDir $adminDir -WriteProvisionerJson
@@ -307,7 +307,7 @@ Write-Output 'DOT_AND_PF_OK'
         }
     }
 
-    Assert-Test "3. PowerShell -File string argument binding & invalid arg rejection" {
+    Register-TestCase "3. PowerShell -File string argument binding & invalid arg rejection" {
         $r1 = Invoke-ProvisionerCliInProcess -ProvisionerPath $provPath -Session $script:cliRunspaceSess -CliArgs @("-Action", "Install", "-DriveLetter", "C", "-UserSid", "S-1-5-21-1-2-3")
         Assert-Equal $r1.ExitCode 1 "Drive C must exit 1"
         Assert-True ($r1.Output -match 'system drive C: is strictly forbidden') "Unexpected C: error: $($r1.Output)"
@@ -324,7 +324,7 @@ Write-Output 'DOT_AND_PF_OK'
         Assert-True ($r4.ExitCode -ne 0) "Invalid -Dynamic 2 must fail"
     }
 
-    Assert-Test "4. Strict input, security, NTFS reparse path chain, ZipSlip & SHA-256 validation" {
+    Register-TestCase "4. Strict input, security, NTFS reparse path chain, ZipSlip & SHA-256 validation" {
         Assert-Equal (Assert-ValidDriveLetter -Letter "r") "R" "Normalize drive letter"
         foreach ($badLtr in @("", "C", "c", "1", "AB")) {
             Assert-Throws { Assert-ValidDriveLetter -Letter $badLtr } "" "Drive '$badLtr' must throw"
@@ -387,7 +387,7 @@ Write-Output 'DOT_AND_PF_OK'
         }
     }
 
-    Assert-Test "5. Wave 1 negative reparse-trap deletion tests (Remove-DirectoryReparseSafe, AimInstaller, AimSelfUpdate, AimVolume)" {
+    Register-TestCase "5. Wave 1 negative reparse-trap deletion tests (Remove-DirectoryReparseSafe, AimInstaller, AimSelfUpdate, AimVolume)" {
         $outsideKeepDir = Join-Path $testRoot "reparse_trap_outside_keep"
         [System.IO.Directory]::CreateDirectory($outsideKeepDir) | Out-Null
         $outsideSentinel = Join-Path $outsideKeepDir "must_survive.txt"
@@ -446,7 +446,7 @@ Write-Output 'DOT_AND_PF_OK'
         Assert-True ([System.IO.File]::Exists($outsideSentinel)) "Outside sentinel must survive Remove-OnDiskStagingRunDirSafe"
     }
 
-    Assert-Test "6. Wave 1 static AST contract: zero Remove-Item -Recurse in runtime provisioner & non-reparse stack walk in Grant-OnDiskStagingRecoveryAccess" {
+    Register-TestCase "6. Wave 1 static AST contract: zero Remove-Item -Recurse in runtime provisioner & non-reparse stack walk in Grant-OnDiskStagingRecoveryAccess" {
         $allProvPs1 = @($provPath) + @(Get-ChildItem -LiteralPath (Join-Path $provDir "lib") -Filter "*.ps1" -File | ForEach-Object { $_.FullName })
         $deleteAliases = @('remove-item', 'ri', 'rm', 'del', 'erase', 'rd', 'rmdir')
 
@@ -522,7 +522,7 @@ Write-Output 'DOT_AND_PF_OK'
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'ProvisionerSelfCheck'
+    Invoke-RegisteredTestCases -Salt 'ProvisionerSelfCheck'
 }
 finally {
     Close-TestRunspaceSession -Session $script:cliRunspaceSess
@@ -531,4 +531,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "Provisioner SelfCheck & Security"
+Complete-TestSuite -SuiteName "Provisioner SelfCheck & Security"

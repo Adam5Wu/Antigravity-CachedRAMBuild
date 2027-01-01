@@ -57,13 +57,13 @@ function Test-PioDepsFingerprintCache {
     try {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $cached = [System.IO.File]::ReadAllText($CacheFile, $utf8NoBom) | ConvertFrom-Json
-        $cDepsHash = Get-CrbJsonPropertyValue $cached "depsHash" $null
-        $cFiles = @(Get-CrbJsonPropertyValue $cached "files" @())
+        $cDepsHash = Get-AgyPropertyValue $cached "depsHash" $null
+        $cFiles = @(Get-AgyPropertyValue $cached "files" @())
         if ([string]::IsNullOrWhiteSpace([string]$cDepsHash) -or ($cFiles.Count -eq 0)) {
             return $null
         }
 
-        $cachedPaths = @($cFiles | ForEach-Object { [string](Get-CrbJsonPropertyValue $_ "path" "") })
+        $cachedPaths = @($cFiles | ForEach-Object { [string](Get-AgyPropertyValue $_ "path" "") })
         foreach ($p in $CurrentManifestFiles) {
             $found = $false
             foreach ($cp in $cachedPaths) {
@@ -76,21 +76,21 @@ function Test-PioDepsFingerprintCache {
         }
 
         foreach ($entry in $cFiles) {
-            $ep = [string](Get-CrbJsonPropertyValue $entry "path" "")
+            $ep = [string](Get-AgyPropertyValue $entry "path" "")
             if ([string]::IsNullOrWhiteSpace($ep) -or (-not [System.IO.File]::Exists($ep))) {
                 return $null
             }
             $fi = New-Object System.IO.FileInfo($ep)
-            $expTicks = [int64](Get-CrbJsonPropertyValue $entry "mtimeUtcTicks" -1)
-            $expLen = [int64](Get-CrbJsonPropertyValue $entry "length" -1)
+            $expTicks = [int64](Get-AgyPropertyValue $entry "mtimeUtcTicks" -1)
+            $expLen = [int64](Get-AgyPropertyValue $entry "length" -1)
             if (($fi.LastWriteTimeUtc.Ticks -ne $expTicks) -or ($fi.Length -ne $expLen)) {
                 return $null
             }
         }
 
-        $cHasDeps = [bool](Get-CrbJsonPropertyValue $cached "hasDeps" $false)
+        $cHasDeps = [bool](Get-AgyPropertyValue $cached "hasDeps" $false)
         $cEnvNames = [string[]]@(
-            foreach ($en in @(Get-CrbJsonPropertyValue $cached "envNames" @())) {
+            foreach ($en in @(Get-AgyPropertyValue $cached "envNames" @())) {
                 if ($null -ne $en) { [string]$en }
             }
         )
@@ -159,7 +159,6 @@ function Get-PioDepsFingerprint {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [Alias('WorktreeRoot')]
         [string]$ProjectRoot,
 
         [Parameter(Mandatory = $true)]
@@ -282,7 +281,7 @@ function Get-PioDepsFingerprint {
     if (-not [System.IO.Directory]::Exists($RamBuildRoot)) {
         [System.IO.Directory]::CreateDirectory($RamBuildRoot) | Out-Null
     }
-    Write-TextFileAtomicUtf8NoBom -Path $cacheFile -Content ($cachePayload | ConvertTo-Json -Depth 6)
+    Write-FileAtomicUtf8 -Path $cacheFile -Content ($cachePayload | ConvertTo-Json -Depth 6) -EnsureParentDir
 
     return [pscustomobject]@{
         DepsHash  = $depsHash
@@ -349,7 +348,7 @@ function Resolve-ActivePioPoolGenerationDir {
             $raw = [System.IO.File]::ReadAllText($pointerPath, $utf8NoBom)
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
                 $ptr = $raw | ConvertFrom-Json
-                $genDirName = [string](Get-CrbJsonPropertyValue $ptr "generationDir" "")
+                $genDirName = [string](Get-AgyPropertyValue $ptr "generationDir" "")
                 if ((-not [string]::IsNullOrWhiteSpace($genDirName)) -and
                     ($genDirName -notmatch '[\\/]') -and
                     ($genDirName -ne ".") -and ($genDirName -ne "..")) {
@@ -362,13 +361,6 @@ function Resolve-ActivePioPoolGenerationDir {
             }
         }
         catch {}
-    }
-
-    # Legacy compatibility: <depsHash>\.ready without <depsHash>.active.json
-    $legacyDir = Join-CrbPath $ProjectPoolBase $DepsHash
-    $legacyReady = Join-CrbPath $legacyDir ".ready"
-    if ([System.IO.Directory]::Exists($legacyDir) -and [System.IO.File]::Exists($legacyReady)) {
-        return (Resolve-NormalizedPath -Path $legacyDir)
     }
 
     return $null
@@ -390,26 +382,18 @@ function Get-ReferencedPioPoolGenerations {
     $poolBaseInfo = New-Object System.IO.DirectoryInfo($NormPoolBase)
 
     foreach ($projDir in $poolBaseInfo.GetDirectories()) {
-        $hashesWithActivePtr = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($af in @($projDir.GetFiles("*.active.json"))) {
             try {
                 $raw = [System.IO.File]::ReadAllText($af.FullName, $utf8NoBom)
                 if ([string]::IsNullOrWhiteSpace($raw)) { continue }
                 $ptr = $raw | ConvertFrom-Json
-                $genDirName = [string](Get-CrbJsonPropertyValue $ptr "generationDir" "")
-                $ptrHash = [string](Get-CrbJsonPropertyValue $ptr "depsHash" "")
-                if (-not [string]::IsNullOrWhiteSpace($ptrHash)) { [void]$hashesWithActivePtr.Add($ptrHash) }
+                $genDirName = [string](Get-AgyPropertyValue $ptr "generationDir" "")
                 if ((-not [string]::IsNullOrWhiteSpace($genDirName)) -and ($genDirName -notmatch '[\\/]')) {
                     $genPath = Join-CrbPath $projDir.FullName $genDirName
                     if ([System.IO.Directory]::Exists($genPath)) { [void]$referencedGens.Add((Resolve-NormalizedPath -Path $genPath)) }
                 }
             }
             catch {}
-        }
-        foreach ($sub in $projDir.GetDirectories()) {
-            if (($sub.Name -match '^[0-9a-f]{16}$') -and (-not $hashesWithActivePtr.Contains($sub.Name)) -and [System.IO.File]::Exists((Join-CrbPath $sub.FullName ".ready"))) {
-                [void]$referencedGens.Add((Resolve-NormalizedPath -Path $sub.FullName))
-            }
         }
     }
 
@@ -427,7 +411,7 @@ function Get-ReferencedPioPoolGenerations {
         $store = Read-CrbProjects
         if ($null -ne $store) {
             foreach ($pk in $store.projects.Keys) {
-                $entRam = [string](Get-CrbJsonPropertyValue $store.projects[$pk] "ramRoot" "")
+                $entRam = [string](Get-AgyPropertyValue $store.projects[$pk] "ramRoot" "")
                 if (-not [string]::IsNullOrWhiteSpace($entRam)) {
                     try {
                         if ((Resolve-RamDiskRoot -RamDiskRoot $entRam).Equals($NormRam, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -463,7 +447,7 @@ function Get-ReferencedPioPoolGenerations {
             $depsCacheFile = Join-CrbPath $br ".depshash-cache.json"
             if ([System.IO.File]::Exists($depsCacheFile)) {
                 try {
-                    $dHash = [string](Get-CrbJsonPropertyValue ([System.IO.File]::ReadAllText($depsCacheFile, $utf8NoBom) | ConvertFrom-Json) "depsHash" "")
+                    $dHash = [string](Get-AgyPropertyValue ([System.IO.File]::ReadAllText($depsCacheFile, $utf8NoBom) | ConvertFrom-Json) "depsHash" "")
                     if (-not [string]::IsNullOrWhiteSpace($dHash)) {
                         foreach ($projDir in $poolBaseInfo.GetDirectories()) {
                             foreach ($sub in $projDir.GetDirectories()) {
@@ -614,9 +598,9 @@ function Invoke-PioLibDepsPopulate {
             }
 
             $nowIso = [DateTime]::UtcNow.ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
-            Write-TextFileAtomicUtf8NoBom -Path $readyFile -Content $nowIso
+            Write-FileAtomicUtf8 -Path $readyFile -Content $nowIso -EnsureParentDir
             $pointerObj = [ordered]@{ generationDir = $genDirName; depsHash = $DepsHash; updatedAt = $nowIso }
-            Write-TextFileAtomicUtf8NoBom -Path $pointerFile -Content (($pointerObj | ConvertTo-Json -Depth 4) + "`n")
+            Write-FileAtomicUtf8 -Path $pointerFile -Content (($pointerObj | ConvertTo-Json -Depth 4) + "`n") -EnsureParentDir
 
             $popSw.Stop()
             Write-Host "==> PlatformIO lib_deps pool ready: $newPoolRoot" -ForegroundColor Green
@@ -703,11 +687,9 @@ function Sync-PioLibDepsPool {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [Alias('WorktreeRoot')]
         [string]$ProjectRoot,
 
         [Parameter(Mandatory = $true)]
-        [Alias('RepoName', 'SafePoolProject')]
         [string]$PoolProject,
 
         [Parameter(Mandatory = $true)]

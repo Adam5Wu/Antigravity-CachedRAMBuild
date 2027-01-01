@@ -10,27 +10,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$agentToolingDir = $null
-foreach ($cand in @(
-    $env:AGENT_TOOLING_DIR,
-    (Join-Path (Split-Path -Parent $repoRoot) "AgentTooling"),
-    (Join-Path $env:USERPROFILE "Documents\AgentTooling")
-)) {
-    if (-not [string]::IsNullOrWhiteSpace($cand) -and [System.IO.File]::Exists((Join-Path $cand "Complete-RepoProject.ps1"))) {
-        $agentToolingDir = $cand
-        break
-    }
-}
-if ([string]::IsNullOrWhiteSpace($agentToolingDir)) {
-    $agentToolingDir = Join-Path $env:USERPROFILE "Documents\AgentTooling"
-}
-$newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
-$completeScript = Join-Path $agentToolingDir "Complete-RepoProject.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestGitFixtures.ps1")
-Initialize-CrbTestCounters
+. (Join-Path $PSScriptRoot "lib\TestResolvers.ps1")
+Initialize-TestSuiteState
+
+$agentToolingDir = Resolve-AgentToolingDir -RepoRoot $repoRoot -ProbeFile "Complete-RepoProject.ps1"
+$newScript = Join-Path $agentToolingDir "New-RepoProject.ps1"
+$completeScript = Join-Path $agentToolingDir "Complete-RepoProject.ps1"
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_atw_ephc_" + [Guid]::NewGuid().ToString("N"))
@@ -48,7 +37,7 @@ try {
         }
     }
 
-    Assert-Test "1. Complete-RepoProject.ps1: branched -Ephemeral squash-merge & full cleanup" {
+    Register-TestCase "1. Complete-RepoProject.ps1: branched -Ephemeral squash-merge & full cleanup" {
         $sharedRoot = Join-Path $testRoot "eph_complete"
         $originBare = Join-Path $sharedRoot "origin.git"
         $seedClone = Join-Path $sharedRoot "seed"
@@ -98,7 +87,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $centralOrigin "ephem_fix.txt"))) "ephem_fix.txt must be present on central dev after completion"
     }
 
-    Invoke-RegisteredCrbTests -Salt 'AgentToolingEphemeralComplete'
+    Invoke-RegisteredTestCases -Salt 'AgentToolingEphemeralComplete'
 }
 finally {
     if ($script:sharedSubstMapped) {
@@ -113,4 +102,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "AgentTooling Ephemeral Complete"
+Complete-TestSuite -SuiteName "AgentTooling Ephemeral Complete"

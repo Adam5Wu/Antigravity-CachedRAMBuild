@@ -17,9 +17,9 @@ $provPath = Join-Path $provDir "Elevated-AimProvisioner.ps1"
 
 . (Join-Path $PSScriptRoot "lib\TestConcurrency.ps1")
 . (Join-Path $PSScriptRoot "lib\TestRunspace.ps1")
-. (Join-Path $PSScriptRoot "lib\TestAssertions.ps1")
+. (Join-Path $repoRoot "shared\test\TestAssertions.ps1")
 . (Join-Path $PSScriptRoot "lib\TestProvisionerFixtures.ps1")
-Initialize-CrbTestCounters
+Initialize-TestSuiteState
 
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("crb_test_prov_sue_" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
@@ -29,7 +29,7 @@ $origEnvCwd = [System.Environment]::CurrentDirectory
 . $provPath -TestOnlyTrustSource
 
 try {
-    Assert-Test "1. Unified SelfUpdate edge paths (fallthrough, alignment+schema2 warning, rollback, corrupt SHA-256, offline)" {
+    Register-TestCase "1. Unified SelfUpdate edge paths (fallthrough, alignment+schema2 warning, rollback, corrupt SHA-256, offline)" {
         $srv = Start-LoopbackMockGitHubServer
         $selfUpSess = New-TestRunspaceSession
         try {
@@ -94,7 +94,7 @@ function Invoke-SpawnStagedInstallSelf {
             $null = Invoke-AimActionInstallSelf -InstallDir $instDir -LocalSourcePath $src400Dir -ReleaseTag 'v4.0.0' -TestOnlyTrustSource
             [System.IO.File]::WriteAllBytes((Join-Path $instDir "trusted-aim-releases.json"), $catSchema2Bytes)
             $pj400Raw = ([System.IO.File]::ReadAllText((Join-Path $instDir "provisioner.json"), $utf8NoBom)) | ConvertFrom-Json
-            $pj400Raw.files.'trusted-aim-releases.json' = Get-FileSha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json")
+            $pj400Raw.files.'trusted-aim-releases.json' = Get-AgySha256Hex -FilePath (Join-Path $instDir "trusted-aim-releases.json") -UpperCase
             [System.IO.File]::WriteAllText((Join-Path $instDir "provisioner.json"), (($pj400Raw | ConvertTo-Json -Depth 4) + "`n"), $utf8NoBom)
 
             $srv.Routes["HEAD /Adam5Wu/Antigravity-CachedRAMBuild/releases/latest"] = [pscustomobject]@{
@@ -126,7 +126,7 @@ function Invoke-SpawnStagedInstallSelf {
                 $pjLockStream.Dispose()
             }
             $afterRollbackBytes = [System.IO.File]::ReadAllBytes((Join-Path $instDir "trusted-aim-releases.json"))
-            Assert-Equal (Get-BytesSha256Hex -Bytes $afterRollbackBytes) (Get-BytesSha256Hex -Bytes $origCatBytes) "trusted-aim-releases.json must be rolled back on provisioner.json swap failure"
+            Assert-Equal (Get-AgySha256Hex -Bytes $afterRollbackBytes -UpperCase) (Get-AgySha256Hex -Bytes $origCatBytes -UpperCase) "trusted-aim-releases.json must be rolled back on provisioner.json swap failure"
             $leftoverTmps = @(Get-ChildItem -LiteralPath $instDir -Force | Where-Object { $_.Name -match '\.(tmp|bak)\.' })
             Assert-Equal $leftoverTmps.Count 0 "Zero .tmp.<guid> or .bak.<guid> files may remain after rollback"
 
@@ -156,7 +156,7 @@ function Invoke-SpawnStagedInstallSelf {
         }
     }
 
-    Invoke-RegisteredCrbTests -Salt 'ProvisionerSelfUpdateEdge'
+    Invoke-RegisteredTestCases -Salt 'ProvisionerSelfUpdateEdge'
 }
 finally {
     try { Set-Location -LiteralPath $origPsLoc } catch {}
@@ -164,4 +164,4 @@ finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Complete-CrbTestSuite -SuiteName "Provisioner SelfUpdate Edge"
+Complete-TestSuite -SuiteName "Provisioner SelfUpdate Edge"

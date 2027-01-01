@@ -15,7 +15,8 @@ import {
   nodeProjectJunctionHelper,
   makeRelocateElevHandler,
 } from './lib/sidecarFixture.mjs';
-import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { startManager } from '../sidecars/manager/main.mjs';
+import { deleteDirectorySafeSync as deleteDirectorySafe } from '../shared/js/fsSafeDelete.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { createProvisionerCatalog } from '../sidecars/manager/provisionerCatalog.mjs';
 import { createElevatedClient } from '../sidecars/manager/elevatedClient.mjs';

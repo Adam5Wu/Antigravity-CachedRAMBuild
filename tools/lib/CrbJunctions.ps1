@@ -390,7 +390,6 @@ function Initialize-ProjectBuildJunctions {
         SkippedDirs    = [string[]]$skipped.ToArray()
     }
 }
-New-Alias -Name Ensure-ProjectBuildJunctions -Value Initialize-ProjectBuildJunctions -Force
 
 function Find-ProjectRamJunctions {
     [CmdletBinding()]
@@ -624,7 +623,6 @@ function Reset-ProjectJunctions {
         RemovedDanglingLibDeps = $removedDanglingLibDeps
     }
 }
-New-Alias -Name Relink-ProjectJunctions -Value Reset-ProjectJunctions -Force
 
 function Remove-DanglingPioLibDepsJunctions {
     [CmdletBinding()]

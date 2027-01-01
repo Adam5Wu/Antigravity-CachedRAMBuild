@@ -221,7 +221,7 @@ function Write-ProvisionerJsonFile {
     $sortedRelPaths = @($script:ProvisionerExpectedFiles | Sort-Object)
     foreach ($rel in $sortedRelPaths) {
         $diskPath = [System.IO.Path]::Combine($InstallDir, ($rel -replace '/', '\'))
-        $filesOrdered[$rel] = Get-FileSha256Hex -FilePath $diskPath
+        $filesOrdered[$rel] = Get-AgySha256Hex -FilePath $diskPath -UpperCase
     }
 
     $payload = [ordered]@{
@@ -573,23 +573,6 @@ function Read-VerifiedSha256Sums {
     return $map
 }
 
-function Get-BytesSha256Hex {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [byte[]]$Bytes
-    )
-
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $hashBytes = $sha.ComputeHash($Bytes)
-        return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
-    }
-    finally {
-        $sha.Dispose()
-    }
-}
-
 function Assert-NotSameProtocolDowngrade {
     [CmdletBinding()]
     param(
@@ -736,7 +719,7 @@ function Invoke-SmartCatalogOnlyUpdate {
     try {
         [System.IO.File]::WriteAllBytes($catTmp, $CatalogBytes)
 
-        $newCatSha = Get-FileSha256Hex -FilePath $catTmp
+        $newCatSha = Get-AgySha256Hex -FilePath $catTmp -UpperCase
         $rawProv = [System.IO.File]::ReadAllText($provJsonPath, [System.Text.Encoding]::UTF8)
         $provObj = $rawProv | ConvertFrom-Json
         $filesHash = [ordered]@{}
@@ -998,21 +981,22 @@ function Assert-ProvisionerSourceTreeSafe {
 
     foreach ($req in $script:ProvisionerExpectedFiles) {
         if (-not $actualFilesSet.Contains($req)) {
-            if ($TestOnlyTrustSource -and (-not $AllowProvisionerJson) -and $req -eq 'lib/SafeDelete.ps1') {
+            if ($TestOnlyTrustSource -and (-not $AllowProvisionerJson) -and ($req -in @('lib/SafeDelete.ps1', 'lib/PsPrimitives.ps1'))) {
+                $leafName = [System.IO.Path]::GetFileName($req)
                 $repoParent = [System.IO.Path]::GetDirectoryName($sourceFull)
                 $candSharedDir = if (-not [string]::IsNullOrWhiteSpace($repoParent)) { [System.IO.Path]::Combine($repoParent, 'shared') } else { '' }
                 $candSharedPs = if (-not [string]::IsNullOrWhiteSpace($candSharedDir)) { [System.IO.Path]::Combine($candSharedDir, 'ps') } else { '' }
-                $candSharedSd = if (-not [string]::IsNullOrWhiteSpace($candSharedPs)) { [System.IO.Path]::Combine($candSharedPs, 'SafeDelete.ps1') } else { '' }
-                if ((-not [string]::IsNullOrWhiteSpace($candSharedSd)) -and [System.IO.File]::Exists($candSharedSd)) {
-                    foreach ($sp in @($candSharedDir, $candSharedPs, $candSharedSd)) {
+                $candSharedFile = if (-not [string]::IsNullOrWhiteSpace($candSharedPs)) { [System.IO.Path]::Combine($candSharedPs, $leafName) } else { '' }
+                if ((-not [string]::IsNullOrWhiteSpace($candSharedFile)) -and [System.IO.File]::Exists($candSharedFile)) {
+                    foreach ($sp in @($candSharedDir, $candSharedPs, $candSharedFile)) {
                         if (([System.IO.File]::GetAttributes($sp) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                            throw "Unsafe shared SafeDelete path in source '${sp}': ReparsePoint detected."
+                            throw "Unsafe shared ${leafName} path in source '${sp}': ReparsePoint detected."
                         }
                     }
-                    $sdStreams = @(Get-Item -LiteralPath $candSharedSd -Stream * -ErrorAction Stop | Where-Object { $_.Stream -notin @(':$DATA', 'Zone.Identifier') })
+                    $sdStreams = @(Get-Item -LiteralPath $candSharedFile -Stream * -ErrorAction Stop | Where-Object { $_.Stream -notin @(':$DATA', 'Zone.Identifier') })
                     if ($sdStreams.Count -gt 0) {
                         $sdNames = ($sdStreams | ForEach-Object { $_.Stream }) -join ', '
-                        throw "Unexpected alternate data stream(s) on 'shared/ps/SafeDelete.ps1': ${sdNames}."
+                        throw "Unexpected alternate data stream(s) on 'shared/ps/${leafName}': ${sdNames}."
                     }
                     continue
                 }
@@ -1162,12 +1146,13 @@ function New-StagedProvisionerInstallDir {
     # Copy ONLY $DATA stream bytes (strips :Zone.Identifier and any ADS)
     foreach ($rel in $script:ProvisionerExpectedFiles) {
         $srcFile = [System.IO.Path]::Combine($SourceDir, ($rel -replace '/', '\'))
-        if ($TestOnlyTrustSource -and $rel -eq 'lib/SafeDelete.ps1' -and (-not [System.IO.File]::Exists($srcFile))) {
+        if ($TestOnlyTrustSource -and ($rel -in @('lib/SafeDelete.ps1', 'lib/PsPrimitives.ps1')) -and (-not [System.IO.File]::Exists($srcFile))) {
+            $leafName = [System.IO.Path]::GetFileName($rel)
             $repoParent = [System.IO.Path]::GetDirectoryName($SourceDir)
             if (-not [string]::IsNullOrWhiteSpace($repoParent)) {
-                $candSharedSd = [System.IO.Path]::Combine($repoParent, 'shared', 'ps', 'SafeDelete.ps1')
-                if ([System.IO.File]::Exists($candSharedSd)) {
-                    $srcFile = $candSharedSd
+                $candSharedFile = [System.IO.Path]::Combine($repoParent, 'shared', 'ps', $leafName)
+                if ([System.IO.File]::Exists($candSharedFile)) {
+                    $srcFile = $candSharedFile
                 }
             }
         }
@@ -1249,6 +1234,7 @@ function Invoke-SwapProvisionerInstallDirs {
     }
 }
 
+# SYNC-INVARIANT [SYNC-CRB-BOOTSTRAP]: Mirror of sidecars/manager/elevatedClient.mjs:buildBootstrapTrampoline. Runs before C:\Program Files\CachedRamBuild\ exists on disk. Keep both implementations in sync.
 function Invoke-AimActionInstallSelf {
     [CmdletBinding()]
     param(
@@ -1356,6 +1342,7 @@ function Invoke-AimActionInstallSelf {
         }
     }
 }
+# END SYNC-INVARIANT [SYNC-CRB-BOOTSTRAP]
 
 # ==============================================================================
 # Unified Autonomous SelfUpdate (Zero C# Type Compilation)
@@ -1459,7 +1446,7 @@ function Get-VerifiedReleaseSumsAndBytes {
         throw "Failed downloading '${AssetName}' for '${Tag}' (HTTP $($assetResp.StatusCode))."
     }
 
-    $actualSha = Get-BytesSha256Hex -Bytes $assetResp.Bytes
+    $actualSha = Get-AgySha256Hex -Bytes $assetResp.Bytes -UpperCase
     $expectedSha = $sumsMap[$AssetName]
     if ($actualSha -ne $expectedSha) {
         throw "SHA-256 mismatch for '${Tag}/${AssetName}': expected ${expectedSha}, got ${actualSha}."

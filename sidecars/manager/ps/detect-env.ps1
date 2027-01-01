@@ -5,12 +5,16 @@ $ProgressPreference = 'SilentlyContinue'
 . (Join-Path $PSScriptRoot '_ps-common.ps1')
 
 $argsObj = Get-CrbPsArgs -Optional
-$readOnlyLibDir = [string](Get-CrbPsProp -Object $argsObj -Name 'readOnlyLibDir' -Default '' -TrimString)
-$authCatPath = [string](Get-CrbPsProp -Object $argsObj -Name 'authoritativeCatalogPath' -Default '' -TrimString)
-$tempRelPath = [string](Get-CrbPsProp -Object $argsObj -Name 'tempRelPath' -Default '' -TrimString)
-$activeDriveLetter = [string](Get-CrbPsProp -Object $argsObj -Name 'activeDriveLetter' -Default '' -TrimString)
+$readOnlyLibDir = [string](Get-AgyPropertyValue -Object $argsObj -Name 'readOnlyLibDir' -Default '' -TrimString)
+$authCatPath = [string](Get-AgyPropertyValue -Object $argsObj -Name 'authoritativeCatalogPath' -Default '' -TrimString)
+$tempRelPath = [string](Get-AgyPropertyValue -Object $argsObj -Name 'tempRelPath' -Default '' -TrimString)
+$activeDriveLetter = [string](Get-AgyPropertyValue -Object $argsObj -Name 'activeDriveLetter' -Default '' -TrimString)
 $resolved = Resolve-CrbReadOnlyProvisionerPaths -ReadOnlyLibDir $readOnlyLibDir -AuthoritativeCatalogPath $authCatPath
 
+$psPrimitivesPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\PsPrimitives.ps1'))
+if ((-not (Get-Command 'Get-AgySha256Hex' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($psPrimitivesPs)) {
+    . $psPrimitivesPs
+}
 . (Join-Path $resolved.ReadOnlyLibDir 'AimReadOnlyCommon.ps1')
 . (Join-Path $resolved.ReadOnlyLibDir 'AimDiscovery.ps1')
 . (Join-Path $resolved.ReadOnlyLibDir 'AimTrust.ps1')

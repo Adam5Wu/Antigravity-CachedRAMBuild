@@ -16,10 +16,10 @@ import {
 import {
   startManager,
   ensureDirSync,
-  deleteDirectorySafe,
   parseCliArgs,
   resolveTestTrustSourceConfig,
 } from '../sidecars/manager/main.mjs';
+import { deleteDirectorySafeSync as deleteDirectorySafe } from '../shared/js/fsSafeDelete.mjs';
 import {
   normalizeConfig,
   validateAimSource,
@@ -33,6 +33,7 @@ import {
   validateTrustResolutionParams,
 } from '../sidecars/manager/config.mjs';
 import {
+  hardenDataDirAcls,
   resolveCrbDataDir,
   sanitizeCrbUserKey,
 } from '../shared/js/dataDir.mjs';
@@ -58,7 +59,6 @@ import {
   normalizeCatalog,
 } from '../sidecars/manager/provisionerCatalog.mjs';
 import {
-  hardenDataDirAcls,
   isSubPath,
   readJsonSafe,
   readRetainedMetaSafe,
@@ -292,7 +292,7 @@ registerOrderedTests(test, [
     assert.equal(rSetMaxPctOk.status, 200);
     assert.equal(rSetMaxPctOk.json.state.config.build.lowSpaceWarnPct, 20);
 
-    // normalizeConfig fallbacks & legacy vmWarmupTriggerMB migration
+    // normalizeConfig fallbacks (vmWarmupTriggerMB retired per CRB-10)
     const norm = normalizeConfig({
       schemaVersion: 1,
       state: 'dormant',
@@ -305,10 +305,7 @@ registerOrderedTests(test, [
     assert.equal(norm.build.vmWarmupMinMB, 512);
     assert.equal(norm.build.vmWarmupTargetMB, 2048);
     assert.equal('vmWarmupTriggerMB' in norm.build, false);
-    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 1024);
-    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 128, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 256);
-    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 0, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 256);
-    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 3072, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 2048);
+    assert.equal(normalizeConfig({ build: { vmWarmupTriggerMB: 1024, vmWarmupTargetMB: 2048 } }).build.vmWarmupMinMB, 512);
     assert.equal(normalizeConfig({ build: { vmWarmupMinMB: 768, vmWarmupTargetMB: 512 } }).build.vmWarmupMinMB, 512);
     assert.equal(normalizeConfig({ build: { lowSpaceWarnPct: 21 } }).build.lowSpaceWarnPct, 10);
     assert.equal(normalizeConfig({ build: { lowSpaceWarnMB: 512 } }).build.lowSpaceWarnPct, 10);
@@ -1284,14 +1281,14 @@ registerOrderedTests(test, [
     'resolveCrbDataDir must ignore ANTIGRAVITY_EXECUTABLE_DATA_DIR'
   );
 
-  // sanitizeCrbUserKey matches PowerShell Get-SanitizedCrbUserKey across special characters, domains & reserved device names
+  // sanitizeCrbUserKey matches PowerShell Get-AgyTestSanitizedUserKey across special characters, domains & reserved device names
   assert.equal(sanitizeCrbUserKey('Alice.Smith', 'S-1-5-21-1-2-3-1001'), 'alice.smith_1001');
   assert.equal(sanitizeCrbUserKey('DOMAIN\\alice', 'S-1-5-21-1-2-3-500'), 'domain_alice_500');
   assert.equal(sanitizeCrbUserKey('con', 'S-1-5-21-1-2-3-1002'), 'u_con_1002');
   assert.equal(sanitizeCrbUserKey('nul.txt', 'S-1-5-21-1-2-3-1001'), 'u_nul.txt_1001');
   assert.equal(sanitizeCrbUserKey('  ..  ', ''), 'user_0');
 
-  // validateRootSubfolder matches Resolve-SafeRootSubfolder across reserved names & leading/trailing slashes
+  // validateRootSubfolder matches Resolve-AgySafeRootSubfolder across reserved names & leading/trailing slashes
   assert.equal(validateRootSubfolder(''), '');
   assert.equal(validateRootSubfolder('my/sub_dir'), 'my\\sub_dir');
   for (const badSub of [

@@ -13,16 +13,16 @@ Measured directly from repository source, test, and documentation files via Upda
 
 | Category | Files | SLoC (with comments) | SLoC (without comments) | Lines | Words |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Implementation | 73 | 35561 | 35024 | — | — |
-| Tests | 45 | 27875 | 27202 | — | — |
-| Documentation | 7 | — | — | 847 | 11961 |
+| Implementation | 73 | 34571 | 34013 | — | — |
+| Tests | 43 | 27248 | 26581 | — | — |
+| Documentation | 7 | — | — | 850 | 12118 |
 
 ## Per-Feature Breakdown
 
 | Feature / Module | Implementation Files | Implementation SLoC (with comments) | Tests Files | Tests SLoC (with comments) |
 | :--- | ---: | ---: | ---: | ---: |
-| CLI Wrappers, Junctions, Caching & RAMDisk Tools | 17 | 6795 | 8 | 3717 |
-| High-IL AIM Provisioner & Release Builder | 9 | 10138 | 9 | 5297 |
-| Sidecar Manager Backend, PS Worker & IPC | 34 | 12196 | 8 | 10237 |
-| Sidecar Web UI & Screenshots | 9 | 6036 | 3 | 4697 |
-| Plugin Registration, AgentTooling, Synergy & Runner | 4 | 396 | 17 | 3927 |
+| CLI Wrappers, Junctions, Caching & RAMDisk Tools | 16 | 6378 | 8 | 3530 |
+| High-IL AIM Provisioner & Release Builder | 9 | 10117 | 9 | 5328 |
+| Sidecar Manager Backend, PS Worker & IPC | 35 | 11917 | 8 | 10434 |
+| Sidecar Web UI & Screenshots | 9 | 5874 | 3 | 4660 |
+| Plugin Registration, AgentTooling, Synergy & Runner | 4 | 285 | 15 | 3296 |

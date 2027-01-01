@@ -258,7 +258,7 @@ function Expand-VerifiedAimPackage {
         # Strip Mark-of-the-Web (:Zone.Identifier ADS) if present
         Remove-Item -LiteralPath $stagedArchive -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue
 
-        $actualHash = (Get-FileSha256Hex -FilePath $stagedArchive).ToLowerInvariant()
+        $actualHash = Get-AgySha256Hex -FilePath $stagedArchive
         if ($actualHash -ne $expectedHashLower) {
             throw "SHA-256 mismatch for '${safeInstaller}': expected '${expectedHashLower}', got '${actualHash}'."
         }
@@ -1133,7 +1133,7 @@ function Test-AimDriverBinaryChanged {
         return $true
     }
 
-    $installedHash = Get-FileSha256Hex -FilePath $resolvedDriver
-    $extractedHash = Get-FileSha256Hex -FilePath $extractedSys
+    $installedHash = Get-AgySha256Hex -FilePath $resolvedDriver -UpperCase
+    $extractedHash = Get-AgySha256Hex -FilePath $extractedSys -UpperCase
     return ($installedHash -ne $extractedHash)
 }

@@ -8,13 +8,13 @@ $ProgressPreference = 'SilentlyContinue'
 
 $argsObj = Get-CrbPsArgs -Optional
 
-$toolsDir = [string](Get-CrbPsProp -Object $argsObj -Name 'toolsDir' -Default '' -TrimString)
+$toolsDir = [string](Get-AgyPropertyValue -Object $argsObj -Name 'toolsDir' -Default '' -TrimString)
 if ([string]::IsNullOrWhiteSpace($toolsDir)) {
     $toolsDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\tools'))
 }
 
 $neededMB = 0
-[void][int]::TryParse([string](Get-CrbPsProp -Object $argsObj -Name 'neededMB' -Default 0), [ref]$neededMB)
+[void][int]::TryParse([string](Get-AgyPropertyValue -Object $argsObj -Name 'neededMB' -Default 0), [ref]$neededMB)
 if ($neededMB -lt 0) { $neededMB = 0 }
 
 $configPs = Join-Path $toolsDir 'lib\CrbConfig.ps1'
@@ -29,8 +29,8 @@ $minMB = 512
 try {
     if (Get-Command 'Read-CrbConfig' -ErrorAction SilentlyContinue) {
         $cfg = Read-CrbConfig
-        $buildCfg = Get-CrbPsProp -Object $cfg -Name 'build' -Default $null
-        $rawMin = Get-CrbPsProp -Object $buildCfg -Name 'vmWarmupMinMB' -Default $null
+        $buildCfg = Get-AgyPropertyValue -Object $cfg -Name 'build' -Default $null
+        $rawMin = Get-AgyPropertyValue -Object $buildCfg -Name 'vmWarmupMinMB' -Default $null
         $parsedMin = 0
         if ($null -ne $rawMin -and -not ($rawMin -is [bool]) -and [int]::TryParse([string]$rawMin, [ref]$parsedMin) -and $parsedMin -ge 256 -and $parsedMin -le 65536) {
             $minMB = $parsedMin

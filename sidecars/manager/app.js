@@ -1,4 +1,5 @@
 import { observeThemeScheme } from '../../shared/ui/themeSync.js';
+import { createTwoClickButtonManager } from '../../shared/ui/twoClickArm.js';
 import { createStateContext } from './ui/state.js';
 import { createDockController } from './ui/dock.js';
 import { createModalsController } from './ui/modals.js';
@@ -8,7 +9,7 @@ import { createEventsController } from './ui/events.js';
 
 export function bootCrbUi(env = globalThis) {
   const themeObserver = observeThemeScheme(env);
-  const state = createStateContext(env);
+  const state = createStateContext(env, { createTwoClickButtonManager });
   const dock = createDockController(state, env);
   const modals = createModalsController(state, dock);
   const settings = createSettingsController(state, dock, modals);

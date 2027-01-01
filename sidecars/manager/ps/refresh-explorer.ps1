@@ -30,8 +30,8 @@ if (-not ('CrbShellRefresh' -as [type])) {
 }
 
 $flags = [uint32]0x1005
-$newLtr = [string](Get-CrbPsProp -Object $argsObj -Name 'newDriveLetter' -Default '')
-$oldLtr = [string](Get-CrbPsProp -Object $argsObj -Name 'oldDriveLetter' -Default '')
+$newLtr = [string](Get-AgyPropertyValue -Object $argsObj -Name 'newDriveLetter' -Default '')
+$oldLtr = [string](Get-AgyPropertyValue -Object $argsObj -Name 'oldDriveLetter' -Default '')
 
 if ($newLtr -match '^[A-Za-z]$') {
     $drive = $newLtr.ToUpperInvariant() + ':\'

@@ -17,7 +17,6 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $false)]
-    [Alias('WorktreePath')]
     [AllowEmptyString()]
     [AllowNull()]
     [string]$ProjectPath = "",
@@ -29,7 +28,6 @@ param(
     [string[]]$BuildDirs = @(),
 
     [Parameter(Mandatory = $false)]
-    [Alias('AllowSsdFallback')]
     [switch]$AllowDiskFallback,
 
     [Parameter(Mandatory = $false)]
@@ -161,7 +159,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             }
             Set-Variable -Name "__CrbBuildEnvSnapshot" -Scope Global -Value $snapObj
 
-            Set-CrbEnvOverrides -EnvOverrides $prep.EnvOverrides
+            Set-CrbEnvDictionary -Values $prep.EnvOverrides
 
             # Export Invoke-VmMemoryWarmup globally (bound to this private module's SessionState)
             # and remove the module-local copy so Exit-BuildEnv removes the global function cleanly.
@@ -214,7 +212,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                     return
                 }
 
-                Restore-CrbEnvSnapshot -SavedEnv $snap.SavedEnv
+                Set-CrbEnvDictionary -Values $snap.SavedEnv
 
                 if ($null -ne $snap.OriginalPrompt) {
                     Set-Item -Path "Function:\global:prompt" -Value $snap.OriginalPrompt

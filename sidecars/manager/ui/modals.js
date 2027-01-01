@@ -4,7 +4,7 @@ import { DOCK_JOB_AUTOCLOSE_MS, formatBytesMB, formatBlockSizeShort } from './st
  * Cached RAM Build Side Pane — Trust Resolution & Rebuild/Migration Modals.
  */
 
-export function formatTrustSummaryText(trust) {
+function formatTrustSummaryText(trust) {
   if (trust?.status === 'unrecorded') {
     return `AIM Toolkit v${trust.installedVersion || '?'} is not trusted yet. Confirming will save checksums for your installed files.`;
   }
@@ -20,7 +20,7 @@ export function hasActiveVolumeLock(scan) {
   );
 }
 
-export function formatStagingDriveLabel(onDisk, fallback = 'local disk') {
+function formatStagingDriveLabel(onDisk, fallback = 'local disk') {
   const raw = String(onDisk?.stagingDrive || onDisk?.stagingBase || fallback).trim();
   if (!raw) return fallback;
   return raw.replace(/^([A-Za-z]:)[\\/]+$/, '$1');
@@ -155,7 +155,12 @@ export function createModalsController(state, dock) {
     const elevReady = Boolean(ui.snapshot?.prerequisites?.elevatedExec?.ready);
     if (btn) {
       const variant = selected?.buttonVariant || 'warn';
-      btn.className = `btn ${variant} crb-confirm-btn`;
+      btn.className = `btn ${variant} agy-confirm-btn`;
+      if (variant === 'danger') {
+        btn.removeAttribute('data-arm-tone');
+      } else {
+        btn.setAttribute('data-arm-tone', 'warning');
+      }
       btn.disabled = isOperationLocked() || !elevReady;
     }
   }

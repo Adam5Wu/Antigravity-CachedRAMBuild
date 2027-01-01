@@ -11,6 +11,7 @@ Remove-Variable -Name _crbTestScratchPath -ErrorAction SilentlyContinue
 # Persistent Stores (config.json / projects.json) & RAMDisk Root Helpers
 # ==============================================================================
 
+# SYNC-INVARIANT [SYNC-CRB-CONFIG-PARITY]: Mirror of CRB/sidecars/manager/config.mjs:{createDefaultConfig,normalizeConfig}. Keep both implementations in sync.
 function Get-DefaultCrbConfig {
     [CmdletBinding()]
     param()
@@ -56,25 +57,25 @@ function ConvertTo-NormalizedCrbConfig {
     $merged = [ordered]@{}
 
     $merged["schemaVersion"] = 1
-    $stateVal = Get-CrbJsonPropertyValue $RawConfig "state" $defaults.state
+    $stateVal = Get-AgyPropertyValue $RawConfig "state" $defaults.state
     $merged["state"] = if ([string]::IsNullOrWhiteSpace([string]$stateVal)) { $defaults.state } else { [string]$stateVal }
 
-    $ownerVal = Get-CrbJsonPropertyValue $RawConfig "ownershipMode" $defaults.ownershipMode
+    $ownerVal = Get-AgyPropertyValue $RawConfig "ownershipMode" $defaults.ownershipMode
     $merged["ownershipMode"] = if ([string]::IsNullOrWhiteSpace([string]$ownerVal)) { $defaults.ownershipMode } else { [string]$ownerVal }
 
-    $rawPending = Get-CrbJsonPropertyValue $RawConfig "pendingJob" $null
+    $rawPending = Get-AgyPropertyValue $RawConfig "pendingJob" $null
     if ($null -ne $rawPending) {
         $pj = [ordered]@{
-            requestId         = Get-CrbJsonPropertyValue $rawPending "requestId" $null
-            action            = Get-CrbJsonPropertyValue $rawPending "action" $null
-            startedAt         = Get-CrbJsonPropertyValue $rawPending "startedAt" $null
-            targetDriveLetter = Get-CrbJsonPropertyValue $rawPending "targetDriveLetter" $null
+            requestId         = Get-AgyPropertyValue $rawPending "requestId" $null
+            action            = Get-AgyPropertyValue $rawPending "action" $null
+            startedAt         = Get-AgyPropertyValue $rawPending "startedAt" $null
+            targetDriveLetter = Get-AgyPropertyValue $rawPending "targetDriveLetter" $null
         }
-        $scopeVal = Get-CrbJsonPropertyValue $rawPending "scope" $null
+        $scopeVal = Get-AgyPropertyValue $rawPending "scope" $null
         if (-not [string]::IsNullOrWhiteSpace([string]$scopeVal)) {
             $pj["scope"] = [string]$scopeVal
         }
-        $targetKeyVal = Get-CrbJsonPropertyValue $rawPending "targetKey" $null
+        $targetKeyVal = Get-AgyPropertyValue $rawPending "targetKey" $null
         if (-not [string]::IsNullOrWhiteSpace([string]$targetKeyVal)) {
             $pj["targetKey"] = [string]$targetKeyVal
         }
@@ -84,9 +85,9 @@ function ConvertTo-NormalizedCrbConfig {
         $merged["pendingJob"] = $null
     }
 
-    $rawPostReboot = Get-CrbJsonPropertyValue $RawConfig "pendingPostRebootMount" $null
+    $rawPostReboot = Get-AgyPropertyValue $RawConfig "pendingPostRebootMount" $null
     if ($null -ne $rawPostReboot) {
-        $rawDriveLetter = Get-CrbJsonPropertyValue $rawPostReboot "driveLetter" $null
+        $rawDriveLetter = Get-AgyPropertyValue $rawPostReboot "driveLetter" $null
         $normDriveLetter = $null
         if ($null -ne $rawDriveLetter) {
             $dlTrim = ([string]$rawDriveLetter).Trim()
@@ -102,7 +103,7 @@ function ConvertTo-NormalizedCrbConfig {
             $merged["pendingPostRebootMount"] = $null
         }
         else {
-            $rawPrevDriveLetter = Get-CrbJsonPropertyValue $rawPostReboot "previousDriveLetter" $null
+            $rawPrevDriveLetter = Get-AgyPropertyValue $rawPostReboot "previousDriveLetter" $null
             $normPrevDriveLetter = $null
             if ($null -ne $rawPrevDriveLetter) {
                 $prevTrim = ([string]$rawPrevDriveLetter).Trim()
@@ -117,12 +118,12 @@ function ConvertTo-NormalizedCrbConfig {
             $prm = [ordered]@{
                 driveLetter         = $normDriveLetter
                 previousDriveLetter = $normPrevDriveLetter
-                sizeGB              = Get-CrbJsonPropertyValue $rawPostReboot "sizeGB" $defaults.volume.sizeGB
-                dynamic             = [bool](Get-CrbJsonPropertyValue $rawPostReboot "dynamic" $defaults.volume.dynamic)
-                blockSizeExp        = Get-CrbJsonPropertyValue $rawPostReboot "blockSizeExp" $defaults.volume.blockSizeExp
-                label               = [string](Get-CrbJsonPropertyValue $rawPostReboot "label" $defaults.volume.label)
-                defenderExclusion   = [bool](Get-CrbJsonPropertyValue $rawPostReboot "defenderExclusion" $defaults.volume.defenderExclusion)
-                createdAt           = Get-CrbJsonPropertyValue $rawPostReboot "createdAt" $null
+                sizeGB              = Get-AgyPropertyValue $rawPostReboot "sizeGB" $defaults.volume.sizeGB
+                dynamic             = [bool](Get-AgyPropertyValue $rawPostReboot "dynamic" $defaults.volume.dynamic)
+                blockSizeExp        = Get-AgyPropertyValue $rawPostReboot "blockSizeExp" $defaults.volume.blockSizeExp
+                label               = [string](Get-AgyPropertyValue $rawPostReboot "label" $defaults.volume.label)
+                defenderExclusion   = [bool](Get-AgyPropertyValue $rawPostReboot "defenderExclusion" $defaults.volume.defenderExclusion)
+                createdAt           = Get-AgyPropertyValue $rawPostReboot "createdAt" $null
             }
             $merged["pendingPostRebootMount"] = $prm
         }
@@ -131,10 +132,10 @@ function ConvertTo-NormalizedCrbConfig {
         $merged["pendingPostRebootMount"] = $null
     }
 
-    $rawVol = Get-CrbJsonPropertyValue $RawConfig "volume" $null
+    $rawVol = Get-AgyPropertyValue $RawConfig "volume" $null
     $vol = [ordered]@{}
     foreach ($k in $defaults.volume.Keys) {
-        $v = Get-CrbJsonPropertyValue $rawVol $k $defaults.volume[$k]
+        $v = Get-AgyPropertyValue $rawVol $k $defaults.volume[$k]
         if ($null -eq $v -and ($k -in @("sizeGB", "dynamic", "blockSizeExp", "fileSystem", "label", "defenderExclusion"))) {
             $v = $defaults.volume[$k]
         }
@@ -142,7 +143,7 @@ function ConvertTo-NormalizedCrbConfig {
     }
     $merged["volume"] = $vol
 
-    $rawBuild = Get-CrbJsonPropertyValue $RawConfig "build" $null
+    $rawBuild = Get-AgyPropertyValue $RawConfig "build" $null
     $parseIntInRange = {
         param([object]$RawVal, [int]$MinVal, [int]$MaxVal)
         if ($null -ne $RawVal -and -not ($RawVal -is [bool]) -and -not ($RawVal -is [char])) {
@@ -164,7 +165,7 @@ function ConvertTo-NormalizedCrbConfig {
     $bld = [ordered]@{}
     foreach ($k in $defaults.build.Keys) {
         if ($k -eq "extraDefaultBuildDirs") {
-            $rawExtras = Get-CrbJsonPropertyValue $rawBuild $k @()
+            $rawExtras = Get-AgyPropertyValue $rawBuild $k @()
             $arr = @(
                 foreach ($item in @($rawExtras)) {
                     if ($null -ne $item -and (-not [string]::IsNullOrWhiteSpace([string]$item))) {
@@ -175,34 +176,22 @@ function ConvertTo-NormalizedCrbConfig {
             $bld[$k] = [string[]]$arr
         }
         elseif ($k -eq "lowSpaceWarnPct") {
-            $rawPct = Get-CrbJsonPropertyValue $rawBuild $k $null
+            $rawPct = Get-AgyPropertyValue $rawBuild $k $null
             $parsedPct = & $parseIntInRange $rawPct 5 20
             $bld[$k] = if ($null -ne $parsedPct) { [int]$parsedPct } else { [int]$defaults.build[$k] }
         }
         elseif ($k -eq "vmWarmupTargetMB") {
-            $rawTarget = Get-CrbJsonPropertyValue $rawBuild $k $null
+            $rawTarget = Get-AgyPropertyValue $rawBuild $k $null
             $parsedTarget = & $parseIntInRange $rawTarget 256 65536
             $bld[$k] = if ($null -ne $parsedTarget) { [int]$parsedTarget } else { [int]$defaults.build[$k] }
         }
         elseif ($k -eq "vmWarmupMinMB") {
-            $rawMin = Get-CrbJsonPropertyValue $rawBuild $k $null
-            if ($null -ne $rawMin) {
-                $parsedMin = & $parseIntInRange $rawMin 256 65536
-                $bld[$k] = if ($null -ne $parsedMin) { [int]$parsedMin } else { [int]$defaults.build[$k] }
-            }
-            else {
-                $rawLegacy = Get-CrbJsonPropertyValue $rawBuild "vmWarmupTriggerMB" $null
-                $parsedLegacy = & $parseIntInRange $rawLegacy 0 65536
-                if ($null -ne $parsedLegacy) {
-                    $bld[$k] = [math]::Max(256, [int]$parsedLegacy)
-                }
-                else {
-                    $bld[$k] = [int]$defaults.build[$k]
-                }
-            }
+            $rawMin = Get-AgyPropertyValue $rawBuild $k $null
+            $parsedMin = & $parseIntInRange $rawMin 256 65536
+            $bld[$k] = if ($null -ne $parsedMin) { [int]$parsedMin } else { [int]$defaults.build[$k] }
         }
         else {
-            $v = Get-CrbJsonPropertyValue $rawBuild $k $defaults.build[$k]
+            $v = Get-AgyPropertyValue $rawBuild $k $defaults.build[$k]
             if ($null -eq $v) {
                 $v = $defaults.build[$k]
             }
@@ -216,6 +205,7 @@ function ConvertTo-NormalizedCrbConfig {
 
     return $merged
 }
+# END SYNC-INVARIANT [SYNC-CRB-CONFIG-PARITY]
 
 function Read-CrbConfig {
     [CmdletBinding()]
@@ -244,60 +234,6 @@ function Read-CrbConfig {
     }
 
     return (ConvertTo-NormalizedCrbConfig -RawConfig $parsed)
-}
-
-function Read-CrbProjectsUnlocked {
-    [CmdletBinding()]
-    param()
-
-    $projectsPath = Get-CrbProjectsPath
-    $empty = [ordered]@{
-        schemaVersion = 1
-        projects      = [ordered]@{}
-    }
-
-    if (-not [System.IO.File]::Exists($projectsPath)) {
-        return $empty
-    }
-
-    $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
-    $rawText = [System.IO.File]::ReadAllText($projectsPath, $utf8Strict)
-    if ([string]::IsNullOrWhiteSpace($rawText)) {
-        return $empty
-    }
-
-    $parsed = $rawText | ConvertFrom-Json
-    if ($null -eq $parsed) {
-        return $empty
-    }
-
-    $resultProjects = [ordered]@{}
-    $rawProjects = Get-CrbJsonPropertyValue $parsed "projects" $null
-    if ($null -ne $rawProjects) {
-        if ($rawProjects -is [System.Collections.IDictionary]) {
-            foreach ($key in $rawProjects.Keys) {
-                $resultProjects[[string]$key] = $rawProjects[$key]
-            }
-        }
-        elseif ($rawProjects -is [System.Array]) {
-            foreach ($item in $rawProjects) {
-                $pk = Get-CrbJsonPropertyValue $item "projectKey" $null
-                if (-not [string]::IsNullOrWhiteSpace([string]$pk)) {
-                    $resultProjects[[string]$pk] = $item
-                }
-            }
-        }
-        else {
-            foreach ($prop in $rawProjects.PSObject.Properties) {
-                $resultProjects[$prop.Name] = $prop.Value
-            }
-        }
-    }
-
-    return [ordered]@{
-        schemaVersion = 1
-        projects      = $resultProjects
-    }
 }
 
 function Read-CrbProjects {
@@ -369,7 +305,7 @@ function Set-CrbProjectEntry {
 
         if ($projects.Contains($key)) {
             $existing = $projects[$key]
-            $prevRam = Get-CrbJsonPropertyValue $existing "ramRoot" $null
+            $prevRam = Get-AgyPropertyValue $existing "ramRoot" $null
             if (-not [string]::IsNullOrWhiteSpace([string]$prevRam)) {
                 try {
                     $prevNorm = Resolve-RamDiskRoot -RamDiskRoot ([string]$prevRam)
@@ -379,7 +315,7 @@ function Set-CrbProjectEntry {
                 }
                 catch {}
             }
-            $prevHist = Get-CrbJsonPropertyValue $existing "historicalRamRoots" @()
+            $prevHist = Get-AgyPropertyValue $existing "historicalRamRoots" @()
             foreach ($hr in @($prevHist)) {
                 if (-not [string]::IsNullOrWhiteSpace([string]$hr)) {
                     try {
@@ -392,13 +328,13 @@ function Set-CrbProjectEntry {
                 }
             }
             if ([string]::IsNullOrWhiteSpace($Stack)) {
-                $prevStack = Get-CrbJsonPropertyValue $existing "stack" ""
+                $prevStack = Get-AgyPropertyValue $existing "stack" ""
                 if (-not [string]::IsNullOrWhiteSpace([string]$prevStack)) {
                     $Stack = [string]$prevStack
                 }
             }
             if ($null -eq $gitCommonDirVal) {
-                $prevCommon = Get-CrbJsonPropertyValue $existing "gitCommonDir" $null
+                $prevCommon = Get-AgyPropertyValue $existing "gitCommonDir" $null
                 if (-not [string]::IsNullOrWhiteSpace([string]$prevCommon)) {
                     $gitCommonDirVal = [string]$prevCommon
                 }
@@ -422,7 +358,7 @@ function Set-CrbProjectEntry {
         $projects[$key] = $entry
         $projectsPath = Get-CrbProjectsPath
         $json = $store | ConvertTo-Json -Depth 10
-        Write-TextFileAtomicUtf8NoBom -Path $projectsPath -Content ($json + "`n")
+        Write-FileAtomicUtf8 -Path $projectsPath -Content ($json + "`n") -EnsureParentDir
         return $entry
     }
 }
@@ -442,26 +378,14 @@ function Remove-CrbProjectEntry {
         $store.projects.Remove($ProjectKey)
         $projectsPath = Get-CrbProjectsPath
         $json = $store | ConvertTo-Json -Depth 10
-        Write-TextFileAtomicUtf8NoBom -Path $projectsPath -Content ($json + "`n")
+        Write-FileAtomicUtf8 -Path $projectsPath -Content ($json + "`n") -EnsureParentDir
         return $true
     }
 }
 
 # ==============================================================================
-# RAMDisk Root Resolution, Subfolder Validation & Base Layout
+# RAMDisk Root Resolution & Base Layout
 # ==============================================================================
-
-function Resolve-SafeRootSubfolder {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$RootSubfolder = ""
-    )
-
-    return (Resolve-AgyTestSafeRootSubfolder -RootSubfolder $RootSubfolder)
-}
 
 function Resolve-RamDiskRoot {
     [CmdletBinding()]
@@ -476,8 +400,6 @@ function Resolve-RamDiskRoot {
 
     return (Resolve-NormalizedPath -Path $RamDiskRoot)
 }
-New-Alias -Name Normalize-RamDiskRoot -Value Resolve-RamDiskRoot -Force
-New-Alias -Name Upsert-CrbProjectEntry -Value Set-CrbProjectEntry -Force
 
 function Resolve-ActiveRamConfig {
     [CmdletBinding()]
@@ -540,7 +462,7 @@ function Resolve-ActiveRamConfig {
     $driveRoot = $null
 
     if ($null -ne $pending) {
-        $actionName = Get-CrbJsonPropertyValue $pending "action" "unknown"
+        $actionName = Get-AgyPropertyValue $pending "action" "unknown"
         $blockingReason = "RAMDisk job '$actionName' is currently in progress."
     }
     elseif ($state -eq "dormant") {
@@ -558,7 +480,7 @@ function Resolve-ActiveRamConfig {
             $driveUpper = $letter.ToUpperInvariant()
             $driveRoot = "${driveUpper}:\"
             try {
-                $sub = Resolve-SafeRootSubfolder -RootSubfolder ([string]$bld.rootSubfolder)
+                $sub = Resolve-AgyTestSafeRootSubfolder -RootSubfolder ([string]$bld.rootSubfolder)
                 $ramRoot = if ([string]::IsNullOrEmpty($sub)) { $driveRoot } else { Join-CrbPath $driveRoot $sub }
                 $isMounted = [System.IO.Directory]::Exists($driveRoot)
                 if (-not $isMounted) {
@@ -664,6 +586,7 @@ function Get-RamDiskFreeBytes {
     }
 }
 
+# SYNC-INVARIANT [SYNC-CRB-CONFIG-PARITY]: Mirror of CRB/sidecars/manager/config.mjs:ensureRamRootLayout. Keep both implementations in sync.
 function Initialize-RamDiskBaseLayout {
     [CmdletBinding()]
     param(
@@ -694,20 +617,8 @@ function Initialize-RamDiskBaseLayout {
         throw "RAMDisk root '$normRoot' is not mounted or not writable."
     }
 
-    if (-not (Test-Path -LiteralPath "Function:\Get-CrbUserTestsDir")) {
-        $testEnvLib = Join-CrbPath $PSScriptRoot "CrbTestEnv.ps1"
-        if ([System.IO.File]::Exists($testEnvLib)) {
-            . $testEnvLib
-        }
-    }
-
     $userTempDir = Get-CrbUserTempDir -RamDiskRoot $normRoot
-    $userTestsDir = if (Test-Path -LiteralPath "Function:\Get-CrbUserTestsDir") {
-        Get-CrbUserTestsDir -RamDiskRoot $normRoot
-    }
-    else {
-        Join-CrbPath (Join-CrbPath $normRoot "tests") (Get-SanitizedCrbUserKey)
-    }
+    $userTestsDir = Get-AgyTestUserTestsDir -RamDiskRoot $normRoot
     $sharedTempDir = Join-CrbPath $normRoot "temp"
     $testsDir = Join-CrbPath $normRoot "tests"
     $testLocksDir = Join-CrbPath $testsDir ".locks"
@@ -756,4 +667,4 @@ function Initialize-RamDiskBaseLayout {
     Sync-CcacheConfig -RamDiskRoot $normRoot -CcacheMaxSizeMB $CcacheMaxSizeMB | Out-Null
     return $normRoot
 }
-New-Alias -Name Ensure-RamDiskBaseLayout -Value Initialize-RamDiskBaseLayout -Force
+# END SYNC-INVARIANT [SYNC-CRB-CONFIG-PARITY]

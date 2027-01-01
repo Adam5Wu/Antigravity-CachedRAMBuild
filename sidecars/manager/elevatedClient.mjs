@@ -188,6 +188,7 @@ export function buildRoutineTrampoline({
   return lines.join('\n');
 }
 
+// SYNC-INVARIANT [SYNC-CRB-BOOTSTRAP]: Mirror of CRB/provisioner/lib/AimSelfUpdate.ps1. Keep both implementations in sync.
 export function buildBootstrapTrampoline({
   installDir,
   sidecarVersion = DEFAULT_PKG_VERSION,
@@ -226,11 +227,13 @@ export function buildBootstrapTrampoline({
     `$tag = '${escapePsSingleQuoted(targetTag)}'`,
     "$repo = 'Adam5Wu/Antigravity-CachedRAMBuild'",
     "$allowedHosts = @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')",
+    '// SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]: Mirror of CRB/provisioner/Elevated-AimProvisioner.ps1:$expectedCoreFiles & AimReadOnlyCommon.ps1:$ProvisionerExpectedFiles. Keep both implementations in sync.',
     '$expectedFiles = @(',
     "  'Elevated-AimProvisioner.ps1', 'manifest-meta.json', 'trusted-aim-releases.json',",
-    "  'lib/AimReadOnlyCommon.ps1', 'lib/AimDiscovery.ps1', 'lib/AimTrust.ps1',",
+    "  'lib/PsPrimitives.ps1', 'lib/AimReadOnlyCommon.ps1', 'lib/AimDiscovery.ps1', 'lib/AimTrust.ps1',",
     "  'lib/AimCommon.ps1', 'lib/AimInstaller.ps1', 'lib/AimVolume.ps1', 'lib/AimSelfUpdate.ps1', 'lib/SafeDelete.ps1'",
     ')',
+    '// END SYNC-INVARIANT [SYNC-CRB-PROVISIONER-FILES]',
     '$secProto = [System.Net.SecurityProtocolType]::Tls12',
     "if ([Enum]::IsDefined([System.Net.SecurityProtocolType], 'Tls13')) { $secProto = $secProto -bor [System.Net.SecurityProtocolType]::Tls13 }",
     '[System.Net.ServicePointManager]::SecurityProtocol = $secProto',
@@ -347,6 +350,7 @@ export function buildBootstrapTrampoline({
 
   return lines.join('\n');
 }
+// END SYNC-INVARIANT [SYNC-CRB-BOOTSTRAP]
 
 export function toPublicElevatedExecPrereq(internal) {
   return {

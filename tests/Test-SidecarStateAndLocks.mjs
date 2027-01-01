@@ -11,7 +11,8 @@ import {
   nodeProjectJunctionHelper,
   createIsolatedFixture,
 } from './lib/sidecarFixture.mjs';
-import { startManager, deleteDirectorySafe } from '../sidecars/manager/main.mjs';
+import { startManager } from '../sidecars/manager/main.mjs';
+import { deleteDirectorySafeSync as deleteDirectorySafe } from '../shared/js/fsSafeDelete.mjs';
 import { createPsWorker } from '../sidecars/manager/psWorker.mjs';
 import { isVolumeWritable, runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { createConfigStore, getCrbUserTempDir, getCrbUserTestsDir } from '../sidecars/manager/config.mjs';
@@ -58,16 +59,22 @@ registerOrderedTests(test, [
         fs.mkdirSync(buildLocksDir, { recursive: true });
         fs.mkdirSync(pluginLocksDir, { recursive: true });
 
-        // New multi-role format + legacy format + dead/unparseable
+        // New multi-role format + plugin lock + dead/unparseable + rejected legacy <pid>-<ft>.json
         const buildLockNew = path.join(buildLocksDir, `${sleeper.pid}-${liveFt}-build-a1b2c3d4.json`);
         const shellLockNew = path.join(buildLocksDir, `${sleeper.pid}-${liveFt}-shell-deadbeef.json`);
-        const pluginLockLegacy = path.join(pluginLocksDir, `${sleeper.pid}-${liveFt}.json`);
+        const pluginLockNew = path.join(pluginLocksDir, `${sleeper.pid}-${liveFt}-serial-broker-cafe1234.json`);
+        const corruptBrokerPluginLock = path.join(pluginLocksDir, `${sleeper.pid}-${liveFt}-serial-broker-feed1234.json`);
+        const corruptLegacyBuildLock = path.join(buildLocksDir, `${sleeper.pid}-${liveFt}.json`);
+        const corruptLegacyPluginLock = path.join(pluginLocksDir, `${sleeper.pid}-${liveFt}.json`);
         const deadNewLock = path.join(buildLocksDir, '999999-111111111111111111-build-00112233.json');
         const unparseableLock = path.join(buildLocksDir, 'not-a-lock.json');
 
         fs.writeFileSync(buildLockNew, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, kind: 'build', command: 'pio run' }));
         fs.writeFileSync(shellLockNew, '{corrupt'); // filename-fallback must still parse pid, ft, kind=shell
-        fs.writeFileSync(pluginLockLegacy, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'monitor' }));
+        fs.writeFileSync(pluginLockNew, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'serial-broker', nonce: 'cafe1234' }));
+        fs.writeFileSync(corruptBrokerPluginLock, '{corrupt'); // plugin scope serial-broker filename fallback must still parse
+        fs.writeFileSync(corruptLegacyBuildLock, '{corrupt'); // retired legacy <pid>-<ft>.json must fail closed
+        fs.writeFileSync(corruptLegacyPluginLock, '{corrupt'); // retired legacy <pid>-<ft>.json must fail closed
         fs.writeFileSync(deadNewLock, '{corrupt');
         fs.writeFileSync(unparseableLock, '{corrupt');
 
@@ -77,16 +84,30 @@ registerOrderedTests(test, [
         assert.equal(metaNew.startFileTimeUtc, liveFt);
         assert.equal(metaNew.kind, 'shell');
 
+        const metaBrokerFallback = extractLockMetadataFromFile(corruptBrokerPluginLock, path.basename(corruptBrokerPluginLock), { scope: 'plugin' });
+        assert.equal(metaBrokerFallback.parseable, true, 'corrupt serial-broker lock filename must fall back parseable=true in plugin scope');
+        assert.equal(metaBrokerFallback.pid, sleeper.pid);
+        assert.equal(metaBrokerFallback.startFileTimeUtc, liveFt);
+        assert.equal(metaBrokerFallback.kind, 'serial-broker');
+        fs.rmSync(corruptBrokerPluginLock, { force: true });
+
+        const metaLegacyBuild = extractLockMetadataFromFile(corruptLegacyBuildLock, path.basename(corruptLegacyBuildLock), { scope: 'builds' });
+        assert.equal(metaLegacyBuild.parseable, false, 'corrupt legacy <pid>-<ft>.json build lock must return parseable=false');
+        const metaLegacyPlugin = extractLockMetadataFromFile(corruptLegacyPluginLock, path.basename(corruptLegacyPluginLock), { scope: 'plugin' });
+        assert.equal(metaLegacyPlugin.parseable, false, 'corrupt legacy <pid>-<ft>.json plugin lock must return parseable=false');
+
         const metaBad = extractLockMetadataFromFile(unparseableLock, path.basename(unparseableLock));
         assert.equal(metaBad.parseable, false);
 
-        // Pure read-only scanLocks must NEVER delete deadNewLock
+        // Pure read-only scanLocks must NEVER delete deadNewLock or unparseable corrupt legacy locks
         const scanRes = await scanLocks(tmpRoot, {
           resolveProcessStartTimes: async () => new Map([[sleeper.pid, liveFt]]),
         });
         assert.equal(scanRes.allLiveLocks.length, 3);
         assert.equal(fs.existsSync(deadNewLock), true, 'scanLocks must be pure read-only and never delete dead locks');
         assert.equal(fs.existsSync(unparseableLock), true);
+        assert.equal(fs.existsSync(corruptLegacyBuildLock), true);
+        assert.equal(fs.existsSync(corruptLegacyPluginLock), true);
 
         // End-to-end unmocked scanLocks (via query-locks.ps1) (Q6)
         const liveScanRes = await scanLocks(tmpRoot, { psDir, dataDir: tmpRoot });
@@ -101,7 +122,7 @@ registerOrderedTests(test, [
         assert.equal(failClosedScan.allLiveLocks[0].unverified, true);
         assert.match(formatLockConflict(failClosedScan.allLiveLocks[0], 'delete build'), /\[unverified: access denied\]/);
 
-        // Explicit pruneDeadLocks under AccessDenied still preserves AccessDenied & unparseable locks, only deletes confirmed dead
+        // Explicit pruneDeadLocks under AccessDenied still preserves AccessDenied & unparseable/legacy-corrupt locks, only deletes confirmed dead
         const pruneUnderAd = await pruneDeadLocks(tmpRoot, {
           resolveProcessStartTimes: async () => new Map([[sleeper.pid, { alive: true, unverified: true, startFileTimeUtc: null }]]),
         });
@@ -109,6 +130,8 @@ registerOrderedTests(test, [
         assert.equal(fs.existsSync(deadNewLock), false);
         assert.equal(fs.existsSync(buildLockNew), true);
         assert.equal(fs.existsSync(unparseableLock), true);
+        assert.equal(fs.existsSync(corruptLegacyBuildLock), true, 'Corrupt legacy <pid>-<ft>.json build lock must never be auto-pruned');
+        assert.equal(fs.existsSync(corruptLegacyPluginLock), true, 'Corrupt legacy <pid>-<ft>.json plugin lock must never be auto-pruned');
       } finally {
         sleeper?.kill();
         deleteDirectorySafe(tmpRoot);
@@ -185,7 +208,7 @@ registerOrderedTests(test, [
         const locksDir = path.join(ramBuildDir, '.build-locks');
         fs.mkdirSync(locksDir, { recursive: true });
         const liveLockPath = path.join(locksDir, `${sleeper.pid}-${liveFt}-build-a1b2c3d4.json`);
-        const badJsonDead = path.join(locksDir, '999999-111111111111111111.json');
+        const badJsonDead = path.join(locksDir, '999999-111111111111111111-build-22334455.json');
         const unparseable = path.join(locksDir, 'unparseable.json');
         fs.writeFileSync(liveLockPath, JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, kind: 'build', command: 'pio run' }));
         fs.writeFileSync(badJsonDead, '{corrupt');
@@ -256,8 +279,8 @@ registerOrderedTests(test, [
               observedPendingDuringScan = Boolean(cfg.pendingJob && cfg.pendingJob.action);
               fs.mkdirSync(racePluginLocksDir, { recursive: true });
               fs.writeFileSync(
-                path.join(racePluginLocksDir, `${sleeper.pid}-${liveFt}.json`),
-                JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'monitor', reason: 'rfc2217://127.0.0.1:3030' })
+                path.join(racePluginLocksDir, `${sleeper.pid}-${liveFt}-serial-broker-dead1122.json`),
+                JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'serial-broker', nonce: 'dead1122', reason: 'rfc2217://127.0.0.1:3030' })
               );
             }
             const m = new Map();
@@ -310,8 +333,8 @@ registerOrderedTests(test, [
 
         // Check-after-publish TOCTOU
         fs.writeFileSync(
-          path.join(smLocks, `${sleeper.pid}-${liveFt}.json`),
-          JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'monitor', reason: 'rfc2217://127.0.0.1:3030' })
+          path.join(smLocks, `${sleeper.pid}-${liveFt}-serial-broker-a1b2c3d4.json`),
+          JSON.stringify({ pid: sleeper.pid, startFileTimeUtc: liveFt, plugin: 'serial-monitor', kind: 'serial-broker', nonce: 'a1b2c3d4', reason: 'rfc2217://127.0.0.1:3030' })
         );
         injectRaceOnScan = true;
         const raceMove = await fx.apiPost('/api/action', { action: 'apply-settings', build: { rootSubfolder: 'raced' } });
@@ -529,7 +552,7 @@ registerOrderedTests(test, [
       }
 
       for (const aclShape of [
-        { compliant: false, reasons: ['ACL drift on R:\\temp'], issues: ['ACL drift on R:\\temp'] },
+        { compliant: false, reasons: ['ACL drift on R:\\temp'] },
         { compliant: false, reasons: ['Fallback reasons-only drift'] },
       ]) {
         let fxDrift = null;

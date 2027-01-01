@@ -53,6 +53,8 @@ function New-SyntheticProvisionerDir {
     }
     $sharedSafeDel = Join-Path $effRepoRoot 'shared\ps\SafeDelete.ps1'
     [System.IO.File]::WriteAllBytes((Join-Path $libDst 'SafeDelete.ps1'), [System.IO.File]::ReadAllBytes($sharedSafeDel))
+    $sharedPsPrim = Join-Path $effRepoRoot 'shared\ps\PsPrimitives.ps1'
+    [System.IO.File]::WriteAllBytes((Join-Path $libDst 'PsPrimitives.ps1'), [System.IO.File]::ReadAllBytes($sharedPsPrim))
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     if ($null -ne $MetaOverride) {
@@ -84,6 +86,7 @@ function New-SyntheticProvisionerDir {
             'lib/AimSelfUpdate.ps1',
             'lib/AimTrust.ps1',
             'lib/AimVolume.ps1',
+            'lib/PsPrimitives.ps1',
             'lib/SafeDelete.ps1',
             'manifest-meta.json',
             'trusted-aim-releases.json'
@@ -149,6 +152,7 @@ function New-SyntheticProvisionerZipBytes {
         'lib/AimSelfUpdate.ps1',
         'lib/AimTrust.ps1',
         'lib/AimVolume.ps1',
+        'lib/PsPrimitives.ps1',
         'lib/SafeDelete.ps1',
         'manifest-meta.json',
         'trusted-aim-releases.json'
@@ -169,6 +173,9 @@ function New-SyntheticProvisionerZipBytes {
                 }
                 elseif ($rp -eq 'lib/SafeDelete.ps1') {
                     [System.IO.File]::ReadAllBytes((Join-Path $effRepoRoot 'shared\ps\SafeDelete.ps1'))
+                }
+                elseif ($rp -eq 'lib/PsPrimitives.ps1') {
+                    [System.IO.File]::ReadAllBytes((Join-Path $effRepoRoot 'shared\ps\PsPrimitives.ps1'))
                 }
                 else {
                     [System.IO.File]::ReadAllBytes((Join-Path $effProvDir ($rp -replace '/', '\')))

@@ -4,7 +4,7 @@ import { DOCK_JOB_AUTOCLOSE_MS, COMPACT_SUCCESS_AUTOCLOSE_MS } from './state.js'
  * Cached RAM Build Side Pane — Floating Dock, View Locking, Job Popover & Operation Runner.
  */
 
-export function formatJobTitle(action, fallback = 'Running Operation') {
+function formatJobTitle(action, fallback = 'Running Operation') {
   const raw = String(action || '').trim();
   if (!raw || raw === 'job') return fallback;
   const norm = raw.toLowerCase().replace(/[^a-z0-9]/g, '');

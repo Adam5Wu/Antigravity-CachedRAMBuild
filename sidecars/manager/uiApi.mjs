@@ -18,7 +18,7 @@ import {
   validateTestRunDir,
 } from './fsSafe.mjs';
 
-export const MAX_STREAM_WAIT_MS = 15000;
+const MAX_STREAM_WAIT_MS = 15000;
 
 function computeSafeInitialDir(rawCurrentPath) {
   if (rawCurrentPath === undefined || rawCurrentPath === null) return '';

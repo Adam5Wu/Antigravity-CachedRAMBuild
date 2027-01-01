@@ -1130,6 +1130,7 @@ registerOrderedTests(test, [
       try {
         const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
         const toolsDir = path.join(REPO_ROOT, 'tools');
+        const psPrimitivesPath = path.join(REPO_ROOT, 'shared', 'ps', 'PsPrimitives.ps1');
         const aimRoCommonPath = path.join(REPO_ROOT, 'provisioner', 'lib', 'AimReadOnlyCommon.ps1');
         const aimDiscoveryPath = path.join(REPO_ROOT, 'provisioner', 'lib', 'AimDiscovery.ps1');
 
@@ -1167,6 +1168,7 @@ registerOrderedTests(test, [
         };
         const artifactPath = path.join(ramRoot, 'rambuild', 'builds', 'artifact.bin');
         const combinedCmd = `
+          . '${psPrimitivesPath.replace(/'/g, "''")}'
           . '${aimRoCommonPath.replace(/'/g, "''")}'
           . '${aimDiscoveryPath.replace(/'/g, "''")}'
           $cases = '${JSON.stringify(pfroCases).replace(/'/g, "''")}' | ConvertFrom-Json

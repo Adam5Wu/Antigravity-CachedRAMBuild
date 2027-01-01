@@ -525,7 +525,7 @@ registerOrderedTests(test, [
     assert.equal(localZipRes.isPinned, false);
     assert.equal(localZipRes.installerPath, path.resolve(localZipPath));
 
-    const localCabRes = await unitInst.acquireAimInstaller(localCabPath);
+    const localCabRes = await unitInst.acquireAimInstaller({ aimSource: 'local', localInstallerPath: localCabPath });
     assert.equal(localCabRes.source, 'local');
     assert.equal(localCabRes.isPinned, false);
     await assert.rejects(() => unitInst.acquireAimInstaller({ aimSource: 'local', localInstallerPath: localBadPath }), /\.zip.*\.cab/i);
@@ -808,6 +808,7 @@ registerOrderedTests(test, [
     for (const ro of ['AimReadOnlyCommon.ps1', 'AimDiscovery.ps1', 'AimTrust.ps1']) {
       fs.copyFileSync(path.join(REPO_ROOT, 'provisioner', 'lib', ro), path.join(authDir, 'lib', ro));
     }
+    fs.copyFileSync(path.join(REPO_ROOT, 'shared', 'ps', 'PsPrimitives.ps1'), path.join(authDir, 'lib', 'PsPrimitives.ps1'));
     fs.writeFileSync(
       path.join(dataDir, 'advisory-catalog.json'),
       JSON.stringify({ checkedAt: Date.now(), latestTag: 'v3.1.0', schemaVersion: 1, catalog: normAdvNewer })

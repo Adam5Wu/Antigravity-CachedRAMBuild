@@ -272,43 +272,6 @@ function Test-ZipEntrySafePath {
     return $candidate
 }
 
-function Assert-SafeOptionalTempRelPath {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [AllowNull()]
-        [string]$TempRelPath = ''
-    )
-
-    if ([string]::IsNullOrWhiteSpace($TempRelPath)) {
-        return ''
-    }
-
-    if ($TempRelPath -match '[\x00-\x1F<>:"|?*]') {
-        throw "Invalid -TempRelPath '${TempRelPath}': contains forbidden control or path characters."
-    }
-    if ($TempRelPath.StartsWith('\') -or $TempRelPath.StartsWith('/') -or $TempRelPath.EndsWith('\') -or $TempRelPath.EndsWith('/')) {
-        throw "Invalid -TempRelPath '${TempRelPath}': leading or trailing slashes are forbidden."
-    }
-    if ($TempRelPath.StartsWith('-')) {
-        throw "Invalid -TempRelPath '${TempRelPath}': leading '-' is forbidden."
-    }
-
-    $norm = $TempRelPath -replace '/', '\'
-    $segments = $norm.Split([char[]]@('\'), [System.StringSplitOptions]::None)
-    foreach ($seg in $segments) {
-        if ([string]::IsNullOrWhiteSpace($seg) -or $seg -eq '.' -or $seg -eq '..') {
-            throw "Invalid -TempRelPath '${TempRelPath}': empty, '.' or '..' path segments are forbidden."
-        }
-        if ($seg.StartsWith('-')) {
-            throw "Invalid -TempRelPath '${TempRelPath}': segment '${seg}' must not start with '-'."
-        }
-    }
-
-    return $norm
-}
-
 # ==============================================================================
 # Provisioner Active Mutex Helpers
 # ==============================================================================
@@ -457,7 +420,6 @@ function Test-IsProgramFilesSubpath {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
-        [Alias('Candidate')]
         [AllowEmptyString()]
         [AllowNull()]
         [string]$Path = ''
