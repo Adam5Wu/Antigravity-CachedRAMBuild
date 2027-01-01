@@ -2162,15 +2162,21 @@ registerOrderedTests(test, [
   {
     name: '15. tests/ facility UI & scanner: scanner.mjs testsBytes/unlockedTestsBytes/otherBytes, modals.js hasActiveVolumeLock & render.js #seg-tests/badge',
     fn: async (t) => {
-      // 15a. HTML DOM checks for #seg-worktrees, #seg-tests and #test-locks-badge
+      // 15a. HTML DOM checks for #seg-worktrees, #seg-tests, #volume-identity-badge, #unmounted-status-badge & #settings-ownership-badge (and removal of #test-locks-badge)
       const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'manager', 'index.html'), 'utf8');
       const dom = parseHtmlDom(indexHtml);
       const segWorktreesDom = dom.getById('seg-worktrees');
       const segTestsDom = dom.getById('seg-tests');
-      const badgeDom = dom.getById('test-locks-badge');
+      const volBadgeDom = dom.getById('volume-identity-badge');
+      const unmountedBadgeDom = dom.getById('unmounted-status-badge');
+      const settingsOwnerBadgeDom = dom.getById('settings-ownership-badge');
       assert.ok(segWorktreesDom && segWorktreesDom.classes.has('usage-seg') && segWorktreesDom.classes.has('worktrees') && segWorktreesDom.classes.has('hidden'));
       assert.ok(segTestsDom && segTestsDom.classes.has('usage-seg') && segTestsDom.classes.has('tests') && segTestsDom.classes.has('hidden'));
-      assert.ok(badgeDom && badgeDom.classes.has('summary-badge') && badgeDom.classes.has('hidden'));
+      assert.ok(volBadgeDom && volBadgeDom.classes.has('summary-badge') && volBadgeDom.classes.has('hidden'));
+      assert.ok(unmountedBadgeDom && unmountedBadgeDom.classes.has('summary-badge') && unmountedBadgeDom.classes.has('warn'));
+      assert.ok(settingsOwnerBadgeDom && settingsOwnerBadgeDom.classes.has('summary-badge') && settingsOwnerBadgeDom.classes.has('hidden'));
+      assert.equal(dom.getById('test-locks-badge'), null, '#test-locks-badge must be removed');
+      assert.equal(dom.getById('inst-subfolder')?.attrs?.placeholder, 'blank = drive root');
 
       // 15b. scanner.mjs unit check for testsBytes, unlockedTestsBytes, testLocks, hasUnresolvedTestLocks & otherBytes deduction
       const scanRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-scan-tests-'));
@@ -2376,16 +2382,25 @@ registerOrderedTests(test, [
       assert.equal(G.hasActiveVolumeLock({ builds: [], plugins: [], testLocks: [] }), false);
       assert.equal(G.hasActiveVolumeLock({ builds: [], plugins: [], testLocks: [{ pid: 4242, project: 'esp' }] }), true);
 
-      // Unlocked testsBytes > 0 -> #seg-tests visible, Test Runs legend rendered, badge hidden, #btn-clear-caches enabled
+      // Unlocked testsBytes > 0 -> #seg-tests visible, Test Runs legend rendered, header badges hidden, #volume-identity-badge shown, #btn-clear-caches enabled
       assert.equal(h.getEl('seg-tests').classList.contains('hidden'), false);
-      assert.equal(h.getEl('test-locks-badge').classList.contains('hidden'), true);
+      assert.equal(h.getEl('status-badge').classList.contains('hidden'), true);
+      assert.equal(h.getEl('ownership-badge').classList.contains('hidden'), true);
+      assert.equal(h.getEl('volume-identity-badge').classList.contains('hidden'), false);
+      assert.equal(h.getEl('volume-identity-badge').textContent, 'Managed (R:\\)');
+      assert.equal(h.getEl('volume-identity-badge').classList.contains('live'), true);
       assert.equal(h.getEl('usage-legend').children.some((item) => item.children?.[1]?.textContent?.startsWith('Test Runs: ')), true);
       assert.equal(h.getEl('btn-clear-caches').disabled, false);
 
-      // Active test lock + 0 testsBytes -> #seg-tests hidden, Test Runs legend still shown, badge & tooltip shown
+      // Active test lock + 0 testsBytes + adopted custom rootSubfolder -> #seg-tests hidden, Test Runs legend still shown, #volume-identity-badge shows subfolder, #btn-clear-caches disabled
       await h.pushStream({
         ...h.getSnap(),
         seq: 2,
+        config: {
+          ...h.getSnap().config,
+          ownershipMode: 'adopted',
+          build: { ...(h.getSnap().config.build || {}), rootSubfolder: 'blah' },
+        },
         scan: {
           ...h.getSnap().scan,
           testsBytes: 0,
@@ -2395,16 +2410,52 @@ registerOrderedTests(test, [
         },
       });
       assert.equal(h.getEl('seg-tests').classList.contains('hidden'), true);
-      assert.equal(h.getEl('test-locks-badge').classList.contains('hidden'), false);
-      assert.equal(h.getEl('test-locks-badge').textContent, '1 test run active');
-      assert.equal(h.getEl('test-locks-badge').title, 'esp-remote-serial (PID 4242)');
+      assert.equal(h.getEl('volume-identity-badge').textContent, 'Adopted (R:\\blah\\)');
+      assert.equal(h.getEl('volume-identity-badge').classList.contains('info'), true);
+      assert.match(h.getEl('volume-identity-badge').title, /full R:\\ volume/);
       assert.equal(h.getEl('usage-legend').children.some((item) => item.children?.[1]?.textContent === 'Test Runs: 0.0 MB'), true);
       assert.equal(h.getEl('btn-clear-caches').disabled, true);
 
-      // Multiple test locks + unverified tooltip
+      // Unmounted & Rebuilding & Dormant header/card badge rules
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 2.2,
+        config: {
+          ...h.getSnap().config,
+          state: 'unmounted',
+          ownershipMode: 'adopted',
+          build: { ...(h.getSnap().config.build || {}), rootSubfolder: 'blah' },
+        },
+      });
+      assert.equal(h.getEl('status-badge').classList.contains('hidden'), false);
+      assert.equal(h.getEl('status-badge').textContent, 'Unmounted');
+      assert.equal(h.getEl('ownership-badge').classList.contains('hidden'), true);
+      assert.equal(h.getEl('unmounted-status-badge').textContent, 'Offline (R:\\blah\\)');
+
+      await h.pushStream({
+        ...h.getSnap(),
+        seq: 2.4,
+        config: {
+          ...h.getSnap().config,
+          state: 'rebuilding',
+          ownershipMode: 'managed',
+          build: { ...(h.getSnap().config.build || {}), rootSubfolder: '' },
+        },
+      });
+      assert.equal(h.getEl('status-badge').textContent, 'Rebuilding…');
+      assert.equal(h.getEl('ownership-badge').classList.contains('hidden'), false);
+      assert.equal(h.getEl('ownership-badge').textContent, 'Managed');
+
+      // Restore active managed state for subsequent lock checks
       await h.pushStream({
         ...h.getSnap(),
         seq: 3,
+        config: {
+          ...h.getSnap().config,
+          state: 'active',
+          ownershipMode: 'managed',
+          build: { ...(h.getSnap().config.build || {}), rootSubfolder: '' },
+        },
         scan: {
           ...h.getSnap().scan,
           testsBytes: 2048,
@@ -2416,12 +2467,15 @@ registerOrderedTests(test, [
           ],
         },
       });
-      assert.equal(h.getEl('test-locks-badge').textContent, '2 test runs active');
-      assert.equal(h.getEl('test-locks-badge').title, 'esp-remote-serial (PID 4242)\nzw-scanner (PID 5353) [unverified]');
+      assert.equal(h.getEl('status-badge').classList.contains('hidden'), true);
+      assert.equal(h.getEl('ownership-badge').classList.contains('hidden'), true);
+      assert.equal(h.getEl('volume-identity-badge').textContent, 'Managed (R:\\)');
       assert.equal(h.getEl('btn-clear-caches').disabled, true, 'hasUnresolvedTestLocks must keep #btn-clear-caches disabled when compiler/temp bytes are 0');
 
       // Drive-letter change blocked by testLocks via hasActiveVolumeLock -> #rebuild-lock-blocker & #btn-confirm-rebuild disabled
       await h.getEl('btn-settings').dispatch('click');
+      assert.equal(h.getEl('settings-ownership-badge').classList.contains('hidden'), false);
+      assert.equal(h.getEl('settings-ownership-badge').textContent, 'Managed');
       h.getEl('set-drive').value = 'S';
       await h.getEl('set-drive').dispatch('change');
       await h.getEl('btn-settings-apply').dispatch('click');
@@ -2978,7 +3032,7 @@ registerOrderedTests(test, [
           .map((c) => c.textContent);
       };
 
-      assert.equal(h.getEl('test-locks-badge').textContent, '1 active · 1 pinned');
+      assert.equal(h.getEl('volume-identity-badge').textContent, 'Managed (R:\\)');
       const testRows = h.getEl('tests-list').children;
       assert.deepEqual(badgeText(testRows[0]), ['Running…']);
       assert.deepEqual(badgeText(testRows[1]), ['Pinned']);
@@ -3086,7 +3140,7 @@ registerOrderedTests(test, [
       assert.match(hEmb.toggleAuxPaneCalls[0].uri, /^file:\/\/\/R:\/builds\/RepoA\/wt1\/Manual-Build-Guide\.md$/);
       hEmb.destroy();
 
-      // #test-locks-badge & #rebuild-modal with pin-only & hasUnresolvedTestLocks states
+      // #rebuild-modal with pin-only & hasUnresolvedTestLocks states
       await h.pushStream({
         ...baseSnap,
         seq: 10,
@@ -3095,7 +3149,7 @@ registerOrderedTests(test, [
           testLocks: [{ pid: null, kind: 'pin', project: 'PinOnly', userKey: 'u1', runDir: 'pin-dir', pinned: true, running: false }],
         },
       });
-      assert.equal(h.getEl('test-locks-badge').textContent, '1 test run pinned');
+      assert.equal(h.getEl('status-badge').classList.contains('hidden'), true);
       await h.getEl('btn-settings').dispatch('click');
       h.getEl('set-drive').value = 'Q';
       await h.getEl('set-drive').dispatch('change');

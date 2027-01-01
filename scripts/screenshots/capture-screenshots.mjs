@@ -160,7 +160,9 @@ async function main() {
             document.querySelector('#tests-list [data-role="pin"].is-countdown .test-pin-idle-label')?.textContent?.trim() || '';
           const pinnedBtnText =
             document.querySelector('#tests-list [data-role="pin"].is-pinned .test-pin-idle-label')?.textContent?.trim() || '';
-          const testLocksBadgeText = document.getElementById('test-locks-badge')?.textContent?.trim() || '';
+          const statusBadgeHidden = Boolean(document.getElementById('status-badge')?.classList.contains('hidden'));
+          const ownerBadgeHidden = Boolean(document.getElementById('ownership-badge')?.classList.contains('hidden'));
+          const volumeIdentityText = document.getElementById('volume-identity-badge')?.textContent?.trim() || '';
           const overflow = document.documentElement.scrollWidth > window.innerWidth;
           return {
             panelVersion,
@@ -177,7 +179,9 @@ async function main() {
             buildsText,
             countdownText,
             pinnedBtnText,
-            testLocksBadgeText,
+            statusBadgeHidden,
+            ownerBadgeHidden,
+            volumeIdentityText,
             overflow,
           };
         });
@@ -196,7 +200,9 @@ async function main() {
         assert.ok(info.legendText.includes('Test Runs'), `${theme}: legend missing Test Runs`);
         assert.equal(info.countdownText, '05:42', `${theme}: expected deterministic 05:42 countdown`);
         assert.equal(info.pinnedBtnText, 'Pinned', `${theme}: expected Pinned button state`);
-        assert.equal(info.testLocksBadgeText, '1 active · 1 pinned', `${theme}: expected mixed test locks badge`);
+        assert.equal(info.statusBadgeHidden, true, `${theme}: #status-badge must be hidden on active dashboard`);
+        assert.equal(info.ownerBadgeHidden, true, `${theme}: #ownership-badge must be hidden on active dashboard`);
+        assert.equal(info.volumeIdentityText, 'Managed (R:\\)', `${theme}: expected volume identity badge`);
         for (const proj of ['firmware-app', 'sensor-lib', 'rust-cli', 'old-demo']) {
           assert.ok(info.buildsText.includes(proj), `${theme}: missing expected build ${proj}`);
         }
@@ -232,6 +238,8 @@ async function main() {
           const aclWarnHidden = Boolean(document.getElementById('acl-drift-warn')?.classList.contains('hidden'));
           const elevHidden = Boolean(document.getElementById('elev-compat-banner')?.classList.contains('hidden'));
           const manualReadmeRemoved = document.getElementById('set-manual-readme') === null;
+          const settingsOwnerText = document.getElementById('settings-ownership-badge')?.textContent?.trim() || '';
+          const settingsOwnerHidden = Boolean(document.getElementById('settings-ownership-badge')?.classList.contains('hidden'));
           const overflow = document.documentElement.scrollWidth > window.innerWidth;
           return {
             panelVersion,
@@ -243,6 +251,8 @@ async function main() {
             aclWarnHidden,
             elevHidden,
             manualReadmeRemoved,
+            settingsOwnerText,
+            settingsOwnerHidden,
             overflow,
           };
         });
@@ -255,6 +265,8 @@ async function main() {
         assert.equal(info.aclWarnHidden, true, `${theme}: #acl-drift-warn must be hidden`);
         assert.equal(info.elevHidden, true, `${theme}: #elev-compat-banner must be hidden`);
         assert.equal(info.manualReadmeRemoved, true, `${theme}: #set-manual-readme must be removed`);
+        assert.equal(info.settingsOwnerHidden, false, `${theme}: #settings-ownership-badge must be visible in settings`);
+        assert.equal(info.settingsOwnerText, 'Managed', `${theme}: expected Managed parity badge in settings`);
         assert.equal(info.overflow, false, `${theme}: settings horizontal overflow detected`);
       },
     });

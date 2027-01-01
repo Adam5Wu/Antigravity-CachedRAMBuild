@@ -13,6 +13,36 @@ function formatCountdownMmSs(remainingMs) {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function formatRamRootDisplay(cfg) {
+  const dl = String(cfg?.volume?.driveLetter || '').trim().toUpperCase() || '?';
+  const sub = String(cfg?.build?.rootSubfolder || '').trim().replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
+  return {
+    driveLetter: dl,
+    subfolder: sub,
+    hasSubfolder: sub.length > 0,
+    ramRoot: sub ? `${dl}:\\${sub}\\` : `${dl}:\\`,
+  };
+}
+
+function applyOwnershipBadge(el, cfg, { includePath = false } = {}) {
+  if (!el) return;
+  const isAdopted = cfg?.ownershipMode === 'adopted';
+  const modeLabel = isAdopted ? 'Adopted' : 'Managed';
+  const { driveLetter, hasSubfolder, ramRoot } = formatRamRootDisplay(cfg);
+  el.className = `summary-badge ${isAdopted ? 'info' : 'live'}`;
+  if (includePath) {
+    el.classList.add('volume-identity-badge');
+    el.textContent = `${modeLabel} (${ramRoot})`;
+    el.title = hasSubfolder
+      ? `CRB root: ${ramRoot} · usage covers full ${driveLetter}:\\ volume`
+      : `${modeLabel} RAMDisk at ${ramRoot}`;
+  } else {
+    el.textContent = modeLabel;
+    el.title = isAdopted ? 'Adopted RAMDisk (safe mode)' : 'Managed RAMDisk';
+  }
+  el.classList.remove('hidden');
+}
+
 export function createRenderController(state, dock, modals, settings) {
   const { doc, $, ui, env, win, now, apiPostJson, handleTwoClickConfirm } = state;
   const {
@@ -506,6 +536,8 @@ export function createRenderController(state, dock, modals, settings) {
     const freeB = Number(scan.freeBytes || 0);
     const testLocks = Array.isArray(scan.testLocks) ? scan.testLocks : [];
 
+    applyOwnershipBadge($('volume-identity-badge'), snap.config, { includePath: true });
+
     $('usage-summary-text').textContent = `${formatBytesMB(scan.usedBytes)} / ${formatBytesMB(scan.totalBytes)}`;
     const pct = (b) => `${Math.max(0, Math.min(100, (b / total) * 100)).toFixed(2)}%`;
 
@@ -525,35 +557,6 @@ export function createRenderController(state, dock, modals, settings) {
     }
     $('seg-other').style.width = pct(otherB);
     $('seg-other').classList.toggle('hidden', otherB <= 0);
-
-    const testLocksBadge = $('test-locks-badge');
-    if (testLocksBadge) {
-      if (testLocks.length > 0) {
-        const runningLocks = testLocks.filter((tl) => !tl.pinned);
-        const pinnedLocks = testLocks.filter((tl) => Boolean(tl.pinned));
-        if (runningLocks.length > 0 && pinnedLocks.length > 0) {
-          testLocksBadge.textContent = `${runningLocks.length} active · ${pinnedLocks.length} pinned`;
-        } else if (runningLocks.length > 0) {
-          testLocksBadge.textContent =
-            runningLocks.length === 1 ? '1 test run active' : `${runningLocks.length} test runs active`;
-        } else {
-          testLocksBadge.textContent =
-            pinnedLocks.length === 1 ? '1 test run pinned' : `${pinnedLocks.length} test runs pinned`;
-        }
-        testLocksBadge.title = testLocks
-          .map((tl) =>
-            tl.pinned
-              ? `${tl.project || tl.runDir || 'test'} (pinned${tl.pinnedAt ? ` · ${tl.pinnedAt}` : ''})`
-              : `${tl.project || 'test'} (PID ${tl.pid || '?'})${tl.unverified ? ' [unverified]' : ''}`
-          )
-          .join('\n');
-        testLocksBadge.classList.remove('hidden');
-      } else {
-        testLocksBadge.textContent = '';
-        testLocksBadge.title = '';
-        testLocksBadge.classList.add('hidden');
-      }
-    }
 
     const legend = $('usage-legend');
     legend.innerHTML = '';
@@ -1062,32 +1065,30 @@ export function createRenderController(state, dock, modals, settings) {
 
     const statusBadge = $('status-badge');
     const ownerBadge = $('ownership-badge');
-    statusBadge.className = 'summary-badge';
-    statusBadge.classList.remove('hidden');
+    statusBadge.className = 'summary-badge hidden';
     ownerBadge.className = 'summary-badge hidden';
 
     if (cfg.state === 'active') {
-      statusBadge.textContent = `Active · ${cfg.volume.driveLetter}:\\`;
-      statusBadge.classList.add('live');
-      ownerBadge.textContent = cfg.ownershipMode === 'adopted' ? 'Adopted' : 'Managed';
-      ownerBadge.classList.remove('hidden');
-      ownerBadge.classList.add(cfg.ownershipMode === 'adopted' ? 'info' : 'live');
+      statusBadge.textContent = '';
+      ownerBadge.textContent = '';
     } else if (cfg.state === 'unmounted') {
-      statusBadge.textContent = `Unmounted · ${cfg.volume.driveLetter || '?'}:\\`;
+      statusBadge.textContent = 'Unmounted';
       statusBadge.classList.add('warn');
+      statusBadge.classList.remove('hidden');
     } else if (cfg.state === 'reboot_required') {
       statusBadge.textContent = 'Reboot Required';
       statusBadge.classList.add('warn');
+      statusBadge.classList.remove('hidden');
     } else if (cfg.state === 'provisioning' || cfg.state === 'rebuilding') {
       statusBadge.textContent = cfg.state === 'rebuilding' ? 'Rebuilding…' : 'Provisioning…';
       statusBadge.classList.add('info');
+      statusBadge.classList.remove('hidden');
       if (cfg.state === 'rebuilding' && cfg.ownershipMode) {
-        ownerBadge.textContent = cfg.ownershipMode === 'adopted' ? 'Adopted' : 'Managed';
-        ownerBadge.classList.remove('hidden');
-        ownerBadge.classList.add(cfg.ownershipMode === 'adopted' ? 'info' : 'live');
+        applyOwnershipBadge(ownerBadge, cfg, { includePath: false });
       }
     } else {
       statusBadge.textContent = 'Dormant';
+      statusBadge.classList.remove('hidden');
     }
 
     if (!ui.initialized) {
@@ -1139,6 +1140,7 @@ export function createRenderController(state, dock, modals, settings) {
 
     if (ui.settingsOpen) {
       stopTestCountdownTicker();
+      applyOwnershipBadge($('settings-ownership-badge'), cfg, { includePath: false });
       populateSettingsFromSnapshot(snap, false);
       if (ui.rebuildConfirmOpen) {
         refreshRebuildModalLocks(snap);
@@ -1153,6 +1155,14 @@ export function createRenderController(state, dock, modals, settings) {
     } else if (showUnmountedRecovery) {
       stopTestCountdownTicker();
       const isAdopted = cfg.ownershipMode === 'adopted';
+      const unmountedBadge = $('unmounted-status-badge');
+      if (unmountedBadge) {
+        const { ramRoot, hasSubfolder, driveLetter } = formatRamRootDisplay(cfg);
+        unmountedBadge.textContent = `Offline (${ramRoot})`;
+        unmountedBadge.title = hasSubfolder
+          ? `Configured CRB root: ${ramRoot} (${driveLetter}:\\ offline)`
+          : `Configured drive ${ramRoot} is offline`;
+      }
       $('unmounted-diag').textContent = showTransientFallback
         ? `RAMDisk state is '${cfg.state}' with no active job running. Click Recheck Volume, Open Settings, or Return to Dormant to recover.`
         : `Configured drive ${cfg.volume.driveLetter || '?'}:\\ is currently offline or missing.`;

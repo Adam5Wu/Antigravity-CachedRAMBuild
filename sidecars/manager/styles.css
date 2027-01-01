@@ -176,6 +176,14 @@ html, body {
   gap: 8px;
 }
 
+.card-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
 .card-title {
   font-size: 12.5px;
   font-weight: 600;
@@ -186,6 +194,17 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.card-title-group .card-title {
+  flex-shrink: 0;
+}
+
+.summary-badge.volume-identity-badge {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .card-header-meta {

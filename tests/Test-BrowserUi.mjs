@@ -453,6 +453,10 @@ registerOrderedTests(test, [
               await page.goto(boot.baseUrl);
               await page.waitForSelector('#view-unmounted', { visible: true });
               await page.waitForSelector('#unmounted-adopted-actions', { visible: true });
+              assert.equal(await page.isVisible('#status-badge'), true);
+              assert.equal(await page.getText('#status-badge'), 'Unmounted');
+              assert.equal(await page.isVisible('#ownership-badge'), false);
+              assert.equal(await page.getText('#unmounted-status-badge'), `Offline (${testDriveLetter}:\\)`);
 
               await page.evaluate(async () => {
                 const G = window.__CRB_UI__?.crbUi;
@@ -557,9 +561,10 @@ registerOrderedTests(test, [
               assert.equal(await page.isVisible('#btn-prune-orphans'), true);
               assert.equal(await page.isVisible('#seg-tests'), true);
               assert.match(await page.getText('#usage-legend'), /Test Runs:/);
-              assert.equal(await page.isVisible('#test-locks-badge'), true);
-              assert.equal(await page.getText('#test-locks-badge'), '1 test run active');
-              assert.match(await page.getAttr('#test-locks-badge', 'title'), /zw-scanner.*PID 4455/);
+              assert.equal(await page.isVisible('#status-badge'), false);
+              assert.equal(await page.isVisible('#ownership-badge'), false);
+              assert.equal(await page.isVisible('#volume-identity-badge'), true);
+              assert.equal(await page.getText('#volume-identity-badge'), `Adopted (${testDriveLetter}:\\)`);
               assert.equal(await page.getText('#builds-count-badge'), '1');
               assert.equal(await page.getText('#plugins-count-badge'), '1');
               await page.assertNoHorizontalOverflow();
@@ -605,8 +610,7 @@ registerOrderedTests(test, [
                 });
               });
               assert.equal(await page.isDisabled('#btn-clear-caches'), true);
-              assert.equal(await page.getText('#test-locks-badge'), '2 test runs active');
-              assert.match(await page.getAttr('#test-locks-badge', 'title'), /zw-scanner \(PID 4455\) \[unverified\]/);
+              assert.equal(await page.isVisible('#tests-section'), true);
 
               await page.evaluate(async () => {
                 const G = window.__CRB_UI__?.crbUi;
@@ -628,12 +632,13 @@ registerOrderedTests(test, [
               });
               assert.equal(await page.isVisible('#seg-tests'), false);
               assert.equal(await page.isVisible('#tests-section'), false);
-              assert.equal(await page.isVisible('#test-locks-badge'), false);
               assert.equal(await page.isDisabled('#btn-clear-caches'), false);
 
               await page.click('#btn-settings');
               await page.waitForSelector('#view-settings', { visible: true });
               await page.waitForSelector('#adopted-lock-banner', { visible: true });
+              assert.equal(await page.isVisible('#settings-ownership-badge'), true);
+              assert.equal(await page.getText('#settings-ownership-badge'), 'Adopted');
               await page.click('#btn-clear-pooled-deps');
               await page.waitFor(() => document.getElementById('btn-clear-pooled-deps')?.classList.contains('armed'), {
                 message: 'clear pooled deps button armed',
@@ -1104,8 +1109,7 @@ registerOrderedTests(test, [
                   },
                 });
               });
-              assert.equal(await page.isVisible('#test-locks-badge'), true);
-              assert.equal(await page.getText('#test-locks-badge'), '1 test run active');
+              assert.equal(await page.isVisible('#status-badge'), false);
               await page.click('#btn-settings');
               await page.waitForSelector('#view-settings', { visible: true });
               await page.selectOption('#set-drive', altDriveLetter);
@@ -1449,11 +1453,14 @@ registerOrderedTests(test, [
                 `Expected initial --pin-progress around 0.5, got ${initialProgress}`,
               );
 
-              // Pin fail-run -> no #dock-job-popover, #test-locks-badge shows '1 test run pinned', Delete stays enabled
+              // Pin fail-run -> no #dock-job-popover, row badge shows 'Pinned', Delete stays enabled
               await page.click('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"] button[data-role="pin"]');
               await waitUntil(
-                async () => (await page.getText('#test-locks-badge')) === '1 test run pinned',
-                { timeoutMs: 4000, pollMs: 50, message: 'pin-test-run must update #test-locks-badge to 1 test run pinned' },
+                async () => {
+                  const txt = await page.getText('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"]');
+                  return txt.includes('Pinned');
+                },
+                { timeoutMs: 4000, pollMs: 50, message: 'pin-test-run must show Pinned on row' },
               );
               assert.equal(await page.isVisible('#dock-job-popover'), false);
               assert.equal(
@@ -1465,8 +1472,11 @@ registerOrderedTests(test, [
               // Unpin back to Failed countdown -> restarts 10:00 timer AND resets --pin-progress to ~1.0 while keeping original finishedAt tooltip
               await page.click('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"] button[data-role="pin"]');
               await waitUntil(
-                async () => (await page.isVisible('#test-locks-badge')) === false,
-                { timeoutMs: 4000, pollMs: 50, message: 'unpin-test-run must clear #test-locks-badge' },
+                async () => {
+                  const txt = await page.getText('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"]');
+                  return txt.includes('Failed');
+                },
+                { timeoutMs: 4000, pollMs: 50, message: 'unpin-test-run must return row to Failed' },
               );
               const unpinnedState = await page.evaluate(() => {
                 const row = document.querySelector('#tests-list .item-row[data-run-dir="FailProj-20261231-010000-aa1122"]');

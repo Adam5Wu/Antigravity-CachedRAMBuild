@@ -137,7 +137,7 @@
             <div class="field-pair">
               <div class="field-row">
                 <label for="inst-subfolder">Root Subfolder</label>
-                <input type="text" id="inst-subfolder" placeholder="blank for dedicated root" />
+                <input type="text" id="inst-subfolder" placeholder="blank = drive root" />
               </div>
               <div class="field-row">
                 <label for="inst-ccache-size">ccache Max Size (MB)</label>
@@ -186,9 +186,11 @@
       <section id="view-active" class="view-stack hidden">
         <div class="card">
           <div class="card-header">
-            <span class="card-title">RAMDisk Usage</span>
+            <div class="card-title-group">
+              <span class="card-title">RAMDisk Usage</span>
+              <span id="volume-identity-badge" class="summary-badge volume-identity-badge hidden"></span>
+            </div>
             <div class="card-header-meta">
-              <span id="test-locks-badge" class="summary-badge info hidden"></span>
               <span id="usage-summary-text" class="mono muted-inline"></span>
             </div>
           </div>
@@ -244,7 +246,7 @@
         <div class="card">
           <div class="card-header">
             <span class="card-title">RAMDisk Unmounted</span>
-            <span class="summary-badge warn">Offline</span>
+            <span id="unmounted-status-badge" class="summary-badge warn">Offline</span>
           </div>
           <p id="unmounted-diag" class="muted-note"></p>
           <div id="unmounted-managed-actions" class="btn-row wrap-row hidden">
@@ -305,6 +307,7 @@
         <div id="settings-volume-card" class="card">
           <div class="card-header">
             <span class="card-title">RAMDisk Volume</span>
+            <span id="settings-ownership-badge" class="summary-badge hidden"></span>
           </div>
           <div id="adopted-lock-banner" class="callout info hidden">
             <div>This RAMDisk is in <strong>Adopted</strong> safe mode. Volume resizing/unmounting is locked.</div>
