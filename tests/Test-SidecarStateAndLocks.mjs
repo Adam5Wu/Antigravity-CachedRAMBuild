@@ -1220,7 +1220,7 @@ registerOrderedTests(test, [
   {
     name: '11. P1-1 psWorker detect-env forwarding, mtime/length invalidation, queueTail recycle, fast read-only stop/abort & scanner cold/warm policy',
     fn: async () => {
-      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-p1-1-unit-'));
+      const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crb-p1-1-unit-')));
       const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
       const dataDir = path.join(tmpRoot, 'data');
       const roDir = path.join(tmpRoot, 'ro-lib');
@@ -1518,7 +1518,7 @@ registerOrderedTests(test, [
     fn: async (t) => {
       const { EventEmitter } = await import('node:events');
       const { PassThrough } = await import('node:stream');
-      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-p0-3-scanner-'));
+      const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'crb-p0-3-scanner-')));
       const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
       const dataDir = path.join(tmpRoot, 'data');
       fs.mkdirSync(dataDir, { recursive: true });
