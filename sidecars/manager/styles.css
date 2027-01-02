@@ -1397,3 +1397,47 @@ html, body {
     0 0 18px color-mix(in srgb, var(--agy-warning) 30%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.09);
 }
+
+/* ---------- Initial Loading View ---------- */
+.loading-card {
+  align-items: center;
+  text-align: center;
+  padding: 20px 14px;
+  gap: 10px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.loading-spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 2.5px solid color-mix(in srgb, var(--agy-fg) 18%, transparent);
+  border-top-color: var(--agy-primary);
+  animation: crb-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes crb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.loading-message {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--agy-fg);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.loading-error {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}

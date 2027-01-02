@@ -1723,6 +1723,166 @@ Write-Output 'BOOT_HOOK_ISOLATION_OK'
         Assert-True ($isoChild.Output -match 'BOOT_HOOK_ISOLATION_OK') "Expected BOOT_HOOK_ISOLATION_OK"
     }
 
+    Register-TestCase "12. Get-CrbSystemMemorySizing uses GlobalMemoryStatusEx without Get-CimInstance and falls back cleanly" {
+        $memHappyChild = Invoke-ProvisionerDotSourcedChild @"
+function Get-CimInstance {
+    param([string]`$ClassName, [string]`$Filter='', [string]`$ErrorAction='')
+    throw "GET_CIMINSTANCE_MUST_NOT_BE_CALLED (`$ClassName)"
+}
+`$sizing = Get-CrbSystemMemorySizing
+if (`$sizing.recommendedSizeGB -lt 4 -or `$sizing.recommendedSizeGB -gt 8) {
+    throw "recommendedSizeGB out of [4, 8] bounds: `$(`$sizing.recommendedSizeGB)"
+}
+if (`$sizing.maxStaticSizeGB -lt 1) {
+    throw "maxStaticSizeGB must be >= 1: `$(`$sizing.maxStaticSizeGB)"
+}
+if (`$sizing.totalVisibleMemoryGB -le 0) {
+    throw "totalVisibleMemoryGB must be > 0: `$(`$sizing.totalVisibleMemoryGB)"
+}
+if (-not ('CrbProvDosDeviceQuery' -as [type]) -or `$null -eq [CrbProvDosDeviceQuery].GetMethod('GetMemoryStatus')) {
+    throw 'CrbProvDosDeviceQuery.GetMemoryStatus must be defined after Get-CrbSystemMemorySizing'
+}
+`$ms = [CrbProvDosDeviceQuery]::GetMemoryStatus()
+`$expectedStructSize = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf([type]'CrbProvDosDeviceQuery+MEMORYSTATUSEX')
+if (`$ms.dwLength -ne `$expectedStructSize) {
+    throw "MEMORYSTATUSEX.dwLength mismatch: expected `$expectedStructSize, got `$(`$ms.dwLength)"
+}
+`$expectedTotalGB = [math]::Round([double]`$ms.ullTotalPhys / 1GB, 1)
+if (`$sizing.totalVisibleMemoryGB -ne `$expectedTotalGB) {
+    throw "totalVisibleMemoryGB mismatch: expected `$expectedTotalGB, got `$(`$sizing.totalVisibleMemoryGB)"
+}
+Write-Output 'MEM_HAPPY_OK'
+"@
+        Assert-Equal $memHappyChild.ExitCode 0 "Get-CrbSystemMemorySizing happy-path child failed: $($memHappyChild.Output)"
+        Assert-True ($memHappyChild.Output -match 'MEM_HAPPY_OK') "Expected MEM_HAPPY_OK"
+
+        $psExe = Join-Path $PSHOME 'powershell.exe'
+        $aimRoPath = (Join-Path $provDir 'lib\AimReadOnlyCommon.ps1').Replace("'", "''")
+        $aimDiscPath = (Join-Path $provDir 'lib\AimDiscovery.ps1').Replace("'", "''")
+        $memTestDir = Join-Path $testRoot 'mem_sizing_children'
+        [System.IO.Directory]::CreateDirectory($memTestDir) | Out-Null
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+
+        $absentScript = Join-Path $memTestDir 'test_absent_method.ps1'
+        [System.IO.File]::WriteAllText($absentScript, @"
+`$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CrbProvDosDeviceQuery {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
+}
+'@
+. '$aimRoPath'
+. '$aimDiscPath'
+`$script:cimFallbackCalls = 0
+function Get-CimInstance {
+    param([string]`$ClassName, [string]`$ErrorAction='')
+    `$script:cimFallbackCalls++
+    return [pscustomobject]@{
+        FreeVirtualMemory      = [int64]16777216
+        TotalVisibleMemorySize = [int64]33554432
+    }
+}
+`$res = Get-CrbSystemMemorySizing
+if (`$script:cimFallbackCalls -ne 1) { throw "Expected 1 CIM fallback call, got `$(`$script:cimFallbackCalls)" }
+if (`$res.recommendedSizeGB -ne 8 -or `$res.maxStaticSizeGB -ne 12 -or `$res.totalVisibleMemoryGB -ne 32.0) {
+    throw "Unexpected absent-method fallback sizing: `$(`$res | ConvertTo-Json -Compress)"
+}
+Write-Output 'MEM_ABSENT_FALLBACK_OK'
+"@, $utf8Bom)
+        $absentOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $absentScript 2>&1 | Out-String)
+        Assert-Equal $LASTEXITCODE 0 "Absent-GetMemoryStatus fallback child failed: $absentOut"
+        Assert-True ($absentOut -match 'MEM_ABSENT_FALLBACK_OK') "Expected MEM_ABSENT_FALLBACK_OK: $absentOut"
+
+        $failZeroScript = Join-Path $memTestDir 'test_fail_and_zero.ps1'
+        [System.IO.File]::WriteAllText($failZeroScript, @"
+`$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CrbProvDosDeviceQuery {
+    public static int Mode = 0;
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    public struct MEMORYSTATUSEX {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
+    public static MEMORYSTATUSEX GetMemoryStatus() {
+        if (Mode == 1) {
+            throw new InvalidOperationException("SIMULATED_MEM_FAILURE");
+        }
+        MEMORYSTATUSEX mem = new MEMORYSTATUSEX();
+        mem.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        if (Mode == 0) {
+            mem.ullTotalPhys = 12UL * 1024UL * 1024UL * 1024UL;
+            mem.ullAvailPageFile = 8UL * 1024UL * 1024UL * 1024UL;
+        }
+        return mem;
+    }
+}
+'@
+. '$aimRoPath'
+. '$aimDiscPath'
+
+`$script:cimMode = 'throw'
+`$script:cimCalls = 0
+function Get-CimInstance {
+    param([string]`$ClassName, [string]`$ErrorAction='')
+    `$script:cimCalls++
+    if (`$script:cimMode -eq 'throw') {
+        throw 'GET_CIMINSTANCE_MUST_NOT_BE_CALLED'
+    }
+    if (`$script:cimMode -eq 'null') {
+        return `$null
+    }
+    return [pscustomobject]@{
+        FreeVirtualMemory      = [int64]12582912
+        TotalVisibleMemorySize = [int64]16777216
+    }
+}
+
+[CrbProvDosDeviceQuery]::Mode = 0
+`$rBytes = Get-CrbSystemMemorySizing
+if (`$script:cimCalls -ne 0) { throw "Expected 0 CIM calls for Mode=0, got `$(`$script:cimCalls)" }
+if (`$rBytes.recommendedSizeGB -ne 6 -or `$rBytes.maxStaticSizeGB -ne 6 -or `$rBytes.totalVisibleMemoryGB -ne 12.0) {
+    throw "Unexpected byte-to-GB sizing for Mode=0: `$(`$rBytes | ConvertTo-Json -Compress)"
+}
+
+[CrbProvDosDeviceQuery]::Mode = 1
+`$script:cimMode = 'valid'
+`$rThrow = Get-CrbSystemMemorySizing
+if (`$script:cimCalls -ne 1) { throw "Expected 1 CIM call on throw fallback, got `$(`$script:cimCalls)" }
+if (`$rThrow.recommendedSizeGB -ne 8 -or `$rThrow.maxStaticSizeGB -ne 9 -or `$rThrow.totalVisibleMemoryGB -ne 16.0) {
+    throw "Unexpected throw fallback sizing: `$(`$rThrow | ConvertTo-Json -Compress)"
+}
+
+[CrbProvDosDeviceQuery]::Mode = 2
+`$script:cimMode = 'null'
+`$rZero = Get-CrbSystemMemorySizing -FallbackFreeVirtGB 10
+if (`$script:cimCalls -ne 2) { throw "Expected 2 total CIM calls after zero fallback, got `$(`$script:cimCalls)" }
+if (`$rZero.recommendedSizeGB -ne 4 -or `$rZero.maxStaticSizeGB -ne 7 -or `$rZero.totalVisibleMemoryGB -ne 8) {
+    throw "Unexpected zero fallback sizing: `$(`$rZero | ConvertTo-Json -Compress)"
+}
+Write-Output 'MEM_FAIL_ZERO_OK'
+"@, $utf8Bom)
+        $failZeroOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $failZeroScript 2>&1 | Out-String)
+        Assert-Equal $LASTEXITCODE 0 "Fail/Zero GetMemoryStatus fallback child failed: $failZeroOut"
+        Assert-True ($failZeroOut -match 'MEM_FAIL_ZERO_OK') "Expected MEM_FAIL_ZERO_OK: $failZeroOut"
+    }
+
     Invoke-RegisteredTestCases -Salt 'ProvisionerVolumeAndAcl'
 }
 finally {

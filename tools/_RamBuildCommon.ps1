@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 # Thin backward-compatible facade loading shared + tools\lib\ modules in deterministic order.
 $_crbSharedPsDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\shared\ps"))
 $_crbPsPrimitivesPath = Join-Path $_crbSharedPsDir "PsPrimitives.ps1"
-if ((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbPsPrimitivesPath)) {
+if (((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -or (-not (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue))) -and [System.IO.File]::Exists($_crbPsPrimitivesPath)) {
     . $_crbPsPrimitivesPath
 }
 foreach ($_crbSharedMod in @(

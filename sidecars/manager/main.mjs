@@ -167,7 +167,6 @@ function resolveToolsDir(options = {}) {
 }
 
 export async function startManager(options = {}) {
-  const { SidecarApp, Response } = await loadSidecarSdk();
   const disableTestExpirySweep = Boolean(options.disableTestExpirySweep);
 
   const DATA_DIR = resolveDataDir(options);
@@ -181,19 +180,36 @@ export async function startManager(options = {}) {
   const fetchFn = options.fetchImpl || globalThis.fetch;
 
   ensureDirSync(DATA_DIR);
-  if (!options.skipAclHardening) {
-    const aclOpts = options.execFileImpl ? { execFileImpl: options.execFileImpl } : undefined;
-    if (typeof options.hardenDataDirAcls === 'function') {
-      await options.hardenDataDirAcls(DATA_DIR, aclOpts);
-    } else {
-      await hardenDataDirAcls(DATA_DIR, aclOpts);
-    }
-  }
+  const aclOpts = options.execFileImpl ? { execFileImpl: options.execFileImpl } : undefined;
+  const aclHardener = !options.skipAclHardening
+    ? typeof options.hardenDataDirAcls === 'function'
+      ? options.hardenDataDirAcls(DATA_DIR, aclOpts)
+      : hardenDataDirAcls(DATA_DIR, aclOpts)
+    : Promise.resolve();
+  const [{ SidecarApp, Response }] = await Promise.all([loadSidecarSdk(), aclHardener]);
+
+  const shutdownController = new AbortController();
+  const shutdownSignal = shutdownController.signal;
+  const backgroundRefreshCooldownMs =
+    options.backgroundRefreshCooldownMs !== undefined
+      ? Math.max(0, Number(options.backgroundRefreshCooldownMs) || 0)
+      : 5000;
+  const initialScanRetryDelayMs =
+    options.initialScanRetryDelayMs !== undefined ? Number(options.initialScanRetryDelayMs) : 2000;
 
   let stateSeq = 1;
   const streamWaiters = new Set();
   let backgroundRefreshPromise = null;
   let backgroundRefreshPending = false;
+  let backgroundRefreshPendingForce = false;
+  let backgroundRefreshPendingProbe = false;
+  let lastProbeCompletedAt = 0;
+  let activeColdScanPromise = null;
+  let initialScanFailed = false;
+  let lastInitialScanError = null;
+  let initialScanRetryTimer = null;
+  let initialScanRetryWake = null;
+  let initialScanRetryAttempted = false;
   let closed = false;
   let activeUiJob = null;
   let lastJobLogReplaceable = false;
@@ -297,6 +313,7 @@ export async function startManager(options = {}) {
       isClosed: () => closed,
       disableAdvisoryFetch: Boolean(options.disableAdvisoryFetch),
       testOnlyTrustSource: Boolean(options.testOnlyTrustSource),
+      shutdownSignal,
     });
 
   const scanner = createScanner({
@@ -312,7 +329,14 @@ export async function startManager(options = {}) {
     provisionerCatalog,
     probeProvisionerMutex: options.probeProvisionerMutex,
     psWorker,
-    onBootMutexSettled: () => scheduleBackgroundRefresh(),
+    shutdownSignal,
+    onProbeCompleted: (ts) => {
+      lastProbeCompletedAt = ts;
+      initialScanFailed = false;
+      lastInitialScanError = null;
+    },
+    onBootMutexSettled: () =>
+      scheduleBackgroundRefresh({ force: true, forceFollowUp: true, refreshProbe: true }),
   });
 
   const installer = createInstaller({
@@ -326,6 +350,7 @@ export async function startManager(options = {}) {
     bumpSeq,
     isClosed: () => closed,
     provisionerCatalog,
+    shutdownSignal,
   });
 
   const elevatedClient = createElevatedClient({
@@ -351,6 +376,10 @@ export async function startManager(options = {}) {
     expectedProtocol: options.expectedProtocol || EXPECTED_PROTOCOL,
     testTrustSourceDir,
     testProvisionerInstallDir,
+    shutdownSignal,
+    onPendingJobReconciled: !options.disableAutoScan
+      ? () => buildStateSnapshot({ refreshScan: true, refreshProbe: false, allowNetwork: false })
+      : null,
   });
 
   function assembleStateSnapshot({ config, elevatedExec, ccacheInfo, aimLatest, advisoryState = null }) {
@@ -496,6 +525,8 @@ export async function startManager(options = {}) {
   }
 
   let testExpiryTimer = null;
+  let scheduledExpiryEarliestMs = null;
+  let scheduledExpiryDelayMs = null;
   let testExpiryBackoffMs = 0;
   let lastAttemptedMinExpiryMs = null;
   let testExpirySweepInFlight = null;
@@ -505,6 +536,8 @@ export async function startManager(options = {}) {
       clearTimeout(testExpiryTimer);
       testExpiryTimer = null;
     }
+    scheduledExpiryEarliestMs = null;
+    scheduledExpiryDelayMs = null;
   }
 
   function getEarliestUnpinnedTestExpiryMs(scan, cfg) {
@@ -526,12 +559,15 @@ export async function startManager(options = {}) {
   }
 
   function scheduleNextTestExpiry(snap = null) {
-    clearTestExpiryTimer();
-    if (closed || disableTestExpirySweep) return;
+    if (closed || disableTestExpirySweep) {
+      clearTestExpiryTimer();
+      return;
+    }
     const cfg = snap?.config || configStore.readConfigSync();
     const scan = snap?.scan || scanner.getCachedScan();
     const earliestMs = getEarliestUnpinnedTestExpiryMs(scan, cfg);
     if (earliestMs === null) {
+      clearTestExpiryTimer();
       testExpiryBackoffMs = 0;
       lastAttemptedMinExpiryMs = null;
       return;
@@ -543,13 +579,31 @@ export async function startManager(options = {}) {
     const effectiveDelay = Math.max(rawDelay, testExpiryBackoffMs);
     const clampedDelay = Math.min(2_147_483_647, Math.max(0, effectiveDelay));
 
+    if (
+      testExpiryTimer &&
+      scheduledExpiryEarliestMs === earliestMs &&
+      (clampedDelay === 0
+        ? scheduledExpiryDelayMs === 0
+        : scheduledExpiryDelayMs !== null && Math.abs(scheduledExpiryDelayMs - clampedDelay) <= 50)
+    ) {
+      return;
+    }
+
+    clearTestExpiryTimer();
+    scheduledExpiryEarliestMs = earliestMs;
+    scheduledExpiryDelayMs = clampedDelay;
+
     testExpiryTimer = setTimeout(() => {
       testExpiryTimer = null;
+      scheduledExpiryEarliestMs = null;
+      scheduledExpiryDelayMs = null;
       if (closed) return;
       const curCfg = configStore.readConfigSync();
       if (actions.isActionInFlight() || curCfg.pendingJob != null) {
         testExpiryTimer = setTimeout(() => {
           testExpiryTimer = null;
+          scheduledExpiryEarliestMs = null;
+          scheduledExpiryDelayMs = null;
           if (!closed) scheduleNextTestExpiry();
         }, 2000);
         if (typeof testExpiryTimer.unref === 'function') {
@@ -565,6 +619,8 @@ export async function startManager(options = {}) {
           if (res?.skipped) {
             testExpiryTimer = setTimeout(() => {
               testExpiryTimer = null;
+              scheduledExpiryEarliestMs = null;
+              scheduledExpiryDelayMs = null;
               if (!closed) scheduleNextTestExpiry();
             }, 2000);
             if (typeof testExpiryTimer.unref === 'function') {
@@ -636,13 +692,25 @@ export async function startManager(options = {}) {
     return snap;
   }
 
-  function scheduleBackgroundRefresh() {
+  function scheduleBackgroundRefresh({ force = false, forceFollowUp = false, refreshProbe = true } = {}) {
     if (closed) return backgroundRefreshPromise;
     if (backgroundRefreshPromise) {
-      backgroundRefreshPending = true;
+      if (forceFollowUp) {
+        backgroundRefreshPending = true;
+        if (force) backgroundRefreshPendingForce = true;
+        if (refreshProbe) backgroundRefreshPendingProbe = true;
+      }
       return backgroundRefreshPromise;
     }
-    backgroundRefreshPromise = buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false })
+    if (
+      !force &&
+      backgroundRefreshCooldownMs > 0 &&
+      lastProbeCompletedAt > 0 &&
+      Date.now() - lastProbeCompletedAt < backgroundRefreshCooldownMs
+    ) {
+      return null;
+    }
+    backgroundRefreshPromise = buildStateSnapshot({ refreshScan: true, refreshProbe, allowNetwork: false })
       .then((snap) => {
         if (!closed) bumpSeq();
         return snap;
@@ -651,11 +719,77 @@ export async function startManager(options = {}) {
       .finally(() => {
         backgroundRefreshPromise = null;
         if (backgroundRefreshPending && !closed) {
+          const nextForce = backgroundRefreshPendingForce;
+          const nextProbe = backgroundRefreshPendingProbe;
           backgroundRefreshPending = false;
-          scheduleBackgroundRefresh();
+          backgroundRefreshPendingForce = false;
+          backgroundRefreshPendingProbe = false;
+          scheduleBackgroundRefresh({ force: nextForce, refreshProbe: nextProbe });
         }
       });
     return backgroundRefreshPromise;
+  }
+
+  function isBackgroundRefreshInFlight() {
+    return Boolean(backgroundRefreshPromise || activeColdScanPromise);
+  }
+
+  function waitRetryDelay(ms) {
+    if (ms <= 0 || closed || shutdownSignal.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (initialScanRetryTimer) {
+          clearTimeout(initialScanRetryTimer);
+          initialScanRetryTimer = null;
+        }
+        if (initialScanRetryWake === finish) {
+          initialScanRetryWake = null;
+        }
+        resolve();
+      };
+      initialScanRetryWake = finish;
+      initialScanRetryTimer = setTimeout(finish, ms);
+      if (typeof initialScanRetryTimer.unref === 'function') {
+        initialScanRetryTimer.unref();
+      }
+    });
+  }
+
+  async function runOrJoinColdScan({ allowNetwork = true } = {}) {
+    if (activeColdScanPromise) {
+      initialScanRetryWake?.();
+      await activeColdScanPromise;
+    } else {
+      if (initialScanFailed) {
+        initialScanFailed = false;
+        lastInitialScanError = null;
+        bumpSeq();
+      }
+      const p = Promise.resolve()
+        .then(() => scheduleBackgroundRefresh({ force: true, refreshProbe: true }))
+        .catch(() => null)
+        .finally(() => {
+          if (activeColdScanPromise === p) {
+            activeColdScanPromise = null;
+          }
+        });
+      activeColdScanPromise = p;
+      await p;
+      if (!scanner.getCachedSystemProbe() && !closed && !shutdownSignal.aborted) {
+        initialScanFailed = true;
+        lastInitialScanError = scanner.getLastProbeError()?.message || 'Failed to probe system environment.';
+        bumpSeq();
+      }
+    }
+    if (!scanner.getCachedSystemProbe()) {
+      throw scanner.getLastProbeError() || new Error(lastInitialScanError || 'Failed to probe system environment.');
+    }
+    return await buildStateSnapshot({ refreshScan: false, refreshProbe: false, allowNetwork });
   }
 
   async function probeMigration(params = {}) {
@@ -738,6 +872,8 @@ export async function startManager(options = {}) {
     elevatedClient,
     provisionerCatalog,
     buildStateSnapshot,
+    getCachedSystemProbe: scanner.getCachedSystemProbe,
+    runOrJoinColdScan,
     setJobProgress,
     clearActiveUiJob,
     setLastErrorBanner: (msg) => {
@@ -748,6 +884,7 @@ export async function startManager(options = {}) {
     runPsProjectJunctionHelper: options.runPsProjectJunctionHelper,
     probeMigration,
     warmupVmMemory,
+    shutdownSignal,
   });
 
   async function handleUiAction(payload = {}) {
@@ -765,6 +902,11 @@ export async function startManager(options = {}) {
     bumpSeq,
     isClosed: () => closed,
     onNotifyBurst: async () => {
+      if (!scanner.getCachedSystemProbe() && (activeColdScanPromise || backgroundRefreshPromise)) {
+        await (activeColdScanPromise || backgroundRefreshPromise).catch(() => {});
+        if (!closed && scanner.getCachedSystemProbe()) bumpSeq();
+        return;
+      }
       await buildStateSnapshot({ refreshScan: true, allowNetwork: false });
       if (!closed) bumpSeq();
     },
@@ -782,8 +924,50 @@ export async function startManager(options = {}) {
   );
 
   await elevatedClient.reconcilePendingJobOnStartup();
+  let initialScanPromise;
   if (!options.disableAutoScan) {
-    await buildStateSnapshot({ refreshScan: true, refreshProbe: true, allowNetwork: false }).catch(() => {});
+    initialScanPromise = (async () => {
+      try {
+        await scheduleBackgroundRefresh({
+          force: true,
+          refreshProbe: !scanner.getCachedSystemProbe(),
+        });
+        if (
+          !scanner.getCachedSystemProbe() &&
+          !closed &&
+          !shutdownSignal.aborted &&
+          !initialScanRetryAttempted &&
+          initialScanRetryDelayMs >= 0
+        ) {
+          initialScanRetryAttempted = true;
+          await waitRetryDelay(initialScanRetryDelayMs);
+          if (!closed && !shutdownSignal.aborted && !scanner.getCachedSystemProbe()) {
+            await scheduleBackgroundRefresh({ force: true, refreshProbe: true });
+          }
+        }
+        if (!scanner.getCachedSystemProbe() && !closed && !shutdownSignal.aborted) {
+          initialScanFailed = true;
+          lastInitialScanError =
+            scanner.getLastProbeError()?.message || 'Failed to probe system environment.';
+          bumpSeq();
+        }
+      } catch {
+        if (!scanner.getCachedSystemProbe() && !closed && !shutdownSignal.aborted) {
+          initialScanFailed = true;
+          lastInitialScanError =
+            scanner.getLastProbeError()?.message || 'Failed to probe system environment.';
+          bumpSeq();
+        }
+      } finally {
+        if (activeColdScanPromise === initialScanPromise) {
+          activeColdScanPromise = null;
+        }
+      }
+      return null;
+    })();
+    activeColdScanPromise = initialScanPromise;
+  } else {
+    initialScanPromise = Promise.resolve(null);
   }
 
   let webServer = null;
@@ -793,6 +977,14 @@ export async function startManager(options = {}) {
     if (closed) return;
     closed = true;
     backgroundRefreshPending = false;
+    backgroundRefreshPendingForce = false;
+    backgroundRefreshPendingProbe = false;
+    if (initialScanRetryTimer) {
+      clearTimeout(initialScanRetryTimer);
+      initialScanRetryTimer = null;
+    }
+    initialScanRetryWake?.();
+    shutdownController.abort();
     clearTestExpiryTimer();
     elevatedClient.stopReconcilePoll();
     scanner.stopBootMutexWatcher();
@@ -801,9 +993,13 @@ export async function startManager(options = {}) {
       w.resolve(false);
     }
     streamWaiters.clear();
+    if (activeColdScanPromise) {
+      await activeColdScanPromise.catch(() => {});
+    }
     if (backgroundRefreshPromise) {
       await backgroundRefreshPromise.catch(() => {});
     }
+    scanner.stopBootMutexWatcher();
     if (testExpirySweepInFlight) {
       await testExpirySweepInFlight.catch(() => {});
     }
@@ -852,6 +1048,11 @@ export async function startManager(options = {}) {
         browseAimInstaller: options.browseAimInstaller || null,
         openFolder: options.openFolder || null,
         openGuideExternal: options.openGuideExternal || null,
+        isClosed: () => closed,
+        isBackgroundRefreshInFlight,
+        isInitialScanFailed: () => initialScanFailed,
+        getLastInitialScanError: () => lastInitialScanError,
+        runOrJoinColdScan,
       });
     },
     onServer: (server) => {
@@ -880,6 +1081,7 @@ export async function startManager(options = {}) {
     webServer,
     webPort,
     dataDir: DATA_DIR,
+    initialScanPromise,
     close: async () => {
       await started.stop('close');
     },

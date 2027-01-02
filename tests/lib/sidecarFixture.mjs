@@ -940,6 +940,8 @@ export async function createIsolatedFixture(opts = {}) {
     openGuideExternal: opts.openGuideExternal,
     registerSignalHandlers: false,
     disableAutoScan: true,
+    backgroundRefreshCooldownMs: opts.backgroundRefreshCooldownMs,
+    initialScanRetryDelayMs: opts.initialScanRetryDelayMs,
     userSid: opts.userSid !== undefined ? opts.userSid : 'S-1-5-21-1000-2000-3000',
     refreshExplorerVolume: async (info) => { explorerRefreshes.push(info); },
     probeSystem: async () => (typeof probeState === 'function' ? probeState() : probeState),
@@ -1149,6 +1151,7 @@ export function parseHtmlDom(html) {
 
 export async function createAppJsHarness({
   initialSnap,
+  stateHandler,
   actionHandler,
   migrationPlanHandler,
   browseHandler,
@@ -1180,6 +1183,13 @@ export async function createAppJsHarness({
   const radioIds = new Set(['rebuild-mode-inram', 'rebuild-mode-ondisk']);
   const divIds = new Set(['rebuild-migration-mode-wrap', 'elev-compat-banner', 'tests-section', 'tests-list']);
   const spanIds = new Set(['rebuild-mode-inram-label', 'rebuild-mode-ondisk-label', 'tests-count-badge']);
+  const initiallyHiddenIds = new Set([
+    'status-badge', 'ownership-badge', 'btn-settings', 'settings-drift-dot',
+    'elev-compat-banner', 'plugin-update-banner',
+    'view-dormant', 'view-active', 'view-unmounted', 'view-reboot', 'view-settings', 'view-loading',
+    'loading-error', 'btn-loading-retry',
+    'floating-dock', 'rebuild-modal', 'aim-trust-modal', 'dock-job-popover', 'settings-sticky-footer',
+  ]);
   const collectButtonsInTree = (node, out = []) => {
     for (const c of node?.children || []) {
       if (c.tagName === 'BUTTON') out.push(c);
@@ -1241,6 +1251,7 @@ export async function createAppJsHarness({
         el.value = id === 'rebuild-mode-inram' ? 'in-ram' : 'on-disk';
       }
       if (id === 'inst-aim-source') el.value = 'pinned';
+      if (initiallyHiddenIds.has(id)) el.classList.add('hidden');
       elements.set(id, el);
       if (id === 'btn-confirm-aim-trust') {
         const lbl = getEl('btn-confirm-aim-trust-label');
@@ -1266,7 +1277,7 @@ export async function createAppJsHarness({
     fieldRows.set(f, makeEl(`row-${f}`));
   }
 
-  let snapObj = initialSnap || {
+  let snapObj = initialSnap !== undefined ? initialSnap : {
     seq: 1,
     config: {
       state: 'active',
@@ -1362,7 +1373,14 @@ export async function createAppJsHarness({
         },
       },
       fetch: async (p, opts = {}) => {
-        if (p === '/api/state') return { ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) };
+        if (p === '/api/state') {
+          const payload = opts?.body ? JSON.parse(opts.body) : {};
+          if (stateHandler) {
+            const custom = await stateHandler(payload, snapObj);
+            if (custom) return custom;
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) };
+        }
         if (p === '/api/stream') return new Promise((resolve) => { streamResolver = resolve; });
         if (p === '/api/migration-plan') {
           const payload = opts?.body ? JSON.parse(opts.body) : {};
@@ -1489,12 +1507,13 @@ export async function createAppJsHarness({
     },
     getSnap: () => snapObj,
     setSnap: (next) => { snapObj = next; },
-    pushStream: async (nextSnap) => {
+    pushStream: async (nextSnap, rawPayload = null) => {
       if (nextSnap !== undefined) snapObj = nextSnap;
       if (streamResolver) {
         const resFn = streamResolver;
         streamResolver = null;
-        resFn({ ok: true, status: 200, json: async () => ({ ok: true, state: snapObj }) });
+        const body = rawPayload !== null ? rawPayload : { ok: true, state: snapObj };
+        resFn({ ok: true, status: 200, json: async () => body });
         await new Promise((r) => setTimeout(r, 20));
       }
     },

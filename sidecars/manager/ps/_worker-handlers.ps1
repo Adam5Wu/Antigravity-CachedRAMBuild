@@ -133,6 +133,42 @@ function Invoke-WorkerQueryLocks {
     return $out
 }
 
+function Invoke-WorkerDetectEnv {
+    param(
+        [object]$ArgsObj,
+        [string]$AuthoritativeCatalogPath = ''
+    )
+
+    $tempRelPath = [string](Get-AgyPropertyValue -Object $ArgsObj -Name 'tempRelPath' -Default '' -TrimString)
+    $activeDriveLetter = [string](Get-AgyPropertyValue -Object $ArgsObj -Name 'activeDriveLetter' -Default '' -TrimString)
+
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        $envDisc = Get-CrbEnvironmentDiscovery -TempRelPath $tempRelPath -ActiveDriveLetter $activeDriveLetter
+        $aimTrust = Get-AimTrustInspection -CatalogPath $AuthoritativeCatalogPath
+    }
+    finally {
+        $ErrorActionPreference = 'Stop'
+    }
+
+    return [ordered]@{
+        aimToolkit = [ordered]@{
+            installed      = [bool]$envDisc.aimInstalled
+            version        = $envDisc.aimVersion
+            phdskmntStatus = [string]$envDisc.phdskmntStatus
+            rebootPending  = [bool]$envDisc.rebootPending
+            trust          = $aimTrust
+        }
+        aimDisks               = @($envDisc.aimDisks)
+        defenderAvailable      = [bool]$envDisc.defenderAvailable
+        freeDriveLetters       = @($envDisc.freeDriveLetters)
+        recommendedDriveLetter = [string]$envDisc.recommendedDriveLetter
+        recommendedSizeGB      = [int]$envDisc.recommendedSizeGB
+        maxStaticSizeGB        = [int]$envDisc.maxStaticSizeGB
+        totalVisibleMemoryGB   = [double]$envDisc.totalVisibleMemoryGB
+    }
+}
+
 function Invoke-WorkerProbeProvisionerMutex {
     $anyAbandoned = $false
     foreach ($mutexName in @(

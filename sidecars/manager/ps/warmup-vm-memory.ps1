@@ -17,6 +17,11 @@ $neededMB = 0
 [void][int]::TryParse([string](Get-AgyPropertyValue -Object $argsObj -Name 'neededMB' -Default 0), [ref]$neededMB)
 if ($neededMB -lt 0) { $neededMB = 0 }
 
+$corePs = Join-Path $toolsDir 'lib\CrbCore.ps1'
+if ([System.IO.File]::Exists($corePs)) {
+    . $corePs
+}
+
 $configPs = Join-Path $toolsDir 'lib\CrbConfig.ps1'
 if ([System.IO.File]::Exists($configPs)) {
     . $configPs

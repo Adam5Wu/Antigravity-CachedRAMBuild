@@ -1544,6 +1544,71 @@ registerOrderedTests(test, [
           }
         },
       },
+      {
+        name: 'cold loading view: pending & inline error + Retry at 280px with zero horizontal overflow',
+        fn: async () => {
+          const { dataDir, elevDir } = makeSubtestDirs('sub-loading-280');
+          let probeCalls = 0;
+          let failCold = true;
+          let unblockAttempt1 = null;
+          const attempt1Gate = new Promise((resolve) => {
+            unblockAttempt1 = resolve;
+          });
+          try {
+            await withManager(
+              dataDir,
+              elevDir,
+              {
+                disableAutoScan: false,
+                initialScanRetryDelayMs: 50,
+                detectCcacheInfo: async () => ({ installed: false, path: null, version: null, source: null }),
+                probeProvisionerMutex: async () => ({ held: false }),
+                probeSystem: async () => {
+                  probeCalls += 1;
+                  if (probeCalls === 1) {
+                    await attempt1Gate;
+                  }
+                  if (failCold) {
+                    throw new Error('Simulated cold probe failure for 280px layout verification');
+                  }
+                  return adoptProbe;
+                },
+              },
+              browser,
+              'crb-browser-ui-loading-280',
+              async (page, boot) => {
+                await page.setViewport(280, 800);
+                await page.goto(boot.baseUrl);
+                await page.waitForSelector('#view-loading', { visible: true });
+                await page.waitForSelector('#loading-spinner', { visible: true });
+                assert.equal(await page.getText('#loading-message'), 'Scanning RAMDisk\u2026');
+                assert.equal(await page.isVisible('#loading-error'), false);
+                assert.equal(await page.isVisible('#btn-loading-retry'), false);
+                assert.equal(await page.isDisabled('#btn-refresh'), true);
+                await page.assertNoHorizontalOverflow();
+
+                unblockAttempt1();
+                await page.waitForSelector('#btn-loading-retry', { visible: true });
+                await page.waitForSelector('#loading-error', { visible: true });
+                assert.equal(await page.isVisible('#loading-spinner'), false);
+                assert.equal(await page.getText('#loading-message'), 'Initial RAMDisk scan failed.');
+                assert.match(await page.getText('#loading-error'), /Simulated cold probe failure/);
+                assert.equal(await page.isDisabled('#btn-loading-retry'), false);
+                assert.equal(await page.isDisabled('#btn-refresh'), false);
+                await page.assertNoHorizontalOverflow();
+
+                failCold = false;
+                await page.click('#btn-loading-retry');
+                await page.waitForSelector('#view-dormant', { visible: true });
+                await page.assertNoHorizontalOverflow();
+                await page.assertClean();
+              },
+            );
+          } finally {
+            unblockAttempt1?.();
+          }
+        },
+      },
     ], { salt: 'crb-browser-ui' });
   } finally {
     await browser.close();

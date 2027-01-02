@@ -408,6 +408,17 @@ function readCatalogFileSafe(catalogPath) {
   }
 }
 
+export function composeAbortSignal(timeoutMs, shutdownSignal = null) {
+  const hasTimeout =
+    typeof AbortSignal?.timeout === 'function' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+  if (shutdownSignal && hasTimeout && typeof AbortSignal?.any === 'function') {
+    return AbortSignal.any([AbortSignal.timeout(timeoutMs), shutdownSignal]);
+  }
+  if (shutdownSignal) return shutdownSignal;
+  if (hasTimeout) return AbortSignal.timeout(timeoutMs);
+  return undefined;
+}
+
 export function createProvisionerCatalog({
   dataDir = null,
   toolsDir = null,
@@ -420,6 +431,7 @@ export function createProvisionerCatalog({
   isClosed = () => false,
   disableAdvisoryFetch = false,
   testOnlyTrustSource = false,
+  shutdownSignal = null,
 } = {}) {
   const effectiveInstallDir = testProvisionerInstallDir
     ? path.resolve(String(testProvisionerInstallDir))
@@ -783,7 +795,7 @@ export function createProvisionerCatalog({
       return existing;
     }
 
-    if (disableAdvisoryFetch || typeof fetchFn !== 'function') {
+    if (disableAdvisoryFetch || typeof fetchFn !== 'function' || shutdownSignal?.aborted) {
       return existing;
     }
     if (advisoryPromise) return advisoryPromise;
@@ -795,8 +807,9 @@ export function createProvisionerCatalog({
           redirect: 'manual',
           headers: { 'User-Agent': 'CRB-Sidecar/3.0' },
         };
-        if (typeof AbortSignal?.timeout === 'function') {
-          headInit.signal = AbortSignal.timeout(3500);
+        const headSignal = composeAbortSignal(3500, shutdownSignal);
+        if (headSignal) {
+          headInit.signal = headSignal;
         }
         const headResp = await fetchFn(GITHUB_RELEASES_LATEST_URL, headInit);
 
@@ -861,14 +874,19 @@ export function createProvisionerCatalog({
           return entry;
         }
 
+        if (shutdownSignal?.aborted) {
+          return cachedAdvisory;
+        }
+
         const catUrl = `https://github.com/${GITHUB_REPO}/releases/download/${encodeURIComponent(latestTag)}/trusted-aim-releases.json`;
         const catInit = {
           method: 'GET',
           redirect: 'follow',
           headers: { Accept: 'application/json', 'User-Agent': 'CRB-Sidecar/3.0' },
         };
-        if (typeof AbortSignal?.timeout === 'function') {
-          catInit.signal = AbortSignal.timeout(5000);
+        const catSignal = composeAbortSignal(5000, shutdownSignal);
+        if (catSignal) {
+          catInit.signal = catSignal;
         }
         const catResp = await fetchFn(catUrl, catInit);
         if (!catResp.ok) {
@@ -928,7 +946,9 @@ export function createProvisionerCatalog({
         persistAdvisory(entry);
         return entry;
       } catch {
-        lastAdvisoryFailureAt = Date.now();
+        if (!shutdownSignal?.aborted) {
+          lastAdvisoryFailureAt = Date.now();
+        }
         return cachedAdvisory;
       } finally {
         advisoryPromise = null;

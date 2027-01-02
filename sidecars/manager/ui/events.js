@@ -41,6 +41,7 @@ export function createEventsController({ state, dock, modals, settings, render }
   const {
     syncDormantAimSourceUi,
     renderDormant,
+    renderLoadingView,
     applySnapshot,
     syncTestCountdownTicker,
     stopTestCountdownTicker,
@@ -59,10 +60,64 @@ export function createEventsController({ state, dock, modals, settings, render }
     try {
       const res = await apiPostJson('/api/state', cached ? { cached: true } : {}, signal);
       if (gen !== ui.pollGen) return;
-      if (res?.state) applySnapshot(res.state);
+      if (Number.isFinite(res?.seq) && res.seq > ui.seq) {
+        ui.seq = res.seq;
+      }
+      if (res?.state) {
+        applySnapshot(res.state);
+      } else if (ui.snapshot === null && !ui.initialScanRetryBusy) {
+        ui.initialScanFailed = Boolean(res?.initialScanFailed);
+        ui.initialScanError = res?.error || null;
+        renderLoadingView();
+        syncViewLockUi();
+      }
     } catch (err) {
       if (signal?.aborted || err?.name === 'AbortError' || gen !== ui.pollGen) return;
+      if (ui.snapshot === null) {
+        if (!ui.initialScanRetryBusy) {
+          ui.initialScanFailed = true;
+          ui.initialScanError = err?.message || 'Failed to probe system environment.';
+          renderLoadingView();
+          syncViewLockUi();
+        }
+        return;
+      }
       failJobProgress({ title: 'Failed to Refresh State', message: err.message, persistent: false });
+    }
+  }
+
+  async function retryInitialScan() {
+    if (ui.snapshot !== null || ui.initialScanRetryBusy || isViewLocked()) return;
+    ui.initialScanRetryBusy = true;
+    ui.initialScanFailed = false;
+    ui.initialScanError = null;
+    renderLoadingView();
+    syncViewLockUi();
+    try {
+      const res = await apiPostJson('/api/action', { action: 'refresh' });
+      if (Number.isFinite(res?.seq) && res.seq > ui.seq) {
+        ui.seq = res.seq;
+      }
+      if (res?.state) {
+        applySnapshot(res.state);
+        if (ui.snapshot === null) {
+          ui.initialScanRetryBusy = false;
+          renderLoadingView();
+          syncViewLockUi();
+        }
+      } else {
+        ui.initialScanRetryBusy = false;
+        ui.initialScanFailed = true;
+        ui.initialScanError = res?.error || 'Failed to probe system environment.';
+        renderLoadingView();
+        syncViewLockUi();
+      }
+    } catch (err) {
+      ui.initialScanRetryBusy = false;
+      ui.initialScanFailed = true;
+      ui.initialScanError = err?.message || 'Failed to probe system environment.';
+      renderLoadingView();
+      syncViewLockUi();
     }
   }
 
@@ -94,7 +149,17 @@ export function createEventsController({ state, dock, modals, settings, render }
       try {
         const res = await apiPostJson('/api/stream', { sinceSeq: ui.seq, waitMs: 12000 }, ac.signal);
         if (gen !== ui.pollGen) break;
-        if (res?.state) applySnapshot(res.state);
+        if (Number.isFinite(res?.seq) && res.seq > ui.seq) {
+          ui.seq = res.seq;
+        }
+        if (res?.state) {
+          applySnapshot(res.state);
+        } else if (ui.snapshot === null && !ui.initialScanRetryBusy) {
+          ui.initialScanFailed = Boolean(res?.initialScanFailed);
+          ui.initialScanError = res?.error || null;
+          renderLoadingView();
+          syncViewLockUi();
+        }
       } catch {
         if (ac.signal.aborted || !ui.paneVisible || gen !== ui.pollGen) break;
         await new Promise((r) => setTimer(r, 900));
@@ -230,7 +295,15 @@ export function createEventsController({ state, dock, modals, settings, render }
 
     $('btn-refresh')?.addEventListener('click', () => {
       if (isViewLocked()) return;
+      if (ui.snapshot === null) {
+        retryInitialScan();
+        return;
+      }
       runOperation('refresh', {}, { errorTitle: 'Failed to Refresh' });
+    });
+
+    $('btn-loading-retry')?.addEventListener('click', () => {
+      retryInitialScan();
     });
 
     $('btn-settings')?.addEventListener('click', () => {
@@ -885,6 +958,11 @@ export function createEventsController({ state, dock, modals, settings, render }
           applySnapshot(initState);
         }
       } catch {}
+    }
+
+    if (!ui.snapshot) {
+      renderLoadingView();
+      syncViewLockUi();
     }
 
     ui.paneVisible = computePaneVisible();

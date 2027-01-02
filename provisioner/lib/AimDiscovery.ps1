@@ -15,8 +15,34 @@ function Initialize-DosDeviceQueryType {
 using System;
 using System.Runtime.InteropServices;
 public static class CrbProvDosDeviceQuery {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    public struct MEMORYSTATUSEX {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern uint QueryDosDeviceW(string lpDeviceName, char[] lpTargetPath, uint ucchMax);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+    public static MEMORYSTATUSEX GetMemoryStatus() {
+        MEMORYSTATUSEX mem = new MEMORYSTATUSEX();
+        mem.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        if (!GlobalMemoryStatusEx(ref mem)) {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return mem;
+    }
 }
 '@ -ErrorAction Stop
     }
@@ -1627,9 +1653,30 @@ function Get-CrbSystemMemorySizing {
         [double]$FallbackFreeVirtGB = 8
     )
 
-    $osCim = try { Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue } catch { $null }
-    $freeVirtGB = if ($osCim -and $osCim.FreeVirtualMemory) { [math]::Floor(([int64]$osCim.FreeVirtualMemory * 1024) / 1GB) } else { $FallbackFreeVirtGB }
-    $totalVisGB = if ($osCim -and $osCim.TotalVisibleMemorySize) { [math]::Round(([int64]$osCim.TotalVisibleMemorySize * 1024) / 1GB, 1) } else { 8 }
+    $ms = $null
+    $usedWin32 = $false
+    try {
+        Initialize-DosDeviceQueryType
+        if (('CrbProvDosDeviceQuery' -as [type]) -and ($null -ne [CrbProvDosDeviceQuery].GetMethod('GetMemoryStatus'))) {
+            $ms = [CrbProvDosDeviceQuery]::GetMemoryStatus()
+        }
+    }
+    catch {
+        $ms = $null
+    }
+
+    if (($null -ne $ms) -and ($null -ne $ms.PSObject.Properties['ullTotalPhys']) -and ($null -ne $ms.PSObject.Properties['ullAvailPageFile']) -and ([double]$ms.ullTotalPhys -gt 0) -and ([double]$ms.ullAvailPageFile -gt 0)) {
+        $freeVirtGB = [math]::Floor([double]$ms.ullAvailPageFile / 1GB)
+        $totalVisGB = [math]::Round([double]$ms.ullTotalPhys / 1GB, 1)
+        $usedWin32 = $true
+    }
+
+    if (-not $usedWin32) {
+        $osCim = try { Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue } catch { $null }
+        $freeVirtGB = if ($osCim -and $osCim.FreeVirtualMemory) { [math]::Floor(([int64]$osCim.FreeVirtualMemory * 1024) / 1GB) } else { $FallbackFreeVirtGB }
+        $totalVisGB = if ($osCim -and $osCim.TotalVisibleMemorySize) { [math]::Round(([int64]$osCim.TotalVisibleMemorySize * 1024) / 1GB, 1) } else { 8 }
+    }
+
     $recDynamicGB = [math]::Min(8, [math]::Max(4, [int][math]::Floor($totalVisGB / 2)))
     $maxStaticGB = [math]::Max(1, [int][math]::Floor($freeVirtGB * 0.75))
 

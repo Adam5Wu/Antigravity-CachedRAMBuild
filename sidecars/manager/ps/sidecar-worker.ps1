@@ -4,13 +4,12 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $null = . (Join-Path $PSScriptRoot '_ps-common.ps1')
-
-$procLivenessPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\ProcessLiveness.ps1'))
-if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($procLivenessPs)) {
-    $null = . $procLivenessPs
-}
-
 $null = . (Join-Path $PSScriptRoot '_worker-handlers.ps1')
+
+$crbCorePs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\tools\lib\CrbCore.ps1'))
+$procLivenessPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\ProcessLiveness.ps1'))
+$psPrimitivesPs = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\PsPrimitives.ps1'))
+$script:LoadedDetectEnvKey = ''
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8NoBom)
@@ -40,9 +39,49 @@ try {
             $argsObj = Get-AgyPropertyValue -Object $req -Name 'args' -Default ([pscustomobject]@{})
 
             $res = switch ($op) {
-                'config-rmw' { Invoke-WorkerConfigRmw -ArgsObj $argsObj }
-                'projects-rmw' { Invoke-WorkerProjectsRmw -ArgsObj $argsObj }
-                'query-locks' { Invoke-WorkerQueryLocks -ArgsObj $argsObj }
+                'config-rmw' {
+                    if (-not (Get-Command 'Invoke-WithCrbMutex' -ErrorAction SilentlyContinue)) {
+                        $null = . $crbCorePs
+                    }
+                    Invoke-WorkerConfigRmw -ArgsObj $argsObj
+                }
+                'projects-rmw' {
+                    if (-not (Get-Command 'Invoke-WithCrbMutex' -ErrorAction SilentlyContinue)) {
+                        $null = . $crbCorePs
+                    }
+                    Invoke-WorkerProjectsRmw -ArgsObj $argsObj
+                }
+                'query-locks' {
+                    if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($procLivenessPs)) {
+                        $null = . $procLivenessPs
+                    }
+                    Invoke-WorkerQueryLocks -ArgsObj $argsObj
+                }
+                'detect-env' {
+                    $readOnlyLibDir = [string](Get-AgyPropertyValue -Object $argsObj -Name 'readOnlyLibDir' -Default '' -TrimString)
+                    $authCatPath = [string](Get-AgyPropertyValue -Object $argsObj -Name 'authoritativeCatalogPath' -Default '' -TrimString)
+                    $resolved = Resolve-CrbReadOnlyProvisionerPaths -ReadOnlyLibDir $readOnlyLibDir -AuthoritativeCatalogPath $authCatPath
+                    if ((-not (Get-Command 'Get-AgySha256Hex' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($psPrimitivesPs)) {
+                        $null = . $psPrimitivesPs
+                    }
+                    $roCommonPath = [System.IO.Path]::Combine($resolved.ReadOnlyLibDir, 'AimReadOnlyCommon.ps1')
+                    $roDiscoveryPath = [System.IO.Path]::Combine($resolved.ReadOnlyLibDir, 'AimDiscovery.ps1')
+                    $roTrustPath = [System.IO.Path]::Combine($resolved.ReadOnlyLibDir, 'AimTrust.ps1')
+                    $keyParts = New-Object System.Collections.Generic.List[string]
+                    $keyParts.Add($resolved.ReadOnlyLibDir)
+                    foreach ($modFile in @($roCommonPath, $roDiscoveryPath, $roTrustPath)) {
+                        $fi = [System.IO.FileInfo]::new($modFile)
+                        $keyParts.Add("$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)")
+                    }
+                    $currentKey = $keyParts -join '|'
+                    if ($script:LoadedDetectEnvKey -ne $currentKey) {
+                        $null = . $roCommonPath
+                        $null = . $roDiscoveryPath
+                        $null = . $roTrustPath
+                        $script:LoadedDetectEnvKey = $currentKey
+                    }
+                    Invoke-WorkerDetectEnv -ArgsObj $argsObj -AuthoritativeCatalogPath $resolved.AuthoritativeCatalogPath
+                }
                 'probe-provisioner-mutex' { Invoke-WorkerProbeProvisionerMutex }
                 default { throw "Unknown worker operation '$op'." }
             }

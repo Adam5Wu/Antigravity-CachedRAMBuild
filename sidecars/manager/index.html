@@ -475,6 +475,16 @@
           </div>
         </div>
       </section>
+
+      <!-- VIEW: INITIAL LOADING -->
+      <section id="view-loading" class="view-stack hidden">
+        <div class="card loading-card" role="status" aria-live="polite">
+          <div id="loading-spinner" class="loading-spinner" aria-hidden="true"></div>
+          <div id="loading-message" class="loading-message">Scanning RAMDisk…</div>
+          <div id="loading-error" class="callout error loading-error hidden" role="alert"></div>
+          <button id="btn-loading-retry" type="button" class="btn primary hidden">Retry</button>
+        </div>
+      </section>
     </main>
 
     <!-- Shared App-Wide Floating Bottom Dock (Rebuild Confirmation / AIM Trust Modal / Unified Notification & Job Popover / Settings Action Bar) -->

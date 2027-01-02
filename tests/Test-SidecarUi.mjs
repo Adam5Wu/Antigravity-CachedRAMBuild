@@ -10,10 +10,12 @@ import {
   createAppJsHarness,
   parseHtmlDom,
 } from './lib/sidecarFixture.mjs';
+import { startManager } from '../sidecars/manager/main.mjs';
 import { createConfigStore, getCrbUserTestsDir, getCurrentCrbUserKey } from '../sidecars/manager/config.mjs';
 import { createScanner } from '../sidecars/manager/scanner.mjs';
 import { computeJobLogLines } from '../sidecars/manager/ui/dock.js';
 import { readSidecarVersion } from '../shared/js/sidecarBootstrap.mjs';
+import { deleteDirectorySafeSync as deleteDirectorySafe } from '../shared/js/fsSafeDelete.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
 const MANAGER_UI_SCRIPTS = [
@@ -254,7 +256,7 @@ registerOrderedTests(test, [
   assert.equal(hDorm.postedActions.at(-1).build.ccacheMaxSizeMB, '', 'Blank numeric field must send empty string, not 0');
 
   // 5c. Live sidecar SSR #crb-initial-state, #panel-version, Cache-Control: no-store, classic /app.js?v= bundle, 404 on raw /ui/*.js & /shared/ui/*.js routes, & fast /api/state { cached: true }
-  const fxFast = await createIsolatedFixture({ mountSubst: false, driveLetter: 'Q' });
+  const fxFast = await createIsolatedFixture({ mountSubst: false, driveLetter: 'Q', backgroundRefreshCooldownMs: 0 });
   try {
     const sWarm = await fxFast.apiPost('/api/state');
     const seqBefore = sWarm.json.seq;
@@ -3192,6 +3194,313 @@ registerOrderedTests(test, [
       hDestroy.destroy();
       assert.equal(hDestroy.getActiveIntervalCount(), 0, 'Ticker must stop on destroy()');
       h.destroy();
+    },
+  },
+
+  {
+    name: '19. Wave 1C P0-1: cold #view-loading frame-0, ui.seq advancement, 1x auto-retry, manual Retry & zero-spin /api/stream',
+    fn: async () => {
+      // 19a. UI harness: frame-0 #view-loading, ui.seq advancement on state: null, single-attempt #btn-loading-retry & #btn-refresh
+      let stateCalls = 0;
+      let retryMode = 'fail';
+      const dormantSnap5 = {
+        seq: 5,
+        config: {
+          state: 'dormant',
+          ownershipMode: 'managed',
+          volume: { driveLetter: null, sizeGB: 4, blockSizeExp: 17, label: 'RAMBUILD', dynamic: true, defenderExclusion: false },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 2048, ccachePath: '', vmWarmupEnabled: false, vmWarmupMinMB: 512, vmWarmupTargetMB: 2048, lowSpaceWarnPct: 10 },
+        },
+        prerequisites: { elevatedExec: { ready: true, status: 'ready' }, aimToolkit: { installed: true, installedVersion: '20260420' }, ccache: { installed: false }, defenderAvailable: false },
+        detectedAimDisks: [],
+        freeDriveLetters: ['Q'],
+        recommendedDriveLetter: 'Q',
+        scan: { mounted: false, builds: [], plugins: [], tests: [] },
+      };
+
+      const hCold = await createAppJsHarness({
+        initialSnap: null,
+        stateHandler: async () => {
+          stateCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              seq: 1,
+              cached: true,
+              pending: true,
+              initialScanFailed: false,
+              error: null,
+              state: null,
+            }),
+          };
+        },
+        actionHandler: async (payload) => {
+          if (payload.action === 'refresh') {
+            if (retryMode === 'fail') {
+              return {
+                ok: false,
+                status: 500,
+                json: async () => ({ ok: false, error: 'Still offline' }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ ok: true, seq: 5, state: dormantSnap5 }),
+            };
+          }
+          return null;
+        },
+      });
+      try {
+        assert.ok(stateCalls >= 1, 'init() must invoke /api/state { cached: true }');
+        assert.equal(hCold.crb.ui.seq, 1, 'ui.seq must advance on state: null /api/state response');
+        assert.equal(hCold.getEl('view-loading').classList.contains('hidden'), false, '#view-loading must show on cold frame-0');
+        assert.equal(hCold.getEl('view-dormant').classList.contains('hidden'), true);
+        assert.equal(hCold.getEl('view-active').classList.contains('hidden'), true);
+        assert.equal(hCold.getEl('loading-spinner').classList.contains('hidden'), false);
+        assert.equal(hCold.getEl('loading-message').textContent, 'Scanning RAMDisk\u2026');
+        assert.equal(hCold.getEl('loading-error').classList.contains('hidden'), true);
+        assert.equal(hCold.getEl('btn-loading-retry').classList.contains('hidden'), true);
+        assert.equal(hCold.getEl('btn-refresh').disabled, true, '#btn-refresh must stay disabled while cold scan is pending');
+
+        // Push cold failure stream payload (state: null, initialScanFailed: true)
+        await hCold.pushStream(null, {
+          ok: true,
+          seq: 2,
+          changed: true,
+          pending: false,
+          initialScanFailed: true,
+          error: 'Probe timed out',
+          state: null,
+        });
+        assert.equal(hCold.crb.ui.seq, 2, 'ui.seq must advance on state: null /api/stream payload');
+        assert.equal(hCold.getEl('loading-spinner').classList.contains('hidden'), true);
+        assert.equal(hCold.getEl('loading-message').textContent, 'Initial RAMDisk scan failed.');
+        assert.equal(hCold.getEl('loading-error').classList.contains('hidden'), false);
+        assert.equal(hCold.getEl('loading-error').textContent, 'Probe timed out');
+        assert.equal(hCold.getEl('btn-loading-retry').classList.contains('hidden'), false);
+        assert.equal(hCold.getEl('btn-loading-retry').disabled, false);
+        assert.equal(hCold.getEl('btn-refresh').disabled, false, '#btn-refresh must re-enable when initialScanFailed is true');
+
+        // Single-attempt manual retry via #btn-loading-retry fails cleanly without popping #dock-job-popover
+        await hCold.getEl('btn-loading-retry').dispatch('click');
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(hCold.postedActions.length, 1);
+        assert.equal(hCold.postedActions[0].action, 'refresh');
+        assert.equal(hCold.getEl('dock-job-popover').classList.contains('hidden'), true, 'Cold retry failure must not open #dock-job-popover');
+        assert.equal(hCold.getEl('loading-error').textContent, 'Still offline');
+        assert.equal(hCold.getEl('btn-loading-retry').disabled, false);
+        assert.equal(hCold.getEl('btn-refresh').disabled, false);
+
+        // Manual retry via #btn-refresh while ui.snapshot === null succeeds and transitions to dormant
+        retryMode = 'ok';
+        await hCold.getEl('btn-refresh').dispatch('click');
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(hCold.postedActions.length, 2);
+        assert.equal(hCold.postedActions[1].action, 'refresh');
+        assert.equal(hCold.crb.ui.seq, 5);
+        assert.equal(hCold.getEl('view-loading').classList.contains('hidden'), true);
+        assert.equal(hCold.getEl('view-dormant').classList.contains('hidden'), false);
+        assert.equal(hCold.getEl('btn-refresh').disabled, false);
+      } finally {
+        hCold.destroy();
+      }
+
+      // 19b. Live manager: waitMs: 0 cold state: null without extra detect-env, zero-spin unseeded stream, 1x boot auto-retry & single-attempt manual Retry
+      const coldRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-cold-boot-'));
+      try {
+        const appDataA = path.join(coldRoot, 'appA');
+        const elevDataA = path.join(coldRoot, 'elevA');
+        fs.mkdirSync(appDataA, { recursive: true });
+        fs.mkdirSync(elevDataA, { recursive: true });
+
+        let probeCallsA = 0;
+        let releaseAttempt1 = null;
+        const attempt1Started = new Promise((resolve) => {
+          releaseAttempt1 = resolve;
+        });
+        let unblockAttempt1 = null;
+        const attempt1Gate = new Promise((resolve) => {
+          unblockAttempt1 = resolve;
+        });
+        let failModeA = true;
+
+        const mgrA = await startManager({
+          appDataDir: appDataA,
+          elevatedDataDir: elevDataA,
+          webPort: 0,
+          uiToken: 'tok-cold-a',
+          skipAclHardening: true,
+          disableAdvisoryFetch: true,
+          skipExplorerRefresh: true,
+          useInProcessMutexOnly: true,
+          registerSignalHandlers: false,
+          disableAutoScan: false,
+          initialScanRetryDelayMs: 60,
+          backgroundRefreshCooldownMs: 5000,
+          detectCcacheInfo: async () => ({ installed: false, path: null, version: null, source: null }),
+          probeProvisionerMutex: async () => ({ held: false }),
+          probeSystem: async () => {
+            probeCallsA += 1;
+            if (probeCallsA === 1) {
+              releaseAttempt1();
+              await attempt1Gate;
+            }
+            if (failModeA) {
+              throw new Error('cold probe boom');
+            }
+            return {
+              aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+              aimDisks: [],
+              defenderAvailable: false,
+              freeDriveLetters: ['Q'],
+              recommendedDriveLetter: 'Q',
+            };
+          },
+        });
+        try {
+          await attempt1Started;
+          const htmlRes = await fetch(`http://127.0.0.1:${mgrA.webPort}/`, {
+            headers: { 'x-sidecar-token': 'tok-cold-a' },
+          });
+          const htmlTxt = await htmlRes.text();
+          assert.equal(htmlTxt.includes('id="crb-initial-state"'), false, 'Cold GET / must omit #crb-initial-state');
+
+          const cachedPending = await fetch(`http://127.0.0.1:${mgrA.webPort}/api/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cold-a' },
+            body: JSON.stringify({ cached: true }),
+          }).then((r) => r.json());
+          assert.equal(cachedPending.pending, true);
+          assert.equal(cachedPending.state, null);
+          assert.equal(cachedPending.seq, 1);
+
+          // waitMs: 0 cold /api/stream must return state: null immediately without spawning detect-env
+          const streamZero = await fetch(`http://127.0.0.1:${mgrA.webPort}/api/stream`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cold-a' },
+            body: JSON.stringify({ sinceSeq: 0, waitMs: 0 }),
+          }).then((r) => r.json());
+          assert.equal(streamZero.pending, true);
+          assert.equal(streamZero.state, null);
+          assert.equal(probeCallsA, 1, 'waitMs: 0 cold /api/stream must not spawn extra detect-env');
+
+          // Unseeded cold pending /api/stream (sinceSeq: 0, seq === 1) must wait instead of spinning
+          const tWait0 = Date.now();
+          const streamWait = await fetch(`http://127.0.0.1:${mgrA.webPort}/api/stream`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cold-a' },
+            body: JSON.stringify({ sinceSeq: 0, waitMs: 180 }),
+          }).then((r) => r.json());
+          const elapsedWait = Date.now() - tWait0;
+          assert.ok(elapsedWait >= 140, `Expected unseeded cold /api/stream to wait ~180ms without spinning, took ${elapsedWait}ms`);
+          assert.equal(streamWait.pending, true);
+          assert.equal(streamWait.state, null);
+
+          // Release attempt 1 -> fails, sleeps 60ms, runs 1x auto-retry (attempt 2), fails -> initialScanFailed: true
+          unblockAttempt1();
+          await mgrA.initialScanPromise;
+          assert.equal(probeCallsA, 2, 'Boot auto-retry must execute exactly 1 initial + 1 retry attempt');
+
+          const cachedFailed = await fetch(`http://127.0.0.1:${mgrA.webPort}/api/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cold-a' },
+            body: JSON.stringify({ cached: true }),
+          }).then((r) => r.json());
+          assert.equal(cachedFailed.pending, false);
+          assert.equal(cachedFailed.initialScanFailed, true);
+          assert.equal(cachedFailed.error, 'cold probe boom');
+          assert.equal(cachedFailed.state, null);
+          assert.equal(cachedFailed.seq, 2);
+
+          // Single-attempt manual Retry that fails must only invoke 1 probe (no auto-retry) and return HTTP 500
+          const failRetryResp = await fetch(`http://127.0.0.1:${mgrA.webPort}/api/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cold-a' },
+            body: JSON.stringify({ action: 'refresh' }),
+          });
+          assert.equal(failRetryResp.status, 500);
+          assert.equal(probeCallsA, 3, 'Manual Retry must attempt exactly 1 probe without auto-retry');
+
+          // Subsequent manual Retry succeeds
+          failModeA = false;
+          const okRetryResp = await fetch(`http://127.0.0.1:${mgrA.webPort}/api/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cold-a' },
+            body: JSON.stringify({ action: 'refresh' }),
+          });
+          assert.equal(okRetryResp.status, 200);
+          const okRetryJson = await okRetryResp.json();
+          assert.equal(okRetryJson.state.config.state, 'dormant');
+          assert.equal(probeCallsA, 4);
+        } finally {
+          unblockAttempt1?.();
+          await mgrA.close();
+        }
+
+        // 19c. Mid-backoff cancellation: manual Retry wakes 5000ms retry sleep immediately
+        const appDataB = path.join(coldRoot, 'appB');
+        const elevDataB = path.join(coldRoot, 'elevB');
+        fs.mkdirSync(appDataB, { recursive: true });
+        fs.mkdirSync(elevDataB, { recursive: true });
+        let probeCallsB = 0;
+        const mgrB = await startManager({
+          appDataDir: appDataB,
+          elevatedDataDir: elevDataB,
+          webPort: 0,
+          uiToken: 'tok-cold-b',
+          skipAclHardening: true,
+          disableAdvisoryFetch: true,
+          skipExplorerRefresh: true,
+          useInProcessMutexOnly: true,
+          registerSignalHandlers: false,
+          disableAutoScan: false,
+          initialScanRetryDelayMs: 5000,
+          backgroundRefreshCooldownMs: 5000,
+          detectCcacheInfo: async () => ({ installed: false, path: null, version: null, source: null }),
+          probeProvisionerMutex: async () => ({ held: false }),
+          probeSystem: async () => {
+            probeCallsB += 1;
+            if (probeCallsB === 1) {
+              throw new Error('transient attempt 1');
+            }
+            return {
+              aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+              aimDisks: [],
+              defenderAvailable: false,
+              freeDriveLetters: ['Q'],
+              recommendedDriveLetter: 'Q',
+            };
+          },
+        });
+        try {
+          for (let i = 0; i < 40 && probeCallsB < 1; i++) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          assert.equal(probeCallsB, 1);
+          await new Promise((r) => setTimeout(r, 40));
+
+          const tWake0 = Date.now();
+          const wakeResp = await fetch(`http://127.0.0.1:${mgrB.webPort}/api/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cold-b' },
+            body: JSON.stringify({ action: 'refresh' }),
+          });
+          const wakeElapsed = Date.now() - tWake0;
+          assert.equal(wakeResp.status, 200);
+          const wakeJson = await wakeResp.json();
+          assert.equal(wakeJson.state.config.state, 'dormant');
+          assert.equal(probeCallsB, 2, 'Manual Retry mid-backoff must join activeColdScanPromise and run Attempt 2 once');
+          assert.ok(wakeElapsed < 2000, `Manual Retry must cancel 5000ms backoff immediately (took ${wakeElapsed}ms)`);
+        } finally {
+          await mgrB.close();
+        }
+      } finally {
+        deleteDirectorySafe(coldRoot);
+      }
     },
   },
 ], { salt: 'crb-sidecar-ui' });

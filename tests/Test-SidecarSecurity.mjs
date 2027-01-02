@@ -1955,4 +1955,313 @@ registerOrderedTests(test, [
       }
     },
   },
+
+  {
+    name: '14. P3a cached SID reuse: queryCurrentUserSidSync & queryCurrentUserSid reuse getCachedUserSid() under strict: true without spawning whoami.exe and reject non-domain SIDs',
+    fn: () => {
+      const tmpSidRoot = fs.mkdtempSync(path.join(getFixedTempRoot(), 'crb-sid-cache-'));
+      try {
+        const aclDirA = path.join(tmpSidRoot, 'acl-a');
+        const aclDirB = path.join(tmpSidRoot, 'acl-b');
+        const aclDirC = path.join(tmpSidRoot, 'acl-c');
+        fs.mkdirSync(aclDirA, { recursive: true });
+        fs.mkdirSync(aclDirB, { recursive: true });
+        fs.mkdirSync(aclDirC, { recursive: true });
+
+        const runIsolatedChild = (scriptBody, extraArgs = []) => {
+          const out = execFileSync(
+            process.execPath,
+            ['--input-type=module', '-e', scriptBody, REPO_ROOT, ...extraArgs],
+            { encoding: 'utf8', windowsHide: true }
+          );
+          return JSON.parse(String(out || '').trim());
+        };
+
+        // 14a. Sync first after real hardenDataDirAcls() -> zero whoami.exe spawns for both sync and async strict queries
+        const resSyncFirst = runIsolatedChild(
+          `
+          import assert from 'node:assert/strict';
+          import path from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          import { createRequire, syncBuiltinESMExports } from 'node:module';
+
+          const [repoRoot, aclDir] = process.argv.slice(1);
+          const req = createRequire(import.meta.url);
+          const cp = req('node:child_process');
+          const origExecFile = cp.execFile;
+          const origExecFileSync = cp.execFileSync;
+          let whoamiCalls = 0;
+
+          cp.execFile = function (exe, args, opts, cb) {
+            if (String(exe).toLowerCase() === 'whoami.exe') whoamiCalls += 1;
+            return origExecFile.call(this, exe, args, opts, cb);
+          };
+          cp.execFileSync = function (exe, args, opts) {
+            if (String(exe).toLowerCase() === 'whoami.exe') whoamiCalls += 1;
+            return origExecFileSync.call(this, exe, args, opts);
+          };
+          syncBuiltinESMExports();
+
+          const { hardenDataDirAcls, getCachedUserSid } = await import(pathToFileURL(path.join(repoRoot, 'shared', 'js', 'dataDir.mjs')).href);
+          const { queryCurrentUserSidSync, queryCurrentUserSid } = await import(pathToFileURL(path.join(repoRoot, 'sidecars', 'manager', 'fsSafe.mjs')).href);
+
+          assert.equal(getCachedUserSid(), '');
+          await hardenDataDirAcls(aclDir);
+          const cached = getCachedUserSid();
+          assert.match(cached, /^S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*$/);
+          const callsAfterHarden = whoamiCalls;
+
+          whoamiCalls = 0;
+          const syncSid = queryCurrentUserSidSync({ strict: true });
+          const syncWhoamiCalls = whoamiCalls;
+          const asyncSid = await queryCurrentUserSid({ strict: true });
+          const asyncWhoamiCalls = whoamiCalls;
+
+          assert.equal(syncSid, cached);
+          assert.equal(asyncSid, cached);
+          process.stdout.write(JSON.stringify({ cached, callsAfterHarden, syncWhoamiCalls, asyncWhoamiCalls }));
+          `,
+          [aclDirA]
+        );
+        assert.equal(resSyncFirst.callsAfterHarden, 1);
+        assert.equal(resSyncFirst.syncWhoamiCalls, 0);
+        assert.equal(resSyncFirst.asyncWhoamiCalls, 0);
+
+        // 14b. Async first after real hardenDataDirAcls() -> zero whoami.exe spawns for both async and sync strict queries
+        const resAsyncFirst = runIsolatedChild(
+          `
+          import assert from 'node:assert/strict';
+          import path from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          import { createRequire, syncBuiltinESMExports } from 'node:module';
+
+          const [repoRoot, aclDir] = process.argv.slice(1);
+          const req = createRequire(import.meta.url);
+          const cp = req('node:child_process');
+          const origExecFile = cp.execFile;
+          const origExecFileSync = cp.execFileSync;
+          let whoamiCalls = 0;
+
+          cp.execFile = function (exe, args, opts, cb) {
+            if (String(exe).toLowerCase() === 'whoami.exe') whoamiCalls += 1;
+            return origExecFile.call(this, exe, args, opts, cb);
+          };
+          cp.execFileSync = function (exe, args, opts) {
+            if (String(exe).toLowerCase() === 'whoami.exe') whoamiCalls += 1;
+            return origExecFileSync.call(this, exe, args, opts);
+          };
+          syncBuiltinESMExports();
+
+          const { hardenDataDirAcls, getCachedUserSid } = await import(pathToFileURL(path.join(repoRoot, 'shared', 'js', 'dataDir.mjs')).href);
+          const { queryCurrentUserSidSync, queryCurrentUserSid } = await import(pathToFileURL(path.join(repoRoot, 'sidecars', 'manager', 'fsSafe.mjs')).href);
+
+          await hardenDataDirAcls(aclDir);
+          const cached = getCachedUserSid();
+          assert.match(cached, /^S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*$/);
+
+          whoamiCalls = 0;
+          const asyncSid = await queryCurrentUserSid({ strict: true });
+          const asyncWhoamiCalls = whoamiCalls;
+          const syncSid = queryCurrentUserSidSync({ strict: true });
+          const syncWhoamiCalls = whoamiCalls;
+
+          assert.equal(asyncSid, cached);
+          assert.equal(syncSid, cached);
+          process.stdout.write(JSON.stringify({ asyncWhoamiCalls, syncWhoamiCalls }));
+          `,
+          [aclDirB]
+        );
+        assert.equal(resAsyncFirst.asyncWhoamiCalls, 0);
+        assert.equal(resAsyncFirst.syncWhoamiCalls, 0);
+
+        // 14c. Reject invalid/non-domain SIDs under strict: true and fall back cleanly to whoami.exe
+        const resStrictFilter = runIsolatedChild(
+          `
+          import assert from 'node:assert/strict';
+          import path from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          import { createRequire, syncBuiltinESMExports } from 'node:module';
+
+          const [repoRoot, aclDir] = process.argv.slice(1);
+          const req = createRequire(import.meta.url);
+          const cp = req('node:child_process');
+          let currentWhoamiCsv = '"NT AUTHORITY\\\\SYSTEM","S-1-5-18"\\r\\n';
+          let whoamiCalls = 0;
+
+          cp.execFile = function (exe, _args, _opts, cb) {
+            if (String(exe).toLowerCase() === 'whoami.exe') {
+              whoamiCalls += 1;
+              cb(null, currentWhoamiCsv, '');
+              return {};
+            }
+            if (String(exe).toLowerCase() === 'icacls.exe') {
+              cb(null, 'processed 1 files', '');
+              return {};
+            }
+            throw new Error('Unexpected execFile: ' + exe);
+          };
+          cp.execFileSync = function (exe) {
+            if (String(exe).toLowerCase() === 'whoami.exe') {
+              whoamiCalls += 1;
+              return currentWhoamiCsv;
+            }
+            throw new Error('Unexpected execFileSync: ' + exe);
+          };
+          syncBuiltinESMExports();
+
+          const { hardenDataDirAcls, getCachedUserSid } = await import(pathToFileURL(path.join(repoRoot, 'shared', 'js', 'dataDir.mjs')).href);
+          const { queryCurrentUserSidSync, queryCurrentUserSid } = await import(pathToFileURL(path.join(repoRoot, 'sidecars', 'manager', 'fsSafe.mjs')).href);
+
+          // Populate getCachedUserSid() with non-domain S-1-5-18
+          await hardenDataDirAcls(aclDir);
+          assert.equal(getCachedUserSid(), 'S-1-5-18');
+          assert.equal(whoamiCalls, 1);
+
+          // Loose mode reuses S-1-5-18 from getCachedUserSid() without spawning whoami.exe
+          assert.equal(queryCurrentUserSidSync({ strict: false }), 'S-1-5-18');
+          assert.equal(await queryCurrentUserSid({ strict: false }), 'S-1-5-18');
+          assert.equal(whoamiCalls, 1);
+
+          // Strict mode rejects cached S-1-5-18, falls back to whoami.exe, and returns '' while whoami returns non-domain/invalid SIDs
+          assert.equal(queryCurrentUserSidSync({ strict: true }), '');
+          assert.equal(whoamiCalls, 2);
+          assert.equal(await queryCurrentUserSid({ strict: true }), '');
+          assert.equal(whoamiCalls, 3);
+
+          currentWhoamiCsv = '"USER","NOT-A-SID"\\r\\n';
+          assert.equal(queryCurrentUserSidSync({ strict: true }), '');
+          assert.equal(await queryCurrentUserSid({ strict: true }), '');
+          assert.equal(whoamiCalls, 5);
+
+          // Valid Entra SID (S-1-12-1-...) falls back to whoami.exe once, updates cache, and is reused without spawning
+          currentWhoamiCsv = '"AzureAD\\\\alice","S-1-12-1-100-200-300-1001"\\r\\n';
+          assert.equal(queryCurrentUserSidSync({ strict: true }), 'S-1-12-1-100-200-300-1001');
+          assert.equal(whoamiCalls, 6);
+          assert.equal(await queryCurrentUserSid({ strict: true }), 'S-1-12-1-100-200-300-1001');
+          assert.equal(whoamiCalls, 6);
+
+          process.stdout.write(JSON.stringify({ ok: true, whoamiCalls }));
+          `,
+          [aclDirC]
+        );
+        assert.equal(resStrictFilter.ok, true);
+        assert.equal(resStrictFilter.whoamiCalls, 6);
+      } finally {
+        deleteDirectorySafe(tmpSidRoot);
+      }
+    },
+  },
+
+  {
+    name: '15. P3b parallel loadSidecarSdk() + hardenDataDirAcls() keeps ipc.listen() strictly 0 calls when hardenDataDirAcls() rejects',
+    fn: async (t) => {
+      const tmpP3b = fs.mkdtempSync(path.join(getFixedTempRoot(), 'crb-p3b-acl-'));
+      const origListen = net.Server.prototype.listen;
+      let listenCalls = 0;
+      const listenMock = t.mock.method(net.Server.prototype, 'listen', function (...args) {
+        listenCalls += 1;
+        return origListen.apply(this, args);
+      });
+      try {
+        // 15a. Delayed hardenDataDirAcls rejection (after loadSidecarSdk finishes) -> 0 listen() calls & no runtime.json
+        const appDataDelay = path.join(tmpP3b, 'delay-reject');
+        const dataDirDelay = path.join(appDataDelay, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+        let aclStarted = false;
+        let listenCallsDuringAcl = -1;
+        await assert.rejects(
+          () =>
+            startManager({
+              appDataDir: appDataDelay,
+              elevatedDataDir: path.join(tmpP3b, 'elev'),
+              skipAclHardening: false,
+              disableAdvisoryFetch: true,
+              disableAutoScan: true,
+              registerSignalHandlers: false,
+              useInProcessMutexOnly: true,
+              webPort: 0,
+              uiToken: 'p3b-delay-tok',
+              hardenDataDirAcls: async () => {
+                aclStarted = true;
+                await new Promise((r) => setTimeout(r, 40));
+                listenCallsDuringAcl = listenCalls;
+                throw new Error('simulated delayed hardenDataDirAcls failure');
+              },
+            }),
+          /simulated delayed hardenDataDirAcls failure/
+        );
+        assert.equal(aclStarted, true);
+        assert.equal(listenCallsDuringAcl, 0, 'ipc.listen() must not run while hardenDataDirAcls() is pending');
+        assert.equal(listenCalls, 0, 'ipc.listen() must remain strictly 0 calls when hardenDataDirAcls() rejects');
+        assert.equal(fs.existsSync(path.join(dataDirDelay, 'runtime.json')), false);
+
+        // 15b. Real hardenDataDirAcls path with async icacls rejection -> 0 listen() calls & no runtime.json
+        const appDataAsync = path.join(tmpP3b, 'async-icacls-reject');
+        const dataDirAsync = path.join(appDataAsync, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+        await assert.rejects(
+          () =>
+            startManager({
+              appDataDir: appDataAsync,
+              elevatedDataDir: path.join(tmpP3b, 'elev'),
+              skipAclHardening: false,
+              disableAdvisoryFetch: true,
+              disableAutoScan: true,
+              registerSignalHandlers: false,
+              useInProcessMutexOnly: true,
+              webPort: 0,
+              uiToken: 'p3b-async-tok',
+              execFileImpl: (exe, _args, _opts, cb) => {
+                setTimeout(() => {
+                  if (exe === 'whoami.exe') {
+                    cb(null, '"HOST\\user","S-1-5-21-10-20-30-1001"\r\n', '');
+                    return;
+                  }
+                  cb(new Error('async icacls denied'), '', 'Access is denied.');
+                }, 25);
+              },
+            }),
+          /icacls\.exe ACL hardening failed/
+        );
+        assert.equal(listenCalls, 0, 'ipc.listen() must remain strictly 0 calls on async icacls failure');
+        assert.equal(fs.existsSync(path.join(dataDirAsync, 'runtime.json')), false);
+
+        // 15c. Happy path ordering: ipc.listen() runs strictly AFTER hardenDataDirAcls() resolves
+        const appDataOk = path.join(tmpP3b, 'ok-order');
+        let aclSettled = false;
+        let listenSawAclPending = false;
+        listenMock.mock.restore();
+        const orderListenMock = t.mock.method(net.Server.prototype, 'listen', function (...args) {
+          listenCalls += 1;
+          if (!aclSettled) listenSawAclPending = true;
+          return origListen.apply(this, args);
+        });
+        let mgrOk = null;
+        try {
+          mgrOk = await startManager({
+            appDataDir: appDataOk,
+            elevatedDataDir: path.join(tmpP3b, 'elev'),
+            skipAclHardening: false,
+            disableAdvisoryFetch: true,
+            disableAutoScan: true,
+            registerSignalHandlers: false,
+            useInProcessMutexOnly: true,
+            webPort: 0,
+            uiToken: 'p3b-ok-tok',
+            hardenDataDirAcls: async () => {
+              await new Promise((r) => setTimeout(r, 30));
+              aclSettled = true;
+            },
+          });
+          assert.equal(aclSettled, true);
+          assert.equal(listenSawAclPending, false, 'ipc.listen() must not be called until hardenDataDirAcls() settles');
+          assert.ok(listenCalls >= 2);
+        } finally {
+          await mgrOk?.close?.();
+          orderListenMock.mock.restore();
+        }
+      } finally {
+        listenMock.mock.restore();
+        deleteDirectorySafe(tmpP3b);
+      }
+    },
+  },
 ], { salt: 'crb-sidecar-security' });

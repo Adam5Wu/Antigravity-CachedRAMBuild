@@ -3,15 +3,9 @@ Set-StrictMode -Version Latest
 # Note: NEVER set $ErrorActionPreference in _ps-common.ps1; callers control their own policy.
 
 $script:PsPrimitivesLibPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\shared\ps\PsPrimitives.ps1'))
-if ((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($script:PsPrimitivesLibPath)) {
+if (((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -or (-not (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue))) -and [System.IO.File]::Exists($script:PsPrimitivesLibPath)) {
     . $script:PsPrimitivesLibPath
 }
-
-$script:CrbCoreLibPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\tools\lib\CrbCore.ps1'))
-if (-not [System.IO.File]::Exists($script:CrbCoreLibPath)) {
-    throw "Required shared PowerShell library not found: '$($script:CrbCoreLibPath)'."
-}
-. $script:CrbCoreLibPath
 
 function Get-CrbPsArgs {
     param(

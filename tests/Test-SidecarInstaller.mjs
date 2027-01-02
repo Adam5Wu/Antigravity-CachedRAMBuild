@@ -729,6 +729,14 @@ registerOrderedTests(test, [
 
   const detectText = fs.readFileSync(path.join(sidecarDir, 'ps', 'detect-env.ps1'), 'utf8').replace(/^\uFEFF/, '');
   assert.equal(/[0-9A-Fa-f]{64}/.test(detectText), false, 'detect-env.ps1 must not hardcode 64-char SHA-256 hex literals');
+  const workerHandlersText = fs
+    .readFileSync(path.join(sidecarDir, 'ps', '_worker-handlers.ps1'), 'utf8')
+    .replace(/^\uFEFF/, '');
+  assert.equal(
+    /[0-9A-Fa-f]{64}/.test(workerHandlersText),
+    false,
+    '_worker-handlers.ps1 must not hardcode 64-char SHA-256 hex literals'
+  );
     },
   },
 

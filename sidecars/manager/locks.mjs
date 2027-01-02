@@ -180,12 +180,15 @@ function normalizeLivenessEntry(val) {
   return { alive: false, unverified: false, startFileTimeUtc: null };
 }
 
-async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, psWorker, psDir, dataDir } = {}) {
+async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, psWorker, psDir, dataDir, signal = null } = {}) {
   const uniquePids = [...new Set(pids.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p > 0))];
   if (uniquePids.length === 0) return new Map();
 
   if (typeof resolveProcessStartTimes === 'function') {
-    const res = await resolveProcessStartTimes(uniquePids);
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Operation aborted.'), { name: 'AbortError' });
+    }
+    const res = await resolveProcessStartTimes(uniquePids, { signal });
     const m = new Map();
     if (res instanceof Map) {
       for (const [k, v] of res.entries()) {
@@ -201,8 +204,8 @@ async function resolveProcessStartTimesBatch(pids, { resolveProcessStartTimes, p
 
   const parsed =
     psWorker && typeof psWorker.invoke === 'function'
-      ? await psWorker.invoke('query-locks', { pids: uniquePids }, { timeoutMs: 25000 })
-      : await runPowerShellJson('query-locks.ps1', { pids: uniquePids }, { psDir, dataDir, timeoutMs: 25000 });
+      ? await psWorker.invoke('query-locks', { pids: uniquePids }, { timeoutMs: 25000, signal })
+      : await runPowerShellJson('query-locks.ps1', { pids: uniquePids }, { psDir, dataDir, timeoutMs: 25000, signal });
   const result = new Map();
   if (parsed && typeof parsed === 'object') {
     for (const [k, v] of Object.entries(parsed)) {

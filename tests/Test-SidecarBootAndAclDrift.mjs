@@ -493,6 +493,7 @@ registerOrderedTests(test, [
             }),
           });
           try {
+            await mgr.initialScanPromise;
             const snapRes = await fetch(`http://127.0.0.1:${mgr.webPort}/api/state`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', 'x-sidecar-token': `tok-${sc.label}` },
@@ -537,6 +538,7 @@ registerOrderedTests(test, [
           }),
         });
         try {
+          await mgrDefer.initialScanPromise;
           assert.equal(fs.existsSync(deferRoot), false, 'Initial startup scan must remain read-only while boot mutex is held');
           assert.equal(fs.existsSync(getCrbUserTempDir(deferRoot)), false);
           assert.equal(fs.existsSync(getCrbUserTestsDir(deferRoot)), false);
@@ -858,6 +860,7 @@ registerOrderedTests(test, [
 
       const fx = await createIsolatedFixture({
         mountSubst: true,
+        backgroundRefreshCooldownMs: 0,
         detectCcacheInfo: async () => ({ installed: false, path: null, version: null, source: null }),
         probeProvisionerMutex: async () => {
           if (!mutexHeld && resolveInFlight) {
@@ -964,6 +967,298 @@ registerOrderedTests(test, [
         assert.equal(fs.existsSync(path.join(ramRoot, 'tests')), true);
         assert.equal(fs.existsSync(getCrbUserTempDir(ramRoot)), true);
         assert.equal(fs.existsSync(getCrbUserTestsDir(ramRoot)), true);
+      } finally {
+        await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '15. onBootMutexSettled follow-up refresh fires with backgroundRefreshCooldownMs: 5000 active',
+    fn: async () => {
+      const fx = await createIsolatedFixture({ mountSubst: true });
+      try {
+        for (const ent of fs.readdirSync(fx.ramBacking)) {
+          fs.rmSync(path.join(fx.ramBacking, ent), { recursive: true, force: true });
+        }
+        const subDir = 'cd5s';
+        const cdRoot = `${fx.ramDrive}:\\${subDir}`;
+        const buildLocksDir = path.join(cdRoot, 'builds', 'CdProj', 'wt1', '.build-locks');
+        fs.mkdirSync(buildLocksDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(buildLocksDir, `${process.pid}-111111111111111111-build-cd55cd55.json`),
+          JSON.stringify({ pid: process.pid, startFileTimeUtc: '111111111111111111', kind: 'build', command: 'pio run' })
+        );
+
+        const appDataDir = path.join(fx.root, 'appCooldown5s');
+        const dataDir = path.join(appDataDir, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(dataDir, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'active',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+            build: { rootSubfolder: subDir, ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+          })
+        );
+
+        let mutexHeld = true;
+        let delayFirstResolve = true;
+        let resolveInFlight = false;
+        let settledWhileResolveInFlight = false;
+        let probeCalls = 0;
+
+        const mgr = await startManager({
+          appDataDir,
+          elevatedDataDir: fx.elevatedDataDir,
+          webPort: 0,
+          uiToken: 'tok-cd5s',
+          skipAclHardening: true,
+          disableAdvisoryFetch: true,
+          skipExplorerRefresh: true,
+          useInProcessMutexOnly: true,
+          registerSignalHandlers: false,
+          disableAutoScan: false,
+          backgroundRefreshCooldownMs: 5000,
+          detectCcacheInfo: async () => ({ installed: false, path: null, version: null, source: null }),
+          probeProvisionerMutex: async () => {
+            if (!mutexHeld && resolveInFlight) {
+              settledWhileResolveInFlight = true;
+            }
+            return { held: mutexHeld };
+          },
+          resolveProcessStartTimes: async () => {
+            if (delayFirstResolve) {
+              delayFirstResolve = false;
+              resolveInFlight = true;
+              try {
+                await new Promise((r) => setTimeout(r, 900));
+              } finally {
+                resolveInFlight = false;
+              }
+            }
+            return new Map();
+          },
+          probeSystem: async () => {
+            probeCalls += 1;
+            return {
+              aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+              aimDisks: [{
+                driveLetter: fx.ramDrive,
+                mounted: true,
+                steadyStateAcl: mutexHeld
+                  ? { compliant: false, reasons: ['Boot init in progress'] }
+                  : { compliant: true, reasons: [] },
+                bootHook: { compliant: true, cimOnly: false, reasons: [] },
+              }],
+              defenderAvailable: false,
+              freeDriveLetters: [],
+              recommendedDriveLetter: fx.ramDrive,
+            };
+          },
+        });
+        try {
+          for (let i = 0; i < 60 && !resolveInFlight; i++) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          assert.equal(resolveInFlight, true, 'Initial cold scan must enter resolveProcessStartTimes');
+          mutexHeld = false;
+          await mgr.initialScanPromise;
+
+          let settledSnap = null;
+          for (let i = 0; i < 60; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            if (
+              !resolveInFlight &&
+              probeCalls >= 2 &&
+              fs.existsSync(getCrbUserTempDir(cdRoot)) &&
+              fs.existsSync(getCrbUserTestsDir(cdRoot))
+            ) {
+              const st = await fetch(`http://127.0.0.1:${mgr.webPort}/api/state`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cd5s' },
+                body: JSON.stringify({ cached: true }),
+              }).then((r) => r.json());
+              if (st.state?.aclDrift?.drifted === false) {
+                settledSnap = st;
+                break;
+              }
+            }
+          }
+
+          assert.equal(settledWhileResolveInFlight, true, 'Boot mutex watcher must fire while initial scan is mid-flight');
+          assert.ok(settledSnap, 'Queued onBootMutexSettled follow-up must bypass 5000ms cooldown and run auto-layout');
+          assert.equal(probeCalls, 2);
+
+          // Confirm normal cached /api/state within 5000ms cooldown is suppressed
+          const probesBeforeNormalCached = probeCalls;
+          const cachedWithinCooldown = await fetch(`http://127.0.0.1:${mgr.webPort}/api/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-cd5s' },
+            body: JSON.stringify({ cached: true }),
+          }).then((r) => r.json());
+          assert.equal(cachedWithinCooldown.cached, true);
+          await new Promise((r) => setTimeout(r, 120));
+          assert.equal(probeCalls, probesBeforeNormalCached, 'Non-forced cached /api/state must stay throttled during 5000ms cooldown');
+        } finally {
+          await mgr.close();
+        }
+      } finally {
+        await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '16. Crash-recovery Branch B (reconcilePendingJobOnStartup) & Branch A (scheduleReconcilePoll) with disableAutoScan: false & 5s cooldown',
+    fn: async () => {
+      const fx = await createIsolatedFixture({ mountSubst: true });
+      try {
+        const wipeAndSeedBuild = (projName, byteSize) => {
+          for (const ent of fs.readdirSync(fx.ramBacking)) {
+            fs.rmSync(path.join(fx.ramBacking, ent), { recursive: true, force: true });
+          }
+          const bDir = path.join(`${fx.ramDrive}:\\`, 'builds', projName, 'wt1');
+          fs.mkdirSync(bDir, { recursive: true });
+          fs.writeFileSync(path.join(bDir, 'out.bin'), Buffer.alloc(byteSize));
+        };
+
+        // 16a. Branch B: reconcilePendingJobOnStartup finalizes pendingJob before initialScanPromise runs force:true, refreshProbe:false
+        wipeAndSeedBuild('BranchBProj', 4096);
+        const appB = path.join(fx.root, 'appBranchB');
+        const dataB = path.join(appB, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+        fs.mkdirSync(dataB, { recursive: true });
+        fs.writeFileSync(
+          path.join(dataB, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'rebuilding',
+            ownershipMode: 'managed',
+            pendingJob: { requestId: 'rec-b', action: 'Rebuild', startedAt: new Date().toISOString(), targetDriveLetter: fx.ramDrive },
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+          })
+        );
+        let probeCallsB = 0;
+        const mgrB = await startManager({
+          appDataDir: appB,
+          elevatedDataDir: fx.elevatedDataDir,
+          webPort: 0,
+          uiToken: 'tok-branch-b',
+          skipAclHardening: true,
+          disableAdvisoryFetch: true,
+          skipExplorerRefresh: true,
+          useInProcessMutexOnly: true,
+          registerSignalHandlers: false,
+          disableAutoScan: false,
+          backgroundRefreshCooldownMs: 5000,
+          detectCcacheInfo: async () => ({ installed: false, path: null, version: null, source: null }),
+          probeProvisionerMutex: async () => ({ held: false }),
+          probeSystem: async () => {
+            probeCallsB += 1;
+            return {
+              aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+              aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+              defenderAvailable: false,
+              freeDriveLetters: [],
+              recommendedDriveLetter: fx.ramDrive,
+            };
+          },
+        });
+        try {
+          await mgrB.initialScanPromise;
+          assert.equal(probeCallsB, 1, 'Branch B must probe once in reconcile and reuse cached probe for initial disk/layout scan');
+          const snapB = await fetch(`http://127.0.0.1:${mgrB.webPort}/api/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-branch-b' },
+            body: JSON.stringify({ cached: true }),
+          }).then((r) => r.json());
+          assert.equal(snapB.state.config.state, 'active');
+          assert.equal(snapB.state.config.pendingJob, null);
+          assert.equal(snapB.state.scan.mounted, true);
+          assert.equal(snapB.state.scan.writable, true);
+          assert.ok(snapB.state.scan.buildsBytes >= 4096, `Expected buildsBytes >= 4096, got ${snapB.state.scan.buildsBytes}`);
+          assert.equal(fs.existsSync(getCrbUserTempDir(`${fx.ramDrive}:\\`)), true);
+          assert.equal(fs.existsSync(getCrbUserTestsDir(`${fx.ramDrive}:\\`)), true);
+        } finally {
+          await mgrB.close();
+        }
+
+        // 16b. Branch A: scheduleReconcilePoll runs post-reconcile disk/layout scan before clearing activeJob
+        wipeAndSeedBuild('BranchAProj', 8192);
+        const appA = path.join(fx.root, 'appBranchA');
+        const dataA = path.join(appA, 'sidecar_data', 'cached-ram-build', 'manager', 'data');
+        fs.mkdirSync(dataA, { recursive: true });
+        fs.writeFileSync(
+          path.join(dataA, 'config.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'rebuilding',
+            ownershipMode: 'managed',
+            pendingJob: { requestId: 'rec-a', action: 'Rebuild', startedAt: new Date().toISOString(), targetDriveLetter: fx.ramDrive },
+            volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+          })
+        );
+        let elevMutexHeld = true;
+        const mgrA = await startManager({
+          appDataDir: appA,
+          elevatedDataDir: fx.elevatedDataDir,
+          webPort: 0,
+          uiToken: 'tok-branch-a',
+          skipAclHardening: true,
+          disableAdvisoryFetch: true,
+          skipExplorerRefresh: true,
+          useInProcessMutexOnly: true,
+          registerSignalHandlers: false,
+          disableAutoScan: false,
+          backgroundRefreshCooldownMs: 5000,
+          detectCcacheInfo: async () => ({ installed: false, path: null, version: null, source: null }),
+          probeProvisionerMutex: async () => ({ held: elevMutexHeld }),
+          probeSystem: async () => ({
+            aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+            aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+            defenderAvailable: false,
+            freeDriveLetters: [],
+            recommendedDriveLetter: fx.ramDrive,
+          }),
+        });
+        try {
+          await mgrA.initialScanPromise;
+          const duringA = await fetch(`http://127.0.0.1:${mgrA.webPort}/api/state`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-branch-a' },
+            body: JSON.stringify({ cached: true }),
+          }).then((r) => r.json());
+          assert.equal(duringA.state.activeJob?.action, 'Rebuild');
+          assert.equal(fs.existsSync(getCrbUserTempDir(`${fx.ramDrive}:\\`)), false, 'Auto-layout must defer while pendingJob is active');
+
+          elevMutexHeld = false;
+          let finalizedA = null;
+          for (let i = 0; i < 60; i++) {
+            await new Promise((r) => setTimeout(r, 80));
+            const cur = await fetch(`http://127.0.0.1:${mgrA.webPort}/api/state`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'tok-branch-a' },
+              body: JSON.stringify({ cached: true }),
+            }).then((r) => r.json());
+            if (!cur.state.activeJob && cur.state.config.state === 'active') {
+              finalizedA = cur.state;
+              break;
+            }
+          }
+          assert.ok(finalizedA, 'scheduleReconcilePoll must finalize pendingJob to active');
+          assert.equal(finalizedA.scan.mounted, true, 'Post-reconcile scan must populate scan.mounted before activeJob clears');
+          assert.equal(finalizedA.scan.writable, true);
+          assert.ok(finalizedA.scan.buildsBytes >= 8192, `Expected buildsBytes >= 8192 immediately on reconcile, got ${finalizedA.scan.buildsBytes}`);
+          assert.equal(fs.existsSync(getCrbUserTempDir(`${fx.ramDrive}:\\`)), true);
+          assert.equal(fs.existsSync(getCrbUserTestsDir(`${fx.ramDrive}:\\`)), true);
+        } finally {
+          await mgrA.close();
+        }
       } finally {
         await fx.cleanup();
       }

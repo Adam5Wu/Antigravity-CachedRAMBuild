@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
-import { isWindowsReservedName } from '../../shared/js/dataDir.mjs';
+import { getCachedUserSid, isWindowsReservedName } from '../../shared/js/dataDir.mjs';
 import { writeFileAtomicAsync, writeFileAtomicSync } from '../../shared/js/fsAtomic.mjs';
 
 export function stripBom(text) {
@@ -313,7 +313,14 @@ export function buildChildEnv(dataDir, extra = {}) {
   return env;
 }
 
-export function runExe(filePath, args, { timeoutMs = 15000, dataDir = null, extraEnv = {} } = {}) {
+function createAbortError(message = 'Operation aborted.', extra = {}) {
+  return Object.assign(new Error(message), { name: 'AbortError', ...extra });
+}
+
+export function runExe(filePath, args, { timeoutMs = 15000, dataDir = null, extraEnv = {}, signal = null } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
   return new Promise((resolve, reject) => {
     execFile(
       filePath,
@@ -323,9 +330,13 @@ export function runExe(filePath, args, { timeoutMs = 15000, dataDir = null, extr
         windowsHide: true,
         maxBuffer: 4 * 1024 * 1024,
         env: buildChildEnv(dataDir, extraEnv),
+        ...(signal ? { signal } : {}),
       },
       (err, stdout, stderr) => {
         if (err) {
+          if (err.name === 'AbortError' || err.code === 'ABORT_ERR' || signal?.aborted) {
+            return reject(createAbortError(err.message || 'Operation aborted.', { code: err.code }));
+          }
           return reject(new Error(`${err.message}${stderr ? `\n${stderr}` : ''}`));
         }
         resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
@@ -334,7 +345,14 @@ export function runExe(filePath, args, { timeoutMs = 15000, dataDir = null, extr
   });
 }
 
-export function runPowerShellJson(scriptName, argsObj = {}, { psDir, dataDir = null, timeoutMs = 25000, extraEnv = {}, sta = false } = {}) {
+export function runPowerShellJson(
+  scriptName,
+  argsObj = {},
+  { psDir, dataDir = null, timeoutMs = 25000, extraEnv = {}, sta = false, signal = null } = {}
+) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
   return new Promise((resolve, reject) => {
     const scriptPath = path.join(psDir, scriptName);
     const argsB64 = Buffer.from(JSON.stringify(argsObj ?? {}), 'utf8').toString('base64');
@@ -347,11 +365,15 @@ export function runPowerShellJson(scriptName, argsObj = {}, { psDir, dataDir = n
         windowsHide: true,
         maxBuffer: 8 * 1024 * 1024,
         env: buildChildEnv(dataDir, { ...extraEnv, CRB_PS_ARGS_B64: argsB64 }),
+        ...(signal ? { signal } : {}),
       },
       (err, stdout, stderr) => {
         const outText = stripBom(String(stdout || '')).trim();
         const errText = String(stderr || '').trim();
         if (err) {
+          if (err.name === 'AbortError' || err.code === 'ABORT_ERR' || signal?.aborted) {
+            return reject(createAbortError(err.message || 'Operation aborted.', { code: err.code }));
+          }
           const diag = `exitCode=${err.code ?? 'null'} signal=${err.signal ?? 'null'} killed=${Boolean(err.killed)}`;
           const stdoutSnippet = outText ? `\nstdout: ${outText.slice(0, 500)}` : '';
           const stderrSnippet = errText ? `\nstderr: ${errText.slice(0, 1500)}` : '';
@@ -371,9 +393,17 @@ export function runPowerShellJson(scriptName, argsObj = {}, { psDir, dataDir = n
 }
 
 let cachedUserSidSync = null;
+const STRICT_SID_RE = /^S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*$/;
+const LOOSE_SID_RE = /^S-1-[0-9-]+$/;
 
 export function queryCurrentUserSidSync({ timeoutMs = 10000, strict = false } = {}) {
-  if (!strict && cachedUserSidSync) return cachedUserSidSync;
+  const validRe = strict ? STRICT_SID_RE : LOOSE_SID_RE;
+  if (cachedUserSidSync && validRe.test(cachedUserSidSync)) return cachedUserSidSync;
+  const sharedSid = getCachedUserSid();
+  if (sharedSid && validRe.test(sharedSid)) {
+    cachedUserSidSync = sharedSid;
+    return sharedSid;
+  }
   const re = strict ? /"(S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*)"/ : /"(S-1-[0-9-]+)"/;
   try {
     const stdout = execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
@@ -391,6 +421,13 @@ export function queryCurrentUserSidSync({ timeoutMs = 10000, strict = false } = 
 }
 
 export function queryCurrentUserSid({ timeoutMs = 10000, strict = false } = {}) {
+  const validRe = strict ? STRICT_SID_RE : LOOSE_SID_RE;
+  if (cachedUserSidSync && validRe.test(cachedUserSidSync)) return Promise.resolve(cachedUserSidSync);
+  const sharedSid = getCachedUserSid();
+  if (sharedSid && validRe.test(sharedSid)) {
+    cachedUserSidSync = sharedSid;
+    return Promise.resolve(sharedSid);
+  }
   return new Promise((resolve) => {
     const re = strict ? /"(S-1-(?:5-21|12-1)-[0-9]+(?:-[0-9]+)*)"/ : /"(S-1-[0-9-]+)"/;
     execFile('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { timeout: timeoutMs, windowsHide: true }, (err, stdout) => {

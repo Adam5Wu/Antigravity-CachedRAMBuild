@@ -1216,4 +1216,523 @@ registerOrderedTests(test, [
       }
     },
   },
+
+  {
+    name: '11. P1-1 psWorker detect-env forwarding, mtime/length invalidation, queueTail recycle, fast read-only stop/abort & scanner cold/warm policy',
+    fn: async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-p1-1-unit-'));
+      const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
+      const dataDir = path.join(tmpRoot, 'data');
+      const roDir = path.join(tmpRoot, 'ro-lib');
+      const catPath = path.join(tmpRoot, 'trusted-aim-releases.json');
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(roDir, { recursive: true });
+      fs.writeFileSync(
+        catPath,
+        JSON.stringify({ schemaVersion: 1, catalogVersion: 1, defaultVersion: '20260420', releases: {} }),
+        'utf8'
+      );
+
+      const writeStubModules = (driveLetter) => {
+        fs.writeFileSync(path.join(roDir, 'AimReadOnlyCommon.ps1'), '# stub common\n', 'utf8');
+        fs.writeFileSync(
+          path.join(roDir, 'AimDiscovery.ps1'),
+          [
+            'function Get-CrbEnvironmentDiscovery {',
+            '  param([string]$TempRelPath = "", [string]$ActiveDriveLetter = "")',
+            '  [pscustomobject]@{',
+            '    aimInstalled = $true; aimVersion = "20260420"; phdskmntStatus = "Running"; rebootPending = $false;',
+            '    aimDisks = @(); defenderAvailable = $true; freeDriveLetters = @("X", "Y");',
+            `    recommendedDriveLetter = "${driveLetter}"; recommendedSizeGB = 4; maxStaticSizeGB = 8; totalVisibleMemoryGB = 16.0;`,
+            '    tempRelSeen = $TempRelPath; activeSeen = $ActiveDriveLetter',
+            '  }',
+            '}',
+          ].join('\n'),
+          'utf8'
+        );
+        fs.writeFileSync(
+          path.join(roDir, 'AimTrust.ps1'),
+          [
+            'function Get-AimTrustInspection {',
+            '  param([string]$CatalogPath = "")',
+            '  [ordered]@{ status = "verified"; catalogPath = $CatalogPath }',
+            '}',
+          ].join('\n'),
+          'utf8'
+        );
+      };
+
+      writeStubModules('X');
+      const wLive = createPsWorker({ psDir, dataDir });
+      try {
+        // 11a. detect-env via persistent worker + readOnlyLibDir/authoritativeCatalogPath forwarding
+        const det1 = await wLive.invoke('detect-env', {
+          readOnlyLibDir: roDir,
+          authoritativeCatalogPath: catPath,
+          tempRelPath: 'work\\temp',
+          activeDriveLetter: 'R',
+        });
+        assert.equal(det1.aimToolkit?.installed, true);
+        assert.equal(det1.aimToolkit?.version, '20260420');
+        assert.equal(det1.aimToolkit?.trust?.catalogPath, catPath);
+        assert.equal(det1.recommendedDriveLetter, 'X');
+        assert.equal(det1.recommendedSizeGB, 4);
+        assert.equal(det1.maxStaticSizeGB, 8);
+        assert.equal(det1.totalVisibleMemoryGB, 16);
+        assert.deepEqual(det1.freeDriveLetters, ['X', 'Y']);
+        const pid1 = wLive.getPid();
+        assert.ok(pid1);
+
+        // Second call reuses same worker PID
+        const det1b = await wLive.invoke('detect-env', {
+          readOnlyLibDir: roDir,
+          authoritativeCatalogPath: catPath,
+        });
+        assert.equal(det1b.recommendedDriveLetter, 'X');
+        assert.equal(wLive.getPid(), pid1);
+
+        // 11b. mtime/length change on AimDiscovery.ps1 invalidates script-scope module cache on same PID
+        writeStubModules('Y');
+        const futureSec = Date.now() / 1000 + 5;
+        fs.writeFileSync(
+          path.join(roDir, 'AimDiscovery.ps1'),
+          fs.readFileSync(path.join(roDir, 'AimDiscovery.ps1'), 'utf8') + '# cache-bust-extra\n',
+          'utf8'
+        );
+        fs.utimesSync(path.join(roDir, 'AimDiscovery.ps1'), futureSec, futureSec);
+        const det2 = await wLive.invoke('detect-env', {
+          readOnlyLibDir: roDir,
+          authoritativeCatalogPath: catPath,
+        });
+        assert.equal(wLive.getPid(), pid1, 'Module cache invalidation must reuse existing worker PID');
+        assert.equal(det2.recommendedDriveLetter, 'Y', 'Updated AimDiscovery.ps1 must be re-dot-sourced when mtime/length changes');
+
+        // 11c. queueTail-serialized recycle() lets queued config-rmw finish, then spawns fresh PID
+        const cfgFile = path.join(dataDir, 'config-recycle.json');
+        const cfgPromise = wLive.invoke('config-rmw', { configPath: cfgFile, content: '{"recycled":true}\n' });
+        const recyclePromise = wLive.recycle();
+        const detAfterRecyclePromise = wLive.invoke('detect-env', {
+          readOnlyLibDir: roDir,
+          authoritativeCatalogPath: catPath,
+        });
+        const [cfgRes, , det3] = await Promise.all([cfgPromise, recyclePromise, detAfterRecyclePromise]);
+        assert.equal(cfgRes.ok, true);
+        assert.equal(fs.readFileSync(cfgFile, 'utf8'), '{"recycled":true}\n');
+        assert.equal(det3.recommendedDriveLetter, 'Y');
+        const pid2 = wLive.getPid();
+        assert.ok(pid2 && pid2 !== pid1, 'recycle() must cause subsequent invoke to spawn a fresh worker PID');
+
+        // 11d. Fast stop() on idle/read-only worker & AbortSignal across ensureWorkerReady/sendRequestToWorker
+        const { EventEmitter } = await import('node:events');
+        const { PassThrough } = await import('node:stream');
+        let fbCount = 0;
+        let fakeMode = 'ready-slow-op';
+        const makeFake = () => {
+          const child = new EventEmitter();
+          child.pid = 61000;
+          child.stdin = new PassThrough();
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.kill = () => {
+            setTimeout(() => child.emit('exit', 1, null), 5);
+          };
+          if (fakeMode !== 'hang-ready') {
+            setTimeout(() => child.stdout.write('{"ready":true}\n'), 0);
+          }
+          let buf = '';
+          child.stdin.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            let idx;
+            while ((idx = buf.indexOf('\n')) !== -1) {
+              const raw = buf.slice(0, idx).trim();
+              buf = buf.slice(idx + 1);
+              if (!raw) continue;
+              const req = JSON.parse(raw);
+              const delay = fakeMode === 'mutating-finish' ? 60 : 5000;
+              const t = setTimeout(() => {
+                if (!child.stdout.destroyed) {
+                  child.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { ok: true } }) + '\n');
+                }
+              }, delay);
+              t.unref?.();
+            }
+          });
+          return child;
+        };
+
+        // Fast stop on idle worker
+        fakeMode = 'ready-slow-op';
+        const wIdleStop = createPsWorker({
+          psDir,
+          dataDir,
+          stopGraceMs: 3000,
+          spawnImpl: makeFake,
+          runPowerShellJsonImpl: async () => {
+            fbCount++;
+            return {};
+          },
+        });
+        const abortEarly = new AbortController();
+        abortEarly.abort();
+        await assert.rejects(
+          () => wIdleStop.invoke('detect-env', {}, { signal: abortEarly.signal }),
+          (e) => e?.name === 'AbortError'
+        );
+
+        // Abort during sendRequestToWorker (read-only) -> immediate AbortError, no fallback
+        const abortInFlight = new AbortController();
+        const inFlightP = wIdleStop.invoke('detect-env', {}, { signal: abortInFlight.signal });
+        await new Promise((r) => setTimeout(r, 20));
+        abortInFlight.abort();
+        await assert.rejects(() => inFlightP, (e) => e?.name === 'AbortError');
+        assert.equal(fbCount, 0);
+
+        // Abort during ensureWorkerReady -> immediate AbortError, no fallback
+        fakeMode = 'hang-ready';
+        const abortReady = new AbortController();
+        const readyHangP = wIdleStop.invoke('detect-env', {}, { signal: abortReady.signal });
+        await new Promise((r) => setTimeout(r, 20));
+        abortReady.abort();
+        await assert.rejects(() => readyHangP, (e) => e?.name === 'AbortError');
+        assert.equal(fbCount, 0);
+
+        // Fast stop() while read-only detect-env is in flight completes well under stopGraceMs (3000ms)
+        fakeMode = 'ready-slow-op';
+        const wReadOnlyStop = createPsWorker({
+          psDir,
+          dataDir,
+          stopGraceMs: 3000,
+          spawnImpl: makeFake,
+          runPowerShellJsonImpl: async () => {
+            fbCount++;
+            return {};
+          },
+        });
+        const slowDetP = wReadOnlyStop.invoke('detect-env', {});
+        await new Promise((r) => setTimeout(r, 20));
+        const tStop0 = Date.now();
+        await wReadOnlyStop.stop();
+        const stopElapsed = Date.now() - tStop0;
+        assert.ok(stopElapsed < 1000, `Read-only stop() should abort quickly, took ${stopElapsed}ms`);
+        await assert.rejects(() => slowDetP);
+        assert.equal(fbCount, 0);
+        await wIdleStop.stop();
+
+        // Mutating config-rmw still completes gracefully on stop()
+        fakeMode = 'mutating-finish';
+        const wMutStop = createPsWorker({
+          psDir,
+          dataDir,
+          stopGraceMs: 2000,
+          spawnImpl: makeFake,
+        });
+        const mutP = wMutStop.invoke('config-rmw', { configPath: cfgFile, content: '{}' });
+        await new Promise((r) => setTimeout(r, 10));
+        await wMutStop.stop();
+        assert.deepEqual(await mutP, { ok: true });
+
+        // 11e. scanner.mjs empty {} rejection, cold error propagation vs warm preservation, and onProbeCompleted
+        const cfgStoreUnit = createConfigStore({ dataDir, psDir, useInProcessMutexOnly: true });
+        fs.writeFileSync(
+          cfgStoreUnit.configPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            state: 'dormant',
+            ownershipMode: 'managed',
+            pendingJob: null,
+            volume: { driveLetter: null, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+            build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+          })
+        );
+        let probeCompletedCount = 0;
+        let probeMode = 'empty';
+        let updateCalls = 0;
+        const wrappedStore = {
+          ...cfgStoreUnit,
+          updateConfigAtomic: async (fn) => {
+            updateCalls++;
+            return cfgStoreUnit.updateConfigAtomic(fn);
+          },
+        };
+        const scUnit = createScanner({
+          dataDir,
+          psDir,
+          binDir: path.join(tmpRoot, 'bin'),
+          configStore: wrappedStore,
+          onProbeCompleted: () => {
+            probeCompletedCount++;
+          },
+          probeSystem: async () => {
+            if (probeMode === 'empty') return {};
+            if (probeMode === 'fail') throw new Error('simulated detect-env outage');
+            return {
+              aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+              aimDisks: [],
+              defenderAvailable: false,
+              freeDriveLetters: ['R'],
+              recommendedDriveLetter: 'R',
+              recommendedSizeGB: 4,
+              maxStaticSizeGB: 8,
+              totalVisibleMemoryGB: 8,
+            };
+          },
+        });
+
+        await assert.rejects(() => scUnit.detectSystemEnvironment(), /Empty or invalid detect-env response/);
+        assert.match(scUnit.getLastProbeError()?.message || '', /Empty or invalid/);
+        assert.equal(scUnit.getCachedSystemProbe(), null);
+        assert.equal(probeCompletedCount, 0);
+
+        // Cold failure in discoverAndScanRamDisk rethrows without running updateConfigAtomic
+        probeMode = 'fail';
+        await assert.rejects(
+          () => scUnit.discoverAndScanRamDisk(cfgStoreUnit.readConfigSync(), { installed: false }),
+          /simulated detect-env outage/
+        );
+        assert.equal(updateCalls, 0, 'Cold probe failure must rethrow before updateConfigAtomic');
+        assert.match(scUnit.getLastProbeError()?.message || '', /simulated detect-env outage/);
+
+        // Healthy probe populates cache, clears lastProbeError, fires onProbeCompleted
+        probeMode = 'ok';
+        const warmRes = await scUnit.discoverAndScanRamDisk(cfgStoreUnit.readConfigSync(), { installed: false });
+        assert.equal(warmRes.scan.mounted, false);
+        assert.equal(scUnit.getLastProbeError(), null);
+        assert.equal(probeCompletedCount, 1);
+        const warmProbeRef = scUnit.getCachedSystemProbe();
+
+        // Warm failure preserves cachedSystemProbe, records lastProbeError, stays non-fatal
+        probeMode = 'fail';
+        const afterWarmFail = await scUnit.discoverAndScanRamDisk(cfgStoreUnit.readConfigSync(), { installed: false });
+        assert.equal(afterWarmFail.scan.mounted, false);
+        assert.equal(scUnit.getCachedSystemProbe(), warmProbeRef, 'Warm probe failure must preserve cachedSystemProbe');
+        assert.match(scUnit.getLastProbeError()?.message || '', /simulated detect-env outage/);
+      } finally {
+        await wLive.stop();
+        deleteDirectorySafe(tmpRoot);
+      }
+    },
+  },
+
+  {
+    name: '12. P0-3 mid-detect-env PS abort via shutdownSignal & bootMutexTimer non-re-arm after abort/stopBootMutexWatcher',
+    fn: async (t) => {
+      const { EventEmitter } = await import('node:events');
+      const { PassThrough } = await import('node:stream');
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crb-p0-3-scanner-'));
+      const psDir = path.join(REPO_ROOT, 'sidecars', 'manager', 'ps');
+      const dataDir = path.join(tmpRoot, 'data');
+      fs.mkdirSync(dataDir, { recursive: true });
+
+      const cfgStore = createConfigStore({ dataDir, psDir, useInProcessMutexOnly: true });
+      fs.writeFileSync(
+        cfgStore.configPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          state: 'dormant',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: null, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+        })
+      );
+
+      // 12a. Mid-detect-env PS abort via shutdownSignal (both startup and in-flight) without fallback/respawn
+      for (const mode of ['hang-startup', 'hang-inflight']) {
+        const ctrl = new AbortController();
+        let spawnCalls = 0;
+        let fallbackCalls = 0;
+        let workerReadySent = false;
+        let detectReqReceived = false;
+
+        const spawnImpl = () => {
+          spawnCalls += 1;
+          const child = new EventEmitter();
+          child.pid = 62000 + spawnCalls;
+          child.stdin = new PassThrough();
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.kill = () => {
+            setTimeout(() => child.emit('exit', 1, null), 5);
+          };
+          if (mode === 'hang-inflight') {
+            setTimeout(() => {
+              workerReadySent = true;
+              child.stdout.write('{"ready":true}\n');
+            }, 0);
+          }
+          child.stdin.on('data', (chunk) => {
+            const text = chunk.toString('utf8');
+            if (text.includes('"detect-env"')) {
+              detectReqReceived = true;
+            }
+          });
+          return child;
+        };
+
+        const wAbort = createPsWorker({
+          psDir,
+          dataDir,
+          spawnImpl,
+          runPowerShellJsonImpl: async () => {
+            fallbackCalls += 1;
+            return { aimToolkit: { installed: false }, aimDisks: [], freeDriveLetters: ['R'] };
+          },
+        });
+        const scAbort = createScanner({
+          dataDir,
+          psDir,
+          binDir: path.join(tmpRoot, 'bin'),
+          configStore: cfgStore,
+          psWorker: wAbort,
+          shutdownSignal: ctrl.signal,
+        });
+
+        try {
+          const detP = scAbort.detectSystemEnvironment();
+          const deadline = Date.now() + 2000;
+          while (Date.now() < deadline) {
+            if (mode === 'hang-startup' && spawnCalls === 1) break;
+            if (mode === 'hang-inflight' && workerReadySent && detectReqReceived) break;
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          assert.equal(spawnCalls, 1);
+          if (mode === 'hang-inflight') {
+            assert.equal(detectReqReceived, true, 'detect-env request must have been dispatched before abort');
+          }
+
+          ctrl.abort();
+          await assert.rejects(() => detP, (err) => err?.name === 'AbortError');
+          assert.equal(fallbackCalls, 0, `${mode}: aborted detect-env must not fall back to cold PS`);
+          assert.equal(spawnCalls, 1, `${mode}: aborted detect-env must not respawn cold PS`);
+          assert.equal(scAbort.getCachedSystemProbe(), null);
+
+          // Subsequent call after abort rejects immediately without spawning or falling back
+          await assert.rejects(() => scAbort.detectSystemEnvironment(), (err) => err?.name === 'AbortError');
+          assert.equal(fallbackCalls, 0);
+          assert.equal(spawnCalls, 1);
+        } finally {
+          await wAbort.stop();
+        }
+      }
+
+      // Warm cache in scanner must still rethrow AbortError (never swallow shutdown abort)
+      {
+        const ctrlWarm = new AbortController();
+        let probeStep = 0;
+        const scWarm = createScanner({
+          dataDir,
+          psDir,
+          binDir: path.join(tmpRoot, 'bin'),
+          configStore: cfgStore,
+          shutdownSignal: ctrlWarm.signal,
+          probeSystem: async ({ signal }) => {
+            probeStep += 1;
+            if (probeStep === 1) {
+              return {
+                aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+                aimDisks: [],
+                defenderAvailable: false,
+                freeDriveLetters: ['R'],
+                recommendedDriveLetter: 'R',
+              };
+            }
+            ctrlWarm.abort();
+            assert.equal(signal?.aborted, true);
+            throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+          },
+        });
+        await scWarm.discoverAndScanRamDisk(cfgStore.readConfigSync(), { installed: false });
+        assert.ok(scWarm.getCachedSystemProbe());
+        await assert.rejects(
+          () => scWarm.discoverAndScanRamDisk(cfgStore.readConfigSync(), { installed: false }),
+          (err) => err?.name === 'AbortError'
+        );
+      }
+
+      // 12b. bootMutexTimer does not re-arm after shutdownSignal.abort() or stopBootMutexWatcher()
+      const fx = await createIsolatedFixture({ mountSubst: true });
+      try {
+        const activeCfg = {
+          schemaVersion: 1,
+          state: 'active',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+        };
+        const fxCfgStore = createConfigStore({ dataDir: fx.handle.dataDir, psDir, useInProcessMutexOnly: true });
+        fs.writeFileSync(fxCfgStore.configPath, JSON.stringify(activeCfg));
+
+        for (const stopMode of ['abort-in-tick', 'stop-in-tick', 'abort-before-tick']) {
+          const ctrl = new AbortController();
+          let probeCalls = 0;
+          let settledCalls = 0;
+          let timer500Count = 0;
+          const origSetTimeout = globalThis.setTimeout;
+          const timerSpy = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+            if (delay === 500) timer500Count += 1;
+            return origSetTimeout(fn, delay, ...rest);
+          });
+
+          let scannerRef = null;
+          try {
+            scannerRef = createScanner({
+              dataDir: fx.handle.dataDir,
+              psDir,
+              binDir: path.join(fx.handle.dataDir, 'bin'),
+              configStore: fxCfgStore,
+              shutdownSignal: ctrl.signal,
+              probeSystem: async () => ({
+                aimToolkit: { installed: true, version: '20260420', rebootPending: false },
+                aimDisks: [{ driveLetter: fx.ramDrive, mounted: true }],
+                defenderAvailable: false,
+                freeDriveLetters: [],
+              }),
+              probeProvisionerMutex: async () => {
+                probeCalls += 1;
+                if (probeCalls === 1) {
+                  return { held: true, abandoned: false, unverified: false };
+                }
+                if (stopMode === 'abort-in-tick') {
+                  ctrl.abort();
+                  return { held: true, abandoned: false, unverified: false };
+                }
+                if (stopMode === 'stop-in-tick') {
+                  scannerRef.stopBootMutexWatcher();
+                  return { held: false, abandoned: false, unverified: false };
+                }
+                return { held: true, abandoned: false, unverified: false };
+              },
+              onBootMutexSettled: () => {
+                settledCalls += 1;
+              },
+            });
+
+            await scannerRef.discoverAndScanRamDisk(activeCfg, { installed: false });
+            assert.equal(probeCalls, 1);
+            assert.equal(timer500Count, 1, `${stopMode}: initial bootMutexTimer must arm once`);
+
+            if (stopMode === 'abort-before-tick') {
+              ctrl.abort();
+            }
+
+            await new Promise((r) => origSetTimeout(r, 700));
+            assert.equal(timer500Count, 1, `${stopMode}: bootMutexTimer must NOT re-arm after abort/stopBootMutexWatcher`);
+            assert.equal(settledCalls, 0, `${stopMode}: onBootMutexSettled must not fire after abort/stopBootMutexWatcher`);
+            if (stopMode === 'abort-before-tick') {
+              assert.equal(probeCalls, 1, 'abort-before-tick must skip mutex probe on timer callback');
+            } else {
+              assert.equal(probeCalls, 2, `${stopMode}: probe must not continue polling after initial tick`);
+            }
+          } finally {
+            scannerRef?.stopBootMutexWatcher();
+            timerSpy.mock.restore();
+          }
+        }
+      } finally {
+        await fx.cleanup();
+        deleteDirectorySafe(tmpRoot);
+      }
+    },
+  },
 ], { salt: 'crb-sidecar-state-locks' });

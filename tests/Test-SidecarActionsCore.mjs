@@ -9,6 +9,7 @@ import {
   withSubstAllocationLock,
   allocateSubstDrive,
   removeSubst,
+  buildStoredZip,
   createIsolatedFixture,
   readJunctionTarget,
   seedProjectJunctionFixture,
@@ -19,6 +20,7 @@ import { startManager } from '../sidecars/manager/main.mjs';
 import { deleteDirectorySafeSync as deleteDirectorySafe } from '../shared/js/fsSafeDelete.mjs';
 import { runPowerShellJson } from '../sidecars/manager/fsSafe.mjs';
 import { createProvisionerCatalog } from '../sidecars/manager/provisionerCatalog.mjs';
+import { createInstaller } from '../sidecars/manager/installer.mjs';
 import { createElevatedClient } from '../sidecars/manager/elevatedClient.mjs';
 import { registerOrderedTests } from '../shared/test/orderGuard.mjs';
 
@@ -1082,6 +1084,287 @@ registerOrderedTests(test, [
           true,
           `All action finalizers must pass allowNetwork: false, got: ${JSON.stringify(netCalls)}`
         );
+      } finally {
+        await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '20. P1-1 elevatedClient triggers psWorker.recycle() on STATUS=SYNC_OK and STATUS=INSTALL_SELF_OK (including on stream error)',
+    fn: async () => {
+      const fx = await createIsolatedFixture({ mountSubst: false });
+      try {
+        let recycleCount = 0;
+        let sseChunks = [];
+        let throwAfterChunks = false;
+
+        const makeClient = () =>
+          createElevatedClient({
+            dataDir: fx.handle.dataDir,
+            elevatedDataDir: fx.elevatedDataDir,
+            toolsDir: path.join(REPO_ROOT, 'tools'),
+            psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+            fetchFn: async () => ({
+              ok: true,
+              status: 200,
+              body: {
+                getReader() {
+                  let idx = 0;
+                  return {
+                    async read() {
+                      if (idx < sseChunks.length) {
+                        const val = Buffer.from(sseChunks[idx++], 'utf8');
+                        return { done: false, value: val };
+                      }
+                      if (throwAfterChunks) {
+                        throw new Error('simulated SSE drop after install');
+                      }
+                      return { done: true, value: undefined };
+                    },
+                  };
+                },
+              },
+            }),
+            configStore: {
+              readConfigSync: () => ({
+                schemaVersion: 1,
+                state: 'dormant',
+                ownershipMode: 'managed',
+                pendingJob: null,
+                volume: { driveLetter: null },
+                build: {},
+              }),
+            },
+            scanner: { getCachedSystemProbe: () => null },
+            getActiveUiJob: () => null,
+            setJobProgress: () => {},
+            clearActiveUiJob: () => true,
+            bumpSeq: () => 1,
+            isClosed: () => false,
+            userSid: 'S-1-5-21-1000-2000-3000',
+            skipExplorerRefresh: true,
+            psWorker: {
+              recycle: async () => {
+                recycleCount += 1;
+              },
+            },
+          });
+
+        const cli = makeClient();
+
+        // 20a. Normal completion without SYNC_OK / INSTALL_SELF_OK -> no recycle
+        sseChunks = [
+          'event: stdout\ndata: {"text":"[cached-ram-build] STATUS=SYNC_UP_TO_DATE"}\n\n',
+          'event: outcome\ndata: {"outcome":"COMPLETED","exitCode":0}\n\n',
+        ];
+        throwAfterChunks = false;
+        const rNoSync = await cli.invokeElevatedProvisioner('Test no-sync', ['-Action', 'Mount'], {
+          actionName: 'Mount',
+        });
+        assert.equal(rNoSync.ok, true);
+        assert.equal(recycleCount, 0, 'STATUS=SYNC_UP_TO_DATE alone must not recycle psWorker');
+
+        // 20b. STATUS=SYNC_OK triggers psWorker.recycle()
+        sseChunks = [
+          'event: stdout\ndata: {"text":"[cached-ram-build] STATUS=SYNC_OK"}\n\n',
+          'event: outcome\ndata: {"outcome":"COMPLETED","exitCode":0}\n\n',
+        ];
+        const rSyncOk = await cli.invokeElevatedProvisioner('Test sync-ok', ['-Action', 'Mount'], {
+          actionName: 'Mount',
+        });
+        assert.equal(rSyncOk.ok, true);
+        assert.equal(recycleCount, 1, 'STATUS=SYNC_OK must trigger psWorker.recycle()');
+
+        // 20c. STATUS=INSTALL_SELF_OK triggers psWorker.recycle() even when SSE stream throws afterwards
+        sseChunks = ['event: stdout\ndata: {"text":"[cached-ram-build] STATUS=INSTALL_SELF_OK"}\n\n'];
+        throwAfterChunks = true;
+        await assert.rejects(
+          () => cli.invokeElevatedProvisioner('Test install-self-ok drop', ['-Action', 'Install'], {
+            actionName: 'Install',
+          }),
+          /simulated SSE drop after install/
+        );
+        assert.equal(recycleCount, 2, 'STATUS=INSTALL_SELF_OK must trigger psWorker.recycle() in finally even on stream error');
+      } finally {
+        await fx.cleanup();
+      }
+    },
+  },
+
+  {
+    name: '21. P0-3 provisionerCatalog.checkAdvisoryCatalog (HEAD/GET) & installer.verifyInstalledAgainstUpstream/inspectAimCab abort cleanly without cache poisoning',
+    fn: async () => {
+      const fx = await createIsolatedFixture({ mountSubst: false });
+      try {
+        // 21a. provisionerCatalog.checkAdvisoryCatalog() abort during HEAD, between HEAD/GET, and during GET
+        for (const abortPhase of ['head', 'between-head-get', 'get']) {
+          const ctrl = new AbortController();
+          const catDataDir = path.join(fx.root, `adv-abort-${abortPhase}`);
+          fs.mkdirSync(catDataDir, { recursive: true });
+          let fetchCalls = 0;
+          const seenMethods = [];
+
+          const catalog = createProvisionerCatalog({
+            dataDir: catDataDir,
+            installDir: fx.provisionerInstallDir,
+            provisionerDir: path.join(REPO_ROOT, 'provisioner'),
+            disableAdvisoryFetch: false,
+            shutdownSignal: ctrl.signal,
+            fetchFn: async (_url, init = {}) => {
+              fetchCalls += 1;
+              const method = String(init.method || 'GET').toUpperCase();
+              seenMethods.push(method);
+
+              if (method === 'HEAD') {
+                assert.ok(init.signal, 'HEAD request must carry composed shutdownSignal');
+                if (abortPhase === 'head') {
+                  ctrl.abort();
+                  assert.equal(init.signal.aborted, true);
+                  throw Object.assign(new Error('HEAD aborted'), { name: 'AbortError' });
+                }
+                if (abortPhase === 'between-head-get') {
+                  ctrl.abort();
+                }
+                return {
+                  ok: false,
+                  status: 302,
+                  headers: new Headers({
+                    location: 'https://github.com/Adam5Wu/Antigravity-CachedRAMBuild/releases/tag/v3.1.0',
+                  }),
+                };
+              }
+
+              assert.ok(init.signal, 'GET request must carry composed shutdownSignal');
+              ctrl.abort();
+              assert.equal(init.signal.aborted, true);
+              throw Object.assign(new Error('GET aborted'), { name: 'AbortError' });
+            },
+          });
+
+          const res = await catalog.checkAdvisoryCatalog({ allowNetwork: true });
+          assert.equal(res, null, `${abortPhase}: aborted checkAdvisoryCatalog must resolve cleanly to cachedAdvisory (null)`);
+          assert.equal(fs.existsSync(path.join(catDataDir, 'advisory-catalog.json')), false, `${abortPhase}: must not persist advisory-catalog.json on abort`);
+          if (abortPhase === 'head' || abortPhase === 'between-head-get') {
+            assert.deepEqual(seenMethods, ['HEAD'], `${abortPhase}: must not proceed to GET after abort`);
+          } else {
+            assert.deepEqual(seenMethods, ['HEAD', 'GET']);
+          }
+          const callsAfterAbort = fetchCalls;
+          const resPostAbort = await catalog.checkAdvisoryCatalog({ allowNetwork: true });
+          assert.equal(resPostAbort, null);
+          assert.equal(fetchCalls, callsAfterAbort, `${abortPhase}: subsequent call after abort must bail without fetching`);
+        }
+
+        // 21b. installer.verifyInstalledAgainstUpstream() abort during download fetch without poisoning upstreamVerifyCache
+        {
+          const ctrl = new AbortController();
+          let fetchCalls = 0;
+          const instDataDir = path.join(fx.root, 'inst-abort-dl');
+          fs.mkdirSync(instDataDir, { recursive: true });
+
+          const installer = createInstaller({
+            dataDir: instDataDir,
+            downloadsDir: path.join(instDataDir, 'downloads'),
+            binDir: path.join(instDataDir, 'bin'),
+            psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+            setJobProgress: () => {},
+            bumpSeq: () => 1,
+            isClosed: () => ctrl.signal.aborted,
+            shutdownSignal: ctrl.signal,
+            fetchFn: async (_url, init = {}) => {
+              fetchCalls += 1;
+              assert.ok(init.signal, 'verifyInstalledAgainstUpstream fetch must carry composed shutdownSignal');
+              ctrl.abort();
+              assert.equal(init.signal.aborted, true);
+              throw Object.assign(new Error('download aborted'), { name: 'AbortError' });
+            },
+          });
+
+          const first = await installer.verifyInstalledAgainstUpstream({
+            version: '20260420',
+            installedFiles: { 'aim_ll.exe': 'A'.repeat(64) },
+            manifestSha256: 'A'.repeat(64),
+          });
+          assert.deepEqual(first, { status: 'unavailable', version: '20260420', reason: 'aborted' });
+          assert.equal(fetchCalls, 1);
+
+          // Must NOT have cached { reason: 'network_error' } in upstreamVerifyCache
+          const second = await installer.verifyInstalledAgainstUpstream({
+            version: '20260420',
+            installedFiles: { 'aim_ll.exe': 'A'.repeat(64) },
+            manifestSha256: 'A'.repeat(64),
+          });
+          assert.deepEqual(second, { status: 'unavailable', version: '20260420', reason: 'aborted' });
+          assert.equal(fetchCalls, 1);
+        }
+
+        // 21c. installer.verifyInstalledAgainstUpstream() / inspectAimCab() real PS abort on shutdownSignal without poisoning upstreamVerifyCache
+        {
+          const ctrl = new AbortController();
+          let fetchCalls = 0;
+          const instCabDir = path.join(fx.root, 'inst-abort-cab');
+          const fakePsDir = path.join(instCabDir, 'ps');
+          const markerFile = path.join(instCabDir, 'cab-started.flag');
+          fs.mkdirSync(fakePsDir, { recursive: true });
+          const escapedMarker = markerFile.replace(/'/g, "''");
+          fs.writeFileSync(
+            path.join(fakePsDir, 'inspect-aim-cab.ps1'),
+            [
+              `Set-Content -LiteralPath '${escapedMarker}' -Value 'started' -Encoding utf8`,
+              'Start-Sleep -Seconds 15',
+              '[ordered]@{ ok = $true; signatureValid = $true; files = @{} } | ConvertTo-Json -Compress',
+            ].join('\n'),
+            'utf8'
+          );
+
+          const zipBytes = buildStoredZip([{ name: 'files.cab', data: Buffer.from('MSCF-fake-cab-data', 'utf8') }]);
+          const installer = createInstaller({
+            dataDir: instCabDir,
+            downloadsDir: path.join(instCabDir, 'downloads'),
+            binDir: path.join(instCabDir, 'bin'),
+            psDir: fakePsDir,
+            setJobProgress: () => {},
+            bumpSeq: () => 1,
+            isClosed: () => ctrl.signal.aborted,
+            shutdownSignal: ctrl.signal,
+            fetchFn: async () => {
+              fetchCalls += 1;
+              return {
+                ok: true,
+                status: 200,
+                arrayBuffer: async () =>
+                  zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength),
+              };
+            },
+          });
+
+          const verifyPromise = installer.verifyInstalledAgainstUpstream({
+            version: '20260499',
+            installedFiles: { 'aim_ll.exe': 'B'.repeat(64) },
+            manifestSha256: 'C'.repeat(64),
+          });
+
+          const waitDeadline = Date.now() + 8000;
+          while (!fs.existsSync(markerFile) && Date.now() < waitDeadline) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          assert.equal(fs.existsSync(markerFile), true, 'inspect-aim-cab.ps1 must have started before aborting');
+
+          ctrl.abort();
+          const res = await verifyPromise;
+          assert.deepEqual(res, { status: 'unavailable', version: '20260499', reason: 'aborted' });
+          assert.equal(fetchCalls, 1);
+
+          // Must NOT have cached { reason: 'cab_inspect_failed' } in upstreamVerifyCache
+          const resAfter = await installer.verifyInstalledAgainstUpstream({
+            version: '20260499',
+            installedFiles: { 'aim_ll.exe': 'B'.repeat(64) },
+            manifestSha256: 'C'.repeat(64),
+          });
+          assert.deepEqual(resAfter, { status: 'unavailable', version: '20260499', reason: 'aborted' });
+          assert.equal(fetchCalls, 1);
+        }
       } finally {
         await fx.cleanup();
       }

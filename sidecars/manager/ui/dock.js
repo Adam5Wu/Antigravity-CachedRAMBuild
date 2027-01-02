@@ -112,7 +112,9 @@ export function createDockController(state, env = globalThis) {
     const viewLocked = isViewLocked();
 
     $('main-scroll')?.classList.toggle('is-view-locked', viewLocked);
-    if ($('btn-refresh')) $('btn-refresh').disabled = viewLocked;
+    if ($('btn-refresh')) {
+      $('btn-refresh').disabled = viewLocked || (ui.snapshot === null && (!ui.initialScanFailed || ui.initialScanRetryBusy));
+    }
     if ($('btn-settings')) $('btn-settings').disabled = opLocked;
 
     const elevReady = Boolean(snap?.prerequisites?.elevatedExec?.ready);

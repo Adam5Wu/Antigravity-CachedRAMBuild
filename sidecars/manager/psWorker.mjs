@@ -4,11 +4,18 @@ import { StringDecoder } from 'node:string_decoder';
 import { buildChildEnv, runPowerShellJson, stripBom } from './fsSafe.mjs';
 
 const OP_TO_FALLBACK_SCRIPT = Object.freeze({
+  'detect-env': 'detect-env.ps1',
   'config-rmw': 'config-rmw.ps1',
   'projects-rmw': 'projects-rmw.ps1',
   'query-locks': 'query-locks.ps1',
   'probe-provisioner-mutex': 'probe-provisioner-mutex.ps1',
 });
+
+const READ_ONLY_OPS = new Set(['detect-env', 'query-locks', 'probe-provisioner-mutex']);
+
+function createAbortError(message = 'Operation aborted.') {
+  return Object.assign(new Error(message), { name: 'AbortError' });
+}
 
 export function createPsWorker({
   psDir,
@@ -23,6 +30,7 @@ export function createPsWorker({
   let stopped = false;
   let worker = null;
   let nextReqId = 0;
+  let activeOp = null;
 
   function killAndDiscardWorker(targetWorker = worker) {
     if (!targetWorker) return;
@@ -49,9 +57,12 @@ export function createPsWorker({
     }
   }
 
-  async function ensureWorkerReady() {
+  async function ensureWorkerReady(signal = null) {
     if (stopped) {
       throw new Error('PS worker has been stopped.');
+    }
+    if (signal?.aborted) {
+      throw createAbortError();
     }
     if (worker && worker.ready && !worker.exited && !worker.disposed) {
       return worker;
@@ -257,8 +268,26 @@ export function createPsWorker({
     });
 
     await new Promise((resolve, reject) => {
-      w.startupResolve = resolve;
-      w.startupReject = reject;
+      if (signal?.aborted) {
+        killAndDiscardWorker(w);
+        reject(createAbortError());
+        return;
+      }
+      let onAbort = null;
+      const cleanup = () => {
+        if (onAbort && signal) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = null;
+        }
+      };
+      w.startupResolve = (val) => {
+        cleanup();
+        resolve(val);
+      };
+      w.startupReject = (err) => {
+        cleanup();
+        reject(err);
+      };
       w.startupTimer = setTimeout(() => {
         w.startupTimer = null;
         const stderrInfo = w.stderrTail.trim() ? `\nstderr: ${w.stderrTail.trim()}` : '';
@@ -276,13 +305,35 @@ export function createPsWorker({
       if (typeof w.startupTimer.unref === 'function') {
         w.startupTimer.unref();
       }
+      if (signal) {
+        onAbort = () => {
+          if (w.startupTimer) {
+            clearTimeout(w.startupTimer);
+            w.startupTimer = null;
+          }
+          const rej = w.startupReject;
+          w.startupResolve = null;
+          w.startupReject = null;
+          killAndDiscardWorker(w);
+          if (rej) {
+            rej(createAbortError());
+          } else {
+            cleanup();
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
 
     return w;
   }
 
-  function sendRequestToWorker(w, op, args, timeoutMs) {
+  function sendRequestToWorker(w, op, args, timeoutMs, signal = null) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
       if (stopped || w.disposed || w.exited || !w.ready) {
         const err = new Error('PS worker is not ready.');
         err.preDispatch = !w.ready;
@@ -292,11 +343,19 @@ export function createPsWorker({
 
       const id = ++nextReqId;
       const payload = JSON.stringify({ id, op, args: args ?? {} }) + '\n';
+      let onAbort = null;
+      const cleanup = () => {
+        if (onAbort && signal) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = null;
+        }
+      };
 
       const timer = setTimeout(() => {
         if (w.inFlight?.id === id) {
           w.inFlight = null;
         }
+        cleanup();
         killAndDiscardWorker(w);
         reject(new Error(`Worker operation '${op}' (id=${id}) timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
@@ -304,7 +363,33 @@ export function createPsWorker({
         timer.unref();
       }
 
-      w.inFlight = { id, op, resolve, reject, timer };
+      w.inFlight = {
+        id,
+        op,
+        resolve: (val) => {
+          cleanup();
+          resolve(val);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+        timer,
+      };
+
+      if (signal) {
+        onAbort = () => {
+          if (w.inFlight?.id === id) {
+            w.inFlight = null;
+          }
+          clearTimeout(timer);
+          cleanup();
+          killAndDiscardWorker(w);
+          reject(createAbortError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
       try {
         w.child.stdin.write(payload, 'utf8');
       } catch (writeErr) {
@@ -312,31 +397,43 @@ export function createPsWorker({
           w.inFlight = null;
         }
         clearTimeout(timer);
+        cleanup();
         killAndDiscardWorker(w);
         reject(new Error(`Failed writing request to sidecar-worker.ps1: ${writeErr?.message || writeErr}`));
       }
     });
   }
 
-  function invoke(op, args = {}, { timeoutMs = 25000 } = {}) {
+  function invoke(op, args = {}, { timeoutMs = 25000, signal = null } = {}) {
     if (!Object.hasOwn(OP_TO_FALLBACK_SCRIPT, op)) {
       return Promise.reject(new Error(`Unknown PS worker op '${op}'.`));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(createAbortError());
     }
     const task = async () => {
       if (stopped) {
         throw new Error('PS worker has been stopped.');
       }
-      let w;
-      try {
-        w = await ensureWorkerReady();
-      } catch (startupErr) {
-        if (startupErr?.preDispatch && !stopped) {
-          const scriptName = OP_TO_FALLBACK_SCRIPT[op];
-          return runPowerShellJsonImpl(scriptName, args, { psDir, dataDir, timeoutMs });
-        }
-        throw startupErr;
+      if (signal?.aborted) {
+        throw createAbortError();
       }
-      return sendRequestToWorker(w, op, args, timeoutMs);
+      activeOp = op;
+      try {
+        let w;
+        try {
+          w = await ensureWorkerReady(signal);
+        } catch (startupErr) {
+          if (startupErr?.preDispatch && !stopped && !signal?.aborted) {
+            const scriptName = OP_TO_FALLBACK_SCRIPT[op];
+            return runPowerShellJsonImpl(scriptName, args, { psDir, dataDir, timeoutMs, signal });
+          }
+          throw startupErr;
+        }
+        return await sendRequestToWorker(w, op, args, timeoutMs, signal);
+      } finally {
+        activeOp = null;
+      }
     };
 
     const next = queueTail.then(task, task);
@@ -344,35 +441,70 @@ export function createPsWorker({
     return next;
   }
 
+  function recycle() {
+    const next = queueTail.then(() => {
+      if (worker) killAndDiscardWorker(worker);
+    });
+    queueTail = next.catch(() => {});
+    return next;
+  }
+
   async function stop() {
     stopped = true;
-    await queueTail.catch(() => {});
     const current = worker;
-    if (!current) return;
-    worker = null;
-    if (current.startupTimer) {
-      clearTimeout(current.startupTimer);
-      current.startupTimer = null;
+    const isIdleOrReadOnly =
+      (!activeOp && !current?.inFlight) || (activeOp !== null && READ_ONLY_OPS.has(activeOp));
+    if (isIdleOrReadOnly) {
+      if (current) {
+        worker = null;
+        killAndDiscardWorker(current);
+        if (!current.exited) {
+          let fastTimer = null;
+          await Promise.race([
+            current.exitPromise,
+            new Promise((resolve) => {
+              fastTimer = setTimeout(resolve, 200);
+              if (typeof fastTimer.unref === 'function') fastTimer.unref();
+            }),
+          ]);
+          if (fastTimer) clearTimeout(fastTimer);
+        }
+      }
+      return;
     }
-    if (!current.exited) {
+
+    await queueTail.catch(() => {});
+    const remaining = worker;
+    if (!remaining) return;
+    worker = null;
+    if (remaining.startupTimer) {
+      clearTimeout(remaining.startupTimer);
+      remaining.startupTimer = null;
+    }
+    if (!remaining.exited) {
       try {
-        current.child.stdin?.end?.();
+        remaining.child.stdin?.end?.();
       } catch {}
       let graceTimer = null;
       await Promise.race([
-        current.exitPromise,
+        remaining.exitPromise,
         new Promise((resolve) => {
           graceTimer = setTimeout(resolve, stopGraceMs);
           if (typeof graceTimer.unref === 'function') graceTimer.unref();
         }),
       ]);
       if (graceTimer) clearTimeout(graceTimer);
-      if (!current.exited) {
-        killAndDiscardWorker(current);
+      if (!remaining.exited) {
+        killAndDiscardWorker(remaining);
+        let killTimer = null;
         await Promise.race([
-          current.exitPromise,
-          new Promise((resolve) => setTimeout(resolve, 500)),
+          remaining.exitPromise,
+          new Promise((resolve) => {
+            killTimer = setTimeout(resolve, 500);
+            if (typeof killTimer.unref === 'function') killTimer.unref();
+          }),
         ]);
+        if (killTimer) clearTimeout(killTimer);
       }
     }
   }
@@ -380,6 +512,7 @@ export function createPsWorker({
   return {
     invoke,
     stop,
+    recycle,
     isRunning: () => Boolean(worker && !worker.exited && !worker.disposed),
     getPid: () => (worker && !worker.exited && !worker.disposed ? worker.child?.pid ?? null : null),
   };

@@ -2,18 +2,14 @@
 Set-StrictMode -Version Latest
 
 $_crbPsPrimitivesPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\PsPrimitives.ps1"))
-if ((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbPsPrimitivesPath)) {
+if (((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -or (-not (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue))) -and [System.IO.File]::Exists($_crbPsPrimitivesPath)) {
     . $_crbPsPrimitivesPath
 }
 $_crbFileAtomicPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\FileAtomic.ps1"))
 if ((-not (Get-Command 'Write-FileAtomicUtf8' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbFileAtomicPath)) {
     . $_crbFileAtomicPath
 }
-$_crbTestScratchPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\shared\ps\TestRamScratch.ps1"))
-if ((-not (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($_crbTestScratchPath)) {
-    . $_crbTestScratchPath
-}
-Remove-Variable -Name _crbPsPrimitivesPath, _crbFileAtomicPath, _crbTestScratchPath -ErrorAction SilentlyContinue
+Remove-Variable -Name _crbPsPrimitivesPath, _crbFileAtomicPath -ErrorAction SilentlyContinue
 
 $script:CrbProjectsMutexName = "Local\Crb-ProjectsJson"
 $script:CrbConfigMutexName = "Local\Crb-ConfigJson"

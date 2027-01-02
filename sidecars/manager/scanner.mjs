@@ -87,10 +87,13 @@ export function createScanner({
   probeProvisionerMutex = null,
   psWorker = null,
   onBootMutexSettled = null,
+  onProbeCompleted = null,
+  shutdownSignal = null,
 }) {
   const BOOT_MUTEX_POLL_INTERVAL_MS = 500;
   const BOOT_MUTEX_WATCH_TIMEOUT_MS = 15000;
   let cachedSystemProbe = null;
+  let lastProbeError = null;
   let cachedCcacheInfo = null;
   let cachedCcachePathKey = null;
   let cachedCcacheEnvKey = null;
@@ -103,6 +106,10 @@ export function createScanner({
   let activeWatchScanGen = 0;
   let scanGen = 0;
 
+  function createAbortError(message = 'Operation aborted.') {
+    return Object.assign(new Error(message), { name: 'AbortError' });
+  }
+
   function stopBootMutexWatcher() {
     bootMutexWatcherGen += 1;
     watcherRunning = false;
@@ -112,17 +119,22 @@ export function createScanner({
     }
   }
 
-  async function probeProvisionerMutexState() {
+  async function probeProvisionerMutexState({ signal = shutdownSignal } = {}) {
+    if (signal?.aborted) {
+      return { held: false, error: false, aborted: true };
+    }
     return probeSharedProvisionerMutexState({
       probeProvisionerMutex,
       psWorker,
       psDir,
       dataDir,
       logPrefix: 'scanner',
+      signal,
     });
   }
 
   function ensureBootMutexWatcher(watchScanGen) {
+    if (shutdownSignal?.aborted) return;
     activeWatchScanGen = watchScanGen;
     if (watcherRunning) return;
     watcherRunning = true;
@@ -130,14 +142,21 @@ export function createScanner({
     const deadline = Date.now() + BOOT_MUTEX_WATCH_TIMEOUT_MS;
 
     const scheduleTick = () => {
-      if (!watcherRunning || myWatcherGen !== bootMutexWatcherGen) return;
+      if (!watcherRunning || myWatcherGen !== bootMutexWatcherGen || shutdownSignal?.aborted) return;
       bootMutexTimer = setTimeout(async () => {
         bootMutexTimer = null;
-        if (!watcherRunning || myWatcherGen !== bootMutexWatcherGen) return;
+        if (!watcherRunning || myWatcherGen !== bootMutexWatcherGen || shutdownSignal?.aborted) return;
         let held = false;
         if (Date.now() < deadline) {
-          const probe = await probeProvisionerMutexState();
-          if (!watcherRunning || myWatcherGen !== bootMutexWatcherGen) return;
+          const probe = await probeProvisionerMutexState({ signal: shutdownSignal });
+          if (
+            !watcherRunning ||
+            myWatcherGen !== bootMutexWatcherGen ||
+            shutdownSignal?.aborted ||
+            probe?.aborted
+          ) {
+            return;
+          }
           held = Boolean(probe?.held);
         }
         if (held && Date.now() < deadline) {
@@ -147,7 +166,7 @@ export function createScanner({
         bootMutexHeld = false;
         const settledGen = activeWatchScanGen;
         stopBootMutexWatcher();
-        if (settledGen === scanGen && typeof onBootMutexSettled === 'function') {
+        if (settledGen === scanGen && !shutdownSignal?.aborted && typeof onBootMutexSettled === 'function') {
           Promise.resolve(onBootMutexSettled()).catch(() => {});
         }
       }, BOOT_MUTEX_POLL_INTERVAL_MS);
@@ -179,30 +198,55 @@ export function createScanner({
     return false;
   }
 
-  async function detectSystemEnvironment() {
-    let res;
-    if (typeof probeSystem === 'function') {
-      res = await probeSystem();
-    } else {
-      const modPaths = provisionerCatalog?.resolveReadOnlyModulePaths?.();
-      const cfg = configStore?.readConfigSync?.();
-      const rootSub = typeof cfg?.build?.rootSubfolder === 'string' ? cfg.build.rootSubfolder.trim() : '';
-      const tempRelPath = rootSub ? `${rootSub}\\temp` : 'temp';
-      const activeDriveLetter = typeof cfg?.volume?.driveLetter === 'string' ? cfg.volume.driveLetter.trim().toUpperCase() : '';
-      const payload = modPaths
-        ? {
-            readOnlyLibDir: modPaths.readOnlyLibDir,
-            authoritativeCatalogPath: modPaths.authoritativeCatalogPath,
-            tempRelPath,
-            activeDriveLetter,
-          }
-        : { tempRelPath, activeDriveLetter };
-      res = await runPowerShellJson('detect-env.ps1', payload, { psDir, dataDir, timeoutMs: 25000 });
+  async function detectSystemEnvironment({ signal = null } = {}) {
+    const effSignal = signal || shutdownSignal;
+    if (effSignal?.aborted) {
+      throw createAbortError();
     }
-    if (res && typeof res === 'object') {
+    try {
+      let res;
+      if (typeof probeSystem === 'function') {
+        res = await probeSystem({ signal: effSignal });
+      } else {
+        const modPaths = provisionerCatalog?.resolveReadOnlyModulePaths?.();
+        const cfg = configStore?.readConfigSync?.();
+        const rootSub = typeof cfg?.build?.rootSubfolder === 'string' ? cfg.build.rootSubfolder.trim() : '';
+        const tempRelPath = rootSub ? `${rootSub}\\temp` : 'temp';
+        const activeDriveLetter =
+          typeof cfg?.volume?.driveLetter === 'string' ? cfg.volume.driveLetter.trim().toUpperCase() : '';
+        const payload = modPaths
+          ? {
+              readOnlyLibDir: modPaths.readOnlyLibDir,
+              authoritativeCatalogPath: modPaths.authoritativeCatalogPath,
+              tempRelPath,
+              activeDriveLetter,
+            }
+          : { tempRelPath, activeDriveLetter };
+        if (psWorker && typeof psWorker.invoke === 'function') {
+          res = await psWorker.invoke('detect-env', payload, { timeoutMs: 25000, signal: effSignal });
+        } else {
+          res = await runPowerShellJson('detect-env.ps1', payload, {
+            psDir,
+            dataDir,
+            timeoutMs: 25000,
+            signal: effSignal,
+          });
+        }
+      }
+      if (!res || typeof res !== 'object' || Array.isArray(res) || Object.keys(res).length === 0) {
+        throw new Error('Empty or invalid detect-env response.');
+      }
       cachedSystemProbe = res;
+      lastProbeError = null;
+      onProbeCompleted?.(Date.now());
+      return res;
+    } catch (err) {
+      if (err?.name === 'AbortError' || effSignal?.aborted) {
+        throw err?.name === 'AbortError' ? err : createAbortError();
+      }
+      lastProbeError = err;
+      throw err;
     }
-    return res;
   }
 
   function getCurrentCcacheEnvKey() {
@@ -210,6 +254,9 @@ export function createScanner({
   }
 
   async function detectCcacheInfo(config) {
+    if (shutdownSignal?.aborted) {
+      throw createAbortError();
+    }
     const envKey = getCurrentCcacheEnvKey();
     if (typeof detectCcacheInfoOverride === 'function') {
       const res = await detectCcacheInfoOverride(config);
@@ -236,13 +283,21 @@ export function createScanner({
     }
     if (!resolved) {
       try {
-        const { stdout } = await runExe('where.exe', ['ccache.exe'], { timeoutMs: 3000, dataDir });
+        const { stdout } = await runExe('where.exe', ['ccache.exe'], {
+          timeoutMs: 3000,
+          dataDir,
+          signal: shutdownSignal,
+        });
         const firstLine = stdout
           .split(/\r?\n/)
           .map((l) => l.trim())
           .find((l) => l && fs.existsSync(l));
         if (firstLine) resolved = { path: firstLine, source: 'path' };
-      } catch {}
+      } catch (err) {
+        if (err?.name === 'AbortError' || shutdownSignal?.aborted) {
+          throw err?.name === 'AbortError' ? err : createAbortError();
+        }
+      }
     }
 
     if (!resolved) {
@@ -255,10 +310,18 @@ export function createScanner({
 
     let version = null;
     try {
-      const { stdout } = await runExe(resolved.path, ['--version'], { timeoutMs: 3000, dataDir });
+      const { stdout } = await runExe(resolved.path, ['--version'], {
+        timeoutMs: 3000,
+        dataDir,
+        signal: shutdownSignal,
+      });
       const m = stdout.match(/ccache version\s+([^\s\r\n]+)/i);
       if (m) version = m[1];
-    } catch {}
+    } catch (err) {
+      if (err?.name === 'AbortError' || shutdownSignal?.aborted) {
+        throw err?.name === 'AbortError' ? err : createAbortError();
+      }
+    }
 
     const res = {
       installed: true,
@@ -273,6 +336,9 @@ export function createScanner({
   }
 
   async function getCcacheStats(ccacheExe, ramRoot) {
+    if (shutdownSignal?.aborted) {
+      throw createAbortError();
+    }
     if (typeof getCcacheStatsOverride === 'function') {
       return await getCcacheStatsOverride(ccacheExe, ramRoot);
     }
@@ -290,6 +356,7 @@ export function createScanner({
         timeoutMs: 4000,
         dataDir,
         extraEnv: { CCACHE_DIR: ccacheDir },
+        signal: shutdownSignal,
       });
       const map = new Map();
       for (const line of stdout.split(/\r?\n/)) {
@@ -315,12 +382,16 @@ export function createScanner({
         totalLookups,
         hitRate,
       };
-    } catch {
+    } catch (err) {
+      if (err?.name === 'AbortError' || shutdownSignal?.aborted) {
+        throw err?.name === 'AbortError' ? err : createAbortError();
+      }
       try {
         const { stdout } = await runExe(ccacheExe, ['-s'], {
           timeoutMs: 4000,
           dataDir,
           extraEnv: { CCACHE_DIR: ccacheDir },
+          signal: shutdownSignal,
         });
         const hitsMatch = stdout.match(/Hits:\s+(\d+)/i);
         const missesMatch = stdout.match(/Misses:\s+(\d+)/i);
@@ -337,7 +408,10 @@ export function createScanner({
           totalLookups,
           hitRate,
         };
-      } catch {
+      } catch (err2) {
+        if (err2?.name === 'AbortError' || shutdownSignal?.aborted) {
+          throw err2?.name === 'AbortError' ? err2 : createAbortError();
+        }
         return { available: false, cacheSizeMB: 0, maxSizeMB: null, hits: 0, misses: 0, totalLookups: 0, hitRate: null };
       }
     }
@@ -352,8 +426,16 @@ export function createScanner({
 
     if (!skipProbe || !cachedSystemProbe) {
       try {
-        cachedSystemProbe = await detectSystemEnvironment();
-      } catch {}
+        await detectSystemEnvironment({ signal: shutdownSignal });
+      } catch (err) {
+        if (err?.name === 'AbortError' || shutdownSignal?.aborted) {
+          throw err?.name === 'AbortError' ? err : createAbortError();
+        }
+        lastProbeError = err;
+        if (!cachedSystemProbe && !(typeof scanRamDisk === 'function' && typeof probeSystem !== 'function')) {
+          throw err;
+        }
+      }
     }
 
     if (typeof scanRamDisk === 'function') {
@@ -407,6 +489,9 @@ export function createScanner({
         initialWritable &&
         !config.pendingJob)
     ) {
+      if (shutdownSignal?.aborted) {
+        throw createAbortError();
+      }
       config = await configStore.updateConfigAtomic((fresh) => {
         if (fresh.pendingJob) return null;
         const freshDl = fresh.volume.driveLetter;
@@ -464,7 +549,13 @@ export function createScanner({
         stopBootMutexWatcher();
       }
     } else if (!skipProbe || needsAutoLayout) {
-      const probe = await probeProvisionerMutexState();
+      if (shutdownSignal?.aborted) {
+        throw createAbortError();
+      }
+      const probe = await probeProvisionerMutexState({ signal: shutdownSignal });
+      if (probe?.aborted || shutdownSignal?.aborted) {
+        throw createAbortError();
+      }
       if (currentScanGen === scanGen) {
         if (probe?.held === true) {
           bootMutexHeld = true;
@@ -495,12 +586,16 @@ export function createScanner({
       return { scan: cachedScan, config };
     }
 
+    if (shutdownSignal?.aborted) {
+      throw createAbortError();
+    }
     const volSpace = getVolumeSpaceStats(driveRoot);
     const { buildLocksByKey, pluginLocksByName, testLocks, hasUnresolvedTestLocks } = await scanLocks(ramRoot, {
       psDir,
       dataDir,
       psWorker,
       resolveProcessStartTimes,
+      signal: shutdownSignal,
     });
     const projectsStore = configStore.readProjectsSync();
 
@@ -984,6 +1079,7 @@ export function createScanner({
     discoverAndScanRamDisk,
     runAdoptionDiscovery,
     getCachedSystemProbe: () => cachedSystemProbe,
+    getLastProbeError: () => lastProbeError,
     getCachedCcacheInfo: () =>
       cachedCcacheInfo && cachedCcacheEnvKey === getCurrentCcacheEnvKey() ? cachedCcacheInfo : null,
     getCachedCcachePathKey: () => cachedCcachePathKey,

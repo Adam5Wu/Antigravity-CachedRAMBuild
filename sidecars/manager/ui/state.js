@@ -108,6 +108,9 @@ export function createStateContext(env = globalThis, { createTwoClickButtonManag
     lastRenderedJobLogText: null,
     lastSeenServerError: null,
     initialized: false,
+    initialScanFailed: false,
+    initialScanError: null,
+    initialScanRetryBusy: false,
   };
 
   const SETTINGS_FIELDS = SETTINGS_FIELD_DEFS.map(({ path, id, type }) => ({

@@ -60,6 +60,11 @@ export function registerUiApi(
     browseAimInstaller = null,
     openFolder = null,
     openGuideExternal = null,
+    isClosed = () => false,
+    isBackgroundRefreshInFlight = () => false,
+    isInitialScanFailed = () => false,
+    getLastInitialScanError = () => null,
+    runOrJoinColdScan = null,
   }
 ) {
   let browseInFlight = false;
@@ -85,10 +90,46 @@ export function registerUiApi(
   app.api(
     '/api/state',
     async (data) => {
-      if (data?.cached === true && getCachedSystemProbe()) {
-        const snap = buildCachedStateSnapshotSync();
-        scheduleBackgroundRefresh();
-        return { ok: true, seq: getSeq(), cached: true, state: snap };
+      if (data?.cached === true) {
+        if (getCachedSystemProbe()) {
+          const snap = buildCachedStateSnapshotSync();
+          scheduleBackgroundRefresh();
+          return { ok: true, seq: getSeq(), cached: true, state: snap };
+        }
+        if (isBackgroundRefreshInFlight()) {
+          return {
+            ok: true,
+            seq: getSeq(),
+            cached: true,
+            pending: true,
+            initialScanFailed: false,
+            error: null,
+            state: null,
+          };
+        }
+        if (isInitialScanFailed()) {
+          return {
+            ok: true,
+            seq: getSeq(),
+            cached: true,
+            pending: false,
+            initialScanFailed: true,
+            error: getLastInitialScanError(),
+            state: null,
+          };
+        }
+        const snap =
+          typeof runOrJoinColdScan === 'function'
+            ? await runOrJoinColdScan({ allowNetwork: true })
+            : await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+        return { ok: true, seq: getSeq(), state: snap };
+      }
+      if (!getCachedSystemProbe()) {
+        const snap =
+          typeof runOrJoinColdScan === 'function'
+            ? await runOrJoinColdScan({ allowNetwork: true })
+            : await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
+        return { ok: true, seq: getSeq(), state: snap };
       }
       const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
       return { ok: true, seq: getSeq(), state: snap };
@@ -103,13 +144,38 @@ export function registerUiApi(
       const rawWait = Number(data?.waitMs ?? 12000);
       const waitMs = Number.isFinite(rawWait) ? Math.min(Math.max(0, rawWait), MAX_STREAM_WAIT_MS) : 12000;
 
-      if (getSeq() > sinceSeq || waitMs === 0) {
+      async function buildStreamResponse(wokeChanged) {
+        if (isClosed()) {
+          return {
+            ok: true,
+            seq: getSeq(),
+            changed: false,
+            state: buildCachedStateSnapshotSync(),
+          };
+        }
+        if (!getCachedSystemProbe()) {
+          return {
+            ok: true,
+            seq: getSeq(),
+            changed: Boolean(wokeChanged) || getSeq() > sinceSeq,
+            pending: Boolean(isBackgroundRefreshInFlight()),
+            initialScanFailed: Boolean(isInitialScanFailed()),
+            error: getLastInitialScanError(),
+            state: null,
+          };
+        }
         return {
           ok: true,
           seq: getSeq(),
-          changed: getSeq() > sinceSeq,
+          changed: Boolean(wokeChanged) || getSeq() > sinceSeq,
           state: await buildStateSnapshot({ refreshScan: false, refreshProbe: false, allowNetwork: false }),
         };
+      }
+
+      const unseededColdPending =
+        sinceSeq <= 0 && getSeq() === 1 && !getCachedSystemProbe() && isBackgroundRefreshInFlight();
+      if (isClosed() || waitMs === 0 || (getSeq() > sinceSeq && !unseededColdPending)) {
+        return buildStreamResponse(false);
       }
 
       const changed = await new Promise((resolve) => {
@@ -121,12 +187,7 @@ export function registerUiApi(
         streamWaiters.add(waiter);
       });
 
-      return {
-        ok: true,
-        seq: getSeq(),
-        changed: Boolean(changed) || getSeq() > sinceSeq,
-        state: await buildStateSnapshot({ refreshScan: false, refreshProbe: false, allowNetwork: false }),
-      };
+      return buildStreamResponse(changed);
     },
     'POST'
   );

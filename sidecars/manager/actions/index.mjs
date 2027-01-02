@@ -20,6 +20,8 @@ export function createActionDispatcher(deps) {
     psWorker = null,
     configStore,
     buildStateSnapshot,
+    getCachedSystemProbe = null,
+    runOrJoinColdScan = null,
     setJobProgress,
     bumpSeq,
     setLastErrorBanner,
@@ -283,6 +285,15 @@ export function createActionDispatcher(deps) {
 
     if (actionKey === 'refresh' || actionKey === 'recheck') {
       setLastErrorBanner(null);
+      if (
+        typeof getCachedSystemProbe === 'function' &&
+        !getCachedSystemProbe() &&
+        typeof runOrJoinColdScan === 'function'
+      ) {
+        const snap = await runOrJoinColdScan({ allowNetwork: true });
+        bumpSeq();
+        return { ok: true, state: snap };
+      }
       const snap = await buildStateSnapshot({ refreshScan: true, refreshProbe: true });
       bumpSeq();
       return { ok: true, state: snap };

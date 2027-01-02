@@ -1037,11 +1037,51 @@ export function createRenderController(state, dock, modals, settings) {
     }
   }
 
+  function renderLoadingView() {
+    const viewEl = $('view-loading');
+    if (!viewEl) return;
+    if (ui.snapshot !== null) {
+      viewEl.classList.add('hidden');
+      return;
+    }
+
+    $('view-dormant')?.classList.add('hidden');
+    $('view-active')?.classList.add('hidden');
+    $('view-unmounted')?.classList.add('hidden');
+    $('view-reboot')?.classList.add('hidden');
+    $('view-settings')?.classList.add('hidden');
+    viewEl.classList.remove('hidden');
+
+    const showError = Boolean(ui.initialScanFailed && !ui.initialScanRetryBusy);
+    $('loading-spinner')?.classList.toggle('hidden', showError);
+
+    const msgEl = $('loading-message');
+    if (msgEl) {
+      msgEl.textContent = showError ? 'Initial RAMDisk scan failed.' : 'Scanning RAMDisk\u2026';
+    }
+
+    const errEl = $('loading-error');
+    if (errEl) {
+      errEl.textContent = showError ? String(ui.initialScanError || 'Failed to probe system environment.') : '';
+      errEl.classList.toggle('hidden', !showError);
+    }
+
+    const retryBtn = $('btn-loading-retry');
+    if (retryBtn) {
+      retryBtn.classList.toggle('hidden', !showError);
+      retryBtn.disabled = !showError || Boolean(ui.initialScanRetryBusy);
+    }
+  }
+
   function applySnapshot(snap) {
     if (!snap) return;
     if (Number.isFinite(snap.seq) && snap.seq < ui.seq) return;
     const isNewSeq = Number.isFinite(snap.seq) && snap.seq > ui.seq;
     ui.snapshot = snap;
+    ui.initialScanFailed = false;
+    ui.initialScanError = null;
+    ui.initialScanRetryBusy = false;
+    $('view-loading')?.classList.add('hidden');
     if (isNewSeq) {
       ui.seq = snap.seq;
     }
@@ -1194,6 +1234,7 @@ export function createRenderController(state, dock, modals, settings) {
   return {
     syncDormantAimSourceUi,
     renderDormant,
+    renderLoadingView,
     applySnapshot,
     syncTestCountdownTicker,
     stopTestCountdownTicker,

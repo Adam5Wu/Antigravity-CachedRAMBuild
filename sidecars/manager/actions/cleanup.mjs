@@ -45,6 +45,7 @@ export function createCleanupActions({
   finalizeUiJobSnapshot,
   bumpSeq,
   runSerializedInternal = async (fn) => fn(),
+  shutdownSignal = null,
 }) {
   async function clearPendingJobFlag() {
     await configStore.updateConfigAtomic((fresh) => ({ ...fresh, pendingJob: null }));
@@ -572,7 +573,13 @@ export function createCleanupActions({
   }
 
   async function sweepExpiredTestRuns() {
+    if (shutdownSignal?.aborted) {
+      return { ok: true, skipped: true };
+    }
     return runSerializedInternal(async () => {
+      if (shutdownSignal?.aborted) {
+        return { ok: true, skipped: true };
+      }
       const cfg = configStore.readConfigSync();
       if (cfg.state !== 'active' || cfg.pendingJob != null) {
         return { ok: true, skipped: true };
@@ -620,7 +627,11 @@ export function createCleanupActions({
         dataDir,
         psWorker,
         resolveProcessStartTimes,
+        signal: shutdownSignal,
       });
+      if (shutdownSignal?.aborted) {
+        return { ok: true, skipped: true };
+      }
       if (hasUnresolvedTestLocks) {
         const snap = await buildStateSnapshot({
           refreshScan: true,

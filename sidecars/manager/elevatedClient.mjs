@@ -81,12 +81,19 @@ export async function probeProvisionerMutexState({
   psDir = null,
   dataDir = null,
   logPrefix = 'elevatedClient',
+  signal = null,
 } = {}) {
+  if (signal?.aborted) {
+    return { held: false, error: false, aborted: true };
+  }
   if (typeof probeProvisionerMutex === 'function') {
     try {
-      const res = await probeProvisionerMutex();
+      const res = await probeProvisionerMutex({ signal });
       return { held: Boolean(res && typeof res === 'object' ? res.held : res), error: false };
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        return { held: false, error: false, aborted: true };
+      }
       console.warn(`[${logPrefix}] provisioner mutex mock probe failed:`, err?.message || err);
       return { held: false, error: true };
     }
@@ -94,10 +101,13 @@ export async function probeProvisionerMutexState({
   try {
     const res =
       psWorker && typeof psWorker.invoke === 'function'
-        ? await psWorker.invoke('probe-provisioner-mutex', {}, { timeoutMs: 25000 })
-        : await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000 });
+        ? await psWorker.invoke('probe-provisioner-mutex', {}, { timeoutMs: 25000, signal })
+        : await runPowerShellJson('probe-provisioner-mutex.ps1', {}, { psDir, dataDir, timeoutMs: 25000, signal });
     return { held: Boolean(res?.held), error: false };
   } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      return { held: false, error: false, aborted: true };
+    }
     console.warn(`[${logPrefix}] provisioner mutex probe failed:`, err?.message || err);
     return { held: false, error: true };
   }
@@ -460,6 +470,8 @@ export function createElevatedClient({
   expectedProtocol = 1,
   testTrustSourceDir = null,
   testProvisionerInstallDir = null,
+  shutdownSignal = null,
+  onPendingJobReconciled = null,
 }) {
   let reconcileTimer = null;
   let cachedUserSid = null;
@@ -617,6 +629,7 @@ export function createElevatedClient({
       setJobProgress({ logLine: 'Syncing verified AIM catalog…' });
     }
 
+    let sawProvisionerInstall = false;
     try {
       const ipcRes = await sharedIpcClient.request({
         mode: 'ScriptText',
@@ -661,6 +674,12 @@ export function createElevatedClient({
             for (const l of String(payload.text).split(/\r?\n/)) {
               if (l) {
                 setJobProgress({ logLine: l });
+                if (
+                  l.includes('[cached-ram-build] STATUS=SYNC_OK') ||
+                  l.includes('[cached-ram-build] STATUS=INSTALL_SELF_OK')
+                ) {
+                  sawProvisionerInstall = true;
+                }
                 if (l.includes('[cached-ram-build] STATUS=SYNC_OK')) {
                   setJobProgress({ logLine: 'Provisioner & verified AIM catalog synchronized.' });
                 } else if (l.includes('[cached-ram-build] STATUS=SYNC_CATALOG_ONLY_OK')) {
@@ -693,6 +712,9 @@ export function createElevatedClient({
       };
     } finally {
       effectiveCatalog.invalidateProvisionerMetaCache();
+      if (sawProvisionerInstall) {
+        psWorker?.recycle?.();
+      }
     }
   }
 
@@ -741,11 +763,14 @@ export function createElevatedClient({
       psDir,
       dataDir,
       logPrefix: 'elevatedClient',
+      signal: shutdownSignal,
     });
   }
 
-  async function finalizeReconciledPendingJob() {
-    const sys = await scanner.detectSystemEnvironment().catch(() => null);
+  async function finalizeReconciledPendingJob({ runPostReconcileScan = false } = {}) {
+    if (isClosed() || shutdownSignal?.aborted) return;
+    const sys = await scanner.detectSystemEnvironment({ signal: shutdownSignal }).catch(() => null);
+    if (isClosed() || shutdownSignal?.aborted) return;
     await configStore.updateConfigAtomic((fresh) => {
       if (!fresh.pendingJob) return null;
       const driveLetter =
@@ -782,15 +807,24 @@ export function createElevatedClient({
       };
     });
 
+    if (
+      runPostReconcileScan &&
+      typeof onPendingJobReconciled === 'function' &&
+      !isClosed() &&
+      !shutdownSignal?.aborted
+    ) {
+      await onPendingJobReconciled().catch(() => {});
+    }
+
     clearActiveUiJob();
     bumpSeq();
   }
 
   function scheduleReconcilePoll() {
-    if (isClosed() || reconcileTimer) return;
+    if (isClosed() || shutdownSignal?.aborted || reconcileTimer) return;
     reconcileTimer = setTimeout(async () => {
       reconcileTimer = null;
-      if (isClosed()) return;
+      if (isClosed() || shutdownSignal?.aborted) return;
       const cfg = configStore.readConfigSync();
       if (!cfg.pendingJob) {
         clearActiveUiJob();
@@ -798,12 +832,12 @@ export function createElevatedClient({
         return;
       }
       const probe = await probeMutexState();
-      if (isClosed()) return;
+      if (isClosed() || shutdownSignal?.aborted || probe.aborted) return;
       if (probe.held || probe.error) {
         scheduleReconcilePoll();
         return;
       }
-      await finalizeReconciledPendingJob().catch(() => {});
+      await finalizeReconciledPendingJob({ runPostReconcileScan: true }).catch(() => {});
     }, 400);
     if (typeof reconcileTimer.unref === 'function') {
       reconcileTimer.unref();
@@ -811,10 +845,12 @@ export function createElevatedClient({
   }
 
   async function reconcilePendingJobOnStartup() {
+    if (isClosed() || shutdownSignal?.aborted) return;
     const cfg = configStore.readConfigSync();
     if (!cfg.pendingJob) return;
 
     const probe = await probeMutexState();
+    if (isClosed() || shutdownSignal?.aborted || probe.aborted) return;
     if (probe.held || probe.error) {
       setJobProgress({
         action: cfg.pendingJob.action || 'job',
@@ -827,7 +863,7 @@ export function createElevatedClient({
       return;
     }
 
-    await finalizeReconciledPendingJob();
+    await finalizeReconciledPendingJob({ runPostReconcileScan: false });
   }
 
   function stopReconcilePoll() {

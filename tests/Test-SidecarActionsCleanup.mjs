@@ -1679,4 +1679,105 @@ registerOrderedTests(test, [
       }
     },
   },
+
+  {
+    name: '22. P0-3 sweepExpiredTestRuns aborts cleanly right after pruneDeadLocks without deleting directories or calling buildStateSnapshot',
+    fn: async () => {
+      const fx = await createIsolatedFixture({ mountSubst: true });
+      try {
+        const ramRoot = `${fx.ramDrive}:\\`;
+        const userTestsDir = getCrbUserTestsDir(ramRoot);
+        const testLocksDir = path.join(ramRoot, 'tests', '.locks');
+        fs.mkdirSync(userTestsDir, { recursive: true });
+        fs.mkdirSync(testLocksDir, { recursive: true });
+
+        const expiredDir = path.join(userTestsDir, 'AbortSweep-20261231-030000-abcdef');
+        fs.mkdirSync(expiredDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(expiredDir, '.crb-retained.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            status: 'failed',
+            project: 'AbortSweep',
+            exitCode: 1,
+            finishedAtUtc: new Date(Date.now() - 120_000).toISOString(),
+            expiresAtUtc: new Date(Date.now() - 1_000).toISOString(),
+          })
+        );
+
+        const shutdownController = new AbortController();
+        let snapCalls = 0;
+        let bumpCalls = 0;
+        let pruneResolvedCount = 0;
+        const unitCfg = {
+          schemaVersion: 1,
+          state: 'active',
+          ownershipMode: 'managed',
+          pendingJob: null,
+          volume: { driveLetter: fx.ramDrive, sizeGB: 4, dynamic: true, blockSizeExp: 17, label: 'RAMBUILD' },
+          build: { rootSubfolder: '', ccacheEnabled: false, ccacheMaxSizeMB: 1024 },
+        };
+
+        const dispatcher = createActionDispatcher({
+          dataDir: fx.handle.dataDir,
+          downloadsDir: path.join(fx.root, 'downloads'),
+          toolsDir: path.join(REPO_ROOT, 'tools'),
+          psDir: path.join(REPO_ROOT, 'sidecars', 'manager', 'ps'),
+          configStore: {
+            readConfigSync: () => JSON.parse(JSON.stringify(unitCfg)),
+            readProjectsSync: () => ({ schemaVersion: 1, projects: {} }),
+            updateConfigAtomic: async () => unitCfg,
+            removeProjectsKeysSafe: async () => {},
+          },
+          scanner: {
+            getCachedSystemProbe: () => null,
+            detectSystemEnvironment: async () => ({}),
+            detectCcacheInfo: async () => ({ installed: false, path: null }),
+            discoverAndScanRamDisk: async () => ({ scan: { builds: [] } }),
+          },
+          buildStateSnapshot: async () => {
+            snapCalls += 1;
+            return { seq: 1, config: unitCfg, scan: { tests: [] } };
+          },
+          setJobProgress: () => {},
+          bumpSeq: () => {
+            bumpCalls += 1;
+            return 1;
+          },
+          setLastErrorBanner: () => {},
+          clearActiveUiJob: () => false,
+          resolveProcessStartTimes: async (_pids, opts = {}) => {
+            assert.equal(opts.signal, shutdownController.signal, 'pruneDeadLocks must forward shutdownSignal');
+            pruneResolvedCount += 1;
+            shutdownController.abort();
+            return new Map();
+          },
+          shutdownSignal: shutdownController.signal,
+        });
+
+        // Seed a live-PID lock so pruneDeadLocks invokes resolveProcessStartTimes before returning
+        fs.writeFileSync(
+          path.join(testLocksDir, `${process.pid}-111111111111111111-test-aabbccdd.json`),
+          JSON.stringify({
+            pid: process.pid,
+            startFileTimeUtc: '111111111111111111',
+            kind: 'test',
+            nonce: 'aabbccdd',
+            project: 'AbortSweep',
+            userKey: getCurrentCrbUserKey(),
+            runDir: 'AbortSweep-20261231-030000-abcdef',
+          })
+        );
+
+        const res = await dispatcher.sweepExpiredTestRuns();
+        assert.deepEqual(res, { ok: true, skipped: true });
+        assert.equal(pruneResolvedCount, 1);
+        assert.equal(fs.existsSync(expiredDir), true, 'Aborted sweep must not delete expired test directory');
+        assert.equal(snapCalls, 0, 'Aborted sweep must not call buildStateSnapshot()');
+        assert.equal(bumpCalls, 0, 'Aborted sweep must not call bumpSeq()');
+      } finally {
+        await fx.cleanup();
+      }
+    },
+  },
 ], { salt: 'crb-sidecar-actions-cleanup' });

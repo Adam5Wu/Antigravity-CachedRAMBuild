@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { readSidecarVersion } from '../../shared/js/sidecarBootstrap.mjs';
 import { buildChildEnv, ensureDirSync, runPowerShellJson } from './fsSafe.mjs';
 import {
+  composeAbortSignal,
   createProvisionerCatalog,
   findTrustedReleaseByArchiveSha256,
   getDefaultTrustedRelease,
@@ -149,6 +150,7 @@ export function createInstaller({
   bumpSeq,
   isClosed,
   provisionerCatalog = null,
+  shutdownSignal = null,
 }) {
   let cachedAimLatest = null;
   let aimCheckPromise = null;
@@ -164,6 +166,7 @@ export function createInstaller({
       bumpSeq,
       isClosed,
       disableAdvisoryFetch: true,
+      shutdownSignal,
     });
 
   function getAuthoritativeCatalog() {
@@ -181,6 +184,7 @@ export function createInstaller({
     if (!allowNetwork) {
       if (
         !isClosed() &&
+        !shutdownSignal?.aborted &&
         !aimCheckPromise &&
         typeof fetchFn === 'function' &&
         (!lastAimFailureAt || Date.now() - lastAimFailureAt >= 60 * 1000)
@@ -193,7 +197,7 @@ export function createInstaller({
       }
       return cachedAimLatest;
     }
-    if (typeof fetchFn !== 'function') return cachedAimLatest;
+    if (typeof fetchFn !== 'function' || shutdownSignal?.aborted) return cachedAimLatest;
     if (aimCheckPromise) return aimCheckPromise;
 
     aimCheckPromise = (async () => {
@@ -201,8 +205,9 @@ export function createInstaller({
         const init = {
           headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
         };
-        if (typeof AbortSignal?.timeout === 'function') {
-          init.signal = AbortSignal.timeout(3500);
+        const sig = composeAbortSignal(3500, shutdownSignal);
+        if (sig) {
+          init.signal = sig;
         }
         const resp = await fetchFn(SOURCEFORGE_BEST_RELEASE_URL, init);
         if (!resp.ok) {
@@ -226,7 +231,9 @@ export function createInstaller({
         };
         return cachedAimLatest;
       } catch {
-        lastAimFailureAt = Date.now();
+        if (!shutdownSignal?.aborted) {
+          lastAimFailureAt = Date.now();
+        }
         return cachedAimLatest;
       } finally {
         aimCheckPromise = null;
@@ -602,7 +609,7 @@ export function createInstaller({
         cabPath,
         ...(modPaths ? { readOnlyLibDir: modPaths.readOnlyLibDir } : {}),
       },
-      { psDir, dataDir, timeoutMs: 60000 }
+      { psDir, dataDir, timeoutMs: 60000, signal: shutdownSignal }
     );
   }
 
@@ -629,6 +636,9 @@ export function createInstaller({
     if (typeof fetchFn !== 'function') {
       return { status: 'unavailable', version: ver, reason: 'fetch_unavailable' };
     }
+    if (shutdownSignal?.aborted) {
+      return { status: 'unavailable', version: ver, reason: 'aborted' };
+    }
 
     const downloadUrl =
       trustedRel?.url ||
@@ -642,8 +652,9 @@ export function createInstaller({
         headers: { 'User-Agent': 'curl/8.0' },
         redirect: 'follow',
       };
-      if (typeof AbortSignal?.timeout === 'function') {
-        init.signal = AbortSignal.timeout(10000);
+      const sig = composeAbortSignal(10000, shutdownSignal);
+      if (sig) {
+        init.signal = sig;
       }
       const resp = await fetchFn(downloadUrl, init);
       if (!resp.ok) {
@@ -661,6 +672,9 @@ export function createInstaller({
       const ab = await resp.arrayBuffer();
       archiveBuf = Buffer.from(ab);
     } catch {
+      if (shutdownSignal?.aborted) {
+        return { status: 'unavailable', version: ver, reason: 'aborted' };
+      }
       return storeAndReturn({ status: 'unavailable', version: ver, reason: 'network_error' });
     }
 
@@ -708,11 +722,18 @@ export function createInstaller({
       fs.writeFileSync(tmpCabPath, cabBuf);
       cabRes = await inspectAimCab(tmpCabPath);
     } catch {
+      if (shutdownSignal?.aborted) {
+        return { status: 'unavailable', version: ver, reason: 'aborted' };
+      }
       return storeAndReturn({ status: 'unavailable', version: ver, reason: 'cab_inspect_failed' });
     } finally {
       try {
         fs.rmSync(tmpCabDir, { recursive: true, force: true });
       } catch {}
+    }
+
+    if (shutdownSignal?.aborted) {
+      return { status: 'unavailable', version: ver, reason: 'aborted' };
     }
 
     if (!cabRes || !cabRes.ok || !cabRes.files || typeof cabRes.files !== 'object') {
