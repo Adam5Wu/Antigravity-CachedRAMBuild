@@ -1,6 +1,6 @@
 # Antigravity Cached RAM Build (`cached-ram-build`)
 
-A policy-agnostic Google Antigravity Sidecar Plugin that provisions and manages a dynamic NTFS RAMDisk on Windows (via AIM Toolkit and Antigravity Elevated Execution) and accelerates C/C++, PlatformIO, CMake, Cargo/Rust, Meson, and Python uv builds with NTFS build-directory junctions, pooled ccache, versioned PlatformIO library dependency pooling, and automatic Hyper-V Dynamic Memory warm-up.
+A Google Antigravity Sidecar Plugin that manages a dynamic NTFS RAMDisk on Windows (via AIM Toolkit and Elevated Execution) to accelerate C/C++, PlatformIO, CMake, Cargo/Rust, Meson, and Python uv builds without disk wear.
 
 <p align="center">
   <picture>
@@ -18,9 +18,9 @@ A policy-agnostic Google Antigravity Sidecar Plugin that provisions and manages 
 
 - **Dormant by Default**: Registering the plugin makes zero disk, service, or system registry changes; build wrappers pass through cleanly to standard disk builds.
 - **Zero-UAC Adoption**: Automatically detects pre-existing AIM virtual disks and adopts them with zero UAC prompts and zero wipes, preserving unrelated directories via a configurable root subfolder.
-- **Admin-Protected High-IL Provisioner**: Elevated actions run through `C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1` (bootstrapped and self-updated over locked-down HTTPS + SHA-256 verification) using compact `@p` trampolines through Elevated Execution. High-IL provisioner modules are excluded from installed user plugin bundles.
+- **Admin-Protected High-IL Provisioner**: Elevated actions run through `C:\Program Files\CachedRamBuild\Elevated-AimProvisioner.ps1` (bootstrapped and self-updated over locked-down HTTPS with SHA-256 verification) via Elevated Execution with two-click UAC approval. High-IL provisioner modules are excluded from installed user plugin bundles.
 - **Multi-Version Trusted Catalog**: Verified AIM Toolkit releases and file digests are tracked in `trusted-aim-releases.json` as the single Source of Truth, backed by unconditional Authenticode checks and an admin-only HKLM manifest store.
-- **Multi-User Isolation & Smart Migration**: Newly mounted volumes stay admin-only until restore completes, then enforce a 4-role / 3-boundary steady-state NTFS ACL model with per-user `temp` and `tests` directories. Managed volumes register an AIM `RunObject` boot hook for zero-UAC post-reboot ACL auto-initialization, while the sidecar recreates missing layout trees on startup and surfaces ACL or boot-hook drift via a Settings gear indicator and one-click Repair Permissions. Settings changes route through 3 tiers: instant on-volume updates, single-UAC `ApplyInPlaceSettings` (label, root subfolder, Defender exclusion, or drive-letter moves), and data-preserving TempRamDisk or ProgramData OnDisk rebuilds (skipping OnDisk staging on driver upgrades).
+- **Multi-User Isolation & Smart Migration**: Newly mounted volumes stay admin-only until restore completes, then enforce multi-user steady-state NTFS permissions with private per-user `temp` and `tests` directories. Managed volumes register an AIM boot hook for zero-UAC post-reboot permission initialization, while the sidecar recreates missing layout trees on startup and surfaces permission or boot-hook drift via a Settings warning dot and one-click Repair Permissions. Settings changes route through three tiers: instant on-volume updates, single-UAC in-place settings updates (label, root subfolder, Defender exclusion, or drive-letter moves), and data-preserving in-RAM or on-disk rebuilds (skipping on-disk staging during driver upgrades).
 
 See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), and [Consumer Contract](docs/CONSUMER_CONTRACT.md) for internals and schemas.
 
@@ -36,7 +36,7 @@ See [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY.md), an
 
 ### Standalone Release Zip
 
-1. Download `cached-ram-build-v<version>.zip` and `SHA256SUMS.txt` from the GitHub Releases page and verify the checksum with PowerShell `Get-FileHash`.
+1. Download `cached-ram-build-v<version>.zip` and `SHA256SUMS.txt` from the GitHub Releases page and verify the archive digest with `Get-FileHash`.
 2. Unpack the release archive (it already includes required runtime helpers from `shared/`).
 3. Run the non-elevated registrar from the unpacked folder:
 
@@ -45,6 +45,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Register-Plugin.ps1
 ```
 
 Pass `-PluginRoot <path>` to target a custom plugin location or `-Force` to override the non-empty directory guard. For source checkouts, `-LinkSource` or `-TestOnlyTrustSource` development modes, and automated verification, see `DEVELOPMENT.md` in the [source repository](https://github.com/Adam5Wu/Antigravity-CachedRAMBuild/blob/main/DEVELOPMENT.md).
+
+### Upgrading from an Earlier `git clone` Install
+
+Because `Register-Plugin.ps1` preserves `.git` folders, if you previously cloned this repository directly into `$HOME\.gemini\config\plugins\cached-ram-build`, delete that legacy clone directory first and then run `Register-Plugin.ps1` from the unpacked release zip.
+
+### Upgrading from `v2.x` to `v3.0.0`
+
+- **Elevated Execution prerequisite**: Update `elevated-exec` to `v2.0.0` or newer (IPC protocol v2) before managing or mounting volumes.
+- **Configuration defaults**: `vmWarmupTriggerMB` and `lowSpaceWarnMB` are replaced by `vmWarmupMinMB` (default `512` MB) and `lowSpaceWarnPct` (default `10%`). Custom `v2.x` values are not migrated automatically and reset to defaults on first save, so re-apply any custom thresholds in **Settings**.
+- **Retired CLI flags**: `-MemWarmupTriggerMB` and `-AllowSsdFallback` are removed; use `-MemWarmupMinMB` and `-AllowDiskFallback` instead.
 
 ### Air-Gapped / Manual Provisioner Install
 
@@ -70,9 +80,9 @@ $tools = "$HOME\.gemini\config\plugins\cached-ram-build\tools"
 
 ### Auxiliary Side Pane UI
 
-- **Header & Dormant / Adoption**: Shows the `#panel-version` badge, status/ownership pills, prerequisite readiness (Elevated Execution protocol v2, AIM Toolkit, ccache), detected AIM disks for zero-UAC adoption, and a Dormant Advanced source selector (pinned catalog release, conditional Latest upstream option, or local archive picker).
-- **Active Dashboard**: Displays lstat usage bars (including Worktrees and Test Runs), live ccache statistics, **Cached Builds** (with clickable Explorer-link titles opening cached build folders, clickable project-path links opening non-orphan source or worktree folders, and a **Guide** button opening `<RamBuildRoot>\Manual-Build-Guide.md` via embedded `fileView` or Windows Explorer selection), **Cached Tests** (with 10-minute failed-run countdown bars, hover-to-Pin/Unpin toggles, clickable Explorer-link titles, and direct two-click Delete for idle or current-user pinned runs), **Plugin Consumers** (with clickable Explorer-link titles), one-click orphan pruning, two-click cache clearing (preserving running and pinned test runs), and a Settings gear drift dot when permissions or boot hooks need repair, alongside plugin update banners.
-- **Settings, Rebuild & Trust**: Provides 3-tier smart diffing with a sticky action dock, `Min Free Headroom (5–20%)`, in-Settings ACL drift banner with one-click **Repair Permissions**, `In-RAM` / `On-Disk` migration staging selection with target headroom checks, zero-reboot active AIM Toolkit updates, and a unified trust resolution dialog.
+- **Header & Dormant / Adoption**: Shows the plugin version badge, status/ownership pills, prerequisite readiness (Elevated Execution protocol v2, AIM Toolkit, ccache), detected AIM disks for zero-UAC adoption, and a Dormant Advanced source selector (pinned catalog release, conditional Latest upstream option, or local archive picker).
+- **Active Dashboard**: Displays live usage bars (including Worktrees and Test Runs), live ccache statistics, **Cached Builds** (with clickable Explorer-link titles opening cached build folders, clickable project-path links opening source or worktree folders, and a **Guide** button opening `<RamBuildRoot>\Manual-Build-Guide.md` in the editor or Windows Explorer), **Cached Tests** (with 10-minute failed-run countdown bars, hover-to-Pin/Unpin toggles, clickable Explorer-link titles, and direct two-click Delete for idle or current-user pinned runs), **Plugin Consumers** (with clickable Explorer-link titles), one-click orphan pruning, two-click cache clearing (preserving running and pinned test runs), and a Settings gear drift dot when permissions or boot hooks need repair, alongside plugin update banners.
+- **Settings, Rebuild & Trust**: Provides 3-tier smart diffing with a sticky action dock, `Min Free Headroom (5–20%)`, in-Settings permission drift banner with one-click **Repair Permissions**, `In-RAM` / `On-Disk` migration staging selection with target headroom checks, zero-reboot active AIM Toolkit updates, and a unified trust resolution dialog.
 
 ### CLI Wrappers & Key Flags
 
@@ -89,7 +99,7 @@ Projects are keyed at depth 2: linked Git worktrees map to `<safeRepo>\<safeWtId
 
 ## Configuration / Env Vars
 
-State files reside under the Antigravity app data root (defaulting to `$HOME\.gemini\antigravity` when unset):
+State files reside under the Antigravity app data root (defaulting to `$HOME\.gemini\antigravity` when unset). Cached RAM Build intentionally ignores `ANTIGRAVITY_EXECUTABLE_DATA_DIR` so the sidecar manager and CLI build/test wrappers always share the same state:
 
 ```text
 <ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/cached-ram-build/manager/data/
@@ -98,7 +108,7 @@ State files reside under the Antigravity app data root (defaulting to `$HOME\.ge
 | Environment Variable | Role |
 |---|---|
 | `ANTIGRAVITY_APP_DATA_DIR` | Overrides the base Antigravity app data directory holding plugin state (`config.json`, `projects.json`, `runtime.json`, `advisory-catalog.json`). |
-| `CACHED_RAM_BUILD_DATA_DIR` | Direct data-directory override (`ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). |
+| `ANTIGRAVITY_EXECUTABLE_DATA_DIR` | Intentionally ignored so sidecar and CLI wrappers never split state directories. |
 | `TEMP`, `TMP`, `CCACHE_TEMPDIR` | Redirected per-user onto `<RamRoot>\temp\<userKey>` and `<RamRoot>\temp\<userKey>\ccache` during active builds, or `<RamRoot>\tests\<userKey>\<runDir>` during `Invoke-CachedTest.ps1` test runs. |
 | `AGY_TEST_FIXED_TEMP_DIR`, `AGY_TEST_RAM_SCRATCH_ACTIVE`, `AGY_TEST_ALWAYS_CLEAN` | Preserved fixed-disk temp root, re-entrancy guard, and immediate failure-cleanup opt-out (`=1`) during active RAMDisk test scratch runs. |
 | `CCACHE_DIR`, `CCACHE_MAXSIZE`, `CRB_CCACHE_EXE`, `SCCACHE_DIR`, `GOCACHE`, `RUSTC_WRAPPER`, `PLATFORMIO_EXTRA_SCRIPTS` | Build cache environment overrides injected automatically unless `-NoCache` is passed or ccache is disabled. |
@@ -110,8 +120,8 @@ External plugins and wrappers integrate against [Consumer Contract](docs/CONSUME
 ## Troubleshooting
 
 - **Active state blocked or unmounted**: Open `sidecar://cached-ram-build/manager/` to remount or finish a pending post-reboot mount, or pass `-AllowDiskFallback` only with user consent.
-- **409 Conflict / active lock**: Wait for running builds, test runs, exit active `Enter-BuildEnv.ps1` shells (`Exit-BuildEnv`), unpin or delete pinned test runs in the Cached RAM Build panel, or stop plugin consumers; never manually delete `.build-locks` or `tests\.locks` files. Headless failed test runs created while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or reboot.
-- **ACL drift indicator & Repair Permissions**: When multi-user steady-state ACL or boot-hook verification reports drift on an active Managed volume, a warning dot appears on the Settings gear icon. Open **Settings** and click **Repair Permissions** to repair live 4-role/3-boundary ACLs and boot auto-initialization in one UAC prompt (without volume-lock blocking). If AIM registry persistence is missing (`cimOnly`), live permissions are repaired and Remount or Rebuild is required to enable boot auto-initialization; check the Windows `Application` Event Log (source `CachedRamBuild`) if post-reboot initialization fails.
+- **Active lock conflict**: Wait for running builds or test runs, exit active `Enter-BuildEnv.ps1` shells (`Exit-BuildEnv`), unpin or delete pinned test runs in the Cached RAM Build panel, or stop plugin consumers; never manually delete `.build-locks` or `tests\.locks` files. Headless failed test runs created while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or reboot.
+- **Permission drift indicator & Repair Permissions**: When multi-user permission or boot-hook verification reports drift on an active Managed volume, a warning dot appears on the Settings gear icon. Open **Settings** and click **Repair Permissions** to repair live multi-user permissions and boot auto-initialization in one UAC prompt without volume-lock blocking. If AIM registry boot persistence is missing, live permissions are repaired and Remount or Rebuild is required to enable boot auto-initialization; check the Windows `Application` Event Log (source `CachedRamBuild`) if post-reboot initialization fails.
 - **Trust prompt or signature errors**: Use the sidecar Trust modal (Clean Reinstall, Clean Uninstall, or Trust after verifying changes; Authenticode failures are never bypassable).
 - **Elevation failures (`1223` / `1201` / `1203` / `1207`)**: Exit `1223` indicates user cancellation at UAC; `1201` indicates request cancellation, `1203` indicates `SIDECAR_UNAVAILABLE` or IPC protocol mismatch (update `elevated-exec` to v2.0.0+), and `1207` indicates process termination in `sidecar://elevated-exec/broker/`. Do not auto-retry denied prompts.
 

@@ -168,6 +168,8 @@ $commonRequiredRelPaths = @(
     'plugin.json',
     'LICENSE',
     'assets\logo.svg',
+    'assets\panel-dark.png',
+    'assets\panel-light.png',
     'skills\cached-ram-build\SKILL.md',
     'tools\Invoke-CachedBuild.ps1',
     'tools\Invoke-CachedTest.ps1',
@@ -232,8 +234,6 @@ Invoke-AgyPluginRegistration `
     -ForbiddenRelPaths @(
         'provisioner',
         'scripts',
-        'assets\panel-dark.png',
-        'assets\panel-light.png',
         'shared\test',
         'shared\ps\Mirror-PluginFiles.ps1',
         'tools\Elevated-AimProvisioner.ps1',
@@ -247,8 +247,6 @@ Invoke-AgyPluginRegistration `
     -LinkForbiddenRelPaths @(
         'provisioner',
         'scripts',
-        'assets\panel-dark.png',
-        'assets\panel-light.png',
         'sidecars\manager\main.mjs',
         'sidecars\manager\app.js',
         'tools\Elevated-AimProvisioner.ps1',

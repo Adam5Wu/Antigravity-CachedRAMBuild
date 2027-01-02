@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Tests Register-Plugin.ps1 safety guards, copy-mode mirroring/pruning, shared/ bundling,
-    PNG exclusion, -LinkSource cleanup, and -TestOnlyTrustSource wiring.
+    PNG screenshot bundling, -LinkSource cleanup, and -TestOnlyTrustSource wiring.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param()
@@ -119,8 +119,8 @@ try {
         $actualRoFiles = @(Get-ChildItem -LiteralPath $roDir -File -Force | Sort-Object Name | ForEach-Object { $_.Name })
         Assert-Equal ($actualRoFiles -join ",") ($expectedRoFiles -join ",") "tools/lib-readonly/ must survive tools/ pruning with exact 4 files"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "LICENSE"))) "Copy mode must copy LICENSE"
-        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "assets\panel-dark.png"))) "Copy mode must exclude assets/panel-dark.png"
-        Assert-True (-not [System.IO.File]::Exists((Join-Path $copyDir "assets\panel-light.png"))) "Copy mode must exclude assets/panel-light.png"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "assets\panel-dark.png"))) "Copy mode must include assets/panel-dark.png"
+        Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "assets\panel-light.png"))) "Copy mode must include assets/panel-light.png"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\SafeDelete.ps1"))) "Copy mode must mirror shared/ps/SafeDelete.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\PsPrimitives.ps1"))) "Copy mode must mirror shared/ps/PsPrimitives.ps1"
         Assert-True ([System.IO.File]::Exists((Join-Path $copyDir "shared\ps\FileAtomic.ps1"))) "Copy mode must mirror shared/ps/FileAtomic.ps1"
@@ -195,7 +195,7 @@ try {
         Assert-True ([System.IO.File]::Exists((Join-Path $linkDir "shared\ps\SafeDelete.ps1"))) "Copy mode after -LinkSource must materialize shared/ps/SafeDelete.ps1"
     }
 
-    Register-TestCase "4. -PluginRoot, PNG exclusion, LICENSE copy & shim-free Register-Plugin.ps1" {
+    Register-TestCase "4. -PluginRoot, PNG bundling, LICENSE copy & shim-free Register-Plugin.ps1" {
         $regSrcText = [System.IO.File]::ReadAllText($registerScript)
         Assert-True ($regSrcText -notmatch 'InstallAgentToolingShims|AgentToolingDir') "Register-Plugin.ps1 must no longer expose AgentTooling shim generator"
         Assert-True ($regSrcText -notmatch 'WIN11DEV') "Register-Plugin.ps1 must not contain WIN11DEV references"
@@ -204,14 +204,16 @@ try {
         Assert-True ($regSrcText -match 'Invoke-AgyPluginRegistration') "Register-Plugin.ps1 must use Invoke-AgyPluginRegistration"
         Assert-True ($regSrcText -match 'PositionalBinding\s*=\s*\$false') "Register-Plugin.ps1 must enforce PositionalBinding = `$false"
 
-        $pngSrcRoot = Join-Path $testRoot "png_exclude_src"
-        $pngDestRoot = Join-Path $testRoot "png_exclude_dest"
+        $pngSrcRoot = Join-Path $testRoot "png_bundle_src"
+        $pngDestRoot = Join-Path $testRoot "png_bundle_dest"
         [System.IO.Directory]::CreateDirectory((Join-Path $pngSrcRoot "assets")) | Out-Null
         [System.IO.Directory]::CreateDirectory((Join-Path $pngSrcRoot "skills\cached-ram-build")) | Out-Null
         foreach ($topFile in @("Register-Plugin.ps1", "plugin.json", "LICENSE")) {
             [System.IO.File]::Copy((Join-Path $repoRoot $topFile), (Join-Path $pngSrcRoot $topFile), $true)
         }
-        [System.IO.File]::Copy((Join-Path $repoRoot "assets\logo.svg"), (Join-Path $pngSrcRoot "assets\logo.svg"), $true)
+        foreach ($assetRel in @("assets\logo.svg", "assets\panel-dark.png", "assets\panel-light.png")) {
+            [System.IO.File]::Copy((Join-Path $repoRoot $assetRel), (Join-Path $pngSrcRoot $assetRel), $true)
+        }
         [System.IO.File]::WriteAllBytes((Join-Path $pngSrcRoot "assets\screenshot.png"), [byte[]]@(0x89, 0x50, 0x4E, 0x47))
         [System.IO.File]::Copy((Join-Path $repoRoot "skills\cached-ram-build\SKILL.md"), (Join-Path $pngSrcRoot "skills\cached-ram-build\SKILL.md"), $true)
         foreach ($mirrorDir in @("tools", "sidecars\manager", "provisioner")) {
@@ -221,7 +223,9 @@ try {
 
         & (Join-Path $pngSrcRoot "Register-Plugin.ps1") -PluginRoot $pngDestRoot | Out-Null
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "assets\logo.svg"))) "assets/logo.svg must be mirrored"
-        Assert-True (-not [System.IO.File]::Exists((Join-Path $pngDestRoot "assets\screenshot.png"))) "PNG assets must be excluded from registered bundle"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "assets\screenshot.png"))) "assets/screenshot.png must be mirrored into registered bundle"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "assets\panel-dark.png"))) "assets/panel-dark.png must be mirrored into registered bundle"
+        Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "assets\panel-light.png"))) "assets/panel-light.png must be mirrored into registered bundle"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "LICENSE"))) "LICENSE must be copied"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\SafeDelete.ps1"))) "shared/ps/SafeDelete.ps1 must be copied"
         Assert-True ([System.IO.File]::Exists((Join-Path $pngDestRoot "shared\ps\PsPrimitives.ps1"))) "shared/ps/PsPrimitives.ps1 must be copied"
@@ -305,8 +309,8 @@ try {
             -VerifySourceBundleParity `
             -ExtraChecks {
                 param($ctx)
-                $zipPngs = @(Get-ChildItem -LiteralPath $ctx.UnpackedDir -Filter "*.png" -Recurse -File)
-                Assert-Equal $zipPngs.Count 0 "Release zip must exclude PNG screenshots"
+                Assert-True ([System.IO.File]::Exists((Join-Path $ctx.UnpackedDir "assets\panel-dark.png"))) "Release zip must include assets/panel-dark.png"
+                Assert-True ([System.IO.File]::Exists((Join-Path $ctx.UnpackedDir "assets\panel-light.png"))) "Release zip must include assets/panel-light.png"
             }
     }
 

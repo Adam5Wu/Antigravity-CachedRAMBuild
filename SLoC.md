@@ -13,9 +13,9 @@ Measured directly from repository source, test, and documentation files via Upda
 
 | Category | Files | SLoC (with comments) | SLoC (without comments) | Lines | Words |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Implementation | 73 | 35512 | 34952 | — | — |
-| Tests | 43 | 29341 | 28624 | — | — |
-| Documentation | 8 | — | — | 862 | 12836 |
+| Implementation | 73 | 35510 | 34950 | — | — |
+| Tests | 43 | 29345 | 28628 | — | — |
+| Documentation | 8 | — | — | 847 | 11569 |
 
 ## Per-Feature Breakdown
 
@@ -25,4 +25,4 @@ Measured directly from repository source, test, and documentation files via Upda
 | High-IL AIM Provisioner & Release Builder | 9 | 10158 | 9 | 5480 |
 | Sidecar Manager Backend, PS Worker & IPC | 35 | 12623 | 8 | 11906 |
 | Sidecar Web UI & Screenshots | 9 | 6072 | 3 | 5129 |
-| Plugin Registration, AgentTooling, Synergy & Runner | 4 | 285 | 15 | 3296 |
+| Plugin Registration, AgentTooling, Synergy & Runner | 4 | 283 | 15 | 3300 |

@@ -12,7 +12,7 @@ CRB stores its runtime state under the Antigravity app data root (never reading 
 <ANTIGRAVITY_APP_DATA_DIR>/sidecar_data/cached-ram-build/manager/data/
 ```
 
-When `ANTIGRAVITY_APP_DATA_DIR` is unset, the root defaults to `$HOME\.gemini\antigravity`. For automated tests, `CACHED_RAM_BUILD_DATA_DIR` overrides the data directory directly.
+When `ANTIGRAVITY_APP_DATA_DIR` is unset, the root defaults to `$HOME\.gemini\antigravity`. Strictly for automated tests, `CACHED_RAM_BUILD_DATA_DIR` overrides the data directory directly.
 
 ---
 
@@ -132,7 +132,7 @@ Any project or test runner can acquire isolated ephemeral RAMDisk scratch under 
 }
 ```
 
-  `Invoke-AgyTestOrphanGc` is retired, so `Exit-TestRamScratch` and `Enter-TestRamScratch` never evict sibling directories. Failed runs created headlessly while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or the RAMDisk reboots. Note that retaining a run directory preserves uncleaned test/tool artifacts on disk, whereas test scripts whose own `finally` block deletes an inner subfolder leave only `.crb-retained.json` and any remaining files.
+  `Exit-TestRamScratch` and `Enter-TestRamScratch` never evict sibling directories. Failed runs created headlessly while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or the RAMDisk reboots. Note that retaining a run directory preserves uncleaned test/tool artifacts on disk, whereas test scripts whose own `finally` block deletes an inner subfolder leave only `.crb-retained.json` and any remaining files.
 - **Sidecar expiry timer, Clear Caches, and direct Pinned deletion**: The active sidecar arms a single unref'd timer (`sweepExpiredTestRuns`, clamped to 32-bit `setTimeout` limits with a 15s–60s retry backoff floor on busy or undeletable entries) to purge unpinned expired directories. Manual Delete and Clear Caches bypass the 10-second creation-race guard whenever a valid non-symlink `.crb-retained.json` is present (and on own pinned runs during Delete). Current-user Pinned entries support direct two-click Delete without unpinning first (removing the run directory and all matched own pin lock files), while Clear Caches removes unpinned retained failures immediately and preserves running and pinned runs.
 - **Fail-closed `hasUnresolvedTestLocks` blocking**: Unparseable or incomplete test lock files (including corrupt pin files) set `hasUnresolvedTestLocks`, aborting automatic directory pruning in both the expiry sweep and Clear Caches. Volume-destructive operations (unmount, rebuild, drive move, root subfolder relocation, and uninstall) fail closed on both live test/pin locks and `hasUnresolvedTestLocks` across primary and secondary RAMDisk roots.
 - **Environment wiring and re-entrancy**: Active test runs set TEMP and TMP to the run directory, preserve the original fixed-disk path in `AGY_TEST_FIXED_TEMP_DIR`, and set `AGY_TEST_RAM_SCRATCH_ACTIVE` to 1 so nested child processes do not double-acquire.
@@ -143,7 +143,7 @@ Any project or test runner can acquire isolated ephemeral RAMDisk scratch under 
 
 Sidecar webview actions never pass raw filesystem paths; POST-only JSON routes accept logical identifiers and validate non-reparse path chains (`isSafePathChain`) and `lstatSync` file types under the active RAMDisk root:
 
-- `POST /api/open-folder`: Accepts `{ "kind": "test", "runDir": "<runDir>" }`, `{ "kind": "build", "projectKey": "<projectKey>" }`, or `{ "kind": "plugin", "pluginName": "<pluginName>" }`, verifies the target directory, and spawns detached `explorer.exe` without a shell.
+- `POST /api/open-folder`: Accepts `{ "kind": "test", "runDir": "<runDir>" }`, `{ "kind": "build", "projectKey": "<projectKey>" }`, `{ "kind": "project-source", "projectKey": "<projectKey>" }`, or `{ "kind": "plugin", "pluginName": "<pluginName>" }`. For `test`, `build`, and `plugin`, it validates non-reparse paths under the active RAMDisk root; for `project-source`, it verifies the build folder first, resolves `sourcePath` server-side from non-symlink `.rambuild-meta.json` (or `projects.json`), validates a local non-UNC directory via `realpathSync.native`, and spawns detached `explorer.exe` without a shell.
 - `POST /api/build-guide`: Accepts `{ "projectKey": "<projectKey>", "revealInExplorer"?: boolean }`, verifies `<RamBuildRoot>\Manual-Build-Guide.md` as a regular non-symlink file, and returns `{ ok: true, uri, title }` (or HTTP 404 when absent). When `revealInExplorer` is true and the path contains no whitespace or quotes, spawns detached `explorer.exe` with unquoted `/select,<guidePath>`.
 
 ---

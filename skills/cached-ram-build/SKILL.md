@@ -13,8 +13,10 @@ Dynamic NTFS RAMDisk manager (AIM Toolkit via Elevated Execution), policy-agnost
 
 Use clickable sidecar links when directing the user to manage the RAMDisk or approve UAC:
 
-- **Cached RAM Build**: `[Cached RAM Build](sidecar://cached-ram-build/manager/)`
-- **Elevated Execution** (required for volume lifecycle, settings/ACL repair, driver updates, or uninstall): `[Elevated Execution](sidecar://elevated-exec/broker/)`
+```markdown
+- [Cached RAM Build](sidecar://cached-ram-build/manager/)
+- [Elevated Execution](sidecar://elevated-exec/broker/)
+```
 
 ---
 
@@ -35,7 +37,7 @@ Wrapper scripts live under `<plugin-root>\tools\` (sibling to `skills\cached-ram
 
 - **Host-Wrapper Precedence**: If workspace or user rules configure a repository host wrapper (such as `Invoke-ProjectBuild.ps1` or `Invoke-ProjectTest.ps1`), always prefer it over raw `Invoke-CachedBuild.ps1` or `Invoke-CachedTest.ps1`.
 - **Agents Use `Invoke-CachedBuild.ps1` and `Invoke-CachedTest.ps1`**: Each shell command starts a fresh process; use `Invoke-CachedBuild.ps1` for builds (`Enter-BuildEnv.ps1` is for interactive human shells only) and `Invoke-CachedTest.ps1` to scope test temp directories into `<RamRoot>\tests\` without creating junctions (safe in canonical clones, worktrees, and non-Git folders).
-- **Failed Test Retention & `-AlwaysClean`**: Passing test runs wipe their scratch directory immediately, while failing runs (including uncaught runner exceptions) retain `<RamRoot>\tests\<userKey>\<runDir>` for 10 minutes with `.crb-retained.json` so logs and artifacts can be inspected or pinned in the side panel (note that scripts whose own `finally` block deletes an inner subfolder leave only `.crb-retained.json` and remaining files). Pass `-AlwaysClean` (or set `AGY_TEST_ALWAYS_CLEAN=1`) for immediate cleanup on failure. Because `Invoke-AgyTestOrphanGc` is retired, headless failures created while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or reboot.
+- **Failed Test Retention & `-AlwaysClean`**: Passing test runs wipe their scratch directory immediately, while failing runs (including uncaught runner exceptions) retain `<RamRoot>\tests\<userKey>\<runDir>` for 10 minutes with `.crb-retained.json` so logs and artifacts can be inspected or pinned in the side panel (note that scripts whose own `finally` block deletes an inner subfolder leave only `.crb-retained.json` and remaining files). Pass `-AlwaysClean` (or set `AGY_TEST_ALWAYS_CLEAN=1`) for immediate cleanup on failure. Headless failures created while the sidecar is closed persist until the sidecar starts, Clear Caches runs, or reboot.
 - **RAMDisk-Resident Manual Build Guide**: Build setup and junction relinking eagerly write `<RamBuildRoot>\Manual-Build-Guide.md` for both Git and non-Git projects (zero `.git/info/exclude` or source-tree writes). Open it via the **Guide** button in the panel's Cached Builds section.
 - **Explicit Disk Fallback**: If active builds fail because the volume is unmounted, rebuilding, or awaiting reboot, ask the user before passing `-AllowDiskFallback`.
 
@@ -53,14 +55,14 @@ Dormant mode passes through to disk builds; compile-free commands (clean, erase,
 
 ## Data Resolution & Diagnostics
 
-1. **Data Directory**: State files (`config.json`, `projects.json`, `runtime.json`) reside under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\` (defaulting to `$HOME\.gemini\antigravity\...`, overridden via `CACHED_RAM_BUILD_DATA_DIR`; `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). User temporary and test run directories live under `<RamRoot>\temp\<userKey>\` and `<RamRoot>\tests\<userKey>\`.
+1. **Data Directory**: State files (`config.json`, `projects.json`, `runtime.json`) reside under `%ANTIGRAVITY_APP_DATA_DIR%\sidecar_data\cached-ram-build\manager\data\` (defaulting to `$HOME\.gemini\antigravity\...`; `ANTIGRAVITY_EXECUTABLE_DATA_DIR` is never read). User temporary and test run directories live under `<RamRoot>\temp\<userKey>\` and `<RamRoot>\tests\<userKey>\`.
 2. **Common Failures**:
    - **Unmounted or Reboot Required**: Direct the user to the side panel for Remount or Finish Mount After Reboot, or ask before `-AllowDiskFallback`.
    - **Active Lock / 409 Conflict**: Wait for running builds or tests, run `Exit-BuildEnv` in open shells, unpin or delete pinned test runs in the side panel, or stop holding plugin consumers; never remove lock files manually. `Manage-BuildRamDisk.ps1 -Status` reports total `TestLocks` and `PinnedTestLocks`.
    - **Boot Auto-Init & ACL Drift**: Managed volumes auto-reapply steady-state ACLs on post-reboot mount via `C:\ProgramData\CachedRamBuild\boot\boot-<Drive>.cmd`, and sidecar startup recreates missing layout directories once boot finishes. When `aclDrift` lights the Settings gear dot, direct the user to **Settings → Repair Permissions** (non-blocking on volume locks); if `cimOnly` is reported, live permissions are repaired and Remount or Rebuild is required for boot auto-init. Check the Windows `Application` Event Log (source `CachedRamBuild`) on boot failures.
    - **Trust / Signature Errors**: Direct the user to the side panel trust dialog (Clean Reinstall, Clean Uninstall, or Trust where offered).
    - **Bootstrap / Air-Gapped Install**: If Program Files provisioner verification fails, the next elevated action bootstraps over locked-down HTTPS, or an Administrator can install `CRB-Provisioner.zip` manually with `-Action InstallSelf`.
-   - **Elevated Execution Exit Codes**: `1223` = UAC denied; `1201` = request cancelled; `1203` = sidecar unavailable or `ELEVATED_PROTOCOL_UNSUPPORTED` (update `elevated-exec` to v2.0.0+); `1207` = process terminated; `1202`, `1204`–`1206`, or `1460` = broker, runner, validation, or timeout failure in `[Elevated Execution](sidecar://elevated-exec/broker/)`.
+   - **Elevated Execution Exit Codes**: `1223` = UAC denied; `1201` = request cancelled; `1203` = sidecar unavailable or `ELEVATED_PROTOCOL_UNSUPPORTED` (update `elevated-exec` to v2.0.0+); `1207` = process terminated; `1202`, `1204`–`1206`, or `1460` = broker, runner, validation, or timeout failure in the Elevated Execution panel.
 
 ---
 

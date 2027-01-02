@@ -160,7 +160,7 @@ $allUnits = @(
 
 $excludeNames = @()
 if ($SkipCrossPlugin) {
-    $excludeNames = @($allUnits | Where-Object { $_.Name -eq 'CrossPluginSynergy' -or $_.Group -eq 'CrossPluginSynergy' } | ForEach-Object { $_.Name })
+    $excludeNames = @($allUnits | Where-Object { $_.Group -eq 'CrossPluginSynergy' } | ForEach-Object { $_.Name })
 }
 
 $savedEnv = @{}
